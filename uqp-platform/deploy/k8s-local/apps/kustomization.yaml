@@ -1,0 +1,13 @@
+# Platform workloads. deploy.ps1 applies them through an overlay that sets each image's tag to the build to
+# deploy, so add any new manifest of this folder here.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - 01-gateway-analytic.yaml
+  - 02-gateway-serving.yaml
+  - 03-console.yaml
+  - 04-db-adapters.yaml
+  - 05-spark-adapter.yaml
+  - 06-sql-parser.yaml
+  - 07-usage-meter.yaml
+  - 08-client.yaml

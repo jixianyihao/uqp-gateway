@@ -1,0 +1,8 @@
+target/**
+**/target/**
+.idea/**
+*.iml
+/**/var/
+.cache
+trino-gateway-version.txt
+.DS_Store

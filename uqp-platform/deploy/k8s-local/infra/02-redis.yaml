@@ -1,0 +1,93 @@
+# Redis holds quota usage counters and concurrency slots; its append-only file lives on a volume so a
+# restart or reschedule does not reset everyone's quota. noeviction: evicting keys would drop slots and usage.
+# Clients authenticate with the password from Secret uqp-redis-secret (gateway and meter put it in their URI).
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: uqp-redis
+  namespace: uqp
+spec:
+  serviceName: uqp-redis
+  replicas: 1
+  selector:
+    matchLabels:
+      app: uqp-redis
+  template:
+    metadata:
+      labels:
+        app: uqp-redis
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 999   # redis user of the official image
+        runAsGroup: 1000
+        fsGroup: 1000
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: redis
+          image: redis:7-alpine@sha256:e7723ff73d963f5cc6d9c4643ea3d989527a402a319239054e9472a7fb9219a2
+          imagePullPolicy: IfNotPresent
+          args: ["redis-server", "--dir", "/data", "--appendonly", "yes", "--maxmemory", "256mb", "--maxmemory-policy", "noeviction",
+                 "--requirepass", "$(REDIS_PASSWORD)"]
+          env:
+            - name: REDIS_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: uqp-redis-secret
+                  key: password
+            - name: REDISCLI_AUTH   # redis-cli (the probes, kubectl exec) authenticates with it
+              valueFrom:
+                secretKeyRef:
+                  name: uqp-redis-secret
+                  key: password
+          ports:
+            - containerPort: 6379
+              name: redis
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: data
+              mountPath: /data
+          readinessProbe:
+            exec:
+              command: ["redis-cli", "ping"]
+            initialDelaySeconds: 3
+            periodSeconds: 5
+          livenessProbe:
+            exec:
+              command: ["redis-cli", "ping"]
+            initialDelaySeconds: 30
+            periodSeconds: 20
+            failureThreshold: 3
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              cpu: 500m
+              memory: 384Mi
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        resources:
+          requests:
+            storage: 1Gi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: uqp-redis
+  namespace: uqp
+spec:
+  selector:
+    app: uqp-redis
+  ports:
+    - port: 6379
+      targetPort: 6379
+      name: redis

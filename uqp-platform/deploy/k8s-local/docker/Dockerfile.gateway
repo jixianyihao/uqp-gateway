@@ -1,0 +1,31 @@
+FROM amazoncorretto:25@sha256:d4b9047349107b5c5a3c67f89853c48a83d4c769d4196a03f675a4c365737f7b
+
+WORKDIR /usr/lib/trino-gateway
+
+# Prometheus JMX agent, metrics on 9404 (LLD 8.1). Maven Central publishes SHA-1 f9c53eb0aa1828c3c9cd7647238563e43a4ed68c.
+ADD --checksum=sha256:7d61f737fd661610ccc14aea79764faa1ea94a340cbc8f0029b3d2edea3d80c1 --chmod=644 \
+    https://repo1.maven.org/maven2/io/prometheus/jmx/jmx_prometheus_javaagent/1.0.1/jmx_prometheus_javaagent-1.0.1.jar \
+    /usr/lib/trino-gateway/jmx_prometheus_javaagent.jar
+COPY gateway-jmx-exporter.yaml /usr/lib/trino-gateway/jmx-exporter.yaml
+COPY gateway-ha/target/gateway-ha-23-SNAPSHOT-jar-with-dependencies.jar /usr/lib/trino-gateway/gateway-ha.jar
+COPY uqp-gateway-plugin/target/uqp-gateway-plugin-23-SNAPSHOT.jar /usr/lib/trino-gateway/plugins/
+COPY uqp-gateway-plugin/target/plugin-libs/ /usr/lib/trino-gateway/plugins/
+# var/ receives the HTTP request log (Airlift's default var/log/http-request.log)
+RUN mkdir -p /usr/lib/trino-gateway/var && chown 10001:10001 /usr/lib/trino-gateway/var
+
+USER 10001:10001
+EXPOSE 8443 9404
+
+# --enable-native-access: brotli4j (HTTP compression) and the Kafka client's zstd-jni load native libraries
+# (JDK 25 warns, later JDKs refuse)
+ENTRYPOINT ["java", \
+  "-XX:+UseG1GC", \
+  "-XX:MaxRAMPercentage=75.0", \
+  "-XX:+ExitOnOutOfMemoryError", \
+  "--enable-native-access=ALL-UNNAMED", \
+  "-javaagent:/usr/lib/trino-gateway/jmx_prometheus_javaagent.jar=9404:/usr/lib/trino-gateway/jmx-exporter.yaml", \
+  "-Dsun.net.inetaddr.ttl=3", \
+  "-Dsun.net.inetaddr.negative.ttl=1", \
+  "-cp", "/usr/lib/trino-gateway/gateway-ha.jar:/usr/lib/trino-gateway/plugins/*", \
+  "io.trino.gateway.ha.HaGatewayLauncher", \
+  "/etc/trino-gateway/config.yaml"]

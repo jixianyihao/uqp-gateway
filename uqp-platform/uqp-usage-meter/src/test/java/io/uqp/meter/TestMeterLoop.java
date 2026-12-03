@@ -1,0 +1,435 @@
+package io.uqp.meter;
+
+import com.github.fppt.jedismock.RedisServer;
+import com.github.fppt.jedismock.datastructures.Slice;
+import com.github.fppt.jedismock.operations.server.MockExecutor;
+import com.github.fppt.jedismock.server.ServiceOptions;
+import com.sun.net.httpserver.HttpServer;
+import org.apache.kafka.clients.consumer.CommitFailedException;
+import org.apache.kafka.clients.consumer.ConsumerConfig;
+import org.apache.kafka.clients.consumer.ConsumerRecord;
+import org.apache.kafka.clients.consumer.MockConsumer;
+import org.apache.kafka.clients.consumer.OffsetAndMetadata;
+import org.apache.kafka.clients.consumer.OffsetResetStrategy;
+import org.apache.kafka.common.KafkaException;
+import org.apache.kafka.common.TopicPartition;
+import org.apache.kafka.common.header.internals.RecordHeaders;
+import org.apache.kafka.common.record.TimestampType;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import redis.clients.jedis.JedisPooled;
+
+import java.io.IOException;
+import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
+import java.time.Duration;
+import java.time.Instant;
+import java.time.LocalDate;
+import java.time.ZoneOffset;
+import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+import java.util.Properties;
+import java.util.Set;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Predicate;
+import java.util.stream.Collectors;
+
+import static io.uqp.meter.Fixtures.WEBSITE_TAGS;
+import static io.uqp.meter.Fixtures.adapter;
+import static io.uqp.meter.Fixtures.trino;
+import static io.uqp.meter.UsageStore.poolSetKey;
+import static io.uqp.meter.UsageStore.rgUsageKey;
+import static io.uqp.meter.UsageStore.slotKey;
+import static io.uqp.meter.UsageStore.tenantSetKey;
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+class TestMeterLoop
+{
+    private static final String TOPIC = "uqp-audit-adapter";
+    private static final TopicPartition TP = new TopicPartition(TOPIC, 0);
+    private static final Instant NOW = Instant.parse("2026-12-02T01:00:00Z");
+    private static final LocalDate TODAY = LocalDate.of(2026, 12, 2);
+    private static final String END = "2026-12-02T00:59:55Z";
+
+    private final Fixtures.MutableClock clock = new Fixtures.MutableClock(NOW);
+    /** Redis drops the connection on any command whose text matches. */
+    private final AtomicReference<Predicate<String>> outage = new AtomicReference<>(command -> false);
+
+    private RedisServer server;
+    private JedisPooled redis;
+    private MeterMetrics metrics;
+
+    @BeforeEach
+    void start()
+            throws IOException
+    {
+        server = RedisServer.newRedisServer()
+                .setClock(clock)
+                .setOptions(ServiceOptions.withInterceptor((state, command, params) -> {
+                    String text = command + " " + params.stream().map(Slice::toString).collect(Collectors.joining(" "));
+                    return outage.get().test(text) ? MockExecutor.breakConnection(state) : MockExecutor.proceed(state, command, params);
+                }))
+                .start();
+        redis = new JedisPooled(server.getHost(), server.getBindPort());
+        metrics = new MeterMetrics(clock);
+    }
+
+    @AfterEach
+    void stop()
+            throws IOException
+    {
+        redis.close();
+        server.stop();
+    }
+
+    private MeterLoop loop(MockConsumer<String, String> consumer)
+    {
+        consumer.subscribe(List.of(TOPIC));
+        consumer.rebalance(List.of(TP));
+        consumer.updateBeginningOffsets(Map.of(TP, 0L));
+        return new MeterLoop(consumer, new UsageStore(redis), metrics, ZoneOffset.ofHours(8), clock);
+    }
+
+    private static void add(MockConsumer<String, String> consumer, long offset, String json)
+    {
+        long produced = NOW.minusSeconds(5).toEpochMilli();
+        consumer.addRecord(new ConsumerRecord<>(TOPIC, 0, offset, produced, TimestampType.CREATE_TIME,
+                0, json.length(), "k", json, new RecordHeaders(), Optional.empty()));
+    }
+
+    private static long committed(MockConsumer<String, String> consumer)
+    {
+        OffsetAndMetadata o = consumer.committed(Set.of(TP)).get(TP);
+        return o == null ? -1 : o.offset();
+    }
+
+    private long processed(String meter, String result)
+    {
+        return metrics.processed.labelValues(meter, result).getLongValue();
+    }
+
+    @Test
+    void appliesAndCommitsEveryRecord()
+    {
+        MockConsumer<String, String> consumer = new MockConsumer<>(OffsetResetStrategy.EARLIEST);
+        MeterLoop loop = loop(consumer);
+        add(consumer, 0, trino("q1", "1.500000000", END));
+        add(consumer, 1, adapter("q2", "MYSQL", "FINISHED", 0, 4, END));
+        add(consumer, 2, adapter("q3", "SPARK", "FAILED", 0, 2_000, END));
+
+        assertTrue(loop.pollOnce());
+
+        assertEquals(3, committed(consumer));
+        assertEquals("1500", redis.get(rgUsageKey("rg_default", "cpu", TODAY)));
+        assertEquals("2000", redis.get(rgUsageKey("rg_default", "spark", TODAY)));
+        assertEquals(1, processed(MeterEvent.CPU, MeterMetrics.OK));
+        assertEquals(1, processed(MeterEvent.SPARK, MeterMetrics.OK));
+        assertEquals(1, processed(MeterEvent.NONE, MeterMetrics.SKIPPED));
+    }
+
+    // F05: nothing after a Redis failure is committed; the retry charges every query exactly once.
+    @Test
+    void redisOutageRewindsAndLosesNothing()
+    {
+        MockConsumer<String, String> consumer = new MockConsumer<>(OffsetResetStrategy.EARLIEST);
+        MeterLoop loop = loop(consumer);
+        String q2 = """
+                {"recordType":"COMPLETED","queryId":"q2","account":"alice","resourceGroup":"rg_default","sparkPool":"pool-a",\
+                "engine":"SPARK","state":"FINISHED","usageMs":2000,"endTime":"%s"}""".formatted(END);
+        redis.zadd(poolSetKey("pool-a"), NOW.getEpochSecond() + 360, "q2");
+        add(consumer, 0, trino("q1", "1.000000000", END));
+        add(consumer, 1, q2);
+        add(consumer, 2, trino("q3", "3.000000000", END));
+
+        // Redis drops the connection after q2's usage was added, while its pool is being freed.
+        outage.set(command -> command.startsWith("zrem uqp:conc:pool_z:"));
+        assertFalse(loop.pollOnce());
+
+        assertEquals(1, committed(consumer));
+        assertEquals(1, consumer.position(TP));
+        assertEquals(1, metrics.redisRetries.getLongValue());
+        assertEquals(5.0, metrics.lagSeconds());
+        assertEquals("1000", redis.get(rgUsageKey("rg_default", "cpu", TODAY)));
+
+        // Redis is back; Kafka delivers the rewound records again.
+        outage.set(command -> false);
+        add(consumer, 1, q2);
+        add(consumer, 2, trino("q3", "3.000000000", END));
+        assertTrue(loop.pollOnce());
+
+        assertEquals(3, committed(consumer));
+        assertEquals("4000", redis.get(rgUsageKey("rg_default", "cpu", TODAY)));
+        assertEquals("2000", redis.get(rgUsageKey("rg_default", "spark", TODAY)));
+        assertEquals(1, processed(MeterEvent.SPARK, MeterMetrics.DUPLICATE));
+        assertNull(redis.zscore(poolSetKey("pool-a"), "q2"));
+
+        assertTrue(loop.pollOnce());
+        assertEquals(0.0, metrics.lagSeconds());
+    }
+
+    // A failure after the slot record was taken: the tenant's set it named is already free, and the
+    // retry, which finds no record, still charges the query once.
+    @Test
+    void theTenantQuotaIsFreedBeforeAFailureLosesTheSlotRecord()
+    {
+        MockConsumer<String, String> consumer = new MockConsumer<>(OffsetResetStrategy.EARLIEST);
+        MeterLoop loop = loop(consumer);
+        String q2 = """
+                {"recordType":"COMPLETED","queryId":"q2","account":"alice","resourceGroup":"rg_default","sparkPool":"pool-a",\
+                "engine":"SPARK","state":"FINISHED","usageMs":2000,"endTime":"%s"}""".formatted(END);
+        long expiry = NOW.getEpochSecond() + 360;
+        redis.hset(slotKey("q2"), Map.of("rg", "rg_default", "acct", "alice", "pool", "pool-a", "tenant", "bi", "engine", "spark"));
+        redis.zadd(poolSetKey("pool-a"), expiry, "q2");
+        redis.zadd(tenantSetKey("bi", "spark"), expiry, "q2");
+        add(consumer, 0, q2);
+
+        // Redis drops the connection when the usage is about to be added.
+        outage.set(command -> command.contains("uqp:metered:"));
+        assertFalse(loop.pollOnce());
+
+        assertEquals(-1, committed(consumer));
+        assertFalse(redis.exists(slotKey("q2")));
+        assertNull(redis.zscore(tenantSetKey("bi", "spark"), "q2"));
+        assertNull(redis.zscore(poolSetKey("pool-a"), "q2"));
+        assertFalse(redis.exists(rgUsageKey("rg_default", "spark", TODAY)));
+
+        outage.set(command -> false);
+        add(consumer, 0, q2);
+        assertTrue(loop.pollOnce());
+
+        assertEquals(1, committed(consumer));
+        assertEquals("2000", redis.get(rgUsageKey("rg_default", "spark", TODAY)));
+        assertEquals(1, processed(MeterEvent.SPARK, MeterMetrics.OK));
+    }
+
+    @Test
+    void badRecordsAreCountedAndDoNotBlockTheRest()
+    {
+        MockConsumer<String, String> consumer = new MockConsumer<>(OffsetResetStrategy.EARLIEST);
+        MeterLoop loop = loop(consumer);
+        redis.hset(rgUsageKey("rg_broken", "cpu", TODAY), "oops", "1");
+        add(consumer, 0, "not json");
+        add(consumer, 1, trino("q1", "1.0", "[\"uqp.rg=rg_broken\",\"uqp.wl=ADHOC\"]", "FINISHED", END));
+        add(consumer, 2, trino("q2", "2.0", END));
+
+        assertTrue(loop.pollOnce());
+
+        assertEquals(3, committed(consumer));
+        assertEquals(1, processed(MeterEvent.NONE, MeterMetrics.PARSE_ERROR));
+        assertEquals(1, processed(MeterEvent.CPU, MeterMetrics.REDIS_ERROR));
+        assertEquals(1, processed(MeterEvent.CPU, MeterMetrics.OK));
+        assertEquals(0, metrics.redisRetries.getLongValue());
+    }
+
+    // F07: website records are skipped before any Redis call.
+    @Test
+    void websiteRecordsNeverReachRedis()
+    {
+        MockConsumer<String, String> consumer = new MockConsumer<>(OffsetResetStrategy.EARLIEST);
+        MeterLoop loop = loop(consumer);
+        add(consumer, 0, trino("q1", "120.000000000", WEBSITE_TAGS, "FINISHED", END));
+        add(consumer, 1, adapter("q2", "SPARK", "FINISHED", 0, 60_000, END).replace("\"usage\":\"analytic\"", "\"usage\":\"serving\""));
+
+        assertTrue(loop.pollOnce());
+
+        assertEquals(2, committed(consumer));
+        assertEquals(1, processed(MeterEvent.CPU, MeterMetrics.SKIPPED));
+        assertEquals(1, processed(MeterEvent.SPARK, MeterMetrics.SKIPPED));
+        assertTrue(redis.keys("*").isEmpty());
+    }
+
+    // F14: records whose day has left the quota window are skipped, not charged to today.
+    @Test
+    void recordsOlderThanTheWindowAreSkipped()
+    {
+        MockConsumer<String, String> consumer = new MockConsumer<>(OffsetResetStrategy.EARLIEST);
+        MeterLoop loop = loop(consumer);
+        add(consumer, 0, trino("q1", "50.0", "2026-11-22T00:00:00Z"));
+
+        assertTrue(loop.pollOnce());
+
+        assertEquals(1, processed(MeterEvent.CPU, MeterMetrics.STALE));
+        assertTrue(redis.keys("*").isEmpty());
+    }
+
+    // F06: /livez turns red when polling stops or the loop has died.
+    @Test
+    void livenessFollowsPolling()
+            throws Exception
+    {
+        MockConsumer<String, String> consumer = new MockConsumer<>(OffsetResetStrategy.EARLIEST);
+        MeterLoop loop = loop(consumer);
+        HttpServer http = UsageMeterApp.startHttp(0, loop, metrics);
+        try {
+            assertTrue(loop.pollOnce());
+            HttpResponse<String> up = get(http, "/livez");
+            assertEquals(200, up.statusCode());
+            assertEquals("application/json", up.headers().firstValue("Content-Type").orElseThrow());
+            assertEquals("{\"status\":\"ok\",\"lastPollAgeSeconds\":0.0,\"lagSeconds\":0.0}", up.body());
+
+            clock.advance(Duration.ofMillis(MeterLoop.MAX_POLL_GAP_MS + 1));
+            assertFalse(loop.live());
+            HttpResponse<String> down = get(http, "/livez");
+            assertEquals(503, down.statusCode());
+            assertEquals("{\"status\":\"down\",\"lastPollAgeSeconds\":120.001,\"lagSeconds\":0.0}", down.body());
+
+            assertTrue(loop.pollOnce());
+            assertTrue(loop.live());
+            loop.markDead();
+            assertEquals(503, get(http, "/livez").statusCode());
+        }
+        finally {
+            http.stop(0);
+        }
+    }
+
+    // /metrics keeps every name, label, type and help text, so the scrape configuration stays as it is.
+    @Test
+    void metricsAreScrapedFromTheCounters()
+            throws Exception
+    {
+        MockConsumer<String, String> consumer = new MockConsumer<>(OffsetResetStrategy.EARLIEST);
+        MeterLoop loop = loop(consumer);
+        HttpServer http = UsageMeterApp.startHttp(0, loop, metrics);
+        try {
+            HttpResponse<String> first = get(http, "/metrics");
+            assertEquals(200, first.statusCode());
+            assertEquals("text/plain; version=0.0.4; charset=utf-8", first.headers().firstValue("Content-Type").orElseThrow());
+            for (String line : List.of(
+                    "# HELP uqp_usage_meter_processed_total Completion records handled, by meter and result.",
+                    "# TYPE uqp_usage_meter_processed_total counter",
+                    "# HELP uqp_usage_meter_redis_retries_total Times a batch was rewound because Redis was unavailable.",
+                    "# TYPE uqp_usage_meter_redis_retries_total counter",
+                    "# HELP uqp_usage_meter_lag_seconds Age of the completion record being applied; 0 when caught up.",
+                    "# TYPE uqp_usage_meter_lag_seconds gauge",
+                    "# HELP uqp_slot_released_total Concurrency slots released, by trigger.",
+                    "# TYPE uqp_slot_released_total counter")) {
+                assertTrue(first.body().lines().anyMatch(line::equals), line);
+            }
+            // Every series is there from the start, at 0.
+            Map<String, Double> start = samples(first.body());
+            for (String meter : List.of(MeterEvent.CPU, MeterEvent.SPARK, MeterEvent.NONE)) {
+                for (String result : List.of(MeterMetrics.OK, MeterMetrics.DUPLICATE, MeterMetrics.SKIPPED, MeterMetrics.STALE,
+                        MeterMetrics.PARSE_ERROR, MeterMetrics.REDIS_ERROR)) {
+                    assertEquals(0.0, start.get(processedSeries(meter, result)), meter + "/" + result);
+                }
+            }
+            assertEquals(0.0, start.get("uqp_slot_released_total{trigger=\"meter_fallback\"}"));
+            assertEquals(0.0, start.get("uqp_usage_meter_redis_retries_total"));
+            assertEquals(0.0, start.get("uqp_usage_meter_lag_seconds"));
+            assertEquals(21, start.size(), first.body());
+            assertTrue(first.body().lines().anyMatch(line -> line.startsWith("jvm_memory_used_bytes{")), first.body());
+
+            // q1 is charged, q2 also frees the slot the gateway still held, one record is bad, and Redis drops q3.
+            redis.hset(slotKey("q2"), Map.of("rg", "rg_default", "acct", "alice", "pool", "", "tenant", "public", "engine", "trino"));
+            add(consumer, 0, trino("q1", "1.0", END));
+            add(consumer, 1, trino("q2", "2.0", END));
+            add(consumer, 2, "not json");
+            add(consumer, 3, trino("q3", "3.0", END));
+            outage.set(command -> command.contains("{q3}"));
+            assertFalse(loop.pollOnce());
+
+            Map<String, Double> after = samples(get(http, "/metrics").body());
+            assertEquals(2.0, after.get(processedSeries(MeterEvent.CPU, MeterMetrics.OK)));
+            assertEquals(1.0, after.get(processedSeries(MeterEvent.NONE, MeterMetrics.PARSE_ERROR)));
+            assertEquals(1.0, after.get("uqp_slot_released_total{trigger=\"meter_fallback\"}"));
+            assertEquals(1.0, after.get("uqp_usage_meter_redis_retries_total"));
+            // Read at scrape time: q3 has waited 5 s since it was produced.
+            assertEquals(5.0, after.get("uqp_usage_meter_lag_seconds"));
+
+            // A Prometheus server that asks for OpenMetrics gets the same series names.
+            HttpResponse<String> open = get(http, "/metrics", "Accept", "application/openmetrics-text;version=1.0.0,text/plain;version=0.0.4;q=0.5");
+            assertTrue(open.headers().firstValue("Content-Type").orElseThrow().startsWith("application/openmetrics-text"));
+            assertEquals(after, samples(open.body()));
+        }
+        finally {
+            http.stop(0);
+        }
+    }
+
+    private static String processedSeries(String meter, String result)
+    {
+        return "uqp_usage_meter_processed_total{meter=\"" + meter + "\",result=\"" + result + "\"}";
+    }
+
+    // The meter's own samples, series -> value.
+    private static Map<String, Double> samples(String body)
+    {
+        return body.lines()
+                .filter(line -> line.startsWith("uqp_"))
+                .collect(Collectors.toMap(
+                        line -> line.substring(0, line.lastIndexOf(' ')),
+                        line -> Double.parseDouble(line.substring(line.lastIndexOf(' ') + 1))));
+    }
+
+    private static HttpResponse<String> get(HttpServer http, String path, String... headers)
+            throws Exception
+    {
+        try (HttpClient client = HttpClient.newHttpClient()) {
+            HttpRequest.Builder request = HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + http.getAddress().getPort() + path));
+            if (headers.length > 0) {
+                request.headers(headers);
+            }
+            return client.send(request.build(), HttpResponse.BodyHandlers.ofString());
+        }
+    }
+
+    // F05: offsets move only through the loop's commit of applied records, never by auto-commit.
+    @Test
+    void offsetsAreNeverAutoCommitted()
+    {
+        Properties p = UsageMeterApp.consumerProperties("uqp-kafka:9092", "uqp-usage-meter");
+        assertEquals("false", p.get(ConsumerConfig.ENABLE_AUTO_COMMIT_CONFIG));
+        assertEquals("earliest", p.get(ConsumerConfig.AUTO_OFFSET_RESET_CONFIG));
+        assertEquals("uqp-usage-meter", p.get(ConsumerConfig.GROUP_ID_CONFIG));
+    }
+
+    @Test
+    void aFailedCommitIsNotFatal()
+    {
+        AtomicBoolean failNext = new AtomicBoolean(true);
+        MockConsumer<String, String> consumer = new MockConsumer<>(OffsetResetStrategy.EARLIEST)
+        {
+            @Override
+            public synchronized void commitSync(Map<TopicPartition, OffsetAndMetadata> offsets)
+            {
+                if (failNext.getAndSet(false)) {
+                    throw new CommitFailedException();
+                }
+                super.commitSync(offsets);
+            }
+        };
+        MeterLoop loop = loop(consumer);
+        add(consumer, 0, trino("q1", "1.0", END));
+
+        assertTrue(loop.pollOnce());
+        assertEquals(-1, committed(consumer));
+        assertEquals("1000", redis.get(rgUsageKey("rg_default", "cpu", TODAY)));
+    }
+
+    @Test
+    void stopEndsTheLoopAndOtherErrorsEscape()
+            throws Exception
+    {
+        MockConsumer<String, String> consumer = new MockConsumer<>(OffsetResetStrategy.EARLIEST);
+        MeterLoop loop = loop(consumer);
+        Thread t = Thread.ofVirtual().start(() -> loop.run(List.of(TOPIC)));
+        loop.stop();
+        t.join(5_000);
+        assertFalse(t.isAlive());
+
+        MockConsumer<String, String> broken = new MockConsumer<>(OffsetResetStrategy.EARLIEST);
+        MeterLoop dying = loop(broken);
+        broken.setPollException(new KafkaException("fatal"));
+        assertThrows(KafkaException.class, () -> dying.run(List.of(TOPIC)));
+    }
+}

@@ -1,0 +1,78 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: uqp-usage-meter
+  namespace: uqp
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: uqp-usage-meter
+  template:
+    metadata:
+      labels:
+        app: uqp-usage-meter
+      annotations:   # /metrics on the health port
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "8081"
+        prometheus.io/path: /metrics
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: usage-meter
+          image: uqp-usage-meter:local   # tag set by deploy.ps1
+          imagePullPolicy: IfNotPresent
+          env:
+            - name: UQP_KAFKA_BOOTSTRAP_SERVERS
+              value: "uqp-kafka.uqp.svc.cluster.local:9092"
+            - name: UQP_KAFKA_GROUP_ID
+              value: "uqp-usage-meter"
+            - name: UQP_KAFKA_TOPICS
+              value: "uqp-audit-trino,uqp-audit-adapter"
+            - name: UQP_REDIS_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: uqp-redis-secret
+                  key: password
+            - name: UQP_REDIS_URI   # the meter logs only host and port
+              value: "redis://default:$(UQP_REDIS_PASSWORD)@uqp-redis.uqp.svc.cluster.local:6379/0"
+            - name: UQP_USAGE_DAY_OFFSET
+              value: "+08:00"
+            - name: UQP_HEALTH_PORT
+              value: "8081"
+          ports:
+            - containerPort: 8081
+              name: health
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp   # the Kafka client unpacks its compression libraries here
+          # /livez answers 503 when the consumer loop is dead or has not polled for 120 s.
+          livenessProbe:
+            httpGet:
+              path: /livez
+              port: 8081
+            initialDelaySeconds: 5
+            periodSeconds: 10
+            timeoutSeconds: 3
+            failureThreshold: 3
+          resources:
+            requests:
+              cpu: 100m
+              memory: 192Mi
+            limits:
+              cpu: 500m
+              memory: 384Mi
+      volumes:
+        - name: tmp
+          emptyDir:
+            sizeLimit: 128Mi

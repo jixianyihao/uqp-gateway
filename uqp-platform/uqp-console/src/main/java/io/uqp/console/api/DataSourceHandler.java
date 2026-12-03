@@ -1,0 +1,402 @@
+package io.uqp.console.api;
+
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.node.ArrayNode;
+import com.fasterxml.jackson.databind.node.ObjectNode;
+import io.uqp.console.SecretCrypto;
+import io.uqp.console.auth.ConsoleUser;
+import io.uqp.console.db.Rows;
+import io.uqp.console.db.Sql;
+import io.uqp.console.http.ApiException;
+import io.uqp.console.http.Json;
+import io.uqp.console.http.Request;
+import io.uqp.console.http.Router;
+import io.uqp.console.validation.OneOf;
+import io.uqp.console.validation.Validation;
+import jakarta.validation.Valid;
+import jakarta.validation.constraints.NotBlank;
+import jakarta.validation.constraints.NotNull;
+import jakarta.validation.constraints.Pattern;
+import jakarta.validation.constraints.Size;
+import org.jdbi.v3.core.Handle;
+import org.jdbi.v3.core.Jdbi;
+
+import java.io.IOException;
+import java.util.ArrayList;
+import java.util.HashSet;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Set;
+
+import static io.uqp.console.http.Router.Access.ADMIN;
+import static io.uqp.console.http.Router.Access.PLATFORM_ADMIN;
+
+/**
+ * 数据源: the cid catalogue the gateways read, plus encrypted connection credentials per usage (analytic / serving).
+ * Reads show which credentials exist and their versions, never their values. Platform admins manage data sources;
+ * tenant admins get a read-only list of cid, name and engine, to pick data sources in grouping rules.
+ */
+public final class DataSourceHandler
+{
+    private record CidInput(
+            @NotBlank(message = "数据源编号不能为空")
+            @Size(max = 64, message = "数据源编号最多 64 个字符")
+            String cid) {}
+
+    private record NewCidCheck(
+            @Pattern(regexp = Validation.CID_REGEX, message = "数据源编号只能用字母、数字、下划线和短横线，最多 64 个字符")
+            String cid) {}
+
+    private record CatalogInput(
+            @NotBlank(message = "每个 catalog 都要有名称（最多 128 个字符）")
+            @Size(max = 128, message = "每个 catalog 都要有名称（最多 128 个字符）")
+            String name,
+            @Size(max = 128, message = "权限名最多 128 个字符")
+            String permissionName) {}
+
+    private record CatalogsOnly(
+            List<@NotNull(message = "catalog 列表的每一项都要写成 {name, permissionName}") @Valid CatalogInput> catalogs) {}
+
+    private record DataSourceInput(
+            @NotBlank(message = "名称不能为空")
+            @Size(max = 128, message = "名称最多 128 个字符")
+            String name,
+            @NotBlank(message = "引擎不能为空")
+            @OneOf(value = {"TRINO", "SPARK", "MYSQL", "CLICKHOUSE", "DORIS"}, message = "引擎只能是 CLICKHOUSE、DORIS、MYSQL、SPARK、TRINO")
+            String engine,
+            List<@NotNull(message = "catalog 列表的每一项都要写成 {name, permissionName}") @Valid CatalogInput> catalogs,
+            @Size(max = 64, message = "分析用的 Adapter 组最多 64 个字符")
+            String adapterGroupAnalytic,
+            @Size(max = 64, message = "网站用的 Adapter 组最多 64 个字符")
+            String adapterGroupServing,
+            @Size(max = 64, message = "网站用的 Trino 集群最多 64 个字符")
+            String trinoClusterServing,
+            @NotBlank(message = "状态只能是 ACTIVE、INACTIVE")
+            @OneOf(value = {"ACTIVE", "INACTIVE"}, message = "状态只能是 ACTIVE、INACTIVE")
+            String status)
+    {
+        DataSourceInput
+        {
+            engine = engine == null ? null : engine.toUpperCase(Locale.ROOT);
+            status = status == null ? null : status.toUpperCase(Locale.ROOT);
+        }
+    }
+
+    private record UsageInput(
+            @OneOf(value = {"analytic", "serving"}, message = "用途只能是 analytic、serving")
+            String usage) {}
+
+    private final Jdbi jdbi;
+    private final AuditLog audit;
+    private final SecretCrypto crypto;
+
+    public DataSourceHandler(Jdbi jdbi, AuditLog audit, SecretCrypto crypto)
+    {
+        this.jdbi = jdbi;
+        this.audit = audit;
+        this.crypto = crypto;
+    }
+
+    public void register(Router router, Restorers restorers)
+    {
+        router.get("/api/v1/datasources", ADMIN, this::list)
+                .post("/api/v1/datasources", PLATFORM_ADMIN, this::save)
+                .put("/api/v1/datasources", PLATFORM_ADMIN, this::save)
+                .put("/api/v1/datasources/{cid}/secret", PLATFORM_ADMIN, this::setSecret)
+                .post("/api/v1/datasources/{cid}/secret", PLATFORM_ADMIN, this::setSecret);
+        // A data source has no delete, so only changes of its catalogue entry can be undone (credentials never).
+        restorers.registerPlatform("datasource", Set.of("UPDATE"), (h, user, cid, value) -> {
+            ObjectNode body = value.deepCopy();
+            body.put("cid", cid);
+            body.remove("updatedAt");
+            save(h, user, body);
+        });
+    }
+
+    /**
+     * {@code [{name, permissionName}]}: names are required and unique (case-insensitive, as the gateway looks catalogs
+     * up in lower case); a missing permission name defaults to the catalog name.
+     */
+    static String parseCatalogs(JsonNode v)
+    {
+        ObjectNode wrapper = Json.MAPPER.createObjectNode();
+        if (v != null) {
+            wrapper.set("catalogs", v);
+        }
+        return encodeCatalogs(Validation.bind(wrapper, CatalogsOnly.class).catalogs());
+    }
+
+    private static String encodeCatalogs(List<CatalogInput> catalogs)
+    {
+        ArrayNode out = Json.MAPPER.createArrayNode();
+        if (catalogs == null) {
+            return Json.write(out);
+        }
+        Set<String> seen = new HashSet<>();
+        for (CatalogInput item : catalogs) {
+            if (!seen.add(item.name().toLowerCase(Locale.ROOT))) {
+                throw ApiException.invalid("catalogs", "catalog " + item.name() + " 写了两次");
+            }
+            ObjectNode entry = out.addObject();
+            entry.put("name", item.name());
+            entry.put("permissionName", item.permissionName() == null ? item.name() : item.permissionName());
+        }
+        return Json.write(out);
+    }
+
+    private Object list(Request req)
+    {
+        if (!req.user().platformAdmin()) {
+            return jdbi.withHandle(h -> Map.of("datasources", h.createQuery("SELECT cid, name, engine FROM uqp_datasource ORDER BY cid")
+                    .mapToMap()
+                    .map(Rows::camelize)
+                    .list()));
+        }
+        return jdbi.withHandle(h -> {
+            Map<String, List<Map<String, Object>>> secrets = new LinkedHashMap<>();
+            h.createQuery("SELECT cid, usage_type, secret_version, key_version, updated_at FROM uqp_datasource_secret ORDER BY cid, usage_type")
+                    .mapToMap()
+                    .forEach(r -> {
+                        Map<String, Object> s = new LinkedHashMap<>();
+                        s.put("usage", r.get("usage_type"));
+                        s.put("secretVersion", Rows.intOrNull(r.get("secret_version")));
+                        s.put("keyVersion", Rows.intOrNull(r.get("key_version")));
+                        s.put("updatedAt", Rows.instant(r.get("updated_at")));
+                        secrets.computeIfAbsent(r.get("cid").toString(), _ -> new ArrayList<>()).add(s);
+                    });
+            List<Map<String, Object>> rows = h.createQuery("""
+                            SELECT cid, name, engine, catalogs_json, adapter_group_analytic, adapter_group_serving,
+                                   trino_cluster_serving, status, updated_at
+                            FROM uqp_datasource ORDER BY cid
+                            """)
+                    .mapToMap()
+                    .map(r -> {
+                        Map<String, Object> m = json(r);
+                        m.put("secrets", secrets.getOrDefault(r.get("cid").toString(), List.of()));
+                        return m;
+                    })
+                    .list();
+            return Map.of("datasources", rows);
+        });
+    }
+
+    static Map<String, Object> json(Map<String, Object> row)
+    {
+        Map<String, Object> m = new LinkedHashMap<>();
+        m.put("cid", row.get("cid"));
+        m.put("name", row.get("name"));
+        m.put("engine", row.get("engine"));
+        m.put("catalogs", Rows.jsonArray(row.get("catalogs_json")));
+        m.put("adapterGroupAnalytic", Rows.text(row.get("adapter_group_analytic")));
+        m.put("adapterGroupServing", Rows.text(row.get("adapter_group_serving")));
+        m.put("trinoClusterServing", Rows.text(row.get("trino_cluster_serving")));
+        m.put("status", row.get("status"));
+        if (row.containsKey("updated_at")) {
+            m.put("updatedAt", Rows.instant(row.get("updated_at")));
+        }
+        return m;
+    }
+
+    private static Map<String, Object> defaults()
+    {
+        Map<String, Object> m = new LinkedHashMap<>();
+        m.put("name", null);
+        m.put("engine", null);
+        m.put("catalogs", List.of());
+        m.put("adapterGroupAnalytic", null);
+        m.put("adapterGroupServing", null);
+        m.put("trinoClusterServing", null);
+        m.put("status", "ACTIVE");
+        return m;
+    }
+
+    private Object save(Request req)
+            throws IOException
+    {
+        JsonNode body = req.json();
+        return jdbi.inTransaction(h -> save(h, req.user(), body));
+    }
+
+    Map<String, Object> save(Handle h, ConsoleUser user, JsonNode body)
+    {
+        user.requirePlatformAdmin("管理数据源");
+        String cid = Validation.bind(body, CidInput.class).cid();
+        Map<String, JsonNode> newSecrets = new LinkedHashMap<>();
+        for (String usage : List.of("analytic", "serving")) {
+            String key = usage + "Secret";
+            JsonNode secret = body.get(key);
+            if (secret != null && !secret.isNull()) {
+                if (!secret.isObject()) {
+                    throw ApiException.invalid(key, "连接凭据要写成一个 JSON 对象");
+                }
+                newSecrets.put(usage, secret);
+            }
+        }
+        Map<String, Object> current = h.createQuery("SELECT * FROM uqp_datasource WHERE cid = :cid FOR UPDATE")
+                .bind("cid", cid)
+                .mapToMap()
+                .findOne()
+                .orElse(null);
+        boolean creating = current == null;
+        if (creating) {
+            Validation.validate(new NewCidCheck(cid));
+        }
+        DataSourceInput in = Validation.merge(body, creating ? defaults() : json(current), DataSourceInput.class);
+        String catalogsJson = encodeCatalogs(in.catalogs());
+        Map<String, Object> row = new LinkedHashMap<>();
+        row.put("cid", cid);
+        row.put("name", in.name());
+        row.put("engine", in.engine());
+        row.put("catalogs_json", catalogsJson);
+        row.put("adapter_group_analytic", in.adapterGroupAnalytic());
+        row.put("adapter_group_serving", in.adapterGroupServing());
+        row.put("trino_cluster_serving", in.trinoClusterServing());
+        row.put("status", in.status());
+        if (body.has("adapterGroupAnalytic")) {
+            checkAdapterGroup(h, "adapterGroupAnalytic", row.get("adapter_group_analytic"), "analytic");
+        }
+        if (body.has("adapterGroupServing")) {
+            checkAdapterGroup(h, "adapterGroupServing", row.get("adapter_group_serving"), "serving");
+        }
+        if (body.has("catalogs")) {
+            checkCatalogsFree(h, cid, catalogsJson);
+        }
+        Object cluster = row.get("trino_cluster_serving");
+        if (cluster != null && (creating || !cluster.equals(Rows.text(current.get("trino_cluster_serving"))))) {
+            checkTrinoCluster(h, cluster.toString(), row.get("engine").toString());
+        }
+        if (creating) {
+            Sql.insert(h, "uqp_datasource", row);
+        }
+        else {
+            Sql.update(h, "uqp_datasource", row, Set.of("cid"));
+            h.createUpdate("UPDATE uqp_datasource SET updated_at = CURRENT_TIMESTAMP(3) AT TIME ZONE 'UTC' WHERE cid = :cid")
+                    .bind("cid", cid)
+                    .execute();
+        }
+        newSecrets.forEach((usage, secret) -> writeSecret(h, cid, usage, secret));
+
+        // updated_at is set by the database, so it is left out of both sides of the change.
+        Map<String, Object> before = creating ? null : json(current);
+        if (before != null) {
+            before.remove("updatedAt");
+        }
+        Map<String, Object> detail = AuditLog.change(before, json(row));
+        if (!newSecrets.isEmpty()) {
+            detail.put("credentialsSet", List.copyOf(newSecrets.keySet()));
+        }
+        audit.record(h, user.account(), creating ? "CREATE" : "UPDATE", "datasource", cid, detail);
+        return Map.of("status", "ok", "cid", cid);
+    }
+
+    private Object setSecret(Request req)
+            throws IOException
+    {
+        String cid = req.path("cid");
+        JsonNode body = req.json();
+        String usageRaw = Validation.bind(body, UsageInput.class).usage();
+        String usage = usageRaw == null ? "analytic" : usageRaw.toLowerCase(Locale.ROOT);
+        return jdbi.inTransaction(h -> {
+            h.createQuery("SELECT cid FROM uqp_datasource WHERE cid = :cid FOR UPDATE")
+                    .bind("cid", cid)
+                    .mapTo(String.class)
+                    .findOne()
+                    .orElseThrow(() -> ApiException.notFound("数据源 " + cid + " 不存在"));
+            int version = writeSecret(h, cid, usage, body);
+            List<String> keys = new ArrayList<>();
+            body.fieldNames().forEachRemaining(keys::add);
+            Map<String, Object> detail = new LinkedHashMap<>();
+            detail.put("usage", usage);
+            detail.put("fields", keys);
+            detail.put("secretVersion", version);
+            audit.record(h, req.operator(), "SET_SECRET", "datasource", cid, detail);
+            return Map.of("status", "ok", "cid", cid, "usage", usage);
+        });
+    }
+
+    /** Encrypts the whole credential object with the active master key; returns the new secret version. */
+    private int writeSecret(Handle h, String cid, String usage, JsonNode secret)
+    {
+        int keyVersion = crypto.activeKeyVersion();
+        byte[] ciphertext = crypto.encrypt(Json.write(secret), keyVersion);
+        int updated = h.createUpdate("""
+                        UPDATE uqp_datasource_secret
+                        SET key_version = :kv, secret_version = secret_version + 1, ciphertext = :ct,
+                            updated_at = CURRENT_TIMESTAMP(3) AT TIME ZONE 'UTC'
+                        WHERE cid = :cid AND usage_type = :usage
+                        """)
+                .bind("kv", keyVersion)
+                .bind("ct", ciphertext)
+                .bind("cid", cid)
+                .bind("usage", usage)
+                .execute();
+        if (updated == 0) {
+            h.createUpdate("""
+                            INSERT INTO uqp_datasource_secret (cid, usage_type, key_version, secret_version, ciphertext)
+                            VALUES (:cid, :usage, :kv, 1, :ct)
+                            """)
+                    .bind("cid", cid)
+                    .bind("usage", usage)
+                    .bind("kv", keyVersion)
+                    .bind("ct", ciphertext)
+                    .execute();
+        }
+        return h.createQuery("SELECT secret_version FROM uqp_datasource_secret WHERE cid = :cid AND usage_type = :usage")
+                .bind("cid", cid)
+                .bind("usage", usage)
+                .mapTo(Integer.class)
+                .one();
+    }
+
+    /**
+     * The website entry sends a Trino data source's queries straight to this backend, so it must be a Trino data source
+     * and a registered backend (trino-gateway's {@code gateway_backend}; not checked before the gateway created it).
+     */
+    static void checkTrinoCluster(Handle h, String cluster, String engine)
+    {
+        if (!"TRINO".equalsIgnoreCase(engine)) {
+            throw ApiException.invalid("trinoClusterServing", "只有 Trino 数据源才填网站用的 Trino 集群；扩展库请选网站用的 Adapter 组");
+        }
+        if (Sql.tableExists(h, "gateway_backend") && !Governance.exists(h, "gateway_backend", "name", cluster)) {
+            throw ApiException.invalid("trinoClusterServing", "没有名为 " + cluster + " 的 Trino 后端，请填「Trino 转发组」页面里的后端名称");
+        }
+    }
+
+    /** The adapter group must exist and serve the same entry (an analytic group for analytic use, and so on). */
+    private static void checkAdapterGroup(Handle h, String field, Object name, String entry)
+    {
+        if (name == null) {
+            return;
+        }
+        String actual = h.createQuery("SELECT entry FROM uqp_adapter_group WHERE name = :name")
+                .bind("name", name.toString())
+                .mapTo(String.class)
+                .findOne()
+                .orElseThrow(() -> ApiException.invalid(field, "Adapter 组 " + name + " 不存在"));
+        if (!entry.equalsIgnoreCase(actual.trim())) {
+            throw ApiException.invalid(field, "Adapter 组 " + name + " 是给" + ("serving".equalsIgnoreCase(actual.trim()) ? "网站入口" : "分析入口")
+                    + "用的，这里要选" + ("serving".equals(entry) ? "网站入口" : "分析入口") + "的 Adapter 组");
+        }
+    }
+
+    /** The gateway routes by catalog name across all data sources, so one catalog can belong to one data source only. */
+    private static void checkCatalogsFree(Handle h, String cid, String catalogsJson)
+    {
+        Set<String> mine = new HashSet<>();
+        Rows.jsonArray(catalogsJson).forEach(c -> mine.add(c.path("name").asText().toLowerCase(Locale.ROOT)));
+        if (mine.isEmpty()) {
+            return;
+        }
+        h.createQuery("SELECT cid, catalogs_json FROM uqp_datasource WHERE cid <> :cid ORDER BY cid")
+                .bind("cid", cid)
+                .mapToMap()
+                .forEach(r -> Rows.jsonArray(r.get("catalogs_json")).forEach(c -> {
+                    String name = c.path("name").asText();
+                    if (mine.contains(name.toLowerCase(Locale.ROOT))) {
+                        throw ApiException.invalid("catalogs", "catalog " + name + " 已经属于数据源 " + r.get("cid") + "；一个 catalog 只能属于一个数据源");
+                    }
+                }));
+    }
+}

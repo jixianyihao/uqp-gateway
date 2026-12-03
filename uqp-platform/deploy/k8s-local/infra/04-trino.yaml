@@ -1,0 +1,178 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: uqp-trino-config
+  namespace: uqp
+data:
+  node.properties: |
+    node.environment=uqp_local_trino
+    node.id=trino-local-1
+    node.data-dir=/data/trino
+  jvm.config: |
+    -server
+    -Xmx1g
+    -XX:InitialRAMPercentage=50
+    -XX:MaxRAMPercentage=80
+    -XX:+UseG1GC
+    -XX:G1HeapRegionSize=32M
+    -XX:+ExplicitGCInvokesConcurrent
+    -XX:+HeapDumpOnOutOfMemoryError
+    -XX:+ExitOnOutOfMemoryError
+    -XX:-OmitStackTraceInFastThrow
+    -Djdk.attach.allowAttachSelf=true
+  config.properties: |
+    coordinator=true
+    node-scheduler.include-coordinator=true
+    http-server.http.port=8080
+    discovery.uri=http://localhost:8080
+    http-server.process-forwarded=true
+    http-server.authentication.type=JWT
+    http-server.authentication.allow-insecure-over-http=false
+    http-server.authentication.jwt.key-file=/etc/trino/gateway-keys/${KID}.pem
+    http-server.authentication.jwt.required-issuer=uqp-gateway
+    http-server.authentication.jwt.required-audience=uqp-backend
+    internal-communication.shared-secret=${ENV:TRINO_INTERNAL_SHARED_SECRET}
+    query.max-memory=512MB
+    query.max-memory-per-node=384MB
+  # Trino's own resource groups guard the whole cluster (global: analytic, serving, other by the uqp.wl tag). Trino
+  # creates the tables in trino_rg and re-reads them every second; uqp-postgres-setup seeds the tree on first deploy,
+  # then the console writes it.
+  resource-groups.properties: |
+    resource-groups.configuration-manager=db
+    resource-groups.config-db-url=jdbc:postgresql://uqp-postgres.uqp.svc.cluster.local:5432/trino_rg?sslmode=disable
+    resource-groups.config-db-user=trino_rg
+    resource-groups.config-db-password=${ENV:TRINO_RG_DB_PASSWORD}
+  event-listener.properties: |
+    event-listener.name=kafka
+    kafka-event-listener.publish-created-event=false
+    kafka-event-listener.publish-completed-event=true
+    kafka-event-listener.broker-endpoints=uqp-kafka.uqp.svc.cluster.local:9092
+    kafka-event-listener.completed-event.topic=uqp-audit-trino
+    kafka-event-listener.excluded-fields=plan,ioMetadata
+  # Catalogs. A Hive catalog added here (or on a real cluster) must set hive.non-managed-table-creates-enabled=false:
+  # otherwise CREATE TABLE ... external_location can point a new table at files the creator has no grant on.
+  tpch.properties: |
+    connector.name=tpch
+  memory.properties: |
+    connector.name=memory
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: uqp-trino
+  namespace: uqp
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: uqp-trino
+  template:
+    metadata:
+      labels:
+        app: uqp-trino
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000   # trino user of the official image
+        runAsGroup: 1000
+        fsGroup: 1000
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: trino
+          image: trinodb/trino:484@sha256:0d22d9d4333a49dbb3194118d9a14e6726ed90f7eb76afdfe883df90a8b6ece1
+          imagePullPolicy: IfNotPresent
+          env:
+            - name: TRINO_INTERNAL_SHARED_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: uqp-trino-secret
+                  key: shared-secret
+            - name: TRINO_RG_DB_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: uqp-trino-secret
+                  key: rg-db-password
+          ports:
+            - containerPort: 8080
+              name: http
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: config
+              mountPath: /etc/trino/node.properties
+              subPath: node.properties
+            - name: config
+              mountPath: /etc/trino/jvm.config
+              subPath: jvm.config
+            - name: config
+              mountPath: /etc/trino/config.properties
+              subPath: config.properties
+            - name: config
+              mountPath: /etc/trino/resource-groups.properties
+              subPath: resource-groups.properties
+            - name: config
+              mountPath: /etc/trino/event-listener.properties
+              subPath: event-listener.properties
+            - name: config
+              mountPath: /etc/trino/catalog/tpch.properties
+              subPath: tpch.properties
+            - name: config
+              mountPath: /etc/trino/catalog/memory.properties
+              subPath: memory.properties
+            - name: gateway-keys
+              mountPath: /etc/trino/gateway-keys
+              readOnly: true
+            - name: data
+              mountPath: /data/trino
+            - name: tmp
+              mountPath: /tmp
+          readinessProbe:
+            httpGet:
+              path: /v1/info
+              port: 8080
+            initialDelaySeconds: 20
+            periodSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /v1/info
+              port: 8080
+            initialDelaySeconds: 120
+            periodSeconds: 20
+            failureThreshold: 6
+          resources:
+            requests:
+              cpu: 250m
+              memory: 1Gi
+            limits:
+              cpu: "1"
+              memory: 1536Mi
+      volumes:
+        - name: config
+          configMap:
+            name: uqp-trino-config
+        - name: gateway-keys
+          secret:
+            secretName: uqp-forward-sign-public
+        - name: data
+          emptyDir:
+            sizeLimit: 1Gi
+        - name: tmp
+          emptyDir:
+            sizeLimit: 256Mi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: uqp-trino
+  namespace: uqp
+spec:
+  selector:
+    app: uqp-trino
+  ports:
+    - port: 8080
+      targetPort: 8080
+      name: http

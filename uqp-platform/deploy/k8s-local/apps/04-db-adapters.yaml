@@ -1,0 +1,241 @@
+# Serving DB Adapter: fixed-replica Headless StatefulSet (publishNotReadyAddresses=true for draining pagination)
+apiVersion: v1
+kind: Service
+metadata:
+  name: uqp-db-adapter-serving
+  namespace: uqp
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: true
+  selector:
+    app: uqp-db-adapter-serving
+  ports:
+    - port: 8080
+      targetPort: 8080
+      name: http
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: uqp-db-adapter-serving
+  namespace: uqp
+spec:
+  serviceName: uqp-db-adapter-serving
+  podManagementPolicy: Parallel
+  replicas: 1
+  selector:
+    matchLabels:
+      app: uqp-db-adapter-serving
+  template:
+    metadata:
+      labels:
+        app: uqp-db-adapter-serving
+    spec:
+      terminationGracePeriodSeconds: 180   # LLD 8.2: the drain below plus a minute
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: adapter
+          image: uqp-adapter:local   # tag set by deploy.ps1
+          imagePullPolicy: IfNotPresent
+          env:
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: UQP_DRAIN_TIMEOUT_SEC   # stop taking queries, let running ones finish, then exit
+              value: "120"
+            - name: UQP_ADAPTER_KIND
+              value: "DB"
+            - name: UQP_ADAPTER_USAGE
+              value: "serving"
+            - name: UQP_GROUP_SLUG
+              value: "dbsg1"
+            - name: UQP_MAX_CONCURRENCY   # 12 fit the 512Mi limit (about 384 MiB heap)
+              value: "12"
+            - name: UQP_CONSOLE_URL   # credentials over HTTPS; the CA is /etc/uqp/ca/ca.crt
+              value: "https://uqp-console.uqp.svc.cluster.local:8443"
+            - name: UQP_KAFKA_BOOTSTRAP_SERVERS
+              value: "uqp-kafka.uqp.svc.cluster.local:9092"
+            - name: UQP_AUDIT_TOPIC
+              value: "uqp-audit-adapter"
+          ports:
+            - containerPort: 8080
+              name: http
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+            - name: gateway-keys
+              mountPath: /etc/uqp/gateway-keys
+              readOnly: true
+            - name: internal-token
+              mountPath: /etc/uqp/internal-api
+              readOnly: true
+            - name: ca-bundle
+              mountPath: /etc/uqp/ca
+              readOnly: true
+          livenessProbe:
+            httpGet:
+              path: /livez
+              port: 8080
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: 8080
+            initialDelaySeconds: 5
+            periodSeconds: 5
+          resources:
+            requests:
+              cpu: 100m
+              memory: 256Mi
+            limits:
+              cpu: 500m
+              memory: 512Mi
+      volumes:
+        - name: tmp
+          emptyDir:
+            sizeLimit: 256Mi
+        - name: gateway-keys
+          secret:
+            secretName: uqp-forward-sign-public
+        - name: internal-token   # only the adapter key of uqp-internal-tokens
+          secret:
+            secretName: uqp-internal-tokens
+            items:
+              - key: adapter
+                path: token
+        - name: ca-bundle
+          configMap:
+            name: uqp-ca-bundle
+---
+# Analytic DB Adapter: Headless StatefulSet (publishNotReadyAddresses=true)
+apiVersion: v1
+kind: Service
+metadata:
+  name: uqp-db-adapter-analytic
+  namespace: uqp
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: true
+  selector:
+    app: uqp-db-adapter-analytic
+  ports:
+    - port: 8080
+      targetPort: 8080
+      name: http
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: uqp-db-adapter-analytic
+  namespace: uqp
+spec:
+  serviceName: uqp-db-adapter-analytic
+  podManagementPolicy: Parallel
+  replicas: 1
+  selector:
+    matchLabels:
+      app: uqp-db-adapter-analytic
+  template:
+    metadata:
+      labels:
+        app: uqp-db-adapter-analytic
+    spec:
+      terminationGracePeriodSeconds: 180   # LLD 8.2: the drain below plus a minute
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: adapter
+          image: uqp-adapter:local   # tag set by deploy.ps1
+          imagePullPolicy: IfNotPresent
+          env:
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: UQP_DRAIN_TIMEOUT_SEC   # stop taking queries, let running ones finish, then exit
+              value: "120"
+            - name: UQP_ADAPTER_KIND
+              value: "DB"
+            - name: UQP_ADAPTER_USAGE
+              value: "analytic"
+            - name: UQP_GROUP_SLUG
+              value: "dbag1"
+            - name: UQP_MAX_CONCURRENCY
+              value: "12"
+            - name: UQP_CONSOLE_URL   # credentials over HTTPS; the CA is /etc/uqp/ca/ca.crt
+              value: "https://uqp-console.uqp.svc.cluster.local:8443"
+            - name: UQP_KAFKA_BOOTSTRAP_SERVERS
+              value: "uqp-kafka.uqp.svc.cluster.local:9092"
+            - name: UQP_AUDIT_TOPIC
+              value: "uqp-audit-adapter"
+          ports:
+            - containerPort: 8080
+              name: http
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+            - name: gateway-keys
+              mountPath: /etc/uqp/gateway-keys
+              readOnly: true
+            - name: internal-token
+              mountPath: /etc/uqp/internal-api
+              readOnly: true
+            - name: ca-bundle
+              mountPath: /etc/uqp/ca
+              readOnly: true
+          livenessProbe:
+            httpGet:
+              path: /livez
+              port: 8080
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: 8080
+            initialDelaySeconds: 5
+            periodSeconds: 5
+          resources:
+            requests:
+              cpu: 100m
+              memory: 256Mi
+            limits:
+              cpu: 500m
+              memory: 512Mi
+      volumes:
+        - name: tmp
+          emptyDir:
+            sizeLimit: 256Mi
+        - name: gateway-keys
+          secret:
+            secretName: uqp-forward-sign-public
+        - name: internal-token   # only the adapter key of uqp-internal-tokens
+          secret:
+            secretName: uqp-internal-tokens
+            items:
+              - key: adapter
+                path: token
+        - name: ca-bundle
+          configMap:
+            name: uqp-ca-bundle

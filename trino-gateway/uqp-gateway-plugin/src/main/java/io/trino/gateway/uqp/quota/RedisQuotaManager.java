@@ -1,0 +1,784 @@
+/*
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+package io.trino.gateway.uqp.quota;
+
+import com.github.benmanes.caffeine.cache.Cache;
+import com.github.benmanes.caffeine.cache.Caffeine;
+import io.airlift.log.Logger;
+import io.trino.gateway.uqp.config.UqpConfig;
+import io.trino.gateway.uqp.config.UqpModels.ResourceGroupMeta;
+import jakarta.annotation.Nullable;
+import jakarta.annotation.PostConstruct;
+import jakarta.annotation.PreDestroy;
+import org.weakref.jmx.MBeanExport;
+import org.weakref.jmx.MBeanExporter;
+import org.weakref.jmx.Managed;
+import redis.clients.jedis.Jedis;
+import redis.clients.jedis.JedisPool;
+import redis.clients.jedis.JedisPoolConfig;
+import redis.clients.jedis.exceptions.JedisNoScriptException;
+
+import java.net.URI;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
+import java.time.Duration;
+import java.time.Instant;
+import java.time.LocalDate;
+import java.time.format.DateTimeFormatter;
+import java.util.ArrayList;
+import java.util.HexFormat;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.atomic.AtomicLong;
+
+import static java.util.Objects.requireNonNull;
+
+/**
+ * Redis ZSET concurrency slot manager and O(1) usage reader/resetter for analytic mode.
+ * Pagination never writes usage here; usage is asynchronously incremented by uqp-usage-meter from Kafka.
+ * <p>
+ * Key layout (LLD 3.2, shared with uqp-usage-meter): the braces are Redis Cluster hash tags. Every script call touches
+ * only the keys it is given, and they share one hash slot: the query's or pending slot's id, the resource group, the
+ * tenant or the Spark pool. Steps that span slots run one after another, in the order {rg}, {tenant}, {pool}
+ * (LLD 3.3); a refused step takes back the earlier ones, and each step is idempotent.
+ */
+public class RedisQuotaManager
+{
+    private static final Logger log = Logger.get(RedisQuotaManager.class);
+    private static final DateTimeFormatter DAY_FMT = DateTimeFormatter.BASIC_ISO_DATE;
+    static final int PENDING_TTL_SECONDS = 60;
+    static final int QUERY_TTL_SECONDS = 360;
+    private static final long WARN_INTERVAL_MS = 30_000;
+    public static final String TENANT_QUOTA_FULL = "TENANT_QUOTA_FULL";
+    public static final String POOL_FULL = "POOL_FULL";
+
+    // {rg} KEYS: group set, account set, 7 group day totals (today first), 7 account day totals.
+    // ARGV: now, member, account, maxConc, maxAcctConc, meter (cpu|spark|none), rg1d, rg7d, acct1d, acct7d, ttl.
+    // Concurrency 0 means no cap. A usage limit below 0 means no limit and 0 allows nothing (the console's meaning).
+    // A rejection returns {REJECT, reason, current, limit, days until usage frees enough (0: never)}.
+    private static final Script ACQUIRE = new Script("""
+            local now = tonumber(ARGV[1])
+            redis.call('ZREMRANGEBYSCORE', KEYS[1], '-inf', now)
+            redis.call('ZREMRANGEBYSCORE', KEYS[2], '-inf', now)
+            local maxConc = tonumber(ARGV[4])
+            local conc = redis.call('ZCARD', KEYS[1])
+            if maxConc > 0 and conc >= maxConc then
+              return {'REJECT', 'CONCURRENCY_GROUP', tostring(conc), tostring(maxConc), '0'}
+            end
+            local maxAcct = tonumber(ARGV[5])
+            local acctConc = redis.call('ZCARD', KEYS[2])
+            if maxAcct > 0 and acctConc >= maxAcct then
+              return {'REJECT', 'CONCURRENCY_ACCOUNT', tostring(acctConc), tostring(maxAcct), '0'}
+            end
+            local meter = ARGV[6]
+            if meter ~= 'none' then
+              local rgDays = {}
+              local acctDays = {}
+              for i = 1, 7 do
+                rgDays[i] = tonumber(redis.call('GET', KEYS[2 + i]) or '0')
+                acctDays[i] = tonumber(redis.call('HGET', KEYS[9 + i], ARGV[3]) or '0')
+              end
+              local prefix = (meter == 'cpu') and 'CPU' or 'SPARK'
+              local checks = {
+                {prefix .. '_1D', rgDays, 1, tonumber(ARGV[7])},
+                {prefix .. '_7D', rgDays, 7, tonumber(ARGV[8])},
+                {'ACCOUNT_' .. prefix .. '_1D', acctDays, 1, tonumber(ARGV[9])},
+                {'ACCOUNT_' .. prefix .. '_7D', acctDays, 7, tonumber(ARGV[10])}}
+              for _, c in ipairs(checks) do
+                local days, window, limit = c[2], c[3], c[4]
+                if limit >= 0 then
+                  local used = 0
+                  for i = 1, window do used = used + days[i] end
+                  if used >= limit then
+                    local wait = 0
+                    if limit > 0 then
+                      for k = 1, window do
+                        local left = 0
+                        for i = 1, window - k do left = left + days[i] end
+                        if left < limit then
+                          wait = k
+                          break
+                        end
+                      end
+                    end
+                    return {'REJECT', c[1], tostring(used), tostring(limit), tostring(wait)}
+                  end
+                end
+              end
+            end
+            local exp = now + tonumber(ARGV[11])
+            redis.call('ZADD', KEYS[1], exp, ARGV[2])
+            redis.call('ZADD', KEYS[2], exp, ARGV[2])
+            return {'OK'}
+            """);
+
+    // {tenant} KEYS: the tenant's set on one engine. ARGV: now, member, quota, ttl.
+    // A quota of 0 refuses every query; it never means "no limit" (that is only so for resource-group concurrency).
+    private static final Script ACQUIRE_TENANT = new Script("""
+            local now = tonumber(ARGV[1])
+            redis.call('ZREMRANGEBYSCORE', KEYS[1], '-inf', now)
+            local quota = tonumber(ARGV[3])
+            local n = redis.call('ZCARD', KEYS[1])
+            if quota <= 0 or n >= quota then
+              return {'REJECT', 'TENANT_QUOTA_FULL', tostring(n), tostring(quota), '0'}
+            end
+            redis.call('ZADD', KEYS[1], now + tonumber(ARGV[4]), ARGV[2])
+            return {'OK'}
+            """);
+
+    // {pool} KEYS: pool set. ARGV: now, member, maxPoolConc, ttl.
+    private static final Script ACQUIRE_POOL = new Script("""
+            local now = tonumber(ARGV[1])
+            redis.call('ZREMRANGEBYSCORE', KEYS[1], '-inf', now)
+            local max = tonumber(ARGV[3])
+            local n = redis.call('ZCARD', KEYS[1])
+            if max > 0 and n >= max then
+              return {'REJECT', 'POOL_FULL', tostring(n), tostring(max), '0'}
+            end
+            redis.call('ZADD', KEYS[1], now + tonumber(ARGV[4]), ARGV[2])
+            return {'OK'}
+            """);
+
+    // {id} KEYS: slot record. ARGV: field, value pairs, then ttl. Only the fields that apply are written (LLD 3.2).
+    private static final Script PUT_RECORD = new Script("""
+            for i = 1, #ARGV - 1, 2 do redis.call('HSET', KEYS[1], ARGV[i], ARGV[i + 1]) end
+            redis.call('EXPIRE', KEYS[1], ARGV[#ARGV])
+            return 'OK'
+            """);
+
+    // {queryId} KEYS: slot record, tombstone. ARGV as PUT_RECORD. The meter leaves the tombstone when the query
+    // finished before this bind.
+    private static final Script BIND_RECORD = new Script("""
+            if redis.call('EXISTS', KEYS[2]) == 1 then return 'ALREADY_DONE' end
+            for i = 1, #ARGV - 1, 2 do redis.call('HSET', KEYS[1], ARGV[i], ARGV[i + 1]) end
+            redis.call('EXPIRE', KEYS[1], ARGV[#ARGV])
+            return 'OK'
+            """);
+
+    // {id} KEYS: slot record. Takes it, as the meter does: whoever takes the record releases the sets.
+    // Returns rg, acct, tenant, engine, pool, '' for a field the record lacks (a Trino or extension-DB query has no
+    // pool, a record written before tenancy has no tenant). One HGET per field, the way uqp-usage-meter reads the same
+    // record, so a missing field reads as '' on Redis and on jedis-mock alike.
+    private static final Script CLAIM_RECORD = new Script("""
+            if redis.call('EXISTS', KEYS[1]) == 0 then return {} end
+            local v = {}
+            for i, f in ipairs({'rg', 'acct', 'tenant', 'engine', 'pool'}) do v[i] = redis.call('HGET', KEYS[1], f) or '' end
+            redis.call('DEL', KEYS[1])
+            return v
+            """);
+
+    // {queryId} KEYS: slot record. ARGV: ttl. Returns the fields as CLAIM_RECORD does.
+    private static final Script TOUCH_RECORD = new Script("""
+            if redis.call('EXISTS', KEYS[1]) == 0 then return {} end
+            local v = {}
+            for i, f in ipairs({'rg', 'acct', 'tenant', 'engine', 'pool'}) do v[i] = redis.call('HGET', KEYS[1], f) or '' end
+            redis.call('EXPIRE', KEYS[1], ARGV[1])
+            return v
+            """);
+
+    // KEYS: sets of one slot. ARGV: old member, new member, new score.
+    private static final Script REPLACE_MEMBER = new Script("""
+            for i = 1, #KEYS do
+              redis.call('ZREM', KEYS[i], ARGV[1])
+              redis.call('ZADD', KEYS[i], ARGV[3], ARGV[2])
+            end
+            return 'OK'
+            """);
+
+    // KEYS: sets of one slot. ARGV: member.
+    private static final Script REMOVE_MEMBER = new Script("""
+            for i = 1, #KEYS do redis.call('ZREM', KEYS[i], ARGV[1]) end
+            return 'OK'
+            """);
+
+    // KEYS: sets of one slot. ARGV: new score, member. XX: a slot released meanwhile is not brought back.
+    private static final Script RENEW_MEMBER = new Script("""
+            for i = 1, #KEYS do redis.call('ZADD', KEYS[i], 'XX', ARGV[1], ARGV[2]) end
+            return 'OK'
+            """);
+
+    // {rg} KEYS: ARGV[2] group day totals, then account day totals. ARGV: account ('' clears the whole group), count.
+    private static final Script RESET = new Script("""
+            local groupKeys = tonumber(ARGV[2])
+            local cleared = 0
+            if ARGV[1] == '' then
+              for i = 1, #KEYS do
+                if i <= groupKeys then cleared = cleared + tonumber(redis.call('GET', KEYS[i]) or '0') end
+                redis.call('DEL', KEYS[i])
+              end
+            else
+              for i = groupKeys + 1, #KEYS do
+                cleared = cleared + tonumber(redis.call('HGET', KEYS[i], ARGV[1]) or '0')
+                redis.call('HDEL', KEYS[i], ARGV[1])
+              end
+            end
+            return tostring(cleared)
+            """);
+
+    /**
+     * {@code daysUntilFree}: for a usage rejection, the days until usage still counted falls below the limit
+     * (1 is tomorrow), assuming no new usage; 0 when waiting does not help.
+     */
+    public record AcquireResult(boolean admitted, boolean bypassed, String reason, long current, long limit, int daysUntilFree)
+    {
+        static AcquireResult admittedResult()
+        {
+            return new AcquireResult(true, false, null, 0, 0, 0);
+        }
+
+        static AcquireResult bypassedResult()
+        {
+            return new AcquireResult(true, true, null, 0, 0, 0);
+        }
+    }
+
+    /**
+     * A tenant's quota on the engine of a query (LLD 3.3): {@code engine} is {@code trino} or {@code spark}, the suffix
+     * of the tenant's set and the slot record's {@code engine} field.
+     */
+    public record TenantQuota(String tenant, String engine, int quota)
+    {
+        public TenantQuota
+        {
+            requireNonNull(tenant, "tenant is null");
+            requireNonNull(engine, "engine is null");
+        }
+    }
+
+    // What a slot is counted in: its resource group and account, its tenant on an engine and its Spark pool ('' for none)
+    record SlotRef(String rg, String account, String tenant, String engine, String pool)
+    {
+        boolean hasTenant()
+        {
+            return !tenant.isEmpty() && !engine.isEmpty();
+        }
+
+        // Field, value pairs of the slot record: rg and acct always, tenant and engine for Trino and Spark, pool for Spark
+        List<String> fields()
+        {
+            List<String> fields = new ArrayList<>(List.of("rg", rg, "acct", account));
+            if (hasTenant()) {
+                fields.addAll(List.of("tenant", tenant, "engine", engine));
+            }
+            if (!pool.isEmpty()) {
+                fields.addAll(List.of("pool", pool));
+            }
+            return fields;
+        }
+    }
+
+    private final UqpConfig config;
+    private volatile JedisPool jedisPool;
+    private final Cache<String, Long> lastRenewedMs = Caffeine.newBuilder()
+            .maximumSize(100_000)
+            .expireAfterWrite(Duration.ofSeconds(55))
+            .build();
+    private final AtomicLong bypassedCounter = new AtomicLong();
+    private final AtomicLong lastWarnMs = new AtomicLong();
+    private volatile MBeanExport mbeanExport;
+
+    public RedisQuotaManager(UqpConfig config)
+    {
+        this.config = requireNonNull(config, "config is null");
+    }
+
+    @PostConstruct
+    public void start()
+    {
+        if (config.redisUri().isBlank()) {
+            log.info("Redis URI not configured; concurrency/usage limits disabled");
+            return;
+        }
+        JedisPoolConfig poolCfg = new JedisPoolConfig();
+        poolCfg.setMaxTotal(64);
+        poolCfg.setMaxIdle(16);
+        poolCfg.setMinIdle(4);
+        poolCfg.setBlockWhenExhausted(true);
+        poolCfg.setMaxWait(config.redisTimeout());
+        int timeoutMs = (int) Math.max(100L, config.redisTimeout().toMillis());
+        jedisPool = new JedisPool(poolCfg, URI.create(config.redisUri()), timeoutMs, timeoutMs);
+        try {
+            // LLD 9.1: uqp_slot_bypassed_total, scraped through JMX
+            mbeanExport = MBeanExporter.withPlatformMBeanServer().exportWithGeneratedName(this);
+        }
+        catch (RuntimeException e) {
+            log.warn(e, "Could not export UQP slot metrics");
+        }
+    }
+
+    @PreDestroy
+    public void stop()
+    {
+        MBeanExport export = mbeanExport;
+        if (export != null) {
+            export.unexport();
+        }
+        JedisPool pool = jedisPool;
+        if (pool != null) {
+            pool.close();
+        }
+    }
+
+    /**
+     * Whether Redis is configured; without it no slot is ever held or released.
+     */
+    public boolean isEnabled()
+    {
+        return jedisPool != null;
+    }
+
+    /**
+     * Takes a pending slot (LLD 3.3 step 1): {rg} (group and account concurrency, 1-day / 7-day usage), then
+     * {tenant} for a Trino or Spark query (the tenant's quota on that engine), then {pool} for a Spark query (the pool's
+     * total). A refused step takes back the steps before it, so a refusal leaves nothing counted.
+     *
+     * @param tenantQuota the tenant's quota on the query's engine; null for an extension database, which has none
+     * @param sparkPool the Spark pool of a Spark query, else null
+     */
+    public AcquireResult acquireSlot(
+            String pendingId,
+            ResourceGroupMeta rg,
+            String account,
+            @Nullable TenantQuota tenantQuota,
+            @Nullable String sparkPool,
+            int maxPoolConc,
+            String meter)
+    {
+        JedisPool pool = jedisPool;
+        if (pool == null) {
+            return AcquireResult.bypassedResult();
+        }
+        long rg1d = "cpu".equals(meter) ? nullToNeg(rg.cpu1dMs()) : ("spark".equals(meter) ? nullToNeg(rg.spark1dMs()) : -1L);
+        long rg7d = "cpu".equals(meter) ? nullToNeg(rg.cpu7dMs()) : ("spark".equals(meter) ? nullToNeg(rg.spark7dMs()) : -1L);
+        long acct1d = "cpu".equals(meter) ? nullToNeg(rg.accountCpu1dMs()) : ("spark".equals(meter) ? nullToNeg(rg.accountSpark1dMs()) : -1L);
+        long acct7d = "cpu".equals(meter) ? nullToNeg(rg.accountCpu7dMs()) : ("spark".equals(meter) ? nullToNeg(rg.accountSpark7dMs()) : -1L);
+        SlotRef slot = new SlotRef(
+                rg.name(),
+                account,
+                tenantQuota == null ? "" : tenantQuota.tenant(),
+                tenantQuota == null ? "" : tenantQuota.engine(),
+                sparkPool == null ? "" : sparkPool);
+        String now = String.valueOf(Instant.now().getEpochSecond());
+        String ttl = String.valueOf(PENDING_TTL_SECONDS);
+        try (Jedis jedis = pool.getResource()) {
+            List<?> reply = (List<?>) eval(jedis, ACQUIRE, acquireKeys(rg.name(), account, meter, today()), List.of(
+                    now,
+                    pendingId,
+                    account,
+                    String.valueOf(rg.maxConcurrency()),
+                    String.valueOf(rg.maxConcurrencyPerAccount()),
+                    meter,
+                    String.valueOf(rg1d),
+                    String.valueOf(rg7d),
+                    String.valueOf(acct1d),
+                    String.valueOf(acct7d),
+                    ttl));
+            if (isRejection(reply)) {
+                return rejection(reply);
+            }
+            if (tenantQuota != null) {
+                List<?> tenantReply = (List<?>) eval(jedis, ACQUIRE_TENANT, List.of(tenantSetKey(slot.tenant(), slot.engine())),
+                        List.of(now, pendingId, String.valueOf(tenantQuota.quota()), ttl));
+                if (isRejection(tenantReply)) {
+                    eval(jedis, REMOVE_MEMBER, groupKeys(rg.name(), account), List.of(pendingId));
+                    return rejection(tenantReply);
+                }
+            }
+            if (!slot.pool().isEmpty()) {
+                List<?> poolReply = (List<?>) eval(jedis, ACQUIRE_POOL, List.of(poolSetKey(slot.pool())),
+                        List.of(now, pendingId, String.valueOf(maxPoolConc), ttl));
+                if (isRejection(poolReply)) {
+                    // Takes back {rg} and {tenant}
+                    removeMembers(jedis, new SlotRef(slot.rg(), slot.account(), slot.tenant(), slot.engine(), ""), pendingId);
+                    return rejection(poolReply);
+                }
+            }
+            eval(jedis, PUT_RECORD, List.of(slotKey(pendingId, true)), recordArgs(slot, PENDING_TTL_SECONDS));
+            return AcquireResult.admittedResult();
+        }
+        catch (RuntimeException e) {
+            // LLD 2.5: Redis trouble never blocks queries; the bypass is counted and exported instead
+            bypassedCounter.incrementAndGet();
+            warnRateLimited("Redis acquire_slot failed (" + e.getMessage() + "); admitting without a slot");
+            return AcquireResult.bypassedResult();
+        }
+    }
+
+    /**
+     * Turns the pending slot into the query's slot. If the meter already saw the query finish, the slot is released.
+     */
+    public void bindSlot(String pendingId, String queryId)
+    {
+        JedisPool pool = jedisPool;
+        if (pool == null) {
+            return;
+        }
+        try (Jedis jedis = pool.getResource()) {
+            SlotRef slot = slotRef(eval(jedis, CLAIM_RECORD, List.of(slotKey(pendingId, true)), List.of()));
+            if (slot == null) {
+                // The pending slot expired or was released meanwhile; nothing is counted for this query
+                return;
+            }
+            // Sets first, record last: a meter release racing with this bind either finds the record or leaves the tombstone
+            String score = String.valueOf(Instant.now().getEpochSecond() + QUERY_TTL_SECONDS);
+            for (List<String> sets : setKeys(slot)) {
+                eval(jedis, REPLACE_MEMBER, sets, List.of(pendingId, queryId, score));
+            }
+            Object bound = eval(jedis, BIND_RECORD, List.of(slotKey(queryId, false), tombstoneKey(queryId)), recordArgs(slot, QUERY_TTL_SECONDS));
+            if ("ALREADY_DONE".equals(String.valueOf(bound))) {
+                removeMembers(jedis, slot, queryId);
+            }
+        }
+        catch (RuntimeException e) {
+            warnRateLimited("Redis bind_slot failed for " + queryId + ": " + e.getMessage());
+        }
+    }
+
+    public void renewSlotDebounced(String queryId)
+    {
+        if (lastRenewedMs.getIfPresent(queryId) != null) {
+            return;
+        }
+        lastRenewedMs.put(queryId, System.currentTimeMillis());
+        JedisPool pool = jedisPool;
+        if (pool == null) {
+            return;
+        }
+        try (Jedis jedis = pool.getResource()) {
+            SlotRef slot = slotRef(eval(jedis, TOUCH_RECORD, List.of(slotKey(queryId, false)), List.of(String.valueOf(QUERY_TTL_SECONDS))));
+            if (slot == null) {
+                return;
+            }
+            String score = String.valueOf(Instant.now().getEpochSecond() + QUERY_TTL_SECONDS);
+            for (List<String> sets : setKeys(slot)) {
+                eval(jedis, RENEW_MEMBER, sets, List.of(score, queryId));
+            }
+        }
+        catch (RuntimeException e) {
+            warnRateLimited("Redis renew_slot failed for " + queryId + ": " + e.getMessage());
+        }
+    }
+
+    /**
+     * Releases a query's slot (or a pending slot) at once. Returns whether a slot was held; a Redis failure is thrown.
+     */
+    public boolean releaseSlot(String id, boolean isPending)
+    {
+        lastRenewedMs.invalidate(id);
+        JedisPool pool = jedisPool;
+        if (pool == null) {
+            return false;
+        }
+        try (Jedis jedis = pool.getResource()) {
+            SlotRef slot = slotRef(eval(jedis, CLAIM_RECORD, List.of(slotKey(id, isPending)), List.of()));
+            if (slot == null) {
+                return false;
+            }
+            removeMembers(jedis, slot, id);
+            return true;
+        }
+    }
+
+    public Map<String, Object> queryUsage(String rgName, String account, String sparkPool, ResourceGroupMeta rgMeta)
+    {
+        JedisPool pool = jedisPool;
+        if (pool == null) {
+            throw new IllegalStateException("Redis is not configured");
+        }
+        long now = Instant.now().getEpochSecond();
+        LocalDate today = today();
+        try (Jedis jedis = pool.getResource()) {
+            Map<String, Object> out = new LinkedHashMap<>();
+            if (rgName != null && !rgName.isBlank()) {
+                String rgZ = rgSetKey(rgName);
+                jedis.zremrangeByScore(rgZ, Double.NEGATIVE_INFINITY, (double) now);
+                List<String> activeIds = jedis.zrange(rgZ, 0, 100);
+                out.put("resourceGroup", rgName);
+                out.put("groupConcurrency", jedis.zcard(rgZ));
+                out.put("activeQueryIds", activeIds);
+                if (rgMeta != null) {
+                    out.put("groupConcurrencyLimit", rgMeta.maxConcurrency());
+                }
+                for (String meter : List.of("cpu", "spark")) {
+                    List<String> rgDays = new ArrayList<>(7);
+                    for (int i = 0; i < 7; i++) {
+                        rgDays.add(rgUsageKey(rgName, meter, today.minusDays(i)));
+                    }
+                    List<String> rgVals = jedis.mget(rgDays.toArray(String[]::new));
+                    out.put(meter + "1dMs", parseLong(rgVals.getFirst()));
+                    out.put(meter + "7dMs", rgVals.stream().mapToLong(RedisQuotaManager::parseLong).sum());
+                    if (account != null && !account.isBlank()) {
+                        long a1 = parseLong(jedis.hget(accountUsageKey(rgName, meter, today), account));
+                        long a7 = 0;
+                        for (int i = 0; i < 7; i++) {
+                            a7 += parseLong(jedis.hget(accountUsageKey(rgName, meter, today.minusDays(i)), account));
+                        }
+                        out.put("account_" + meter + "1dMs", a1);
+                        out.put("account_" + meter + "7dMs", a7);
+                    }
+                }
+                if (account != null && !account.isBlank()) {
+                    String acctZ = accountSetKey(rgName, account);
+                    jedis.zremrangeByScore(acctZ, Double.NEGATIVE_INFINITY, (double) now);
+                    out.put("account", account);
+                    out.put("accountConcurrency", jedis.zcard(acctZ));
+                }
+            }
+            if (sparkPool != null && !sparkPool.isBlank()) {
+                String poolZ = poolSetKey(sparkPool);
+                jedis.zremrangeByScore(poolZ, Double.NEGATIVE_INFINITY, (double) now);
+                out.put("sparkPool", sparkPool);
+                out.put("sparkPoolConcurrency", jedis.zcard(poolZ));
+            }
+            return out;
+        }
+    }
+
+    /**
+     * The tenant's queries running now on Trino and on Spark, counted from its two sets (LLD 2.8): members whose expiry
+     * has passed are not counted.
+     */
+    public Map<String, Object> tenantUsage(String tenant)
+    {
+        JedisPool pool = jedisPool;
+        if (pool == null) {
+            throw new IllegalStateException("Redis is not configured");
+        }
+        String notExpired = "(" + Instant.now().getEpochSecond();
+        try (Jedis jedis = pool.getResource()) {
+            Map<String, Object> out = new LinkedHashMap<>();
+            out.put("tenant", tenant);
+            out.put("trinoConcurrency", jedis.zcount(tenantSetKey(tenant, "trino"), notExpired, "+inf"));
+            out.put("sparkConcurrency", jedis.zcount(tenantSetKey(tenant, "spark"), notExpired, "+inf"));
+            return out;
+        }
+    }
+
+    public long resetUsage(String rgName, String account, String meter, int days)
+    {
+        JedisPool pool = jedisPool;
+        if (pool == null) {
+            throw new IllegalStateException("Redis is not configured");
+        }
+        int window = (days <= 1) ? 1 : 7;
+        LocalDate today = today();
+        boolean wholeGroup = account == null || account.isBlank();
+        List<String> keys = new ArrayList<>();
+        if (wholeGroup) {
+            for (int i = 0; i < window; i++) {
+                keys.add(rgUsageKey(rgName, meter, today.minusDays(i)));
+            }
+        }
+        int groupKeys = keys.size();
+        for (int i = 0; i < window; i++) {
+            keys.add(accountUsageKey(rgName, meter, today.minusDays(i)));
+        }
+        try (Jedis jedis = pool.getResource()) {
+            Object res = eval(jedis, RESET, keys, List.of(wholeGroup ? "" : account, String.valueOf(groupKeys)));
+            return res == null ? 0L : parseLong(res.toString());
+        }
+    }
+
+    /**
+     * Submissions admitted without a slot because Redis failed (LLD 9.1 uqp_slot_bypassed_total).
+     */
+    @Managed
+    public long getSlotBypassed()
+    {
+        return bypassedCounter.get();
+    }
+
+    private static void removeMembers(Jedis jedis, SlotRef slot, String member)
+    {
+        for (List<String> sets : setKeys(slot)) {
+            eval(jedis, REMOVE_MEMBER, sets, List.of(member));
+        }
+    }
+
+    // The record's field, value pairs and then the ttl, as PUT_RECORD and BIND_RECORD take them
+    private static List<String> recordArgs(SlotRef slot, int ttlSeconds)
+    {
+        List<String> args = new ArrayList<>(slot.fields());
+        args.add(String.valueOf(ttlSeconds));
+        return args;
+    }
+
+    private LocalDate today()
+    {
+        return Instant.now().atOffset(config.dayOffset()).toLocalDate();
+    }
+
+    // Redis trouble hits every request; one warning per interval is enough
+    private void warnRateLimited(String message)
+    {
+        long now = System.currentTimeMillis();
+        long last = lastWarnMs.get();
+        if (now - last >= WARN_INTERVAL_MS && lastWarnMs.compareAndSet(last, now)) {
+            log.warn("%s", message);
+        }
+    }
+
+    // Key layout shared with uqp-usage-meter (LLD 3.2); the braces are Redis Cluster hash tags
+
+    static String slotKey(String id, boolean pending)
+    {
+        return (pending ? "uqp:slot:p:{" : "uqp:slot:q:{") + id + "}";
+    }
+
+    static String tombstoneKey(String queryId)
+    {
+        return "uqp:done:{" + queryId + "}";
+    }
+
+    static String rgSetKey(String rg)
+    {
+        return "uqp:conc:rg_z:{" + rg + "}";
+    }
+
+    static String accountSetKey(String rg, String account)
+    {
+        return "uqp:conc:acct_z:{" + rg + "}:" + account;
+    }
+
+    static String poolSetKey(String pool)
+    {
+        return "uqp:conc:pool_z:{" + pool + "}";
+    }
+
+    // Byte for byte io.uqp.meter.UsageStore.tenantSetKey; engine is trino or spark
+    static String tenantSetKey(String tenant, String engine)
+    {
+        return "uqp:conc:tenant_z:{" + tenant + "}:" + engine;
+    }
+
+    // The sets a slot counts in, one list per Cluster slot, in step order: {rg}, {tenant}, {pool}
+    static List<List<String>> setKeys(SlotRef slot)
+    {
+        List<List<String>> sets = new ArrayList<>(3);
+        sets.add(groupKeys(slot.rg(), slot.account()));
+        if (slot.hasTenant()) {
+            sets.add(List.of(tenantSetKey(slot.tenant(), slot.engine())));
+        }
+        if (!slot.pool().isEmpty()) {
+            sets.add(List.of(poolSetKey(slot.pool())));
+        }
+        return sets;
+    }
+
+    static String rgUsageKey(String rg, String meter, LocalDate day)
+    {
+        return "uqp:usage:rg:{" + rg + "}:" + meter + ":" + day.format(DAY_FMT);
+    }
+
+    static String accountUsageKey(String rg, String meter, LocalDate day)
+    {
+        return "uqp:usage:acct:{" + rg + "}:" + meter + ":" + day.format(DAY_FMT);
+    }
+
+    static List<String> groupKeys(String rg, String account)
+    {
+        return List.of(rgSetKey(rg), accountSetKey(rg, account));
+    }
+
+    static List<String> acquireKeys(String rg, String account, String meter, LocalDate today)
+    {
+        List<String> keys = new ArrayList<>(groupKeys(rg, account));
+        for (int i = 0; i < 7; i++) {
+            keys.add(rgUsageKey(rg, meter, today.minusDays(i)));
+        }
+        for (int i = 0; i < 7; i++) {
+            keys.add(accountUsageKey(rg, meter, today.minusDays(i)));
+        }
+        return keys;
+    }
+
+    private static Object eval(Jedis jedis, Script script, List<String> keys, List<String> args)
+    {
+        try {
+            return jedis.evalsha(script.sha(), keys, args);
+        }
+        catch (JedisNoScriptException e) {
+            return jedis.eval(script.body(), keys, args);
+        }
+    }
+
+    private static boolean isRejection(List<?> reply)
+    {
+        return reply != null && !reply.isEmpty() && "REJECT".equals(String.valueOf(reply.getFirst()));
+    }
+
+    private static AcquireResult rejection(List<?> reply)
+    {
+        return new AcquireResult(
+                false,
+                false,
+                String.valueOf(reply.get(1)),
+                parseLong(String.valueOf(reply.get(2))),
+                parseLong(String.valueOf(reply.get(3))),
+                (int) parseLong(String.valueOf(reply.get(4))));
+    }
+
+    // The reply of CLAIM_RECORD or TOUCH_RECORD: rg, acct, tenant, engine, pool; null when there was no record
+    private static SlotRef slotRef(Object reply)
+    {
+        if (!(reply instanceof List<?> values) || values.size() < 5) {
+            return null;
+        }
+        return new SlotRef(text(values.get(0)), text(values.get(1)), text(values.get(2)), text(values.get(3)), text(values.get(4)));
+    }
+
+    private static String text(Object value)
+    {
+        return value == null ? "" : value.toString();
+    }
+
+    private static long nullToNeg(Long v)
+    {
+        return v == null ? -1L : v;
+    }
+
+    // Lua numbers come back as text and may use exponent notation for large values
+    private static long parseLong(String s)
+    {
+        if (s == null || s.isBlank()) {
+            return 0L;
+        }
+        try {
+            return Long.parseLong(s);
+        }
+        catch (NumberFormatException e) {
+            return (long) Double.parseDouble(s);
+        }
+    }
+
+    private record Script(String body, String sha)
+    {
+        Script(String body)
+        {
+            this(body, sha1(body));
+        }
+
+        private static String sha1(String body)
+        {
+            try {
+                return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-1").digest(body.getBytes(StandardCharsets.UTF_8)));
+            }
+            catch (NoSuchAlgorithmException e) {
+                throw new IllegalStateException(e);
+            }
+        }
+    }
+}

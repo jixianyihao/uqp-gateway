@@ -1,0 +1,119 @@
+# Spark adapter of Spark pool pool-a (adapter group spark-pool-a, slug spka; datasource cid 30). It talks Spark
+# Connect (gRPC) to the pool's own server uqp-spark-connect with the shared token; it needs no console credentials
+# and no internal token.
+apiVersion: v1
+kind: Service
+metadata:
+  name: uqp-spark-adapter
+  namespace: uqp
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: true
+  selector:
+    app: uqp-spark-adapter
+  ports:
+    - port: 8080
+      targetPort: 8080
+      name: http
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: uqp-spark-adapter
+  namespace: uqp
+spec:
+  serviceName: uqp-spark-adapter
+  podManagementPolicy: Parallel
+  replicas: 1
+  selector:
+    matchLabels:
+      app: uqp-spark-adapter
+  template:
+    metadata:
+      labels:
+        app: uqp-spark-adapter
+    spec:
+      terminationGracePeriodSeconds: 1860   # LLD 8.2: the drain below plus a minute
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: adapter
+          image: uqp-adapter:local   # tag set by deploy.ps1
+          imagePullPolicy: IfNotPresent
+          env:
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: UQP_DRAIN_TIMEOUT_SEC   # stop taking queries, let running ones finish, then exit
+              value: "1800"
+            - name: UQP_ADAPTER_KIND
+              value: "SPARK"
+            - name: UQP_ADAPTER_USAGE
+              value: "analytic"
+            - name: UQP_GROUP_SLUG
+              value: "spka"
+            - name: UQP_ADAPTER_GROUP   # adapterGroup in the COMPLETED records
+              value: "spark-pool-a"
+            - name: UQP_MAX_CONCURRENCY
+              value: "8"
+            - name: UQP_SPARK_CONNECT_URL
+              value: "sc://uqp-spark-connect.uqp.svc.cluster.local:15002"
+            - name: UQP_ARROW_MEMORY_MB   # off-heap memory for decoding result batches of all running queries
+              value: "96"
+            - name: JAVA_TOOL_OPTIONS   # heap 55% of the limit; the rest holds Arrow batches and gRPC buffers
+              value: "-XX:MaxRAMPercentage=55.0"
+            - name: UQP_KAFKA_BOOTSTRAP_SERVERS
+              value: "uqp-kafka.uqp.svc.cluster.local:9092"
+            - name: UQP_AUDIT_TOPIC
+              value: "uqp-audit-adapter"
+          ports:
+            - containerPort: 8080
+              name: http
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp   # native libraries (zstd, Netty) unpacked at start
+            - name: gateway-keys
+              mountPath: /etc/uqp/gateway-keys
+              readOnly: true
+            - name: scs-token   # read for every query, so a rotated token needs no restart
+              mountPath: /etc/uqp/scs-token
+              readOnly: true
+          livenessProbe:
+            httpGet:
+              path: /livez
+              port: 8080
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: 8080
+            initialDelaySeconds: 5
+            periodSeconds: 5
+          resources:
+            requests:
+              cpu: 100m
+              memory: 384Mi
+            limits:
+              cpu: 500m
+              memory: 640Mi   # 8 concurrent 100,000-row queries peaked at about 500 MiB in tests
+      volumes:
+        - name: tmp
+          emptyDir:
+            sizeLimit: 256Mi
+        - name: gateway-keys
+          secret:
+            secretName: uqp-forward-sign-public
+        - name: scs-token
+          secret:
+            secretName: uqp-scs-token

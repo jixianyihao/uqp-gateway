@@ -1,0 +1,154 @@
+package io.uqp.meter;
+
+import com.sun.net.httpserver.HttpExchange;
+import com.sun.net.httpserver.HttpServer;
+import io.prometheus.metrics.exporter.httpserver.MetricsHandler;
+import org.apache.commons.pool2.impl.GenericObjectPoolConfig;
+import org.apache.kafka.clients.consumer.ConsumerConfig;
+import org.apache.kafka.clients.consumer.KafkaConsumer;
+import org.apache.kafka.common.serialization.StringDeserializer;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import redis.clients.jedis.Connection;
+import redis.clients.jedis.JedisPooled;
+import redis.clients.jedis.UnifiedJedis;
+
+import java.io.IOException;
+import java.io.OutputStream;
+import java.net.InetSocketAddress;
+import java.net.URI;
+import java.nio.charset.StandardCharsets;
+import java.time.Clock;
+import java.time.Duration;
+import java.time.ZoneOffset;
+import java.util.Arrays;
+import java.util.List;
+import java.util.Properties;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+
+/**
+ * Kafka consumer of {@code uqp-audit-trino} and {@code uqp-audit-adapter} completion records (LLD §3.4):
+ * adds Trino CPU and Spark occupancy to the Redis day buckets once per query and releases any
+ * concurrency slot the gateway still holds. Serves {@code /livez} and {@code /metrics}.
+ */
+public final class UsageMeterApp
+{
+    private static final Logger log = LoggerFactory.getLogger(UsageMeterApp.class);
+
+    private UsageMeterApp() {}
+
+    public static void main(String[] args)
+            throws IOException
+    {
+        String bootstrap = env("UQP_KAFKA_BOOTSTRAP_SERVERS", "uqp-kafka.uqp.svc.cluster.local:9092");
+        String groupId = env("UQP_KAFKA_GROUP_ID", "uqp-usage-meter");
+        List<String> topics = Arrays.stream(env("UQP_KAFKA_TOPICS", "uqp-audit-trino,uqp-audit-adapter").split(","))
+                .map(String::trim)
+                .filter(s -> !s.isEmpty())
+                .toList();
+        URI redisUri = URI.create(env("UQP_REDIS_URI", "redis://uqp-redis.uqp.svc.cluster.local:6379/0"));
+        ZoneOffset dayOffset = ZoneOffset.of(env("UQP_USAGE_DAY_OFFSET", "+08:00"));
+        int port = Integer.parseInt(env("UQP_HEALTH_PORT", "8081"));
+
+        Clock clock = Clock.systemUTC();
+        GenericObjectPoolConfig<Connection> poolConfig = new GenericObjectPoolConfig<>();
+        poolConfig.setMaxTotal(4);
+        UnifiedJedis redis = new JedisPooled(poolConfig, redisUri, 2_000);
+        KafkaConsumer<String, String> consumer = new KafkaConsumer<>(consumerProperties(bootstrap, groupId));
+        MeterMetrics metrics = new MeterMetrics(clock);
+        MeterLoop loop = new MeterLoop(consumer, new UsageStore(redis), metrics, dayOffset, clock);
+        HttpServer http = startHttp(port, loop, metrics);
+
+        CountDownLatch closed = new CountDownLatch(1);
+        Runtime.getRuntime().addShutdownHook(new Thread(() -> {
+            loop.stop();
+            try {
+                closed.await(10, TimeUnit.SECONDS);
+            }
+            catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+            http.stop(0);
+        }, "uqp-usage-meter-shutdown"));
+
+        // Host and port only: the URI may carry a password.
+        log.info("uqp-usage-meter started; topics={} redis={}:{} port={}", topics, redisUri.getHost(), redisUri.getPort(), port);
+        boolean died = false;
+        try {
+            loop.run(topics);
+        }
+        catch (Throwable t) {
+            died = true;
+            loop.markDead();
+            log.error("Consumer loop died; exiting so that Kubernetes restarts the meter", t);
+        }
+        finally {
+            closeQuietly(() -> consumer.close(Duration.ofSeconds(5)));
+            closeQuietly(redis);
+            closed.countDown();
+        }
+        if (died) {
+            System.exit(1);
+        }
+    }
+
+    static Properties consumerProperties(String bootstrap, String groupId)
+    {
+        Properties p = new Properties();
+        p.put(ConsumerConfig.BOOTSTRAP_SERVERS_CONFIG, bootstrap);
+        p.put(ConsumerConfig.GROUP_ID_CONFIG, groupId);
+        p.put(ConsumerConfig.KEY_DESERIALIZER_CLASS_CONFIG, StringDeserializer.class.getName());
+        p.put(ConsumerConfig.VALUE_DESERIALIZER_CLASS_CONFIG, StringDeserializer.class.getName());
+        p.put(ConsumerConfig.ENABLE_AUTO_COMMIT_CONFIG, "false");
+        // A new group may start from the oldest record: records count in the day they ended, are skipped
+        // once that day leaves the 7-day window, and are deduplicated while their day bucket exists.
+        // Replaying therefore only fills in what is missing.
+        p.put(ConsumerConfig.AUTO_OFFSET_RESET_CONFIG, "earliest");
+        p.put(ConsumerConfig.MAX_POLL_RECORDS_CONFIG, "100");
+        return p;
+    }
+
+    static HttpServer startHttp(int port, MeterLoop loop, MeterMetrics metrics)
+            throws IOException
+    {
+        HttpServer server = HttpServer.create(new InetSocketAddress(port), 0);
+        server.createContext("/livez", ex -> livez(ex, loop, metrics));
+        // The Prometheus client's own handler: text format by default, OpenMetrics when the scraper asks.
+        server.createContext("/metrics", new MetricsHandler(metrics.registry));
+        server.setExecutor(Executors.newVirtualThreadPerTaskExecutor());
+        server.start();
+        return server;
+    }
+
+    private static void livez(HttpExchange ex, MeterLoop loop, MeterMetrics metrics)
+            throws IOException
+    {
+        boolean live = loop.live();
+        String body = "{\"status\":\"" + (live ? "ok" : "down") + "\",\"lastPollAgeSeconds\":" + loop.lastPollAgeMs() / 1000.0
+                + ",\"lagSeconds\":" + metrics.lagSeconds() + "}";
+        byte[] bytes = body.getBytes(StandardCharsets.UTF_8);
+        ex.getResponseHeaders().set("Content-Type", "application/json");
+        ex.sendResponseHeaders(live ? 200 : 503, bytes.length);
+        try (OutputStream os = ex.getResponseBody()) {
+            os.write(bytes);
+        }
+    }
+
+    private static void closeQuietly(AutoCloseable c)
+    {
+        try {
+            c.close();
+        }
+        catch (Exception e) {
+            log.warn("Close failed: {}", e.toString());
+        }
+    }
+
+    private static String env(String key, String def)
+    {
+        String v = System.getenv(key);
+        return (v == null || v.isBlank()) ? def : v.trim();
+    }
+}

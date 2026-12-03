@@ -1,0 +1,117 @@
+{
+  "summary": "Update HLD/LLD for the final tenancy model and Fable findings; adapt the meter to per-tenant quota sets",
+  "agentCount": 2,
+  "logs": [],
+  "result": [
+    {
+      "done": [
+        "概要 §5.5 租户按最终模型重写：每个租户在 Trino、Spark 上各一个配额（最多同时跑几个业务表查询），不跟具体集群或池挂钩，0 表示不能跑；另配一张允许清单，只写能用哪些 Trino 转发组和 Spark 池、不配数；物理容量另外由各集群自带资源组和 Spark 池总并发保护，不对账、不保底、不比合计。同时写明了以下几点：租户之间只看配额和平台单查询上限；HR 查不到人时，有单独指定就按单独指定，否则归公共租户；每个资源组必须有 Trino 转发组，只用 Spark 的租户也放一个进清单（Trino 配额可为 0）；新建一次保存、可迁移、删除的条件；每个 Trino 转发组要挂全部 Trino catalog；网站账号属于租户但不占配额；租户管理员能看、能回滚本租户的变更。",
+        "概要其余章节跟着改：术语表新增「Spark 池」「配额」两条，重写租户、资源组、占位、配置库四条；§1 目标 6、§2.2、§2.3 改了（兜底数值存配置库、以配置库为准）；§3.2 发给后端的标签里去掉租户；§4.1、§4.5 也改了。§5.1：回滚按对象做，用变更记录，删掉「生效版本」。§5.2：加配额一行；兜底树改为 global 下分 analytic/serving/other；平台单查询上限只管运行时长，网关取较小值；手动释放占位只有平台管理员能做，只清计数、不停查询。§5.3：去掉「双轨/控制面」，计量顺序改为先释放、再记一次用量。另外顺手统一了 §2.4、§9、§10、§12 里的用词。",
+        "详细第 11 章只留租户独有的内容：四张表（uqp_tenant 带 trino_quota/spark_quota 两个配额列、uqp_tenant_admin、uqp_tenant_member、uqp_tenant_allow）、保存校验、新建/迁移/删除、怎么定租户（含 HR 查不到时的规则）、console 的角色/范围/请求里的租户/页面。删掉的内容：原 11.3 份额计数（并进 §3.3）、11.5 网站、11.6 测试、公共租户启动补齐、合计对比总量、「会话里选定租户」、「释放占位带预期资源组」、/api/v1/query-ceiling。",
+        "详细 §3.1–3.3：用 {tenant} 一步计数，键 uqp:conc:tenant_z:{tenant}:<engine>；占位记录存 tenant 和 engine；满了返回 TENANT_QUOTA_FULL，网关回 429 并带 Retry-After 5，原因用中文写；配额为 0 时一律拒绝，不当作不限；不读表的语句不占位。计量第 5 步按代码实际顺序重写：先取走占位记录，再释放它指的集合，最后在一段 {rg} 脚本里只记一次用量。「墓碑」改叫「已结束标记」，「续租」改叫「续占位」。",
+        "详细 §2.1/2.5/2.7/2.8/4.1/4.2：快照表清单加上 uqp_tenant、uqp_quota_override、uqp_query_ceiling，一次加载在一个只读事务里读完；每个资源组都有 trino_group，删掉 uqp.default-trino-group；标签里不再带 uqp.tenant；运行时长取「资源组的值」和「平台单查询上限」中较小的，资源组没填就用上限；用量接口可按租户查；释放占位只按 queryId，且只有平台管理员能用；拒绝记录的 dimension 就是 §3.3 的超限码。",
+        "详细 §6.1–6.5：回滚按对象做，用变更记录 uqp_console_audit（存改前、改后的值）按普通保存写回，照常校验，能改这个对象的人就能恢复；删掉 uqp_config_version/uqp_config_active；平台单查询上限只剩两项运行时长，在「保护上限」页改；网站账号的 cid 白名单只由平台管理员配；表清单补上 uqp_console_audit，uqp_trino_backstop 加 environment，集群之间不能重复。",
+        "详细 §8.3 兜底树：global 下分 analytic/serving/other。ETL/ADHOC/AGENT 落 analytic，SERVING 落 serving，其余落 other。Trino 转发组的总并发等于组内各集群 analytic 之和。以配置库为准，console 启动时和每次保存后把 Trino 资源组库对齐。登记集群时读 /v1/info 的 environment，网络上要放通 console 到 Trino；同一个 environment 不能登记两次。新集群的组和选择器一起写入。删掉没有来源的「刷新失败告警」。",
+        "详细 §9.2：E7 改成配额场景：A 的 Trino 配额为 2，第 3 个 Trino 查询回 429 TENANT_QUOTA_FULL，A 的 Spark 查询和 B 照常；选清单外的后端被拒，跨租户改动回 403，改部门归属 30 秒内生效。E2 的去重键改为 uqp:metered:{rg}:<queryId>。§1.1、§2.6、§3.4、§9.1、F4 统一了占位相关用词。",
+        "一个概念一个名字，两份文档整体扫了一遍：份额、总量全部去掉，换成配额、总并发；并发名额、并发位、并发槽、留槽、续租、释位、秒释、墓碑、防抖统一成占位、续占位、释放占位、已结束标记；平台上限统一叫平台单查询上限；概要里的 standard 等级 token 改叫普通 token；家、业务线改叫租户（业务线只留在术语表和目标 6）；操作审计改叫变更记录。全文没有新增、改为这类过程用语。",
+        "我改的同时，另一个代理（看着像 console 接线）在 22:56 也改了两份文档：用量接口按租户单独一条，返回 trinoConcurrency/sparkConcurrency；允许清单的列名用 kind（我原来写的是 engine）；兜底内存用 memory_mb；租户 name 注释改成「显示名」；总览那一句；概要 §5.2 的「查看」一条。我逐条核过，都符合最终模型，没有回退。"
+      ],
+      "files": [
+        "D:/code/bigdataprj/trino-gateway/unified-query-gateway-hld-v2.md",
+        "D:/code/bigdataprj/trino-gateway/unified-query-gateway-lld-v2.md",
+        "C:/Users/ouyan/AppData/Local/Temp/claude/2c62955d75e6a95b/dda11bfe-74b1-41cd-8c5e-02e99a40b4a9/scratchpad/docs-before/unified-query-gateway-hld-v2.md",
+        "C:/Users/ouyan/AppData/Local/Temp/claude/2c62955d75e6a95b/dda11bfe-74b1-41cd-8c5e-02e99a40b4a9/scratchpad/docs-before/unified-query-gateway-lld-v2.md",
+        "C:/Users/ouyan/AppData/Local/Temp/claude/2c62955d75e6a95b/dda11bfe-74b1-41cd-8c5e-02e99a40b4a9/scratchpad/hld2.diff",
+        "C:/Users/ouyan/AppData/Local/Temp/claude/2c62955d75e6a95b/dda11bfe-74b1-41cd-8c5e-02e99a40b4a9/scratchpad/lld2.diff"
+      ],
+      "tests": "只改了文档，没动代码。检查情况：(1) 用脚本检查两份文档全部 26 张 markdown 表，列数都和表头一致，分隔行都合法，代码块都闭合（概要 11 张、详细 15 张，0 个问题）；(2) grep 确认旧词和旧名字都清掉了：份额、总量、grp_t_z/pool_t_z、TENANT_SHARE_FULL、uqp.default-trino-group、uqp_config_version/active、uqp.tenant 标签、uqp_tenant_share、/api/v1/query-ceiling，以及占位的各种别名；(3) 详细里的章节引用都能找到，没有残留的 §11.4 及以后；(4) 对过当前计量服务代码 UsageStore：占位记录的字段是 rg/acct/pool/tenant/engine，键是 uqp:conc:tenant_z:{tenant}:<engine>，文档 §3.2–3.3 和它一致；(5) 改前改后整体 diff 逐行复核过。没有跑任何构建或测试。",
+      "open": [
+        "网关接线要按文档对齐：wiring-brief 的 GATEWAY 部分还写着「标签里加 uqp.tenant」「快照读 uqp_tenant_share」。现在文档按用户定过的规矩（标签只带资源组、负载类型、数据源，而且也没人读租户标签），把租户标签去掉了；快照改读 uqp_tenant 的两个配额列 trino_quota、spark_quota；允许清单只由 console 保存时校验，网关不读。",
+        "代码要对上的名字和顺序：uqp_tenant.trino_quota/spark_quota（INT NOT NULL DEFAULT 0）；uqp_tenant_allow(tenant, kind, target)；uqp_query_ceiling（一行：trino_max_run_time_sec、spark_max_run_time_sec）；占位依次跑 {rg} → {tenant}（Trino、Spark）→ {pool}（Spark），后一步失败就撤回前面的；占位记录字段为 rg、acct，Trino/Spark 另有 tenant、engine，Spark 另有 pool；超限码 TENANT_QUOTA_FULL。",
+        "文档只写了 Spark 默认 3 小时，Trino 的平台单查询上限没写默认值（不想瞎编），由 console 首次设置；要不要定个默认值，可以问用户。",
+        "Fable 意见里要用户拍板的，没有写进文档：平台管理员和租户管理员要不要合成一张表、在页面上管（复审说先问用户）；跨租户支援的人要不要能用别的租户的资源；公司的 Redis 是单入口还是直连集群节点（关系到要不要换集群客户端）。",
+        "按「不要过度管理」没做的：租户页上提示「人换了部门」、资源组页上提示租户配额、删掉的资源组名保留 9 天。资源组名那条改成删掉了「同名组从零开始」这句不成立的承诺。",
+        "租户设计还在等用户最后定稿（HANDOFF 第 3 节）。"
+      ]
+    },
+    {
+      "done": [
+        "METER: done. On release the meter removes the query from uqp:conc:tenant_z:{<tenant>}:<engine>, taking tenant and engine from the gateway's slot record. It is one ZREM on that single key, so the call stays in the tenant's own {tenant} Cluster slot.",
+        "grp_t_z/pool_t_z handling dropped. poolTenantSetKey and grpTenantSetKey are removed and the record's `grp` field is no longer read. The Spark pool total uqp:conc:pool_z:{pool} is still freed, from the record or otherwise from the event's sparkPool, as before.",
+        "Simplified per the user's request to keep things simple: removed the groundwork's Lua RELEASE script and its per-slot key lists. Every release target is now one key, freed with Jedis's own zrem as before the groundwork. releaseKeys became releaseSets(slot, event), a flat list: the tenant set first, then the pool, then the record's group and account when they differ from the event's.",
+        "Older records keep working. CLAIM_SLOT reads rg, acct, pool, tenant and engine with one HGET per field, giving '' for a missing field; the per-field read avoids a jedis-mock HMGET bug. A record that lacks either tenant or engine frees no tenant set and releases group, account and pool as before. This covers pre-tenant 3-field records, '' values, tenant only, engine only, and the groundwork's tenant+grp shape. The meter does not guess the engine.",
+        "Kept the groundwork's ordering: the record's sets are freed right after the record is taken and before usage is added, so a later Redis failure cannot leave the tenant member behind. When there is no record, the tenant member expires on its score (at most 6 minutes), per LLD §3.3 step 5.",
+        "Libraries: Jedis 5.2.0 (zrem, evalsha with eval fallback; JedisClusterCRC16 in tests) and jedis-mock 1.1.11 for tests. No new dependencies.",
+        "Contract for the GATEWAY track; the meter itself needs no wiring. Both slot records, uqp:slot:p:{pendingId} and uqp:slot:q:{queryId}, must hold `tenant` and `engine`. `engine` must be exactly the key suffix: trino or spark in lowercase, not EngineType.name() such as TRINO. The key must be byte-identical to io.uqp.meter.UsageStore.tenantSetKey: \"uqp:conc:tenant_z:{\" + tenant + \"}:\" + engine. Write '' for both, or leave them out, on queries that take no tenant slot. The gateway's own claim and touch scripts should also read per field with HGET. The gateway test should assert the same literals as the meter's: uqp:conc:tenant_z:{bi}:trino and uqp:conc:tenant_z:{bi}:spark.",
+        "E2E: nothing is required for the meter. Optionally, E7 can assert that a finished query no longer appears in uqp:conc:tenant_z:{tenant}:trino."
+      ],
+      "files": [
+        "D:\\code\\bigdataprj\\trino-gateway\\uqp-platform\\uqp-usage-meter\\src\\main\\java\\io\\uqp\\meter\\UsageStore.java",
+        "D:\\code\\bigdataprj\\trino-gateway\\uqp-platform\\uqp-usage-meter\\src\\test\\java\\io\\uqp\\meter\\TestUsageStore.java",
+        "D:\\code\\bigdataprj\\trino-gateway\\uqp-platform\\uqp-usage-meter\\src\\test\\java\\io\\uqp\\meter\\TestMeterLoop.java",
+        "D:\\code\\bigdataprj\\trino-gateway\\uqp-platform\\uqp-usage-meter\\src\\test\\java\\io\\uqp\\meter\\Fixtures.java (comment only)",
+        "Scratch only, not part of the module: C:\\Users\\ouyan\\AppData\\Local\\Temp\\claude\\2c62955d75e6a95b\\dda11bfe-74b1-41cd-8c5e-02e99a40b4a9\\scratchpad\\meter-final\\ holds baseline.log, test1.log, mutant.log, meter.diff (against the groundwork state), build-meter.sh, real\\RealRedisTenantCheck.java, real\\run.sh and real\\real.log"
+      ],
+      "tests": "Setup: Docker builder uqp-maven-builder:25 with cache volume uqp-m2-cache. The parent pom.xml and uqp-usage-meter were tar-copied from a read-only mount into /b, without target/ and .generated, then `mvn -B -o -T 1` ran in the module directory.\n\n(1) Baseline, a snapshot of the groundwork state: `package` ran 99 tests with 0 failures. BUILD SUCCESS.\n\n(2) After the change: `package` ran 99 tests with 0 failures and 0 errors (TestMeterEvent 73, TestMeterLoop 10, TestUsageStore 16). BUILD SUCCESS, shaded jar built. The tenant tests were replaced one for one:\n- releasesTheTenantQuotaOfATrinoQuery\n- releasesTheTenantQuotaOfASparkQuery\n- slotRecordsWithoutTenantFieldsStillRelease, covering 5 older record shapes; the tenant set keeps only its other member\n- withoutTheSlotRecordTheTenantQuotaIsLeftToExpire\n- TestMeterLoop.theTenantQuotaIsFreedBeforeAFailureLosesTheSlotRecord: Redis drops while usage is being added; the tenant and pool members are already free, and the retry charges the query once\n- the key-layout test: tenant_z literals, both engines in the {tenant} slot via JedisClusterCRC16, and the release order\n\n(3) Mutation check on a scratch copy: making CLAIM_SLOT read `grp` instead of `engine` gives 3 failures (both tenant release tests and the MeterLoop test). So the tests do go through the real Lua read.\n\n(4) Real Redis 7.4.10, using the redis:7-alpine image already on the machine (nothing downloaded). A scratch-only check ran through the real UsageStore: single node passed 26/26 checks and a one-node Redis Cluster passed 28/28, including the server's CLUSTER KEYSLOT showing both tenant sets in the {tenant} slot. Cases: final Trino and Spark records, an old 3-field record, a tenant-without-engine record, a replay (DUPLICATE, charged once) and the no-record case. Containers and network were removed afterwards.\n\nNo cluster changes and no git commits.",
+      "open": [
+        "By design, not a blocker: when the meter finds no slot record, the tenant member waits out its expiry score (at most 6 minutes). That happens when the gateway already released it, or when Redis fails between taking the record and freeing the member. Closing that rare window would need the completion event to carry tenant and engine; the adapter record has no tenant. Kept as HANDOFF §4.3 says: the meter clears it from the record.",
+        "The gateway and meter share the layout only by convention. The GATEWAY track must write `engine` as the same lowercase string it uses in the key. The DOCS track must update the LLD §3.2 key table and slot-record fields to uqp:conc:tenant_z:{tenant}:<trino|spark> and `tenant`, `engine`; the LLD still shows grp_t_z/pool_t_z and `grp`.",
+        "For INTEGRATION: rebuild the meter image (build.ps1 entry `meter`) and roll deployment/uqp-usage-meter before the gateway that starts writing tenant/engine, or together with it. The meter in the cluster today reads only rg/acct/pool, so it would free no tenant member and could cause a false 429 TENANT_QUOTA_FULL for up to 6 minutes. The new meter reads old records, so rolling the meter first is safe.",
+        "Flag for the mature-components pass, not changed here: MeterMetrics writes the Prometheus text format by hand, and UsageMeterApp serves /livez and /metrics on the JDK HttpServer. Candidate replacement: the Prometheus Java client (prometheus-metrics-core plus prometheus-metrics-exporter-httpserver) or Micrometer."
+      ]
+    }
+  ],
+  "workflowProgress": [
+    {
+      "type": "workflow_phase",
+      "index": 1,
+      "title": "Build"
+    },
+    {
+      "type": "workflow_agent",
+      "index": 1,
+      "label": "docs",
+      "phaseIndex": 1,
+      "phaseTitle": "Build",
+      "agentId": "ac447405bd1d75247",
+      "model": "claude-opus-5-5",
+      "state": "done",
+      "startedAt": 1796186184120,
+      "queuedAt": 1796186183205,
+      "attempt": 1,
+      "lastToolName": "StructuredOutput",
+      "lastToolSummary": "只改了文档，没动代码。检查情况：(1) 用脚本检查两份文档全部 …",
+      "promptPreview": "You are the DOCS engineer. Read D:/code/bigdataprj/trino-gateway/handoff/HANDOFF.md, especially sections 2 and 4. Section 4 is binding and overrides the current docs; in particular §4.3, quotas decoupled from physical resources. Also read D:/code/bigdataprj/trino-gateway/handoff/briefs/wiring-brief.md, part DOCS, and the owner rules in D:/code/bigdataprj/trino-gateway/handoff/owner-decisions/, esp…",
+      "promptFramed": true,
+      "lastProgressAt": 1796187512687,
+      "tokens": 460850,
+      "toolCalls": 138,
+      "durationMs": 1328566,
+      "resultPreview": "{\"done\":[\"概要 §5.5 租户按最终模型重写：每个租户在 Trino、Spark 上各一个配额（最多同时跑几个业务表查询），不跟具体集群或池挂钩，0 表示不能跑；另配一张允许清单，只写能用哪些 Trino 转发组和 Spark 池、不配数；物理容量另外由各集群自带资源组和 Spark 池总并发保护，不对账、不保底、不比合计。同时写明了以下几点：租户之间只看配额和平台单查询上限；HR 查不到人时，有单独指定就按单独指定，否则归公共租户；每个资源组必须有 Trino 转发组，只用 Spark 的租户也放一个进清单（Trino 配额可为 0）；新建一次保存、可迁移、删除的条件；每个 Trino 转发组要挂全部 Trino catalog；网站账号属于租户但不占配额；租户管理员能看、能回滚本租户的变更。\",\"概要其余章节跟着改：术语表新增「Spark 池」「配额」两条，重写租户、资源组、…"
+    },
+    {
+      "type": "workflow_agent",
+      "index": 2,
+      "label": "meter",
+      "phaseIndex": 1,
+      "phaseTitle": "Build",
+      "agentId": "ab66b7f6ae3c792ab",
+      "model": "claude-opus-5-5",
+      "state": "done",
+      "startedAt": 1796186184120,
+      "queuedAt": 1796186183205,
+      "attempt": 1,
+      "lastToolName": "StructuredOutput",
+      "lastToolSummary": "Setup: Docker builder uqp-maven-builder:25 with cache volum…",
+      "promptPreview": "You are the METER engineer. Read D:/code/bigdataprj/trino-gateway/handoff/briefs/wiring-brief.md (part METER) and D:/code/bigdataprj/trino-gateway/handoff/HANDOFF.md §4.3.\nThe earlier groundwork changed uqp-platform/uqp-usage-meter to release per-target share sets: grp_t_z and pool_t_z. Its result is in C:/Users/ouyan/.claude/projects/D--code-bigdataprj-trino-gateway/dda11bfe-74b1-41cd-8c5e-02e99a…",
+      "promptFramed": true,
+      "lastProgressAt": 1796186805226,
+      "tokens": 223655,
+      "toolCalls": 62,
+      "durationMs": 619244,
+      "resultPreview": "{\"done\":[\"METER: done. On release the meter removes the query from uqp:conc:tenant_z:{<tenant>}:<engine>, taking tenant and engine from the gateway's slot record. It is one ZREM on that single key, so the call stays in the tenant's own {tenant} Cluster slot.\",\"grp_t_z/pool_t_z handling dropped. poolTenantSetKey and grpTenantSetKey are removed and the record's `grp` field is no longer read. The Spa…"
+    }
+  ],
+  "totalTokens": 684505,
+  "totalToolCalls": 200
+}

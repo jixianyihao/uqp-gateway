@@ -1,0 +1,258 @@
+# Last-resort snapshot: used only while neither the console nor the cached snapshot on the PVC is available
+# (first start). Same shape as GET /internal/v1/serving/snapshot and the same content the console's first-start
+# data produces, so a fresh install serves the same accounts and data sources either way.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: uqp-gateway-serving-seed
+  namespace: uqp
+data:
+  serving-snapshot.json: |
+    {
+      "version": "seed-v2",
+      "allowedNetworks": ["0.0.0.0/0"],
+      "serviceAccounts": {
+        "svc_web_portal": {"status": "ACTIVE", "workload": "SERVING"}
+      },
+      "revokedJtis": [],
+      "adapterGroups": {
+        "db-serving-g1": {
+          "name": "db-serving-g1",
+          "groupSlug": "dbsg1",
+          "kind": "DB",
+          "entry": "serving",
+          "sparkPool": null,
+          "statefulSet": "uqp-db-adapter-serving",
+          "headlessService": "uqp-db-adapter-serving.uqp.svc.cluster.local",
+          "port": 8080,
+          "strategy": "ROUND_ROBIN"
+        }
+      },
+      "trinoBackends": {
+        "trino-local-1": "http://uqp-trino.uqp.svc.cluster.local:8080"
+      },
+      "datasources": {
+        "10": {"engine": "TRINO", "adapterGroup": null, "trinoCluster": "trino-local-1"},
+        "48": {"engine": "MYSQL", "adapterGroup": "db-serving-g1", "trinoCluster": null}
+      },
+      "servingGrants": {
+        "svc_web_portal": ["10", "48"]
+      },
+      "guardRules": {
+        "48": {"maxRunTimeSec": 15, "maxRows": 10000, "maxBytes": 20971520, "maxConcurrencyPerInstance": 16}
+      }
+    }
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: uqp-gateway-serving-config
+  namespace: uqp
+data:
+  # Website entry (Trino protocol): no config DB, no Redis, no SQL parser. It runs on the console's snapshot,
+  # pulled every 30 s over HTTPS (CA at /etc/uqp/ca/ca.crt) and kept on the PVC, so it keeps serving while the
+  # console, MySQL and Redis are down. uqp.serving.http-api.enabled stays at its default (false):
+  # /uqp/v1/query/** answers 403 PATH_DENIED.
+  config.yaml: |
+    serverConfig:
+      http-server.http.enabled: "false"
+      http-server.https.enabled: "true"
+      http-server.https.port: "8443"
+      http-server.https.keystore.path: "/etc/uqp/tls/server.pem"
+      # Callers connect directly; no relay locally, so uqp.access.trusted-proxy-cidrs stays empty (LLD 1.3).
+      http-server.process-forwarded: "false"
+      node.environment: "uqp_serving"
+      # Connections per backend for streamed pages (LLD 1.2: 256 in production); pages capped at 16MB as below.
+      proxy.http-client.max-connections-per-server: "64"
+      proxy.http-client.max-response-content-length: "16MB"
+      uqp.mode: "serving"
+      uqp.auth.service-token.key-dir: "/etc/uqp/console-keys"
+      uqp.config.reload-interval: "30s"
+      uqp.adapter.dns-reload-interval: "5s"
+      uqp.forward-sign.key-dir: "/etc/uqp/sign"
+      uqp.forward-sign.active-kid: "k1"
+      uqp.kafka.bootstrap-servers: "uqp-kafka.uqp.svc.cluster.local:9092"
+      uqp.serving.snapshot-source: "console"
+      uqp.serving.snapshot-url: "https://uqp-console.uqp.svc.cluster.local:8443/internal/v1/serving/snapshot"
+      uqp.serving.snapshot-cache-file: "/var/cache/uqp/serving-snapshot.json"
+      uqp.serving.snapshot-fallback-file: "/etc/uqp/seed/serving-snapshot.json"
+      uqp.serving.internal-token-file: "/etc/uqp/internal-api/token"
+      uqp.serving.query-id-hmac-key-file: "/etc/uqp/serving-hmac/key"
+    proxyResponseConfiguration:
+      responseSize: "16MB"   # equal to proxy.http-client.max-response-content-length
+    clusterStatsConfiguration:
+      monitorType: NOOP
+    modules:
+      - io.trino.gateway.uqp.UqpGatewayModule
+---
+# The last snapshot the gateway accepted survives restarts and rescheduling (LLD 2.7): a restart while the
+# console is down must not fall back to the seed, which may still list revoked tokens and old grants.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: uqp-gateway-serving-cache
+  namespace: uqp
+spec:
+  accessModes: ["ReadWriteOnce"]
+  resources:
+    requests:
+      storage: 64Mi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: uqp-gateway-serving
+  namespace: uqp
+spec:
+  replicas: 1
+  # As the analytic gateway (LLD 8.1): a restart never leaves the website facing refused connections.
+  strategy:
+    rollingUpdate:
+      maxUnavailable: 0
+  selector:
+    matchLabels:
+      app: uqp-gateway-serving
+  template:
+    metadata:
+      labels:
+        app: uqp-gateway-serving
+      annotations:   # JMX agent (Dockerfile.gateway); NetworkPolicy lets only the monitoring namespace scrape it
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "9404"
+        prometheus.io/path: /metrics
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001   # the snapshot cache volume
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: gateway
+          image: uqp-gateway:local   # tag set by deploy.ps1
+          imagePullPolicy: IfNotPresent
+          env:
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+          ports:
+            - containerPort: 8443
+              name: https
+            - containerPort: 9404
+              name: metrics
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+            - name: var
+              mountPath: /usr/lib/trino-gateway/var   # HTTP request log
+            - name: snapshot-cache
+              mountPath: /var/cache/uqp
+            - name: config
+              mountPath: /etc/trino-gateway
+              readOnly: true
+            - name: tls
+              mountPath: /etc/uqp/tls
+              readOnly: true
+            - name: sign-keys
+              mountPath: /etc/uqp/sign
+              readOnly: true
+            - name: console-keys
+              mountPath: /etc/uqp/console-keys
+              readOnly: true
+            - name: serving-hmac
+              mountPath: /etc/uqp/serving-hmac
+              readOnly: true
+            - name: internal-token
+              mountPath: /etc/uqp/internal-api
+              readOnly: true
+            - name: seed
+              mountPath: /etc/uqp/seed
+              readOnly: true
+            - name: ca-bundle   # trusted by the snapshot client (console HTTPS)
+              mountPath: /etc/uqp/ca
+              readOnly: true
+          lifecycle:
+            preStop:
+              sleep:
+                seconds: 25
+          livenessProbe:
+            httpGet:
+              path: /trino-gateway/livez
+              port: 8443
+              scheme: HTTPS
+            initialDelaySeconds: 15
+            periodSeconds: 10
+          readinessProbe:
+            httpGet:
+              path: /uqp/readyz
+              port: 8443
+              scheme: HTTPS
+            initialDelaySeconds: 10
+            periodSeconds: 5
+          resources:
+            requests:
+              cpu: 100m
+              memory: 256Mi
+            limits:
+              cpu: "1"
+              memory: 512Mi
+      volumes:
+        - name: tmp
+          emptyDir:
+            sizeLimit: 256Mi
+        - name: var
+          emptyDir:
+            sizeLimit: 256Mi
+        - name: snapshot-cache
+          persistentVolumeClaim:
+            claimName: uqp-gateway-serving-cache
+        - name: config
+          configMap:
+            name: uqp-gateway-serving-config
+        - name: tls
+          secret:
+            secretName: uqp-gateway-tls
+        - name: sign-keys
+          secret:
+            secretName: uqp-forward-sign-private
+        - name: console-keys
+          secret:
+            secretName: uqp-console-sign-public
+        - name: serving-hmac
+          secret:
+            secretName: uqp-serving-hmac
+        - name: internal-token   # only the serving key of uqp-internal-tokens
+          secret:
+            secretName: uqp-internal-tokens
+            items:
+              - key: serving
+                path: token
+        - name: seed
+          configMap:
+            name: uqp-gateway-serving-seed
+        - name: ca-bundle
+          configMap:
+            name: uqp-ca-bundle
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: uqp-gateway-serving
+  namespace: uqp
+spec:
+  selector:
+    app: uqp-gateway-serving
+  ports:
+    - port: 8443
+      targetPort: 8443
+      name: https
+    - port: 9404
+      targetPort: 9404
+      name: metrics

@@ -1,0 +1,202 @@
+package io.uqp.console;
+
+import com.zaxxer.hikari.HikariConfig;
+import com.zaxxer.hikari.HikariDataSource;
+import io.uqp.console.api.AuditLog;
+import io.uqp.console.api.ChangeHandler;
+import io.uqp.console.api.DataSourceHandler;
+import io.uqp.console.api.InternalHandler;
+import io.uqp.console.api.NetworkHandler;
+import io.uqp.console.api.OverviewHandler;
+import io.uqp.console.api.PersonRevocationHandler;
+import io.uqp.console.api.ProtectionHandler;
+import io.uqp.console.api.QuotaOverrideHandler;
+import io.uqp.console.api.ResourceGroupHandler;
+import io.uqp.console.api.Restorers;
+import io.uqp.console.api.RuleHandler;
+import io.uqp.console.api.ServiceAccountHandler;
+import io.uqp.console.api.SessionHandler;
+import io.uqp.console.api.TenantHandler;
+import io.uqp.console.api.TrinoBackendHandler;
+import io.uqp.console.api.TrinoBackstopHandler;
+import io.uqp.console.api.UsageHandler;
+import io.uqp.console.auth.AccessGuard;
+import io.uqp.console.auth.ConsoleUsers;
+import io.uqp.console.auth.InternalTokens;
+import io.uqp.console.auth.SessionService;
+import io.uqp.console.clients.EnterpriseDirectory;
+import io.uqp.console.clients.GatewayClient;
+import io.uqp.console.clients.SsoClient;
+import io.javalin.Javalin;
+import io.javalin.config.JavalinConfig;
+import io.uqp.console.http.Response;
+import io.uqp.console.http.Router;
+import io.uqp.console.http.WebServer;
+import io.uqp.console.tenant.TrinoBackstopWriter;
+import io.uqp.console.tenant.TrinoInfoClient;
+import org.jdbi.v3.core.Jdbi;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
+import java.net.http.HttpClient;
+import java.time.Clock;
+import java.time.Duration;
+import java.util.Map;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.function.Consumer;
+
+import static io.uqp.console.http.Router.Access.PUBLIC;
+
+/**
+ * uqp-console: the management console of the unified query platform, served over HTTPS only. It serves the UI
+ * ({@code /ui/}), the management API for platform admins and tenant admins signed in with a console session
+ * ({@code /api/v1/**}) and read-only endpoints for platform services, each with its own internal token
+ * ({@code /internal/v1/**}). It writes configuration to the config database that the gateways reload on their own,
+ * and each Trino cluster's backstop resource groups into Trino's resource-group database; it never orchestrates
+ * containers.
+ */
+public final class ConsoleApp
+{
+    static {
+        // Must run before the first logger is created. -D options given to the JVM still win.
+        setDefault("org.slf4j.simpleLogger.logFile", "System.out");
+        setDefault("org.slf4j.simpleLogger.showDateTime", "true");
+        setDefault("org.slf4j.simpleLogger.dateTimeFormat", "yyyy-MM-dd'T'HH:mm:ss.SSSXXX");
+        setDefault("org.slf4j.simpleLogger.showThreadName", "false");
+        setDefault("org.slf4j.simpleLogger.defaultLogLevel", "info");
+        setDefault("org.slf4j.simpleLogger.log.com.zaxxer.hikari", "warn");
+    }
+
+    private static final Logger log = LoggerFactory.getLogger(ConsoleApp.class);
+
+    private ConsoleApp() {}
+
+    public static void main(String[] args)
+            throws Exception
+    {
+        ConsoleConfig config = ConsoleConfig.fromEnv();
+        log.info("Starting uqp-console with {}", config);
+        // Fails fast without the certificate: the console serves HTTPS only (Secret uqp-console-tls).
+        Consumer<JavalinConfig> https = WebServer.https(config.tlsCertFile(), config.tlsKeyFile(), config.port());
+        InternalTokens internalTokens = new InternalTokens(config.internalTokensDir(), Clock.systemUTC());
+        for (InternalTokens.Caller caller : InternalTokens.Caller.values()) {
+            if (!internalTokens.present(caller)) {
+                log.warn("No internal token in {}/{}: the {} endpoints answer 401 until Secret uqp-internal-tokens is mounted",
+                        config.internalTokensDir(), caller.file(), caller.file());
+            }
+        }
+
+        HikariDataSource dataSource = dataSource("uqp-console", config.dbUrl(), config.dbUser(), config.dbPassword(), 10, true);
+        Jdbi jdbi = Jdbi.create(dataSource);
+        SecretCrypto crypto = new SecretCrypto(config.masterKeyDir());
+        SchemaMigration.migrate(dataSource, crypto, config.seedDemo());
+        try {
+            SecretReencryption.run(jdbi, crypto);
+        }
+        catch (RuntimeException e) {
+            log.error("Re-encrypting stored credentials with the active master key failed; will retry at the next start", e);
+        }
+        ScheduledExecutorService maintenance = Maintenance.start(jdbi, config.seedDemo());
+
+        // Trino's resource-group database, with the console's own account (rows of trino_rg only). The console still
+        // starts when it cannot be reached; the backstop page then says so and saving retries the write.
+        HikariDataSource trinoRgSource = dataSource("uqp-console-trino-rg", config.trinoRgDbUrl(), config.trinoRgDbUser(), config.trinoRgDbPassword(), 2, false);
+        TrinoBackstopWriter backstop = new TrinoBackstopWriter(jdbi, Jdbi.create(trinoRgSource), null, 10);
+        Thread.ofVirtual().name("trino-backstop-reconcile").start(backstop::reconcileAll);
+
+        ServiceTokenService tokens = new ServiceTokenService(config.signKeyDir(), config.signKid());
+        GatewayClient gateway = new GatewayClient(config.gatewayAnalyticUrl(), GatewayClient.httpClient(config.caCertFile()), tokens);
+        HttpClient plainHttp = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(3)).build();
+        SessionService sessions = new SessionService(() -> crypto.deriveKey(SessionService.KEY_LABEL), config.admins(), Clock.systemUTC());
+        ConsoleUsers users = new ConsoleUsers(jdbi, sessions::isPlatformAdmin);
+        AccessGuard guard = new AccessGuard(sessions, internalTokens, users::of);
+        SsoClient sso = new SsoClient(config.ssoIntrospectUrl(), config.ssoAudience(), plainHttp);
+        EnterpriseDirectory directory = new EnterpriseDirectory(config.hrUrl(), config.authzUrl(), plainHttp);
+        TrinoInfoClient trinoInfo = new TrinoInfoClient(plainHttp);
+
+        Javalin server = WebServer.create(guard::check,
+                router -> routes(router, config, jdbi, crypto, tokens, gateway, sessions, sso, directory, backstop, trinoInfo),
+                https);
+        server.start();
+        log.info("uqp-console listening on HTTPS port {}; console admins: {}", config.port(), config.admins());
+
+        Runtime.getRuntime().addShutdownHook(new Thread(() -> {
+            server.stop();
+            maintenance.shutdownNow();
+            trinoRgSource.close();
+            dataSource.close();
+        }));
+    }
+
+    /** The whole HTTP surface of the console (the UI under /ui/ comes from WebServer). Registering touches no database, key file or network. */
+    static void routes(
+            Router router,
+            ConsoleConfig config,
+            Jdbi jdbi,
+            SecretCrypto crypto,
+            ServiceTokenService tokens,
+            GatewayClient gateway,
+            SessionService sessions,
+            SsoClient sso,
+            EnterpriseDirectory directory,
+            TrinoBackstopWriter backstop,
+            TrinoInfoClient trinoInfo)
+    {
+        Map<String, String> health = Map.of("status", "ok", "service", "uqp-console");
+        router.get("/healthz", PUBLIC, _ -> health)
+                .get("/readyz", PUBLIC, _ -> health)
+                .get("/", PUBLIC, _ -> Response.redirect("/ui/"))
+                .get("/index.html", PUBLIC, _ -> Response.redirect("/ui/"))
+                .get("/ui", PUBLIC, _ -> Response.redirect("/ui/"));
+
+        AuditLog audit = new AuditLog();
+        Restorers restorers = new Restorers();
+        ResourceGroupHandler groups = new ResourceGroupHandler(jdbi, audit);
+        new SessionHandler(sessions, new ConsoleUsers(jdbi, sessions::isPlatformAdmin), sso, config.configReloadSeconds(), config.usageDayOffset()).register(router);
+        new OverviewHandler(jdbi, gateway, config.configReloadSeconds()).register(router);
+        new TenantHandler(jdbi, audit, groups).register(router, restorers);
+        groups.register(router, restorers);
+        new RuleHandler(jdbi, audit, directory, config.usageDayOffset(), Clock.systemUTC()).register(router, restorers);
+        new QuotaOverrideHandler(jdbi, audit).register(router, restorers);
+        new UsageHandler(jdbi, audit, gateway).register(router);
+        new ProtectionHandler(jdbi, audit).register(router, restorers);
+        new NetworkHandler(jdbi, audit).register(router, restorers);
+        TrinoBackstopHandler backstopNumbers = new TrinoBackstopHandler(jdbi, audit, backstop, trinoInfo);
+        backstopNumbers.register(router, restorers);
+        new TrinoBackendHandler(gateway, jdbi, audit, backstopNumbers).register(router);
+        new ServiceAccountHandler(jdbi, audit, tokens).register(router, restorers);
+        new PersonRevocationHandler(jdbi, audit).register(router);
+        new DataSourceHandler(jdbi, audit, crypto).register(router, restorers);
+        new ChangeHandler(jdbi, audit, restorers).register(router);
+        new InternalHandler(jdbi, crypto).register(router);
+    }
+
+    /**
+     * A HikariCP pool. Every TIMESTAMP(3) in uqp_gateway is UTC wall-clock time (the gateways read it that way), so
+     * each session runs in UTC.
+     *
+     * @param failFast refuse to start when the database cannot be reached now
+     */
+    static HikariDataSource dataSource(String name, String url, String user, String password, int size, boolean failFast)
+    {
+        HikariConfig hc = new HikariConfig();
+        hc.setPoolName(name);
+        hc.setJdbcUrl(url);
+        hc.setUsername(user);
+        hc.setPassword(password);
+        hc.setMaximumPoolSize(size);
+        hc.setConnectionTimeout(10_000);
+        if (!failFast) {
+            hc.setInitializationFailTimeout(-1);
+        }
+        hc.setConnectionInitSql("SET TIME ZONE 'UTC'");
+        return new HikariDataSource(hc);
+    }
+
+    private static void setDefault(String key, String value)
+    {
+        if (System.getProperty(key) == null) {
+            System.setProperty(key, value);
+        }
+    }
+}

@@ -1,0 +1,18 @@
+# Build & runtime outputs
+**/target/
+**/.generated/
+**/__pycache__/
+*.pyc
+.pytest_cache/
+.venv/
+trino-gateway-version.txt
+
+# IDE & OS
+.idea/
+*.iml
+.DS_Store
+Thumbs.db
+
+# Local archives & temp logs
+*.zip
+*.log

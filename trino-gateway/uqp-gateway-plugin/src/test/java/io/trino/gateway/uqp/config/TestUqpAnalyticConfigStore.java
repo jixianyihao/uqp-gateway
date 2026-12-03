@@ -1,0 +1,410 @@
+/*
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+package io.trino.gateway.uqp.config;
+
+import io.trino.gateway.uqp.config.UqpAnalyticConfigStore.LoadResult;
+import io.trino.gateway.uqp.config.UqpModels.AnalyticSnapshot;
+import io.trino.gateway.uqp.config.UqpModels.CatalogMeta;
+import io.trino.gateway.uqp.config.UqpModels.GuardRuleMeta;
+import io.trino.gateway.uqp.config.UqpModels.QueryCeiling;
+import io.trino.gateway.uqp.config.UqpModels.SelectionStrategy;
+import io.trino.gateway.uqp.config.UqpModels.TenantMember;
+import io.trino.gateway.uqp.config.UqpModels.TenantMemberKind;
+import io.trino.gateway.uqp.config.UqpModels.TenantMeta;
+import org.jdbi.v3.core.Handle;
+import org.jdbi.v3.core.HandleCallback;
+import org.jdbi.v3.core.Jdbi;
+import org.jdbi.v3.core.result.ResultIterable;
+import org.jdbi.v3.core.statement.Query;
+import org.jdbi.v3.core.transaction.TransactionIsolationLevel;
+import org.junit.jupiter.api.Test;
+import org.mockito.InOrder;
+
+import java.sql.Timestamp;
+import java.time.Instant;
+import java.time.LocalDateTime;
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.TimeZone;
+import java.util.concurrent.atomic.AtomicBoolean;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.assertj.core.api.Assertions.entry;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyInt;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.inOrder;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
+
+class TestUqpAnalyticConfigStore
+{
+    // Rows the console would write, one list per table
+    private static Map<String, List<Map<String, Object>>> goodRows()
+    {
+        Map<String, List<Map<String, Object>>> rows = new HashMap<>();
+        for (String table : UqpAnalyticConfigStore.QUERIES.keySet()) {
+            rows.put(table, List.of());
+        }
+        rows.put("uqp_datasource", List.of(
+                row("cid", "10", "name", "trino", "engine", "TRINO", "catalogs_json", "[{\"name\":\"tpch\",\"permissionName\":\"tpch\"},{\"name\":\"memory\"}]", "status", "ACTIVE"),
+                row("cid", "48", "name", "mysql", "engine", "MYSQL", "catalogs_json", "[]", "adapter_group_analytic", "db-analytic-g1", "status", "ACTIVE")));
+        rows.put("uqp_adapter_group", List.of(
+                row("name", "db-analytic-g1", "group_slug", "dbag1", "kind", "DB", "entry", "analytic", "stateful_set", "db", "headless_service", "db.svc", "port", 8080, "strategy", "ROUND_ROBIN")));
+        rows.put("uqp_service_account", List.of(row("account", "svc_etl_orders", "tenant", "bi", "workload", "etl", "status", "ACTIVE", "dept_path", "[\"D0\",\"D_DATA\"]")));
+        rows.put("uqp_sa_token", List.of(row("jti", "j1", "level", "standard"), row("jti", "j2", "level", "trusted", "revoked_at", LocalDateTime.parse("2026-12-01T00:00:00"))));
+        rows.put("uqp_tenant", List.of(
+                row("id", "public", "trino_quota", 50, "spark_quota", 20),
+                row("id", "bi", "trino_quota", 8, "spark_quota", 0)));
+        rows.put("uqp_tenant_member", List.of(
+                row("kind", "DEPT", "value", "D12", "tenant", "bi"),
+                row("kind", "person", "value", "alice", "tenant", "bi")));
+        rows.put("uqp_resource_group", List.of(
+                row("name", "rg_default", "tenant", "public", "is_default", 1, "max_concurrency", 10, "max_concurrency_per_account", 3, "account_cpu_1d_sec", 1200L, "trino_group", "adhoc"),
+                row("name", "bi_default", "tenant", "bi", "is_default", 1, "trino_group", "adhoc", "spark_pool", "pool-a", "trino_max_run_time_sec", 600)));
+        rows.put("uqp_rg_rule", List.of(row("id", 1L, "priority", 10, "resource_group", "rg_vip", "accounts", "[\"vip_admin\"]", "workloads", "[\"etl\"]")));
+        rows.put("uqp_query_ceiling", List.of(row("trino_max_run_time_sec", 86_400, "spark_max_run_time_sec", 10_800)));
+        rows.put("uqp_guard_rule", List.of(row("data_source", "48", "workload", "adhoc", "max_run_time_sec", 60, "max_rows", 50_000L, "max_bytes", 52_428_800L, "max_concurrency_per_instance", 8)));
+        rows.put("uqp_adapter_cap", List.of(row("adapter_group", "db-analytic-g1", "data_source", "48", "max_concurrency_per_instance", 4)));
+        rows.put("uqp_allowed_network", List.of(row("cidr", "10.0.0.0/8")));
+        return rows;
+    }
+
+    @Test
+    void loadsEveryTable()
+    {
+        LoadResult result = UqpAnalyticConfigStore.build(goodRows(), AnalyticSnapshot.EMPTY);
+        assertThat(result.failedTables()).isEmpty();
+        assertThat(result.problems()).isEmpty();
+        AnalyticSnapshot snap = result.snapshot();
+        // A catalog without permissionName is checked under its own name (UQP-GW-14)
+        assertThat(snap.dataSourcesByCid().get("10").catalogs()).containsExactly(new CatalogMeta("tpch", "tpch"), new CatalogMeta("memory", "memory"));
+        assertThat(snap.dataSourcesByCatalog()).containsKeys("tpch", "memory");
+        assertThat(snap.serviceAccounts().get("svc_etl_orders").workload()).isEqualTo("ETL");
+        assertThat(snap.revokedJtis()).containsExactly("j2");
+        assertThat(snap.tokenLevelsByJti()).containsEntry("j2", "trusted");
+        assertThat(snap.rgRules().getFirst().workloads()).containsExactly("ETL");
+        // UQP-GW-25: the per-instance caps are read
+        assertThat(snap.guardRules()).containsExactly(new GuardRuleMeta("48", "ADHOC", 60, 50_000L, 52_428_800L, 8));
+        assertThat(snap.adapterCaps()).containsEntry("db-analytic-g1:48", 4);
+        assertThat(snap.allowedNetworksAnalytic()).containsExactly("10.0.0.0/8");
+        assertThat(snap.adapterGroupsByName().get("db-analytic-g1").strategy()).isEqualTo(SelectionStrategy.ROUND_ROBIN);
+    }
+
+    @Test
+    void loadsTheTenancyTablesAndTheCeiling()
+    {
+        // LLD 2.1 / 11.2: uqp_tenant, uqp_tenant_member, the tenant columns and uqp_query_ceiling are in the snapshot
+        AnalyticSnapshot snap = UqpAnalyticConfigStore.build(goodRows(), AnalyticSnapshot.EMPTY).snapshot();
+        assertThat(snap.tenants()).containsOnly(
+                entry("public", new TenantMeta("public", 50, 20)),
+                entry("bi", new TenantMeta("bi", 8, 0)));
+        assertThat(snap.tenantMembers()).containsOnly(
+                entry(new TenantMember(TenantMemberKind.DEPT, "D12"), "bi"),
+                entry(new TenantMember(TenantMemberKind.PERSON, "alice"), "bi"));
+        assertThat(snap.serviceAccounts().get("svc_etl_orders").tenant()).isEqualTo("bi");
+        assertThat(snap.resourceGroups().get("rg_default").tenant()).isEqualTo("public");
+        assertThat(snap.resourceGroups().get("bi_default").tenant()).isEqualTo("bi");
+        assertThat(snap.queryCeiling()).isEqualTo(new QueryCeiling(86_400, 10_800));
+        // The allow-list is the console's check; the gateway never reads it
+        assertThat(UqpAnalyticConfigStore.QUERIES).doesNotContainKey("uqp_tenant_allow");
+        assertThat(UqpAnalyticConfigStore.QUERIES.values()).noneMatch(sql -> sql.contains("uqp_tenant_allow"));
+    }
+
+    @Test
+    void rowsWithoutATenantBelongToThePublicTenant()
+    {
+        // The console adds the tenant column as NOT NULL DEFAULT 'public'; a blank value reads the same way
+        Map<String, List<Map<String, Object>>> rows = goodRows();
+        rows.put("uqp_service_account", List.of(row("account", "svc_a", "workload", "ETL", "status", "ACTIVE"), row("account", "svc_b", "tenant", " ", "workload", "ETL", "status", "ACTIVE")));
+        rows.put("uqp_resource_group", List.of(row("name", "rg_default", "is_default", 1, "trino_group", "adhoc"), row("name", "bi_default", "tenant", "bi", "is_default", 1, "trino_group", "adhoc")));
+        AnalyticSnapshot snap = UqpAnalyticConfigStore.build(rows, AnalyticSnapshot.EMPTY).snapshot();
+        assertThat(snap.serviceAccounts().get("svc_a").tenant()).isEqualTo(TenantMeta.PUBLIC);
+        assertThat(snap.serviceAccounts().get("svc_b").tenant()).isEqualTo(TenantMeta.PUBLIC);
+        assertThat(snap.resourceGroups().get("rg_default").tenant()).isEqualTo(TenantMeta.PUBLIC);
+    }
+
+    @Test
+    void badTenancyRowsAreSkippedAndReported()
+    {
+        // A tenant row that cannot be read leaves the tenant without quota (0: its Trino and Spark queries are refused)
+        Map<String, List<Map<String, Object>>> rows = goodRows();
+        rows.put("uqp_tenant", List.of(
+                row("id", "public", "trino_quota", 50, "spark_quota", 20),
+                row("id", "bi", "trino_quota", -1, "spark_quota", 2),
+                row("id", "ops", "trino_quota", 3)));
+        rows.put("uqp_tenant_member", List.of(
+                row("kind", "TEAM", "value", "t1", "tenant", "bi"),
+                row("kind", "PERSON", "value", "bob", "tenant", " "),
+                row("kind", "PERSON", "value", "carol", "tenant", "ops")));
+        LoadResult result = UqpAnalyticConfigStore.build(rows, AnalyticSnapshot.EMPTY);
+        assertThat(result.failedTables()).isEmpty();
+        assertThat(result.snapshot().tenants()).containsOnlyKeys("public");
+        assertThat(result.snapshot().tenantMembers()).containsOnlyKeys(new TenantMember(TenantMemberKind.PERSON, "carol"));
+        assertThat(result.problems()).anySatisfy(p -> assertThat(p).contains("uqp_tenant [bi]", "trino_quota must be a whole number from 0"));
+        assertThat(result.problems()).anySatisfy(p -> assertThat(p).contains("uqp_tenant [ops]", "spark_quota"));
+        assertThat(result.problems()).anySatisfy(p -> assertThat(p).contains("uqp_tenant_member [TEAM:t1]", "DEPT or PERSON"));
+        assertThat(result.problems()).anySatisfy(p -> assertThat(p).contains("uqp_tenant_member [PERSON:bob]", "tenant is empty"));
+    }
+
+    @Test
+    void eachTenantNeedsExactlyOneDefaultGroup()
+    {
+        // LLD 11.1: one default group per tenant, the public tenant included
+        Map<String, List<Map<String, Object>>> rows = goodRows();
+        rows.put("uqp_tenant", List.of(row("id", "bi", "trino_quota", 1, "spark_quota", 1), row("id", "ops", "trino_quota", 1, "spark_quota", 1)));
+        rows.put("uqp_resource_group", List.of(
+                row("name", "bi_b", "tenant", "bi", "is_default", 1, "trino_group", "adhoc"),
+                row("name", "bi_a", "tenant", "bi", "is_default", 1, "trino_group", "adhoc"),
+                row("name", "ops_etl", "tenant", "ops", "is_default", 0, "trino_group", "adhoc")));
+        assertThat(UqpAnalyticConfigStore.build(rows, AnalyticSnapshot.EMPTY).problems()).containsExactlyInAnyOrder(
+                "uqp_resource_group tenant bi has several default resource groups [bi_a, bi_b]; bi_a is used",
+                "uqp_resource_group tenant ops has no default resource group (is_default=1); its queries that match no rule are rejected",
+                "uqp_resource_group tenant public has no default resource group (is_default=1); its queries that match no rule are rejected",
+                "uqp_tenant [public] is missing; its quotas count as 0, so its Trino and Spark queries are rejected");
+    }
+
+    @Test
+    void theCeilingRowIsOptionalAndOnlyPositiveValuesApply()
+    {
+        Map<String, List<Map<String, Object>>> rows = goodRows();
+        rows.put("uqp_query_ceiling", List.of());
+        LoadResult none = UqpAnalyticConfigStore.build(rows, AnalyticSnapshot.EMPTY);
+        assertThat(none.snapshot().queryCeiling()).isEqualTo(QueryCeiling.NONE);
+        assertThat(none.problems()).containsExactly("uqp_query_ceiling has no row id=1; only the resource groups' run times apply (Spark at most 3 hours)");
+
+        rows.put("uqp_query_ceiling", List.of(row("trino_max_run_time_sec", 0, "spark_max_run_time_sec", 7200)));
+        LoadResult zero = UqpAnalyticConfigStore.build(rows, AnalyticSnapshot.EMPTY);
+        assertThat(zero.snapshot().queryCeiling()).isEqualTo(new QueryCeiling(null, 7200));
+        assertThat(zero.problems()).containsExactly("uqp_query_ceiling [trino_max_run_time_sec] is not a positive number of seconds (0); not applied");
+    }
+
+    @Test
+    void aTenancyTableThatFailsKeepsItsPreviousContent()
+    {
+        AnalyticSnapshot previous = UqpAnalyticConfigStore.build(goodRows(), AnalyticSnapshot.EMPTY).snapshot();
+        Map<String, List<Map<String, Object>>> rows = goodRows();
+        rows.remove("uqp_tenant");
+        rows.remove("uqp_tenant_member");
+        rows.remove("uqp_query_ceiling");
+        LoadResult result = UqpAnalyticConfigStore.build(rows, previous);
+        assertThat(result.failedTables()).containsExactlyInAnyOrder("uqp_tenant", "uqp_tenant_member", "uqp_query_ceiling");
+        assertThat(result.snapshot().tenants()).isEqualTo(previous.tenants());
+        assertThat(result.snapshot().tenantMembers()).isEqualTo(previous.tenantMembers());
+        assertThat(result.snapshot().queryCeiling()).isEqualTo(previous.queryCeiling());
+    }
+
+    @Test
+    void oneReloadReadsEveryTableInOneReadOnlyTransaction()
+    {
+        // LLD 2.1: every table of a reload comes from one committed state of the console's changes
+        Handle handle = mock(Handle.class);
+        AtomicBoolean inTransaction = new AtomicBoolean();
+        List<String> readInTransaction = new ArrayList<>();
+        when(handle.createQuery(anyString())).thenAnswer(inv -> {
+            if (inTransaction.get()) {
+                readInTransaction.add(inv.getArgument(0));
+            }
+            if (inv.<String>getArgument(0).contains("uqp_tenant_member")) {
+                throw new IllegalStateException("Table 'uqp_tenant_member' doesn't exist");
+            }
+            return emptyQuery();
+        });
+        when(handle.inTransaction(eq(TransactionIsolationLevel.REPEATABLE_READ), any())).thenAnswer(inv -> {
+            inTransaction.set(true);
+            try {
+                return inv.<HandleCallback<?, ?>>getArgument(1).withHandle(handle);
+            }
+            finally {
+                inTransaction.set(false);
+            }
+        });
+
+        UqpAnalyticConfigStore.Fetched fetched = UqpAnalyticConfigStore.readTables(handle);
+        assertThat(readInTransaction).containsExactlyInAnyOrderElementsOf(UqpAnalyticConfigStore.QUERIES.values());
+        // A table that fails rolls back its savepoint and still lets the others load
+        assertThat(fetched.errors()).containsOnlyKeys("uqp_tenant_member");
+        assertThat(fetched.rows()).hasSize(UqpAnalyticConfigStore.QUERIES.size() - 1);
+        verify(handle).rollbackToSavepoint("sp_uqp_tenant_member");
+        InOrder order = inOrder(handle);
+        order.verify(handle).setReadOnly(true);
+        order.verify(handle).inTransaction(eq(TransactionIsolationLevel.REPEATABLE_READ), any());
+        // The pooled connection is writable again for the token map
+        order.verify(handle).setReadOnly(false);
+    }
+
+    @Test
+    void theConnectionIsWritableAgainWhenTheTransactionFails()
+    {
+        Handle handle = mock(Handle.class);
+        when(handle.inTransaction(eq(TransactionIsolationLevel.REPEATABLE_READ), any())).thenThrow(new IllegalStateException("connection lost"));
+        assertThatThrownBy(() -> UqpAnalyticConfigStore.readTables(handle)).hasMessage("connection lost");
+        verify(handle).setReadOnly(false);
+    }
+
+    @Test
+    void aBadRowIsSkippedAndNeverFreezesTheRest()
+    {
+        // UQP-GW-08 / UQP-GW-12
+        Map<String, List<Map<String, Object>>> rows = goodRows();
+        rows.put("uqp_datasource", List.of(
+                row("cid", "10", "name", "trino", "engine", "TRINO", "catalogs_json", "[{\"name\":\"tpch\",\"comment\":\"extra field\"}]", "status", "ACTIVE"),
+                row("cid", "11", "name", "ck", "engine", "CK", "status", "ACTIVE"),
+                row("cid", "12", "name", "broken", "engine", "MYSQL", "catalogs_json", "[{\"permissionName\":\"x\"}]", "status", "ACTIVE"),
+                row("cid", "13", "name", "dup", "engine", "TRINO", "catalogs_json", "[{\"name\":\"tpch\"}]", "status", "ACTIVE")));
+        rows.put("uqp_adapter_group", List.of(
+                row("name", "g1", "group_slug", "g1", "stateful_set", "s", "headless_service", "h", "strategy", "least-load"),
+                row("name", "g2", "group_slug", "g2", "stateful_set", "s", "headless_service", "h", "strategy", "WEIGHTED"),
+                row("name", "g3", "group_slug", "g3", "stateful_set", "s", "headless_service", "h", "strategy", "random")));
+        rows.put("uqp_rg_rule", List.of(
+                row("id", 1L, "priority", 1, "resource_group", "rg_vip", "accounts", "[\"vip_admin\""),
+                row("id", 2L, "priority", 2, "resource_group", "rg_vip", "accounts", "[null]"),
+                row("id", 3L, "priority", 3, "resource_group", "rg_x", "data_roles", "[\"r1\", null, \" \"]", "time_windows", "[\"09:00-18:00\"]"),
+                row("id", 4L, "priority", 4, "resource_group", "rg_y", "time_windows", "[\"nine-to-five\"]")));
+        rows.put("uqp_allowed_network", List.of(row("cidr", "10.0.0.0/8"), row("cidr", "not-a-cidr")));
+        rows.put("uqp_sa_token", List.of(row("jti", "j9", "revoked_at", LocalDateTime.parse("2026-12-01T00:00:00"))));
+
+        LoadResult result = UqpAnalyticConfigStore.build(rows, AnalyticSnapshot.EMPTY);
+        AnalyticSnapshot snap = result.snapshot();
+        assertThat(result.failedTables()).isEmpty();
+        assertThat(snap.dataSourcesByCid()).containsOnlyKeys("10", "13");
+        assertThat(snap.dataSourcesByCatalog().get("tpch").cid()).isEqualTo("10");
+        // Unsupported strategies are refused, not run as round robin (UQP-GW-28)
+        assertThat(snap.adapterGroupsByName()).containsOnlyKeys("g3");
+        assertThat(snap.adapterGroupsByName().get("g3").strategy()).isEqualTo(SelectionStrategy.RANDOM);
+        // A rule that cannot be read is dropped, never turned into "matches everyone"
+        assertThat(snap.rgRules()).hasSize(1);
+        assertThat(snap.rgRules().getFirst().dataRoles()).containsExactly("r1");
+        assertThat(snap.allowedNetworksAnalytic()).containsExactly("10.0.0.0/8");
+        // Revocations still load while other tables carry bad rows
+        assertThat(snap.revokedJtis()).containsExactly("j9");
+        assertThat(result.problems()).anySatisfy(p -> assertThat(p).contains("uqp_datasource [11]", "unknown engine CK"));
+        assertThat(result.problems()).anySatisfy(p -> assertThat(p).contains("catalog tpch already belongs to cid 10"));
+        assertThat(result.problems()).anySatisfy(p -> assertThat(p).contains("uqp_adapter_group [g2]", "WEIGHTED"));
+    }
+
+    @Test
+    void aTableThatFailsKeepsItsPreviousContentAndBlocksReadiness()
+    {
+        AnalyticSnapshot previous = UqpAnalyticConfigStore.build(goodRows(), AnalyticSnapshot.EMPTY).snapshot();
+        Map<String, List<Map<String, Object>>> rows = goodRows();
+        rows.remove("uqp_sa_token");
+        rows.put("uqp_resource_group", List.of());
+
+        LoadResult result = UqpAnalyticConfigStore.build(rows, previous);
+        assertThat(result.failedTables()).containsExactly("uqp_sa_token");
+        assertThat(result.snapshot().revokedJtis()).containsExactly("j2");
+        assertThat(result.snapshot().resourceGroups()).isEmpty();
+        assertThat(result.problems()).anySatisfy(p -> assertThat(p).contains("no default resource group"));
+
+        // GW-AUTH F04: a missing security table counts as a failed load, so a fresh pod stays not ready
+        UqpAnalyticConfigStore store = new UqpAnalyticConfigStore(mock(Jdbi.class), UqpConfig.fromProperties(Map.of()));
+        store.apply(UqpAnalyticConfigStore.build(rows, AnalyticSnapshot.EMPTY), Map.of("uqp_sa_token", "Table 'uqp_sa_token' doesn't exist"));
+        assertThat(store.isLoaded()).isFalse();
+        assertThat(store.getReloadFailures()).isEqualTo(1);
+        assertThat(store.getConfigAgeSeconds()).isEqualTo(-1);
+        store.apply(UqpAnalyticConfigStore.build(goodRows(), store.getSnapshot()), Map.of());
+        assertThat(store.isLoaded()).isTrue();
+        assertThat(store.getConfigAgeSeconds()).isBetween(0L, 1L);
+    }
+
+    @Test
+    void aMissingSecurityTableKeepsTheLastGoodContent()
+    {
+        // F04: a missing account, token or person-revocation table is a failed reload, never "nothing registered or revoked"
+        Map<String, List<Map<String, Object>>> good = goodRows();
+        good.put("uqp_person_revocation", List.of(row("account", "alice", "revoked_before", LocalDateTime.parse("2026-12-01T08:00:00"))));
+        AnalyticSnapshot lastGood = UqpAnalyticConfigStore.build(good, AnalyticSnapshot.EMPTY).snapshot();
+        for (String table : List.of("uqp_service_account", "uqp_sa_token", "uqp_person_revocation")) {
+            Map<String, List<Map<String, Object>>> rows = new HashMap<>(good);
+            rows.remove(table);
+            UqpAnalyticConfigStore store = new UqpAnalyticConfigStore(mock(Jdbi.class), UqpConfig.fromProperties(Map.of()));
+            store.apply(new LoadResult(lastGood, List.of(), List.of()), Map.of());
+            assertThat(store.isLoaded()).isTrue();
+
+            store.apply(UqpAnalyticConfigStore.build(rows, store.getSnapshot()), Map.of(table, "Table '" + table + "' doesn't exist"));
+            AnalyticSnapshot snap = store.getSnapshot();
+            assertThat(store.getReloadFailures()).as(table).isEqualTo(1);
+            assertThat(snap.serviceAccounts()).as(table).containsOnlyKeys("svc_etl_orders");
+            assertThat(snap.revokedJtis()).as(table).containsExactly("j2");
+            assertThat(snap.tokenLevelsByJti()).as(table).containsEntry("j2", "trusted");
+            assertThat(snap.personRevokedBefore()).as(table).containsOnlyKeys("alice");
+        }
+    }
+
+    @Test
+    void aResourceGroupWithoutTrinoGroupIsReportedAtLoad()
+    {
+        // Round-2 item e: no silent 'adhoc'; the group stays (its Spark and DB queries work) and the problem is logged
+        Map<String, List<Map<String, Object>>> rows = goodRows();
+        rows.put("uqp_resource_group", List.of(
+                row("name", "rg_default", "is_default", 1, "trino_group", "adhoc"),
+                row("name", "bi_default", "tenant", "bi", "is_default", 1, "trino_group", "adhoc"),
+                row("name", "rg_spark_only", "is_default", 0, "trino_group", " ")));
+        LoadResult result = UqpAnalyticConfigStore.build(rows, AnalyticSnapshot.EMPTY);
+        assertThat(result.snapshot().resourceGroups().get("rg_spark_only").trinoGroup()).isNull();
+        assertThat(result.problems()).containsExactly("uqp_resource_group [rg_spark_only] has no trino_group; its Trino queries are refused until the console sets one");
+    }
+
+    @Test
+    void anEmptyNetworkTableAdmitsNobody()
+    {
+        // UQP-GW-27: no implicit 0.0.0.0/0
+        Map<String, List<Map<String, Object>>> rows = goodRows();
+        rows.put("uqp_allowed_network", List.of());
+        assertThat(UqpAnalyticConfigStore.build(rows, AnalyticSnapshot.EMPTY).snapshot().allowedNetworksAnalytic()).isEmpty();
+    }
+
+    @Test
+    void timestampsAreUtcWallClockWhateverTheJvmZone()
+    {
+        TimeZone original = TimeZone.getDefault();
+        try {
+            TimeZone.setDefault(TimeZone.getTimeZone("Asia/Shanghai"));
+            Map<String, List<Map<String, Object>>> rows = goodRows();
+            rows.put("uqp_person_revocation", List.of(row("account", "alice", "revoked_before", Timestamp.valueOf(LocalDateTime.parse("2026-12-01T08:00:00")))));
+            assertThat(UqpAnalyticConfigStore.build(rows, AnalyticSnapshot.EMPTY).snapshot().personRevokedBefore())
+                    .containsEntry("alice", Instant.parse("2026-12-01T08:00:00Z"));
+        }
+        finally {
+            TimeZone.setDefault(original);
+        }
+    }
+
+    // A query that returns no rows: createQuery(sql).setQueryTimeout(..).mapToMap().list()
+    @SuppressWarnings("unchecked")
+    private static Query emptyQuery()
+    {
+        Query query = mock(Query.class);
+        ResultIterable<Map<String, Object>> rows = mock(ResultIterable.class);
+        when(query.setQueryTimeout(anyInt())).thenReturn(query);
+        when(query.mapToMap()).thenReturn(rows);
+        when(rows.list()).thenReturn(List.of());
+        return query;
+    }
+
+    private static Map<String, Object> row(Object... keyValues)
+    {
+        Map<String, Object> row = new HashMap<>();
+        for (int i = 0; i < keyValues.length; i += 2) {
+            row.put((String) keyValues[i], keyValues[i + 1]);
+        }
+        return row;
+    }
+}

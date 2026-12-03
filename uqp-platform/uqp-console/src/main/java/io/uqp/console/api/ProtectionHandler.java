@@ -1,0 +1,588 @@
+package io.uqp.console.api;
+
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.node.ObjectNode;
+import io.uqp.console.auth.ConsoleUser;
+import io.uqp.console.db.Rows;
+import io.uqp.console.db.Sql;
+import io.uqp.console.http.ApiException;
+import io.uqp.console.http.Request;
+import io.uqp.console.http.Router;
+import io.uqp.console.tenant.QueryCeiling;
+import io.uqp.console.tenant.Tenants;
+import io.uqp.console.validation.OneOf;
+import io.uqp.console.validation.Validation;
+import jakarta.validation.constraints.Min;
+import jakarta.validation.constraints.NotBlank;
+import jakarta.validation.constraints.NotNull;
+import jakarta.validation.constraints.Pattern;
+import jakarta.validation.constraints.Size;
+import org.jdbi.v3.core.Handle;
+import org.jdbi.v3.core.Jdbi;
+
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Objects;
+import java.util.Optional;
+import java.util.Set;
+
+import static io.uqp.console.http.Router.Access.PLATFORM_ADMIN;
+
+/**
+ * 保护上限 (platform admins only): Spark 池 total concurrency, 平台单查询上限 (the longest a single Trino or Spark query may
+ * run), 护库规则 (per data source × workload limits for database adapters), the per-instance concurrency caps of each
+ * Adapter 组, and the Adapter 组 facts (scaling is done in Kubernetes; only the scheduling strategy is set here).
+ */
+public final class ProtectionHandler
+{
+    private record SparkPoolKey(
+            @NotBlank(message = "池名不能为空")
+            @Size(max = 64, message = "池名最多 64 个字符")
+            String name) {}
+
+    private record NewSparkPoolName(
+            @Pattern(regexp = Validation.SPARK_POOL_NAME_REGEX,
+                    message = "池名只能用小写字母、数字、下划线和短横线，2 到 64 个字符，以字母或数字开头")
+            String name) {}
+
+    private record SparkPoolInput(
+            @Min(value = 0, message = "池的总并发上限不能小于 0")
+            Integer maxConcurrency) {}
+
+    private record GuardRuleKey(
+            @NotBlank(message = "数据源不能为空")
+            @Size(max = 64, message = "数据源最多 64 个字符")
+            String dataSource,
+            @NotBlank(message = "负载类型不能为空")
+            @Size(max = 16, message = "负载类型最多 16 个字符")
+            @OneOf(value = {"ADHOC", "AGENT", "ETL", "SERVING", "*"}, message = "负载类型只能是 *、ADHOC、AGENT、ETL、SERVING")
+            String workload) {}
+
+    private record GuardRuleInput(
+            @NotNull(message = "单个查询最长运行时间不能为空")
+            @Min(value = 1, message = "单个查询最长运行时间不能小于 1")
+            Integer maxRunTimeSec,
+            @NotNull(message = "单个查询最多返回行数不能为空")
+            @Min(value = 1, message = "单个查询最多返回行数不能小于 1")
+            Long maxRows,
+            @NotNull(message = "单个查询最多返回字节数不能为空")
+            @Min(value = 1, message = "单个查询最多返回字节数不能小于 1")
+            Long maxBytes,
+            @NotNull(message = "每个 Adapter 实例的并发上限不能为空")
+            @Min(value = 1, message = "每个 Adapter 实例的并发上限不能小于 1")
+            Integer maxConcurrencyPerInstance) {}
+
+    private record AdapterGroupInput(
+            @NotBlank(message = "Adapter 组不能为空")
+            @Size(max = 64, message = "Adapter 组最多 64 个字符")
+            String name,
+            @NotBlank(message = "分配方式不能为空")
+            @Size(max = 32, message = "分配方式最多 32 个字符")
+            @OneOf(value = {"ROUND_ROBIN", "RANDOM"}, message = "Adapter 组的分配方式只能是 ROUND_ROBIN（轮流分配）或 RANDOM（随机分配）")
+            String strategy) {}
+
+    private record StrategyOnly(
+            @NotBlank(message = "Adapter 组的分配方式只能是 ROUND_ROBIN（轮流分配）或 RANDOM（随机分配）")
+            @OneOf(value = {"ROUND_ROBIN", "RANDOM"}, message = "Adapter 组的分配方式只能是 ROUND_ROBIN（轮流分配）或 RANDOM（随机分配）")
+            String strategy) {}
+
+    private record AdapterCapKey(
+            @NotBlank(message = "Adapter 组不能为空")
+            @Size(max = 64, message = "Adapter 组最多 64 个字符")
+            String adapterGroup,
+            @NotBlank(message = "数据源不能为空")
+            @Size(max = 64, message = "数据源最多 64 个字符")
+            String dataSource) {}
+
+    private record AdapterCapInput(
+            @NotNull(message = "每台 Adapter 同时最多不能为空")
+            @Min(value = 1, message = "每台 Adapter 同时最多不能小于 1")
+            Integer maxConcurrencyPerInstance) {}
+
+    /** Engines whose queries go through a db-adapter and obey guard rules (HLD 5.2). */
+    static final Set<String> DB_ENGINES = Set.of("MYSQL", "CLICKHOUSE", "DORIS");
+
+    private final Jdbi jdbi;
+    private final AuditLog audit;
+
+    public ProtectionHandler(Jdbi jdbi, AuditLog audit)
+    {
+        this.jdbi = jdbi;
+        this.audit = audit;
+    }
+
+    public void register(Router router, Restorers restorers)
+    {
+        router.get("/api/v1/spark-pools", PLATFORM_ADMIN, this::listSparkPools)
+                .put("/api/v1/spark-pools", PLATFORM_ADMIN, req -> {
+                    JsonNode body = req.json();
+                    return jdbi.inTransaction(h -> saveSparkPool(h, req.user(), body));
+                })
+                .delete("/api/v1/spark-pools/{name}", PLATFORM_ADMIN, req -> jdbi.inTransaction(h -> deleteSparkPool(h, req.user(), req.path("name"))))
+                .get("/api/v1/query-ceiling", PLATFORM_ADMIN, _ -> jdbi.withHandle(h -> QueryCeiling.loadOrDefaults(h).json()))
+                .put("/api/v1/query-ceiling", PLATFORM_ADMIN, req -> {
+                    JsonNode body = req.json();
+                    return jdbi.inTransaction(h -> saveCeiling(h, req.user(), body));
+                })
+                .get("/api/v1/guard-rules", PLATFORM_ADMIN, this::listGuardRules)
+                .put("/api/v1/guard-rules", PLATFORM_ADMIN, req -> {
+                    JsonNode body = req.json();
+                    return jdbi.inTransaction(h -> saveGuardRule(h, req.user(), body));
+                })
+                .delete("/api/v1/guard-rules", PLATFORM_ADMIN, this::deleteGuardRule)
+                .get("/api/v1/adapter-groups", PLATFORM_ADMIN, this::listAdapterGroups)
+                .put("/api/v1/adapter-groups", PLATFORM_ADMIN, req -> {
+                    JsonNode body = req.json();
+                    return jdbi.inTransaction(h -> saveAdapterGroup(h, req.user(), body));
+                })
+                .get("/api/v1/adapter-caps", PLATFORM_ADMIN, this::listAdapterCaps)
+                .put("/api/v1/adapter-caps", PLATFORM_ADMIN, req -> {
+                    JsonNode body = req.json();
+                    return jdbi.inTransaction(h -> saveAdapterCap(h, req.user(), body));
+                })
+                .delete("/api/v1/adapter-caps", PLATFORM_ADMIN, this::deleteAdapterCap);
+
+        restorers.registerPlatform("spark-pool", Restorers.ALL_CHANGES, (h, user, name, value) -> {
+            if (value == null) {
+                if (Governance.exists(h, "uqp_spark_pool", "name", name)) {
+                    deleteSparkPool(h, user, name);
+                }
+                return;
+            }
+            saveSparkPool(h, user, withKey(value, "name", name));
+        });
+        restorers.registerPlatform("query-ceiling", Set.of("UPDATE"), (h, user, id, value) -> saveCeiling(h, user, value));
+        restorers.registerPlatform("guard-rule", Restorers.ALL_CHANGES, (h, user, id, value) -> {
+            String[] key = id.split("/", 2);
+            if (value == null) {
+                if (key.length == 2 && guardRule(h, key[0], key[1]).isPresent()) {
+                    deleteGuardRule(h, user, key[0], key[1]);
+                }
+                return;
+            }
+            saveGuardRule(h, user, value);
+        });
+        restorers.registerPlatform("adapter-group", Set.of("UPDATE"), (h, user, name, value) -> saveAdapterGroup(h, user, withKey(value, "name", name)));
+        restorers.registerPlatform("adapter-cap", Restorers.ALL_CHANGES, (h, user, id, value) -> {
+            String[] key = id.split("/", 2);
+            if (value == null) {
+                if (key.length == 2 && adapterCap(h, key[0], key[1]).isPresent()) {
+                    deleteAdapterCap(h, user, key[0], key[1]);
+                }
+                return;
+            }
+            saveAdapterCap(h, user, value);
+        });
+    }
+
+    private static ObjectNode withKey(JsonNode value, String field, String key)
+    {
+        ObjectNode body = value.deepCopy();
+        body.put(field, key);
+        return body;
+    }
+
+    // ------------------------------------------------------------------ Spark 池
+
+    private Object listSparkPools(Request req)
+    {
+        return jdbi.withHandle(h -> {
+            Map<String, List<String>> groupsByPool = new LinkedHashMap<>();
+            h.createQuery("SELECT name, spark_pool FROM uqp_adapter_group WHERE spark_pool IS NOT NULL ORDER BY name")
+                    .mapToMap()
+                    .forEach(r -> groupsByPool.computeIfAbsent(r.get("spark_pool").toString(), _ -> new ArrayList<>()).add(r.get("name").toString()));
+            List<Map<String, Object>> pools = h.createQuery("SELECT name, max_concurrency FROM uqp_spark_pool ORDER BY name")
+                    .mapToMap()
+                    .map(r -> sparkPoolJson(r, groupsByPool.getOrDefault(r.get("name").toString(), List.of())))
+                    .list();
+            return Map.of("sparkPools", pools);
+        });
+    }
+
+    private static Map<String, Object> sparkPoolJson(Map<String, Object> row, List<String> adapterGroups)
+    {
+        int max = Rows.intOr(row.get("max_concurrency"), 0);
+        Map<String, Object> m = new LinkedHashMap<>();
+        m.put("name", row.get("name"));
+        // The gateway only enforces a positive cap (RedisQuotaManager ACQUIRE_LUA: maxPoolConc > 0).
+        m.put("maxConcurrency", max > 0 ? max : null);
+        if (adapterGroups != null) {
+            m.put("adapterGroups", adapterGroups);
+        }
+        return m;
+    }
+
+    Map<String, Object> saveSparkPool(Handle h, ConsoleUser user, JsonNode body)
+    {
+        user.requirePlatformAdmin("设置 Spark 池");
+        String name = Validation.bind(body, SparkPoolKey.class).name();
+        Map<String, Object> current = h.createQuery("SELECT * FROM uqp_spark_pool WHERE name = :name FOR UPDATE")
+                .bind("name", name)
+                .mapToMap()
+                .findOne()
+                .orElse(null);
+        boolean creating = current == null;
+        if (creating) {
+            Validation.validate(new NewSparkPoolName(name));
+        }
+        SparkPoolInput in = Validation.merge(body, creating ? Map.of("maxConcurrency", 8) : sparkPoolJson(current, null), SparkPoolInput.class);
+        Map<String, Object> row = new LinkedHashMap<>();
+        row.put("name", name);
+        row.put("max_concurrency", in.maxConcurrency() == null ? 0 : in.maxConcurrency());
+        if (creating) {
+            Sql.insert(h, "uqp_spark_pool", row);
+        }
+        else {
+            Sql.update(h, "uqp_spark_pool", row, Set.of("name"));
+        }
+        audit.record(h, user.account(), creating ? "CREATE" : "UPDATE", "spark-pool", name,
+                AuditLog.change(creating ? null : sparkPoolJson(current, null), sparkPoolJson(row, null)));
+        return Map.of("status", "ok", "name", name);
+    }
+
+    /** A pool that resource groups, Adapter groups or a tenant's allow-list still name stays. */
+    Map<String, Object> deleteSparkPool(Handle h, ConsoleUser user, String name)
+    {
+        user.requirePlatformAdmin("删除 Spark 池");
+        Map<String, Object> current = h.createQuery("SELECT * FROM uqp_spark_pool WHERE name = :name FOR UPDATE")
+                .bind("name", name)
+                .mapToMap()
+                .findOne()
+                .orElseThrow(() -> ApiException.notFound("Spark 池 " + name + " 不存在"));
+        List<String> groups = h.createQuery("SELECT name FROM uqp_resource_group WHERE spark_pool = :name ORDER BY name")
+                .bind("name", name).mapTo(String.class).list();
+        List<String> adapterGroups = h.createQuery("SELECT name FROM uqp_adapter_group WHERE spark_pool = :name ORDER BY name")
+                .bind("name", name).mapTo(String.class).list();
+        List<String> tenants = Tenants.tenantsAllowing(h, Tenants.SPARK, name);
+        if (!groups.isEmpty() || !adapterGroups.isEmpty() || !tenants.isEmpty()) {
+            List<String> reasons = new ArrayList<>();
+            if (!groups.isEmpty()) {
+                reasons.add("资源组 " + String.join("、", groups) + " 的 Spark 查询在这个池里跑");
+            }
+            if (!adapterGroups.isEmpty()) {
+                reasons.add("Adapter 组 " + String.join("、", adapterGroups) + " 属于这个池");
+            }
+            if (!tenants.isEmpty()) {
+                reasons.add("租户 " + String.join("、", tenants) + " 的允许清单里有它");
+            }
+            Map<String, Object> details = new LinkedHashMap<>();
+            details.put("resourceGroups", groups);
+            details.put("adapterGroups", adapterGroups);
+            details.put("tenants", tenants);
+            throw new ApiException(409, "IN_USE", "Spark 池 " + name + " 还在用：" + String.join("；", reasons) + "。先改掉这些再删除", null, details);
+        }
+        h.createUpdate("DELETE FROM uqp_spark_pool WHERE name = :name").bind("name", name).execute();
+        audit.record(h, user.account(), "DELETE", "spark-pool", name, AuditLog.change(sparkPoolJson(current, null), null));
+        return Map.of("status", "ok", "name", name);
+    }
+
+    // ------------------------------------------------------------------ 平台单查询上限
+
+    /**
+     * The gateway sends, for each query, the smaller of the resource group's run-time limit and this ceiling (the
+     * ceiling when the group leaves it empty), so no group needs to be checked against it.
+     */
+    Map<String, Object> saveCeiling(Handle h, ConsoleUser user, JsonNode body)
+    {
+        user.requirePlatformAdmin("修改平台单查询上限");
+        QueryCeiling before = h.createQuery("SELECT * FROM uqp_query_ceiling WHERE id = 1 FOR UPDATE").mapToMap().findOne()
+                .map(QueryCeiling::fromRow)
+                .orElse(QueryCeiling.DEFAULTS);
+        QueryCeiling after = QueryCeiling.fromBody(body, before);
+        h.createUpdate("""
+                        INSERT INTO uqp_query_ceiling (id, trino_max_run_time_sec, spark_max_run_time_sec) VALUES (1, :t, :s)
+                        ON CONFLICT (id) DO UPDATE SET trino_max_run_time_sec = EXCLUDED.trino_max_run_time_sec, spark_max_run_time_sec = EXCLUDED.spark_max_run_time_sec
+                        """)
+                .bind("t", after.trinoMaxRunTimeSec())
+                .bind("s", after.sparkMaxRunTimeSec())
+                .execute();
+        audit.record(h, user.account(), "UPDATE", "query-ceiling", "platform", AuditLog.change(before.json(), after.json()));
+        Map<String, Object> out = new LinkedHashMap<>(after.json());
+        out.put("status", "ok");
+        return out;
+    }
+
+    // ------------------------------------------------------------------ 护库规则
+
+    private Object listGuardRules(Request req)
+    {
+        return jdbi.withHandle(h -> Map.of("guardRules",
+                h.createQuery("SELECT * FROM uqp_guard_rule ORDER BY data_source, workload")
+                        .mapToMap()
+                        .map(ProtectionHandler::guardRuleJson)
+                        .list()));
+    }
+
+    private static Map<String, Object> guardRuleJson(Map<String, Object> row)
+    {
+        Map<String, Object> m = new LinkedHashMap<>();
+        m.put("dataSource", row.get("data_source"));
+        m.put("workload", row.get("workload"));
+        m.put("maxRunTimeSec", Rows.intOrNull(row.get("max_run_time_sec")));
+        m.put("maxRows", Rows.longOrNull(row.get("max_rows")));
+        m.put("maxBytes", Rows.longOrNull(row.get("max_bytes")));
+        m.put("maxConcurrencyPerInstance", Rows.intOrNull(row.get("max_concurrency_per_instance")));
+        return m;
+    }
+
+    Map<String, Object> saveGuardRule(Handle h, ConsoleUser user, JsonNode body)
+    {
+        user.requirePlatformAdmin("设置护库规则");
+        GuardRuleKey key = Validation.bind(body, GuardRuleKey.class);
+        String dataSource = key.dataSource();
+        String workload = key.workload().toUpperCase(Locale.ROOT);
+        if (!"*".equals(dataSource)) {
+            checkGuardedEngine(dataSource, engineOf(h, dataSource));
+        }
+        Map<String, Object> current = guardRule(h, dataSource, workload).orElse(null);
+        boolean creating = current == null;
+        Map<String, Object> defaults = Map.of(
+                "maxRunTimeSec", 60,
+                "maxRows", 50_000L,
+                "maxBytes", 52_428_800L,
+                "maxConcurrencyPerInstance", 16);
+        GuardRuleInput in = Validation.merge(body, creating ? defaults : guardRuleJson(current), GuardRuleInput.class);
+        Map<String, Object> row = new LinkedHashMap<>();
+        row.put("data_source", dataSource);
+        row.put("workload", workload);
+        row.put("max_run_time_sec", in.maxRunTimeSec());
+        row.put("max_rows", in.maxRows());
+        row.put("max_bytes", in.maxBytes());
+        row.put("max_concurrency_per_instance", in.maxConcurrencyPerInstance());
+        if (creating) {
+            Sql.insert(h, "uqp_guard_rule", row);
+        }
+        else {
+            Sql.update(h, "uqp_guard_rule", row, Set.of("data_source", "workload"));
+        }
+        audit.record(h, user.account(), creating ? "CREATE" : "UPDATE", "guard-rule", dataSource + "/" + workload,
+                AuditLog.change(creating ? null : guardRuleJson(current), guardRuleJson(row)));
+        return Map.of("status", "ok", "dataSource", dataSource, "workload", workload);
+    }
+
+    private static Optional<Map<String, Object>> guardRule(Handle h, String dataSource, String workload)
+    {
+        return h.createQuery("SELECT * FROM uqp_guard_rule WHERE data_source = :ds AND workload = :wl FOR UPDATE")
+                .bind("ds", dataSource)
+                .bind("wl", workload)
+                .mapToMap()
+                .findOne();
+    }
+
+    /**
+     * Guard rules protect extension databases only: the gateway sends their caps for db-adapter data sources alone
+     * (Trino and Spark queries are limited by the resource group).
+     *
+     * @param engine the data source's engine, or null when it does not exist
+     */
+    static void checkGuardedEngine(String dataSource, String engine)
+    {
+        if (engine == null) {
+            throw ApiException.invalid("dataSource", "数据源 " + dataSource + " 不存在；要对其余所有数据源生效请填 *");
+        }
+        if (!DB_ENGINES.contains(engine.trim().toUpperCase(Locale.ROOT))) {
+            throw ApiException.invalid("dataSource", "护库规则只管 MySQL、ClickHouse、Doris 这类扩展库；数据源 " + dataSource
+                    + " 是 " + engine + "，它的单个查询上限在「资源组」里设");
+        }
+    }
+
+    private static String engineOf(Handle h, String cid)
+    {
+        return h.createQuery("SELECT engine FROM uqp_datasource WHERE cid = :cid")
+                .bind("cid", cid)
+                .mapTo(String.class)
+                .findOne()
+                .orElse(null);
+    }
+
+    private Object deleteGuardRule(Request req)
+    {
+        String dataSource = req.query("dataSource");
+        String workloadParam = req.query("workload");
+        if (dataSource == null) {
+            throw ApiException.invalid("dataSource", "请指明要删除哪个数据源的护库规则");
+        }
+        if (workloadParam == null) {
+            throw ApiException.invalid("workload", "请指明要删除哪个负载类型的护库规则");
+        }
+        String workload = workloadParam.toUpperCase(Locale.ROOT);
+        return jdbi.inTransaction(h -> deleteGuardRule(h, req.user(), dataSource, workload));
+    }
+
+    Map<String, Object> deleteGuardRule(Handle h, ConsoleUser user, String dataSource, String workload)
+    {
+        user.requirePlatformAdmin("删除护库规则");
+        Map<String, Object> current = guardRule(h, dataSource, workload)
+                .orElseThrow(() -> ApiException.notFound("没有数据源 " + dataSource + "、负载类型 " + workload + " 的护库规则"));
+        h.createUpdate("DELETE FROM uqp_guard_rule WHERE data_source = :ds AND workload = :wl")
+                .bind("ds", dataSource)
+                .bind("wl", workload)
+                .execute();
+        audit.record(h, user.account(), "DELETE", "guard-rule", dataSource + "/" + workload, AuditLog.change(guardRuleJson(current), null));
+        return Map.of("status", "ok", "dataSource", dataSource, "workload", workload);
+    }
+
+    // ------------------------------------------------------------------ Adapter 组
+
+    private Object listAdapterGroups(Request req)
+    {
+        return jdbi.withHandle(h -> Map.of("adapterGroups",
+                h.createQuery("SELECT name, group_slug, kind, entry, spark_pool, stateful_set, headless_service, port, strategy FROM uqp_adapter_group ORDER BY name")
+                        .mapToMap()
+                        .map(Rows::camelize)
+                        .list()));
+    }
+
+    /**
+     * Only the scheduling strategy of a group is set here: ROUND_ROBIN or RANDOM, the two the gateway implements (it
+     * refuses a group with any other). Trino forwarding groups have no per-group strategy: upstream trino-gateway routes
+     * all of them with one router.
+     */
+    Map<String, Object> saveAdapterGroup(Handle h, ConsoleUser user, JsonNode body)
+    {
+        user.requirePlatformAdmin("设置 Adapter 组");
+        AdapterGroupInput in = Validation.bind(body, AdapterGroupInput.class);
+        String name = in.name();
+        String strategy = in.strategy().toUpperCase(Locale.ROOT);
+        Map<String, Object> current = h.createQuery("SELECT name, strategy FROM uqp_adapter_group WHERE name = :name FOR UPDATE")
+                .bind("name", name)
+                .mapToMap()
+                .findOne()
+                .orElseThrow(() -> ApiException.notFound("Adapter 组 " + name + " 不存在；Adapter 组随部署登记"));
+        h.createUpdate("UPDATE uqp_adapter_group SET strategy = :s WHERE name = :name")
+                .bind("s", strategy)
+                .bind("name", name)
+                .execute();
+        audit.record(h, user.account(), "UPDATE", "adapter-group", name,
+                AuditLog.change(Map.of("strategy", Objects.toString(current.get("strategy"), "")), Map.of("strategy", strategy)));
+        return Map.of("status", "ok", "name", name, "strategy", strategy);
+    }
+
+    static String adapterStrategy(String value)
+    {
+        String trimmed = value == null ? null : value.trim();
+        return Validation.validate(new StrategyOnly(trimmed)).strategy().toUpperCase(Locale.ROOT);
+    }
+
+    // ------------------------------------------------------------------ 每台 Adapter 的并发上限
+
+    private Object listAdapterCaps(Request req)
+    {
+        return jdbi.withHandle(h -> Map.of("adapterCaps",
+                h.createQuery("SELECT adapter_group, data_source, max_concurrency_per_instance FROM uqp_adapter_cap ORDER BY adapter_group, data_source")
+                        .mapToMap()
+                        .map(ProtectionHandler::adapterCapJson)
+                        .list()));
+    }
+
+    private static Map<String, Object> adapterCapJson(Map<String, Object> row)
+    {
+        Map<String, Object> m = new LinkedHashMap<>();
+        m.put("adapterGroup", row.get("adapter_group"));
+        m.put("dataSource", row.get("data_source"));
+        m.put("maxConcurrencyPerInstance", Rows.intOrNull(row.get("max_concurrency_per_instance")));
+        return m;
+    }
+
+    /**
+     * Upsert by (adapter group, data source). The gateway sends, as each query's per-instance cap, the cap for
+     * (group, cid), else (group, *), else the guard rule's (extension databases) or 20 (Spark).
+     */
+    Map<String, Object> saveAdapterCap(Handle h, ConsoleUser user, JsonNode body)
+    {
+        user.requirePlatformAdmin("设置每台 Adapter 的并发上限");
+        AdapterCapKey key = Validation.bind(body, AdapterCapKey.class);
+        String group = key.adapterGroup();
+        String dataSource = key.dataSource();
+        Map<String, Object> groupRow = h.createQuery("SELECT name, kind FROM uqp_adapter_group WHERE name = :name")
+                .bind("name", group)
+                .mapToMap()
+                .findOne()
+                .orElseThrow(() -> ApiException.invalid("adapterGroup", "Adapter 组 " + group + " 不存在"));
+        if (!"*".equals(dataSource)) {
+            Map<String, Object> ds = h.createQuery("SELECT cid, engine, adapter_group_analytic, adapter_group_serving FROM uqp_datasource WHERE cid = :cid")
+                    .bind("cid", dataSource)
+                    .mapToMap()
+                    .findOne()
+                    .orElse(null);
+            checkCapTarget(group, Objects.toString(groupRow.get("kind"), ""), dataSource, ds);
+        }
+        Map<String, Object> current = adapterCap(h, group, dataSource).orElse(null);
+        boolean creating = current == null;
+        AdapterCapInput in = Validation.merge(body, creating ? Map.of("maxConcurrencyPerInstance", 10) : adapterCapJson(current), AdapterCapInput.class);
+        Map<String, Object> row = new LinkedHashMap<>();
+        row.put("adapter_group", group);
+        row.put("data_source", dataSource);
+        row.put("max_concurrency_per_instance", in.maxConcurrencyPerInstance());
+        if (creating) {
+            Sql.insert(h, "uqp_adapter_cap", row);
+        }
+        else {
+            Sql.update(h, "uqp_adapter_cap", row, Set.of("adapter_group", "data_source"));
+        }
+        audit.record(h, user.account(), creating ? "CREATE" : "UPDATE", "adapter-cap", group + "/" + dataSource,
+                AuditLog.change(creating ? null : adapterCapJson(current), adapterCapJson(row)));
+        return Map.of("status", "ok", "adapterGroup", group, "dataSource", dataSource);
+    }
+
+    private static Optional<Map<String, Object>> adapterCap(Handle h, String group, String dataSource)
+    {
+        return h.createQuery("SELECT * FROM uqp_adapter_cap WHERE adapter_group = :g AND data_source = :ds FOR UPDATE")
+                .bind("g", group)
+                .bind("ds", dataSource)
+                .mapToMap()
+                .findOne();
+    }
+
+    /**
+     * A cap for one data source must name one whose queries can reach the group: an extension database routed through
+     * the db group (analytic or website), or a Spark data source for a Spark group.
+     *
+     * @param ds the data source row (cid, engine, adapter_group_analytic, adapter_group_serving), or null
+     */
+    static void checkCapTarget(String group, String kind, String dataSource, Map<String, Object> ds)
+    {
+        if (ds == null) {
+            throw ApiException.invalid("dataSource", "数据源 " + dataSource + " 不存在；要对这个 Adapter 组的所有数据源生效请填 *");
+        }
+        String engine = Objects.toString(ds.get("engine"), "").trim().toUpperCase(Locale.ROOT);
+        if ("SPARK".equalsIgnoreCase(kind.trim())) {
+            if (!"SPARK".equals(engine)) {
+                throw ApiException.invalid("dataSource", "Adapter 组 " + group + " 接的是 Spark，数据源 " + dataSource + " 是 " + engine + "，查询不会经过它");
+            }
+            return;
+        }
+        if (!group.equals(Rows.text(ds.get("adapter_group_analytic"))) && !group.equals(Rows.text(ds.get("adapter_group_serving")))) {
+            throw ApiException.invalid("dataSource", "数据源 " + dataSource + " 的查询不经过 Adapter 组 " + group + "；先在「数据源」里把它指到这个组，或换一个数据源");
+        }
+    }
+
+    private Object deleteAdapterCap(Request req)
+    {
+        String group = req.query("adapterGroup");
+        String dataSource = req.query("dataSource");
+        if (group == null) {
+            throw ApiException.invalid("adapterGroup", "请指明 Adapter 组");
+        }
+        if (dataSource == null) {
+            throw ApiException.invalid("dataSource", "请指明数据源（* 表示这个组的其余数据源）");
+        }
+        return jdbi.inTransaction(h -> deleteAdapterCap(h, req.user(), group, dataSource));
+    }
+
+    Map<String, Object> deleteAdapterCap(Handle h, ConsoleUser user, String group, String dataSource)
+    {
+        user.requirePlatformAdmin("删除每台 Adapter 的并发上限");
+        Map<String, Object> current = adapterCap(h, group, dataSource)
+                .orElseThrow(() -> ApiException.notFound("Adapter 组 " + group + " 没有数据源 " + dataSource + " 的并发上限"));
+        h.createUpdate("DELETE FROM uqp_adapter_cap WHERE adapter_group = :g AND data_source = :ds")
+                .bind("g", group)
+                .bind("ds", dataSource)
+                .execute();
+        audit.record(h, user.account(), "DELETE", "adapter-cap", group + "/" + dataSource, AuditLog.change(adapterCapJson(current), null));
+        return Map.of("status", "ok", "adapterGroup", group, "dataSource", dataSource);
+    }
+}

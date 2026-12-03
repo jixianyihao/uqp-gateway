@@ -1,0 +1,146 @@
+# Stand-in for a business database (cid 48 and the e2e's cid 49). Data is throwaway and re-created at start.
+# The biz_ro / biz_rw passwords are test fixtures shared with the console seed and the e2e script.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: uqp-biz-mysql-init
+  namespace: uqp
+data:
+  01-biz.sql: |
+    CREATE DATABASE IF NOT EXISTS uqp_biz DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
+    CREATE USER IF NOT EXISTS 'biz_ro'@'%' IDENTIFIED BY 'biz_ro_pass_2026';
+    GRANT SELECT, SHOW VIEW ON uqp_biz.* TO 'biz_ro'@'%';
+    CREATE USER IF NOT EXISTS 'biz_rw'@'%' IDENTIFIED BY 'biz_rw_pass_2026';
+    GRANT ALL PRIVILEGES ON uqp_biz.* TO 'biz_rw'@'%';
+    FLUSH PRIVILEGES;
+
+    USE uqp_biz;
+    CREATE TABLE IF NOT EXISTS daily_sales (
+      id BIGINT PRIMARY KEY AUTO_INCREMENT,
+      dt DATE NOT NULL,
+      shop_id INT NOT NULL,
+      region VARCHAR(32) NOT NULL,
+      order_cnt INT NOT NULL,
+      gmv DECIMAL(14,2) NOT NULL,
+      INDEX idx_dt_shop (dt, shop_id)
+    );
+    INSERT INTO daily_sales (dt, shop_id, region, order_cnt, gmv) VALUES
+      ('2026-11-29', 101, 'EAST', 42, 18520.50),
+      ('2026-11-29', 102, 'SOUTH', 31, 12940.00),
+      ('2026-11-30', 101, 'EAST', 58, 26410.80),
+      ('2026-11-30', 102, 'SOUTH', 39, 15880.20),
+      ('2026-11-30', 103, 'NORTH', 25, 9820.50),
+      ('2026-12-01', 101, 'EAST', 64, 29300.00),
+      ('2026-12-01', 103, 'NORTH', 33, 14120.40);
+
+    CREATE TABLE IF NOT EXISTS orders (
+      order_id BIGINT PRIMARY KEY,
+      dt DATE NOT NULL,
+      shop_id INT NOT NULL,
+      buyer_id VARCHAR(32) NOT NULL,
+      amt DECIMAL(12,2) NOT NULL,
+      status VARCHAR(16) NOT NULL
+    );
+    INSERT INTO orders VALUES
+      (10001, '2026-11-30', 101, 'u_01', 520.00, 'PAID'),
+      (10002, '2026-11-30', 101, 'u_02', 1280.50, 'PAID'),
+      (10003, '2026-11-30', 102, 'u_03', 399.00, 'PAID'),
+      (10004, '2026-12-01', 103, 'u_04', 890.00, 'PAID');
+
+    CREATE TABLE IF NOT EXISTS secret_audit_table (
+      id INT PRIMARY KEY,
+      note VARCHAR(64) NOT NULL
+    );
+    INSERT INTO secret_audit_table VALUES (1, 'top-secret-admin-only');
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: uqp-biz-mysql
+  namespace: uqp
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: uqp-biz-mysql
+  template:
+    metadata:
+      labels:
+        app: uqp-biz-mysql
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 999   # mysql user of the official image
+        runAsGroup: 999
+        fsGroup: 999
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: mysql
+          image: mysql:8.4@sha256:8c233bad33d520a7aae1c1e619c3a9775f4a1ba2d463d692fada04ec7f40be00
+          imagePullPolicy: IfNotPresent
+          args:
+            - --character-set-server=utf8mb4
+            - --collation-server=utf8mb4_unicode_ci
+          env:
+            - name: MYSQL_ROOT_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: uqp-biz-mysql-secret
+                  key: root-password
+          ports:
+            - containerPort: 3306
+              name: mysql
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: initdb
+              mountPath: /docker-entrypoint-initdb.d
+            - name: data
+              mountPath: /var/lib/mysql
+            - name: run
+              mountPath: /var/run/mysqld
+            - name: tmp
+              mountPath: /tmp
+          # mysqladmin ping exits 0 whenever the server answers, even "access denied", so no password is needed.
+          readinessProbe:
+            exec:
+              command: ["mysqladmin", "ping", "-h", "127.0.0.1", "--silent"]
+            initialDelaySeconds: 15
+            periodSeconds: 5
+          resources:
+            requests:
+              cpu: 150m
+              memory: 384Mi
+            limits:
+              cpu: "1"
+              memory: 768Mi
+      volumes:
+        - name: initdb
+          configMap:
+            name: uqp-biz-mysql-init
+        - name: data
+          emptyDir:
+            sizeLimit: 1Gi
+        - name: run
+          emptyDir:
+            sizeLimit: 16Mi
+        - name: tmp
+          emptyDir:
+            sizeLimit: 256Mi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: uqp-biz-mysql
+  namespace: uqp
+spec:
+  selector:
+    app: uqp-biz-mysql
+  ports:
+    - port: 3306
+      targetPort: 3306
+      name: mysql

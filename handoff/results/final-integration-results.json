@@ -1,0 +1,65 @@
+{
+  "summary": "Build and deploy the new gateway and console, run the full e2e including tenancy, fix until green (Spark data plane first)",
+  "agentCount": 1,
+  "logs": [],
+  "result": {
+    "imageTags": "Deployed, and green on the final run:\n- uqp-gateway:20261202-014225. Rebuilt once for the header fix; the first build, 20261202-012313, is superseded.\n- uqp-console:20261202-012313.\n- Unchanged from integration prep: uqp-adapter, uqp-client and uqp-sql-parser at int-20261201-232957, and uqp-usage-meter at int-20261201-235814.\n\nAll six tags are in D:/code/bigdataprj/trino-gateway/uqp-platform/deploy/k8s-local/.generated/image-tags.json.\n\nUnit tests from the builds:\n- Console: 257 run, 0 failed. 18 were skipped because they need UQP_TEST_MYSQL_URL.\n- Gateway plugin: 196 run, 0 failed, 1 skipped (the MySQL test).\n- Extension-point contract tests: 15/15.\n- Deploy scripts and manifests: 96 passed, 3 of them new.\n\nRollout order was kept: deploy.ps1 waits for the console before the gateways, and the running console already had the tenancy tables. Both gateways answered readyz 200.",
+    "e2e": "Last full run (`python verify-all-e2e.py --tenancy`, after the cleanup):\n\n| Section | Result | Time |\n|---|---|---|\n| infra | PASS | 2s |\n| netpol | PASS | 27s |\n| m1 | PASS | 0s |\n| console | PASS | 2s |\n| serving | PASS | 1s |\n| e1 | PASS | 13s |\n| spark | PASS | 7s |\n| e2 | PASS | 114s |\n| backstop | PASS | 42s |\n| negative | PASS | 2s |\n| networks | PASS | 25s |\n| e4 | PASS | 24s |\n| e6 | PASS | 31s |\n| metrics | PASS | 1s |\n| serving-disable | PASS | 71s |\n| e7 | PASS | 47s |\n| e3 | PASS | 54s |\n\nTotals: PASS 17, FAIL 0, SKIP 0, exit code 0.\n\nThe Spark sections (spark, e1) passed in every run, including the first.\n\nHistory:\n- Run 1: 14 PASS, 3 FAIL (serving, e6, e3).\n- Run 2, after the fixes: 17/17.\n- After the cleanup, infra, console and backstop re-run alone: 3/3.\n- Final run: 17/17.\n\nLogs:\n- C:/Users/ouyan/AppData/Local/Temp/claude/2c62955d75e6a95b/dda11bfe-74b1-41cd-8c5e-02e99a40b4a9/scratchpad/final-int/e2e-1.log\n- C:/Users/ouyan/AppData/Local/Temp/claude/2c62955d75e6a95b/dda11bfe-74b1-41cd-8c5e-02e99a40b4a9/scratchpad/final-int/e2e-2.log\n- C:/Users/ouyan/AppData/Local/Temp/claude/2c62955d75e6a95b/dda11bfe-74b1-41cd-8c5e-02e99a40b4a9/scratchpad/final-int/e2e-affected.log\n- C:/Users/ouyan/AppData/Local/Temp/claude/2c62955d75e6a95b/dda11bfe-74b1-41cd-8c5e-02e99a40b4a9/scratchpad/final-int/e2e-3.log\n\nNone of the logs contain a JWT or the Redis password.",
+    "fixes": [
+      "Required e2e change (console checker) in D:/code/bigdataprj/trino-gateway/uqp-platform/deploy/k8s-local/scripts/verify-all-e2e.py: step_serving_disable now registers svc_web_e2e with \"tenant\": \"public\". Tenant ids were already lower-case everywhere: public, e2e_a, e2e_b.",
+      "e6 failure, a gateway bug. Every bd-cli query on a Trino data source failed with 'Access Denied: User alice cannot impersonate user uqp'.\n- Cause: trino-cli 484 sends X-Trino-Original-User with its local user name. The gateway replaced X-Trino-User with the verified account but passed that header through, so Trino ran an impersonation check.\n- Reproduced with a raw request that carried only that header.\n- Fix in D:/code/bigdataprj/trino-gateway/trino-gateway/uqp-gateway-plugin/src/main/java/io/trino/gateway/uqp/auth/UqpForwardJwtSigner.java: the forwarding step sets both X-Trino-User and X-Trino-Original-User to the JWT subject, and drops X-Trino-Original-Roles. Upstream's ClientCertificateJwtRequestAuthenticator sets the same header.\n- New test TestUqpForwardJwtSigner.theClientsOriginalUserNeverReachesTheBackend covers a submission and a paging request; that class passes 7/7.\n- The rest of e6 was run by hand before the rebuild and worked.",
+      "e3 failure, a deploy bug. The check right after the serving gateway restart got 'connection refused'.\n- Cause: a stopping gateway closes its listener at once, while the Service still routes to it for about a second.\n- LLD 8.1 prescribes maxUnavailable 0 and a 25 s pre-stop sleep for the gateways; the manifests had neither.\n- Added both to D:/code/bigdataprj/trino-gateway/uqp-platform/deploy/k8s-local/apps/01-gateway-analytic.yaml and D:/code/bigdataprj/trino-gateway/uqp-platform/deploy/k8s-local/apps/02-gateway-serving.yaml, using Kubernetes' built-in sleep action (cluster v1.36). A server-side dry run accepted them.\n- New test test_gateways_roll_without_refusing_connections, for both gateways.\n- E3's host step now also waits until only the restarted serving pod is left. The old pod keeps serving its console-loaded snapshot during the pause, so the check must not reach it.",
+      "serving failure, a stale e2e expectation. cid 30 (Spark) has no website backend, so the console leaves it out of the serving snapshot. The gateway then answers [INVALID_CID] before checking grants, and the gateway's own unit tests specify that order.\n- The serving section, and E3 which reuses it, now expect [INVALID_CID] for cid 30.\n- The [DATASOURCE_DENIED] check moved to serving-disable: svc_web_e2e, granted only cid 48, asks for cid 10, which the website does serve.",
+      "negative section: the adapter HEAD heartbeat check had been silently skipped, because its Spark query finished inside the POST answer. It now uses the ~20 s Spark query and checks: HEAD 200, the next page still RUNNING, DELETE 204, and alice's slot back to 0.",
+      "D:/code/bigdataprj/trino-gateway/uqp-platform/deploy/k8s-local/docker/Dockerfile.gateway now passes --enable-native-access=ALL-UNNAMED. brotli4j printed JDK 25's restricted-method warning at every gateway start; the meter got the same fix in integration prep. The native-access test now also reads the gateway's multi-line ENTRYPOINT. The warning is gone from the new gateway log.",
+      "Cleanup 1: Secret uqp-internal-api-token was deleted by deploy.ps1 once the old serving gateway, its last user, was replaced. It is not in the secrets bundle any more. serving, serving-disable and e3 passed afterwards.",
+      "Cleanup 2: D:/code/bigdataprj/trino-gateway/uqp-platform/deploy/k8s-local/infra/08-mysql-setup.yaml no longer grants uqp_admin ALL on trino_rg.*; it runs REVOKE IF EXISTS instead.\n- Checked the syntax on MySQL 8.4.13 first, against a database where no grant existed, so nothing changed.\n- deploy.ps1 applied it: uqp_admin now has only USAGE and ALL on uqp_gateway.\n- A manifest test asserts the revoke, and the infra section checks the live grants.\n- The console section now proves the console still reads and writes trino_rg with its own account. The environment call must return the seeded tree. Taking that tree over as it is writes 0/0/0 and reads back IN_SYNC; it is then handed back with DELETE, so the cluster stays unset as before (verified).\n- infra, console and backstop re-run alone afterwards: 3/3 PASS, then the full run was green."
+    ],
+    "leftovers": [
+      "No durable backup of .generated yet. Its 34 files are identical, by hash, to C:/Users/ouyan/AppData/Local/Temp/claude/2c62955d75e6a95b/dda11bfe-74b1-41cd-8c5e-02e99a40b4a9/scratchpad/generated-backup-after-rotation-235944, but that is a temp folder. The owner should copy .generated somewhere they choose; it holds live secrets, so I did not pick a place.",
+      "Secret uqp-mysql-secret still carries previous-root-password, taken from .generated/values/mysql-root-password.previous. The root rotation has finished, so this old password no longer opens MySQL, but nothing removes it. Delete that file and redeploy once no root rotation is pending.",
+      "The platform MySQL still has users biz_ro and biz_rw and the database uqp_biz. This round-1 leftover has to be dropped by hand.",
+      "Superseded local images are kept for rollback:\n- uqp-gateway: 20261202-012313 and local.\n- uqp-console: 20261202-001454, dev-20261201191940 and local.\n- Older adapter, client, parser and meter tags (local, v2, and meter int-20261201-232957).\n`docker system df` reports about 13.9 GB reclaimable.",
+      "Left in place by the e2e's design: svc_web_e2e (ACTIVE), cid 49 with its website grant, and the bd-cli-e2e-* folders and state file in the client pod's /tmp. My own probe files there were removed.",
+      "From integration prep, not re-checked: Spark Connect still holds a small in-memory database, uqp_it. It goes away at the next restart of uqp-spark-connect."
+    ],
+    "open": [
+      "UI: uqp-console:20261202-012313 was built from the UI files as they stood at 01:23, while the UI cleanup was still editing them. No check failed because of a UI file: console tests 257/257, and the console and e7 sections pass. After the cleanup, rebuild and redeploy the console (`.\\build.ps1 -Only console`, then `.\\deploy.ps1`), then run `verify-all-e2e.py --tenancy console e7`.",
+      "Doc fix for LLD 2.7 (not edited by me): the website entry first checks that the data source has a website backend, answering 400 INVALID_CID if not, and only then the account's grant (403 DATASOURCE_DENIED). The LLD describes only the grant check.",
+      "Doc fix for the LLD's UqpForwardJwtSigner row (not edited): forwarding sets X-Trino-User and X-Trino-Original-User to the JWT subject and drops X-Trino-Original-Roles. Standard trino-cli sends X-Trino-Original-User.",
+      "Doc fix for LLD 8.1 (not edited): the serving gateway now also has maxUnavailable 0 and the 25 s pre-stop sleep; the LLD lists them only for the analytic gateway. During a gateway rollout the old pod lingers for 25 s, but it gets no new connections after about a second.",
+      "Unchanged from earlier rounds:\n- The owner decisions in HANDOFF section 8: Trino ceiling default, Redis topology, the '*' guard-rule seed, and the others.\n- deploy.ps1 does not restart Trino when its ConfigMap changes.\n- The gateway checker's open items, for example: website catalogs not narrowed by the snapshot, no tenant on early REJECTED records, EXPLAIN takes a slot, the HR-outage fallback, and CA rotation needing a serving restart.\n- The console checker's open items: the offboarding credential, change-log nits, and name case for groups and accounts.\n\nNo git commits were made; the HLD, the LLD and the UI files were not touched."
+    ]
+  },
+  "workflowProgress": [
+    {
+      "type": "workflow_phase",
+      "index": 1,
+      "title": "Integrate"
+    },
+    {
+      "type": "workflow_agent",
+      "index": 1,
+      "label": "final-integration",
+      "phaseIndex": 1,
+      "phaseTitle": "Integrate",
+      "agentId": "ad991de1267957fc8",
+      "model": "claude-opus-5-5",
+      "state": "done",
+      "startedAt": 1796196072971,
+      "queuedAt": 1796196072055,
+      "attempt": 1,
+      "lastToolName": "StructuredOutput",
+      "lastToolSummary": "Deployed, and green on the final run: - uqp-gateway:2026120…",
+      "promptPreview": "You are the INTEGRATION engineer for the final step. Everything is written and checked; your job is to get it running green on the local cluster.\nRead these first:\n- D:/code/bigdataprj/trino-gateway/handoff/HANDOFF.md, sections 2–8, especially the owner priority: the Spark data plane must work end to end;\n- the remaining steps from integration prep: D:/code/bigdataprj/trino-gateway/handoff/results…",
+      "promptFramed": true,
+      "lastProgressAt": 1796198911160,
+      "tokens": 391426,
+      "toolCalls": 153,
+      "durationMs": 2838189,
+      "resultPreview": "{\"imageTags\":\"Deployed, and green on the final run:\\n- uqp-gateway:20261202-014225. Rebuilt once for the header fix; the first build, 20261202-012313, is superseded.\\n- uqp-console:20261202-012313.\\n- Unchanged from integration prep: uqp-adapter, uqp-client and uqp-sql-parser at int-20261201-232957, and uqp-usage-meter at int-20261201-235814.\\n\\nAll six tags are in D:/code/bigdataprj/trino-gateway…"
+    }
+  ],
+  "totalTokens": 391426,
+  "totalToolCalls": 153
+}

@@ -1,0 +1,12 @@
+FROM amazoncorretto:25@sha256:d4b9047349107b5c5a3c67f89853c48a83d4c769d4196a03f675a4c365737f7b
+WORKDIR /app
+COPY uqp-adapter/target/uqp-adapter-1.0.0-SNAPSHOT.jar /app/uqp-adapter.jar
+USER 10001:10001
+EXPOSE 8080
+# Heap share of the container memory limit. A manifest can lower it through JAVA_TOOL_OPTIONS: the Spark adapter
+# keeps room outside the heap for Arrow result batches and gRPC buffers.
+ENV JAVA_TOOL_OPTIONS="-XX:MaxRAMPercentage=75.0"
+# -XX:+ExitOnOutOfMemoryError: a pod out of heap restarts instead of running on half broken.
+# --add-opens java.nio, --sun-misc-unsafe-memory-access=allow: Arrow (Spark Connect results) reads off-heap memory.
+# --enable-native-access: zstd-jni (Kafka), lz4 (ClickHouse) and Netty (gRPC) load native libraries.
+ENTRYPOINT ["java", "-XX:+UseG1GC", "-XX:+ExitOnOutOfMemoryError", "--add-opens=java.base/java.nio=ALL-UNNAMED", "--sun-misc-unsafe-memory-access=allow", "--enable-native-access=ALL-UNNAMED", "-jar", "/app/uqp-adapter.jar"]

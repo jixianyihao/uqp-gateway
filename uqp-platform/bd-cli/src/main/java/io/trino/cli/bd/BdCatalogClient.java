@@ -1,0 +1,195 @@
+package io.trino.cli.bd;
+
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ObjectNode;
+import io.trino.client.uri.HttpClientFactory;
+import io.trino.client.uri.TrinoUri;
+import okhttp3.HttpUrl;
+import okhttp3.OkHttpClient;
+import okhttp3.Request;
+import okhttp3.Response;
+
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.time.Duration;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Locale;
+import java.util.Optional;
+import java.util.function.Supplier;
+
+import static io.trino.client.UserAgentBuilder.createUserAgent;
+
+/**
+ * The gateway's datasource directory (GET /uqp/v1/catalogs, LLD 2.3), cached in $BD_CLI_HOME/catalogs.json.
+ * It maps --cid to a catalog and fills in the engine of history entries.
+ */
+public final class BdCatalogClient
+{
+    static final Duration CACHE_TTL = Duration.ofHours(1);
+    private static final String CACHE_FILE = "catalogs.json";
+    private static final String USER_AGENT = createUserAgent("bd-cli");
+    private static final ObjectMapper MAPPER = new ObjectMapper();
+
+    /** One row of the directory: a catalog of a datasource. */
+    public static final class Entry
+    {
+        public String cid;
+        public String catalog;
+        public String name;
+        public String engine;
+        public String dialect;
+    }
+
+    /** Thrown for a non-200 answer; the message is the gateway's own reason. */
+    public static final class GatewayException
+            extends IOException
+    {
+        GatewayException(String message)
+        {
+            super(message);
+        }
+    }
+
+    private BdCatalogClient() {}
+
+    /** Fetches the directory with the caller's token and refreshes the cache. */
+    public static List<Entry> fetch(TrinoUri uri)
+            throws IOException
+    {
+        OkHttpClient client = HttpClientFactory.toHttpClientBuilder(uri, USER_AGENT).build();
+        try {
+            HttpUrl url = HttpUrl.get(uri.getHttpUri()).newBuilder().encodedPath("/uqp/v1/catalogs").build();
+            Request request = new Request.Builder().url(url).get().build();
+            try (Response response = client.newCall(request).execute()) {
+                String body = response.body().string();
+                if (response.code() != 200) {
+                    throw new GatewayException(BdCli.gatewayRejection(response.code(), body));
+                }
+                List<Entry> entries = parse(body);
+                writeCache(entries);
+                return entries;
+            }
+        }
+        finally {
+            client.dispatcher().executorService().shutdown();
+            client.connectionPool().evictAll();
+        }
+    }
+
+    /** Accepts the directory as a JSON array, or as {"datasources": [...]}. */
+    static List<Entry> parse(String body)
+            throws IOException
+    {
+        JsonNode root = MAPPER.readTree(body);
+        JsonNode rows = root != null && root.has("datasources") ? root.get("datasources") : root;
+        if (rows == null || !rows.isArray()) {
+            throw new IOException("网关返回的数据源目录不是 JSON 数组");
+        }
+        List<Entry> entries = new ArrayList<>();
+        for (JsonNode row : rows) {
+            Entry entry = new Entry();
+            entry.cid = row.path("cid").asText();
+            entry.catalog = row.hasNonNull("catalog") ? row.get("catalog").asText()
+                    : row.path("catalogs").path(0).asText("c" + entry.cid);
+            entry.name = row.path("name").asText(null);
+            entry.engine = row.path("engine").asText(null);
+            entry.dialect = row.hasNonNull("dialect") ? row.get("dialect").asText()
+                    : (entry.engine == null ? null : entry.engine.toLowerCase(Locale.ROOT));
+            entries.add(entry);
+        }
+        return entries;
+    }
+
+    /**
+     * --cid: a number becomes "c" + cid, except that a Trino datasource is reached by its own (first)
+     * catalog; anything else is already a catalog name. Unknown numbers are looked up once at the gateway.
+     */
+    static String catalogFor(String cid, Supplier<TrinoUri> uri)
+    {
+        String value = cid.strip();
+        if (!value.matches("\\d+")) {
+            return value;
+        }
+        Optional<Entry> entry = find(readCache(true), value);
+        if (entry.isEmpty()) {
+            try {
+                entry = find(fetch(uri.get()), value);
+            }
+            catch (IOException | RuntimeException unavailable) {
+                // the gateway reports an unknown catalog itself; a stale cache is still a good guess
+                entry = find(readCache(false), value);
+            }
+        }
+        return entry.filter(e -> "TRINO".equalsIgnoreCase(e.engine))
+                .map(e -> e.catalog)
+                .orElse("c" + value);
+    }
+
+    /** The datasource behind a session catalog: "c48" is 48, others come from the cached directory. */
+    static Optional<String> cidOf(Optional<String> catalog)
+    {
+        if (catalog.isEmpty() || catalog.get().isBlank()) {
+            return Optional.empty();
+        }
+        String name = catalog.get().strip();
+        if (name.matches("[cC]\\d+")) {
+            return Optional.of(name.substring(1));
+        }
+        return readCache(false).stream()
+                .filter(e -> name.equalsIgnoreCase(e.catalog))
+                .map(e -> e.cid)
+                .findFirst();
+    }
+
+    static Optional<String> engineOf(String cid)
+    {
+        return find(readCache(false), cid).map(e -> e.engine);
+    }
+
+    private static Optional<Entry> find(List<Entry> entries, String cid)
+    {
+        return entries.stream().filter(e -> cid.equals(e.cid)).findFirst();
+    }
+
+    private static Path cacheFile()
+    {
+        return BdEnv.home().resolve(CACHE_FILE);
+    }
+
+    static List<Entry> readCache(boolean freshOnly)
+    {
+        try {
+            Path file = cacheFile();
+            if (!Files.isRegularFile(file)) {
+                return List.of();
+            }
+            JsonNode root = MAPPER.readTree(Files.readString(file, StandardCharsets.UTF_8));
+            long age = System.currentTimeMillis() - root.path("fetchedAt").asLong();
+            if (freshOnly && (age < 0 || age > CACHE_TTL.toMillis())) {
+                return List.of();
+            }
+            return parse(root.path("entries").toString());
+        }
+        catch (IOException | RuntimeException unreadable) {
+            return List.of();
+        }
+    }
+
+    private static void writeCache(List<Entry> entries)
+    {
+        try {
+            BdFiles.directory(BdEnv.home());
+            ObjectNode root = MAPPER.createObjectNode();
+            root.put("fetchedAt", System.currentTimeMillis());
+            root.set("entries", MAPPER.valueToTree(entries));
+            BdFiles.writeString(cacheFile(), MAPPER.writeValueAsString(root));
+        }
+        catch (IOException | RuntimeException ignored) {
+            // the cache only saves a request next time
+        }
+    }
+}

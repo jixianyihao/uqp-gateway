@@ -1,0 +1,82 @@
+# Run by deploy.ps1 once Kafka is up, before Trino and the platform services (it deletes the previous job first).
+# Creates the three audit topics of LLD 4.4 and (re)applies their settings, so a re-run is harmless:
+# max.message.bytes 5 MiB (producers send up to max.request.size 5242880) and 7 days of retention, which the
+# usage meter needs to rebuild usage after a Redis loss. Broker auto-creation is off (03-kafka.yaml).
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: uqp-kafka-topics
+  namespace: uqp
+data:
+  topics.sh: |
+    set -eu
+    bs=uqp-kafka.uqp.svc.cluster.local:9092
+    bin=/opt/kafka/bin
+    replicas=1   # one local broker; 3 on a real cluster
+    for i in $(seq 1 60); do
+      "$bin/kafka-topics.sh" --bootstrap-server "$bs" --list >/dev/null 2>&1 && break
+      echo "waiting for uqp-kafka ($i)"; sleep 3
+    done
+    for topic in uqp-audit-gateway uqp-audit-adapter uqp-audit-trino; do
+      "$bin/kafka-topics.sh" --bootstrap-server "$bs" --create --if-not-exists --topic "$topic" \
+        --partitions 3 --replication-factor "$replicas"
+      "$bin/kafka-configs.sh" --bootstrap-server "$bs" --alter --entity-type topics --entity-name "$topic" \
+        --add-config max.message.bytes=5242880,retention.ms=604800000
+    done
+    "$bin/kafka-topics.sh" --bootstrap-server "$bs" --describe --topic 'uqp-audit-.*'
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: uqp-kafka-topics
+  namespace: uqp
+spec:
+  backoffLimit: 2
+  activeDeadlineSeconds: 600
+  template:
+    metadata:
+      labels:
+        app: uqp-kafka-topics
+    spec:
+      restartPolicy: Never
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000   # appuser of the official image
+        runAsGroup: 1000
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: topics
+          image: apache/kafka:3.9.0@sha256:fbc7d7c428e3755cf36518d4976596002477e4c052d1f80b5b9eafd06d0fff2f
+          imagePullPolicy: IfNotPresent
+          command: ["sh", "/scripts/topics.sh"]
+          env:
+            - name: LOG_DIR   # the Kafka tools create their log directory here
+              value: /tmp/kafka-logs
+            - name: KAFKA_HEAP_OPTS
+              value: "-Xmx128m"
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: scripts
+              mountPath: /scripts
+              readOnly: true
+            - name: tmp
+              mountPath: /tmp
+          resources:
+            requests:
+              cpu: 50m
+              memory: 128Mi
+            limits:
+              cpu: 500m
+              memory: 256Mi
+      volumes:
+        - name: scripts
+          configMap:
+            name: uqp-kafka-topics
+        - name: tmp
+          emptyDir:
+            sizeLimit: 64Mi

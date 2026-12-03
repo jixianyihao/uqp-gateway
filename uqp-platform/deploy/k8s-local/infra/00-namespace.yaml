@@ -1,0 +1,9 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: uqp
+  labels:
+    app.kubernetes.io/part-of: uqp-platform
+    # Report pods that miss the restricted profile (non-root, no escalation, all capabilities dropped).
+    pod-security.kubernetes.io/warn: restricted
+    pod-security.kubernetes.io/audit: restricted

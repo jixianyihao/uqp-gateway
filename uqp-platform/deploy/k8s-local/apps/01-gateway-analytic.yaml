@@ -1,0 +1,207 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: uqp-gateway-analytic-config
+  namespace: uqp
+data:
+  config.yaml: |
+    serverConfig:
+      http-server.http.enabled: "false"
+      http-server.https.enabled: "true"
+      http-server.https.port: "8443"
+      http-server.https.keystore.path: "/etc/uqp/tls/server.pem"
+      # Clients reach the gateway directly, so the source-network check uses the real TCP peer address;
+      # forwarded headers are not trusted (LLD 1.2). Set uqp.access.trusted-proxy-cidrs only for relay pods.
+      http-server.process-forwarded: "false"
+      node.environment: "uqp_analytic"
+      # Every streamed page or long poll holds one connection to its backend (Airlift's default is 20 per backend);
+      # LLD 1.2 sizes production at 512. A page is capped at the same 16MB as proxyResponseConfiguration below.
+      proxy.http-client.max-connections-per-server: "64"
+      proxy.http-client.max-response-content-length: "16MB"
+      uqp.mode: "analytic"
+      uqp.auth.sso.introspection-url: "http://uqp-mock-enterprise.uqp.svc.cluster.local:8091/sso/introspect"
+      uqp.auth.sso.timeout: "3s"
+      uqp.auth.person-token.ttl: "12h"
+      uqp.auth.service-token.key-dir: "/etc/uqp/console-keys"
+      uqp.identity.hr.url: "http://uqp-mock-enterprise.uqp.svc.cluster.local:8091/hr"
+      uqp.identity.timeout: "3s"
+      uqp.authz.url: "http://uqp-mock-enterprise.uqp.svc.cluster.local:8091/authz"
+      uqp.authz.timeout: "3s"
+      uqp.parser.url: "http://uqp-sql-parser.uqp.svc.cluster.local:8090"
+      uqp.parser.timeout: "2s"
+      uqp.config.reload-interval: "10s"
+      uqp.adapter.dns-reload-interval: "5s"
+      uqp.redis.uri: "redis://default:${ENV:UQP_REDIS_PASSWORD}@uqp-redis.uqp.svc.cluster.local:6379/0"
+      uqp.redis.timeout: "200ms"
+      uqp.usage.day-offset: "+08:00"
+      uqp.default-trino-datasource: "10"
+      uqp.forward-sign.key-dir: "/etc/uqp/sign"
+      uqp.forward-sign.active-kid: "k1"
+      uqp.kafka.bootstrap-servers: "uqp-kafka.uqp.svc.cluster.local:9092"
+    dataStore:
+      # Short connect and read timeouts (LLD 1.2): a hung config DB fails the reload instead of blocking threads.
+      # PostgreSQL JDBC timeouts are in seconds (1s connect, 3s socket).
+      jdbcUrl: "jdbc:postgresql://uqp-postgres.uqp.svc.cluster.local:5432/uqp_gateway?sslmode=disable&connectTimeout=1&socketTimeout=3&tcpKeepAlive=true"
+      user: "uqp_admin"
+      password: "${ENV:UQP_DB_PASSWORD}"
+      driver: "org.postgresql.Driver"
+      queryHistoryEnabled: true
+      queryHistoryHoursRetention: 8   # HLD 4.4: query_history keeps 8 h (upstream default 4)
+      runMigrationsEnabled: true
+    proxyResponseConfiguration:
+      responseSize: "16MB"   # equal to proxy.http-client.max-response-content-length
+    # Routing never falls back silently (HLD 4.3, LLD 1.2): the gateway module picks the group, and a group
+    # with no healthy backend fails the request instead of spilling onto another group.
+    routing:
+      defaultRoutingGroup: "_none"
+      unmatchedRequestFallbackEnabled: false
+      unavailableGroupFallbackEnabled: false
+    clusterStatsConfiguration:
+      monitorType: INFO_API
+    monitor:
+      taskDelay: "10s"
+    modules:
+      - io.trino.gateway.uqp.UqpGatewayModule
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: uqp-gateway
+  namespace: uqp
+spec:
+  replicas: 1
+  # LLD 8.1: the new pod is ready before an old one stops; the old one keeps serving (preStop below) until the Service
+  # has stopped routing to it, since a stopping gateway refuses connections at once.
+  strategy:
+    rollingUpdate:
+      maxUnavailable: 0
+  selector:
+    matchLabels:
+      app: uqp-gateway
+  template:
+    metadata:
+      labels:
+        app: uqp-gateway
+      annotations:   # JMX agent (Dockerfile.gateway); NetworkPolicy lets only the monitoring namespace scrape it
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "9404"
+        prometheus.io/path: /metrics
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: gateway
+          image: uqp-gateway:local   # tag set by deploy.ps1
+          imagePullPolicy: IfNotPresent
+          env:
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: UQP_DB_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: uqp-postgres-secret
+                  key: password
+            - name: UQP_REDIS_PASSWORD   # read by ${ENV:...} in uqp.redis.uri
+              valueFrom:
+                secretKeyRef:
+                  name: uqp-redis-secret
+                  key: password
+          ports:
+            - containerPort: 8443
+              name: https
+            - containerPort: 9404
+              name: metrics
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+            - name: var
+              mountPath: /usr/lib/trino-gateway/var   # HTTP request log
+            - name: config
+              mountPath: /etc/trino-gateway
+              readOnly: true
+            - name: tls
+              mountPath: /etc/uqp/tls
+              readOnly: true
+            - name: sign-keys
+              mountPath: /etc/uqp/sign
+              readOnly: true
+            - name: console-keys
+              mountPath: /etc/uqp/console-keys
+              readOnly: true
+            - name: ca-bundle
+              mountPath: /etc/uqp/ca
+              readOnly: true
+          lifecycle:
+            preStop:
+              sleep:
+                seconds: 25
+          livenessProbe:
+            httpGet:
+              path: /trino-gateway/livez
+              port: 8443
+              scheme: HTTPS
+            initialDelaySeconds: 20
+            periodSeconds: 10
+          readinessProbe:
+            httpGet:
+              path: /uqp/readyz
+              port: 8443
+              scheme: HTTPS
+            initialDelaySeconds: 15
+            periodSeconds: 5
+          resources:
+            requests:
+              cpu: 100m
+              memory: 384Mi
+            limits:
+              cpu: "1"
+              memory: 768Mi
+      volumes:
+        - name: tmp
+          emptyDir:
+            sizeLimit: 256Mi
+        - name: var
+          emptyDir:
+            sizeLimit: 256Mi
+        - name: config
+          configMap:
+            name: uqp-gateway-analytic-config
+        - name: tls
+          secret:
+            secretName: uqp-gateway-tls
+        - name: sign-keys
+          secret:
+            secretName: uqp-forward-sign-private
+        - name: console-keys
+          secret:
+            secretName: uqp-console-sign-public
+        - name: ca-bundle
+          configMap:
+            name: uqp-ca-bundle
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: uqp-gateway
+  namespace: uqp
+spec:
+  selector:
+    app: uqp-gateway
+  ports:
+    - port: 8443
+      targetPort: 8443
+      name: https
+    - port: 9404
+      targetPort: 9404
+      name: metrics

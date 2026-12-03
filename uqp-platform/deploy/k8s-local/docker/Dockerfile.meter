@@ -1,0 +1,8 @@
+FROM amazoncorretto:25@sha256:d4b9047349107b5c5a3c67f89853c48a83d4c769d4196a03f675a4c365737f7b
+WORKDIR /app
+COPY uqp-usage-meter/target/uqp-usage-meter-1.0.0-SNAPSHOT.jar /app/uqp-usage-meter.jar
+USER 10001:10001
+# /livez and /metrics
+EXPOSE 8081
+# --enable-native-access: the Kafka client's zstd-jni loads a native library (JDK 25 warns, later JDKs refuse)
+ENTRYPOINT ["java", "-XX:+UseG1GC", "-XX:MaxRAMPercentage=75.0", "-XX:+ExitOnOutOfMemoryError", "--enable-native-access=ALL-UNNAMED", "-jar", "/app/uqp-usage-meter.jar"]

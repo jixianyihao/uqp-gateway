@@ -1,0 +1,879 @@
+{
+  "summary": "Fable 5.2 reviews the tenancy design from three angles; each review is then adversarially verified",
+  "agentCount": 6,
+  "logs": [],
+  "result": [
+    {
+      "lens": "goal-fit",
+      "overall": "The design follows what the owner chose (shares enforced only in the gateway, tenants managing their own groups, table permissions untouched) and adds little beyond it. It does not yet deliver the goal end to end in three places: Trino's backstop split by workload type competes with tenant shares, so 'lines do not affect each other' and website protection depend on lucky numbers; a tenant cannot be built around an existing line, merged or deleted as written; and between tenants there is a single concurrency number, which forces a choice between guaranteed capacity and no waste and leaves usage uncapped. The remaining items are small gaps for people who change or support several lines, unclear rules for BI probes, and a few extras that can be cut.",
+      "findings": [
+        {
+          "id": "goal-fit-1",
+          "kind": "goal-gap",
+          "severity": "high",
+          "where": "HLD §5.5 (份额, 与租户无关); LLD §11.1 (总量), §8.3 (Trino 自带资源组), §11.5, §9.2 E7",
+          "problem": "Shares are compared with a forwarding group's 'total', defined as the root number of each Trino cluster's own resource-group tree. That tree is split by workload type (ETL, ad hoc, agent, website, other) and every part has its own cap. Two scenarios go wrong.\n1. Three small lines on one cluster: when one line fills the ad-hoc part, the other lines' ad-hoc queries wait in Trino's queue, although every line is inside its share and the shares fit the total. So 'shares within the total do not affect each other' does not hold, and test E7 passes only with lucky numbers.\n2. Website reports during an analytic peak: the root number includes the website part, so shares that add up to the total leave no room for it. Whether a website report gets a slot depends on how the parts' caps were typed in; nothing checks that the non-website parts cannot fill the root (in the local setup they can).\nOn a dedicated cluster the tenant admin also cannot see this tree, although it is what really limits the line.",
+          "evidence": "HLD §5.5: 「份额合计不超过总量时，各家互不影响」 and 「Trino 上由各集群自带资源组里的网站组保护」. LLD §11.1: 「转发组的总量是组内各 Trino 集群兜底资源组根组的并发之和」. LLD §8.3: 「global 下分 etl、adhoc、agent、serving、other」, uqp_trino_backstop(cluster, part, max_concurrency, max_queued, memory_gb, weight). LLD §11.4 table: 「Trino 集群及其自带资源组」 is 「不可见」 for tenant admins. LLD §9.2 E7 expects 「另一家照常」. Local seed D:/code/bigdataprj/trino-gateway/uqp-platform/deploy/k8s-local/infra/08-mysql-setup.yaml:67-75: root 16; etl 6 + agent 4 + adhoc 6 = 16 (the whole root); serving 6. With shares 8 + 8 = 16, eight ad-hoc queries from one line already exceed the ad-hoc cap of 6. The same cluster also serves website queries: D:/code/bigdataprj/trino-gateway/uqp-platform/uqp-console/src/main/java/io/uqp/console/SchemaInitializer.java:61 and :324.",
+          "suggestedFix": "Let only one layer split analytic traffic. Minimum: (a) define the total used for shares as what analytic queries can really use, that is the root minus the website part; (b) console refuses backstop numbers where the non-website parts together can fill the root; (c) §5.5 says plainly that a full workload part makes every tenant on that cluster wait, and E7 uses numbers that show it. Simpler option, for the owner to decide because the split by workload type was agreed earlier: reduce each cluster's tree to website / analytic / other. HLD §5.5 already tells tenants to separate ETL from ad hoc with their own resource groups (「租户内要把不同负载…分开，就按负载类型建不同的资源组」), so the same split inside Trino repeats governance that the gateway now does."
+        },
+        {
+          "id": "goal-fit-2",
+          "kind": "goal-gap",
+          "severity": "high",
+          "where": "LLD §11.1 (console 保存时校验), §11.4 (「租户」页); HLD §5.5 (归属, 资源组)",
+          "problem": "The life cycle of a tenant cannot be walked through as written.\n- Create: a tenant must have exactly one default resource group, a resource group needs the tenant and a share first, and the tenant page edits only basic info, admins, membership and shares. Nobody is named to create the default group. Either the save is refused, or people assigned to the new tenant have no default group and their queries fail until someone creates one.\n- Bring in an existing line (the 'big line gets its own cluster' case): its people move by membership, but its existing service accounts and resource groups stay in the public tenant. Nothing says they can be moved, so its jobs keep running on public resources, or accounts must be re-created and tokens handed out again.\n- Delete: a tenant cannot be deleted while it has a resource group, and its default group cannot be removed while the tenant exists. Service accounts also block deletion, and there is no way to delete or move one. So the platform admin can never finish deleting a tenant, and two lines cannot be merged.",
+          "evidence": "LLD §11.1: 「每个租户恰有一个默认资源组」, 「资源组的 trino_group、spark_pool 必须有本租户的份额」, 「租户下还有资源组、服务账号或归属时不能删」; only the public tenant is completed automatically (「公共租户由 console 在启动时补齐」). LLD §11.4: 「「租户」页：列表和编辑（基本信息、管理员、归属、份额）」. HLD §5.5: 「服务账号登记时选定所属租户」, with no later change described. Code as read today: a query with no default group gets 503 RESOURCE_GROUP_NOT_CONFIGURED (D:/code/bigdataprj/trino-gateway/trino-gateway/uqp-gateway-plugin/src/main/java/io/trino/gateway/uqp/api/UqpProxyInterceptor.java:490-494); a default group can be neither deleted nor un-defaulted (D:/code/bigdataprj/trino-gateway/uqp-platform/uqp-console/src/main/java/io/uqp/console/api/ResourceGroupHandler.java:142-144, 179-182); service accounts have no delete route (D:/code/bigdataprj/trino-gateway/uqp-platform/uqp-console/src/main/java/io/uqp/console/api/ServiceAccountHandler.java:62-73).",
+          "suggestedFix": "Add three short flows to LLD §11.1/§11.4. Create: one save writes the tenant, its shares and its default resource group (targets taken from the shares); membership takes effect only after that. Move: the platform admin can change the tenant of a service account, and of a resource group together with its rules; tokens and usage counters stay. Delete: allowed once no membership and no service account remains; the same action removes the tenant's rules, resource groups (the default one included), shares and admins. Say where former members go (public, or the parent department's tenant)."
+        },
+        {
+          "id": "goal-fit-3",
+          "kind": "goal-gap",
+          "severity": "medium",
+          "where": "HLD §5.5 (份额); LLD §11.1 (uqp_tenant_share, 份额合计, 公共租户)",
+          "problem": "A share is one hard cap, so the platform admin must choose per backend. Keep the sum within the total: each line has its own capacity, but a busy line gets 429 while another line's slots sit idle. That is the waste the owner wanted to avoid by not building one cluster per line. Or let the sum exceed the total: idle slots get used, but no line has a guaranteed minimum when all are busy. The owner asked for both, own resources per line and no waste. In addition, the public tenant is given a share equal to the whole total, so every backend it uses starts without any guarantee until someone lowers that share. This is the designer's own call and is not yet confirmed.",
+          "evidence": "HLD §5.5: 「份额合计不超过总量时，各家互不影响；超过总量时，闲着的名额别家能用上，但大家都忙时先到先得」. LLD §11.1: uqp_tenant_share carries one number (max_concurrency); 「公共租户…缺份额时，按该转发组或池的总量补上」. Owner: 「各业务线独立的资源，按租户分配和管理 / 单独建设trino，也可能会有浪费」. Enterprise practice: a YARN queue has two numbers, capacity (guaranteed) and maximum-capacity (may borrow idle capacity).",
+          "suggestedFix": "Put the trade-off in front of the owner. If both goals are wanted, give a share two numbers: a guaranteed part and an upper limit. A tenant below its guaranteed part is always admitted; above it, only while the backend still has room (for a Trino group the gateway can add up the tenant counters it already keeps; for a Spark pool the pool counter exists). Console checks that the guaranteed parts fit the total. If the owner prefers one number, state the choice and its cost in §5.5, and have console remind the admin to lower the public tenant's share when a second tenant is added to a backend."
+        },
+        {
+          "id": "goal-fit-4",
+          "kind": "risk",
+          "severity": "medium",
+          "where": "HLD §5.5 (份额, 管理), §5.2",
+          "problem": "Between tenants only the number of running queries is allocated. The 1-day and 7-day usage limits now belong to each tenant's own resource groups, and the tenant admin can raise them, add temporary raises and clear the counters. The platform admin can edit them too, but the tenant admin can change them back. So on a shared cluster a line that runs heavy full-table scans all day inside its share takes most of the CPU, and the platform has nothing to stop it except the per-query ceiling. This is the case the owner raised earlier when insisting that limits be based on usage.",
+          "evidence": "HLD §5.5: 「份额，即最多同时跑几个查询」; tenant admin manages 「本租户的资源组、分组规则、临时提额、用量查看与清零」. Owner, 2026-11-29: 「不按用量来么？1天，7天的这样，有些并发低，但是每次都是全表查询」.",
+          "suggestedFix": "Ask the owner whether shared backends need a usage limit per tenant. If yes, the lightest form is an optional 1-day/7-day usage limit on the share (Trino CPU, Spark time), set by the platform admin, counted per tenant by the usage meter and checked together with the share; dedicated backends leave it empty. If no, say in §5.5 that between tenants only concurrency and the per-query ceiling apply."
+        },
+        {
+          "id": "goal-fit-5",
+          "kind": "inconsistency",
+          "severity": "medium",
+          "where": "LLD §11.1 (uqp_query_ceiling, console 保存时校验), §2.1 (配置快照); HLD §5.5 (内存, 管理), §5.2",
+          "problem": "The platform per-query ceiling has three holes.\n1. It is one row for the whole platform. A big line on its own large cluster cannot be allowed bigger queries than the small lines on the shared cluster, although each Trino cluster already has its own hard caps.\n2. It is checked only when a resource group is saved. A group that leaves a per-query limit empty, or a ceiling that is lowered later, is not covered; the gateway does not load the ceiling.\n3. The memory rule 'a tenant uses at most share × per-query memory limit' needs every query to have a memory limit, but that limit is optional.",
+          "evidence": "LLD §11.1: 「平台单查询上限（只有一行）」; 「资源组的单查询上限不能超过平台单查询上限」 is listed under 「console 保存时校验」. LLD §2.1: the gateway's snapshot list has no uqp_query_ceiling. HLD §5.5: 「每个查询都有内存上限（资源组的单查询上限）」. HLD §5.2: 「Trino 集群自有硬上限作底线兜底」. Code: the per-query columns may be NULL (D:/code/bigdataprj/trino-gateway/uqp-platform/uqp-console/src/main/java/io/uqp/console/SchemaInitializer.java:175-179) and the gateway sends a limit only when it is set (D:/code/bigdataprj/trino-gateway/trino-gateway/uqp-gateway-plugin/src/main/java/io/trino/gateway/uqp/api/UqpProxyInterceptor.java:670-681).",
+          "suggestedFix": "Keep the ceiling per Trino forwarding group and per Spark pool (same columns, one row per target), or drop the Trino columns and rely on each cluster's own hard caps. Let the gateway apply the ceiling when it sends the limits: the smaller of the group's value and the ceiling, and the ceiling when the group leaves the value empty. That one rule also covers a ceiling lowered later. Console can then show 'share × per-query memory ceiling' beside the cluster's memory, so the indirect memory bound is visible."
+        },
+        {
+          "id": "goal-fit-6",
+          "kind": "goal-gap",
+          "severity": "medium",
+          "where": "LLD §6.4, §11.4 (版本, 范围表最后一行); HLD §5.2",
+          "problem": "Tenant admins change their own limits, but they cannot undo a mistake and cannot see their own change history. Rollback belongs to the platform admin only, and one version covers every tenant's resource groups together with shares and membership. So undoing one tenant's bad change, or a bad share, also throws away what the other tenants saved since then.",
+          "evidence": "LLD §6.4: 「所有治理配置（含租户、归属、份额与总量）变更走版本化表…（只有平台管理员能回滚）」. LLD §11.4: 「租户、归属、份额、Spark 池总量和平台单查询上限与资源组一起走版本；只有平台管理员能回滚」; 「操作审计」 is 「不可见」 for tenant admins. The console already records every change with its before and after values (uqp_console_audit, D:/code/bigdataprj/trino-gateway/uqp-platform/uqp-console/src/main/java/io/uqp/console/SchemaInitializer.java:267-278) and has no version tables yet.",
+          "suggestedFix": "Scope undo to the owner of the change. Simplest: drop whole-configuration versions for tenant-owned items and offer 'restore the previous value' per item from the existing change log; tenant admins see and restore their own tenant's changes, platform admins see all. If versions are kept, a rollback must restore one tenant only, or only the platform's own items."
+        },
+        {
+          "id": "goal-fit-7",
+          "kind": "goal-gap",
+          "severity": "medium",
+          "where": "HLD §5.5 (归属); LLD §11.1 (uqp_tenant_member), §11.2, §2.5 item 1",
+          "problem": "For work done for another line the design covers service accounts only: use that line's account. People are not covered. A person belongs to one tenant and only that tenant's rules are looked at, so a platform engineer, DBA or central analyst cannot run a query on line B's resources, not even to look into a problem on B's dedicated cluster. The only tool is the platform admin moving the person entirely. In practice they will borrow B's service-account token, and the audit then no longer shows who ran the query. Two side effects are not stated either: a BI server shared by several lines needs one account per line, and the existing shared service accounts all land in the public tenant, so splitting them means new accounts, each with its own table grants and tokens.",
+          "evidence": "HLD §5.5: 「一个账号只属于一个租户」, 「替别的业务线跑的任务，用那条业务线的服务账号」. LLD §11.1: PRIMARY KEY (kind, value), 「一个部门、一个人只能归一个租户」. LLD §2.5: 「先定租户，再只用本租户资源组的 uqp_rg_rule」. Enterprise practice: a YARN user may be allowed on several queues and names the queue per job.",
+          "suggestedFix": "Confirm with the owner whether people who support several lines must be able to run on another line's resources. If yes, the smallest addition: the platform admin may list extra tenants for a person; the person names the tenant on the connection, and without it the home tenant applies. If no, write the three consequences (support staff, shared BI servers, existing shared accounts) into §5.5 so they are a decision and not a surprise."
+        },
+        {
+          "id": "goal-fit-8",
+          "kind": "risk",
+          "severity": "medium",
+          "where": "LLD §11.2; HLD §2.4 item 6",
+          "problem": "When the HR lookup fails and the gateway has not seen the person recently, the department is 'unknown' and the person is put in the public tenant. Their queries then leave their own line's cluster, run under public limits and use up the public share, with no error shown. Before tenants an unknown department only changed which resource group matched; now it changes the cluster and who is charged. Gateway instances started at a peak remember nobody, so this is most likely exactly when load is high.",
+          "evidence": "LLD §11.2: 「都没有（含部门未知）归 public」. HLD §2.4: 「企业身份查不到部门记未知」. Code: a failed lookup falls back to the last good identity, kept 1 hour per instance, otherwise the department is empty (D:/code/bigdataprj/trino-gateway/trino-gateway/uqp-gateway-plugin/src/main/java/io/trino/gateway/uqp/spi/DefaultAccessAuthorizer.java:57-60, 164-176, 183-188).",
+          "suggestedFix": "Treat 'HR did not answer' and 'HR does not know this person' differently. Only the second goes to the public tenant. For the first, when nothing is remembered, answer 503 like the other unavailable dependencies in HLD §2.4, so the client retries instead of running in the wrong tenant."
+        },
+        {
+          "id": "goal-fit-9",
+          "kind": "goal-gap",
+          "severity": "low",
+          "where": "LLD §11.2, §11.4 (角色), §11.1 (uqp_tenant_member); HLD §5.5 (归属)",
+          "problem": "When a person changes department, their queries follow within minutes, which is right. Three things do not follow and nobody is told: the person stays tenant admin of the old line; a personal assignment made by the platform admin keeps them in the old tenant for good, because it wins over the department; and they stay the responsible owner of the old line's service accounts. A related case: when HR renumbers a department, its membership row no longer matches and everyone in it drops into the public tenant without notice.",
+          "evidence": "LLD §11.2: 「人先查 PERSON 归属，再从 deptPath 最深一级往上找」. LLD §11.4: tenant admins come only from uqp_tenant_admin; the only HR-driven flow is 「离职流程用专用凭据，只能按人吊销」. LLD §11.1: uqp_tenant_member.value is a department number or an account. Console can already ask HR for a person's department (D:/code/bigdataprj/trino-gateway/uqp-platform/uqp-console/src/main/java/io/uqp/console/clients/EnterpriseDirectory.java:57-77).",
+          "suggestedFix": "On the tenant page, mark tenant admins and personally assigned people whose current department is no longer part of that tenant. Only a visible warning for the platform admin, no automatic change. State in §5.5 that membership rows must be updated when HR renumbers departments."
+        },
+        {
+          "id": "goal-fit-10",
+          "kind": "unclear",
+          "severity": "low",
+          "where": "HLD §5.3; LLD §11.3, §2.3, §2.5 item 2",
+          "problem": "For a JDBC or BI tool two things are unclear.\n1. The docs say only business-table queries take a slot and a share, and name SHOW, DESCRIBE and structure probes as free. A statement that reads no table, such as the SELECT 1 that tools send to test a connection, is not mentioned; today it takes a slot. With a small share that is full, 'test connection' fails with 429.\n2. The catalog list is the same for everyone. A user whose tenant has no Spark share still sees the Spark data sources, and choosing one gives an error about a missing Adapter group or forwarding group, not about the tenant having no share there.",
+          "evidence": "LLD §11.3: 「只有业务表查询占位（HLD §5.3）；SHOW、DESCRIBE 和表结构探测不占份额」. Code: a query with no tables is not exempt (D:/code/bigdataprj/trino-gateway/trino-gateway/uqp-gateway-plugin/src/main/java/io/trino/gateway/uqp/policy/TrinoSqlAnalyzer.java:214; non-Trino engines never are, D:/code/bigdataprj/trino-gateway/trino-gateway/uqp-gateway-plugin/src/main/java/io/trino/gateway/uqp/api/UqpProxyInterceptor.java:457). LLD §2.3: 「SHOW CATALOGS…返回分析入口开放的全部 catalog 列表」. Error texts at UqpProxyInterceptor.java:505-507 and 515-518.",
+          "suggestedFix": "State the rule for statements that read no table (suggested: no slot and no share, like the probes). Keep the catalog list as it is, but make the two errors say that the resource group of tenant X has no Trino group or Spark pool for this data source and that the tenant admin is the one to ask."
+        },
+        {
+          "id": "goal-fit-11",
+          "kind": "goal-gap",
+          "severity": "low",
+          "where": "HLD §5.5 (管理); LLD §6.4 (临时提额), §11.1 (uqp_tenant_share)",
+          "problem": "A tenant admin can raise a resource group's concurrency, or add a temporary raise, above the tenant's share. Nothing warns them, and users keep getting 429 for a full share. For a planned peak the share itself must be raised. Only the platform admin can do that, by hand, and must remember to undo it: temporary raises exist for resource groups but not for shares.",
+          "evidence": "LLD §6.4: 「支持对指定资源组/账号设置带过期时刻（expires_at）的临时提额」. LLD §11.1: uqp_tenant_share has only max_concurrency. HLD §5.5: tenant admin 「只管本租户的资源组、分组规则、临时提额」.",
+          "suggestedFix": "On the resource-group and temporary-raise pages show the tenant's share on the target and warn when a value goes above it. Let the existing temporary raise also apply to a share (platform admin only, same expiry) instead of a hand edit."
+        },
+        {
+          "id": "goal-fit-12",
+          "kind": "over-design",
+          "severity": "low",
+          "where": "LLD §11.4 (范围, 租户管理员的写操作); HLD §5.2, §5.5",
+          "problem": "Tenant admins get the emergency 'release a slot' action, and to make that safe the gateway gains an extra check of the expected resource group. The owner's list for tenant admins is resource groups, rules, temporary raises, usage and service accounts, and HLD §5.5 lists only viewing and clearing usage. Slots free themselves within 6 minutes and releasing one does not stop the query, so this is an operations tool for the platform, not something a business line needs.",
+          "evidence": "LLD §11.4: 「用量查看、清零、释放占位 | 全部 | 本租户的资源组」 and 「释放占位带上预期的资源组，网关发现不符就拒绝」. HLD §5.5: 「用量查看与清零」. HLD §5.2 gives tenant admins the full set including 「应急手动释放异常卡死的并发占位」, so the two HLD sections disagree. HLD §5.3: 「极端宕机靠 6 分钟 TTL 自动回收」.",
+          "suggestedFix": "Keep manual slot release for platform admins only and drop the extra check. HLD §5.2, HLD §5.5 and LLD §11.4 then say the same thing."
+        },
+        {
+          "id": "goal-fit-13",
+          "kind": "over-design",
+          "severity": "low",
+          "where": "LLD §2.5 items 2 and 4, §2.8 (uqp.default-trino-group), §3.3 item 5, §3.4",
+          "problem": "Two small additions are not needed as designed.\n1. A new deployment setting names the Trino forwarding group that receives system-table probes when a resource group has none. It names something managed in console from a config file, while the owner wants everything that is configured to be managed online.\n2. The tenant is added to the tags sent to Trino and the Adapters, but nothing reads it: Trino's groups ignore it, and the usage meter still waits 6 minutes for the share counter to expire in the one case where the tag would help. The agreed rule was that tags carry only resource group, workload type and data source.",
+          "evidence": "LLD §2.5: 「资源组未指定 Trino 转发组时，Trino 系统表探测发往 uqp.default-trino-group」 and 「追加 uqp.tenant=<tenant>,uqp.rg=<rg>,uqp.wl=<wl>,uqp.ds=<cid>」. LLD §3.4 extracts only uqp.rg and uqp.wl (code: D:/code/bigdataprj/trino-gateway/uqp-platform/uqp-usage-meter/src/main/java/io/uqp/meter/MeterEvent.java:96-98). LLD §3.3: 「本租户份额集合里的成员靠 6 分钟过期回收」. HLD §5.5: 「Trino、Spark 只管执行，不知道有租户」.",
+          "suggestedFix": "1. Send those probes to the Trino group of the public tenant's default resource group; no new setting. 2. Either drop the tenant tag (resource-group names are unique across the platform, so the tenant follows from the group), or use it: let the meter release the tenant's share counter at once."
+        },
+        {
+          "id": "goal-fit-14",
+          "kind": "unclear",
+          "severity": "low",
+          "where": "HLD §0 (数据源), §4.2; LLD §2.5 item 2",
+          "problem": "A Trino data source and its catalogs are registered once for the whole platform, while the cluster that runs a query is chosen by the tenant's resource group. This works only if every Trino forwarding group serves the same catalogs. A dedicated cluster that lacks a catalog, or has one of its own, is not covered: the catalog list shows it to everyone, and queries fail inside Trino on the clusters that do not have it.",
+          "evidence": "HLD §4.2 table: 「lake、hive | 10 | Trino | 资源组指定的 Trino 转发组」. HLD §0: 「Trino 数据源的 catalog 就是 Trino 自己的」.",
+          "suggestedFix": "State the rule in one line: every Trino cluster behind the gateway mounts all registered catalogs. If dedicated clusters may differ, let a Trino data source list the forwarding groups that serve it, and have the gateway reject with a clear message when the resource group's Trino group is not in that list."
+        },
+        {
+          "id": "goal-fit-15",
+          "kind": "inconsistency",
+          "severity": "low",
+          "where": "HLD §5.5; LLD §2.8, §8.3, §11.1, §11.4, §11.5",
+          "problem": "A few places disagree or repeat each other, against the owner's wish for one source per fact and one name per concept.\n1. LLD §2.8 still lists the usage API with resource group, account and Spark pool only, while §11.4 adds a query by tenant.\n2. The root number that defines a forwarding group's total is not among the parts listed for the backstop table.\n3. HLD §5.5 uses three words for the same thing (租户, 业务线, 家), and 'the platform admin decides which data sources website accounts may query' appears four times.",
+          "evidence": "LLD §2.8: 「GET /uqp/v1/usage?resourceGroup=...&account=...&sparkPool=...」 versus LLD §11.4: 「网关 GET /uqp/v1/usage 可按 tenant 查」. LLD §8.3 lists the parts etl, adhoc, agent, serving, other, while §11.1 uses 「根组的并发」. HLD §5.5: 「网站账号能查的数据源」 in the 管理 list and again 「网站账号能查哪些数据源由平台管理员定」 under 与租户无关; LLD §11.4 table and the last line of §11.5 repeat it.",
+          "suggestedFix": "Update §2.8 to the single definition of the usage API. Add the root row to the backstop table. In §5.5 say once that a tenant is a business line and then use 租户 only. Keep each 'unrelated to tenants' fact in one place and refer to it from the others."
+        }
+      ],
+      "verdicts": [
+        {
+          "id": "goal-fit-1",
+          "verdict": "confirmed",
+          "reason": "The cited text and numbers check out.\n- LLD 11.1 (line 884) defines a forwarding group's total as the sum of its clusters' backstop root concurrency.\n- LLD 8.3 (663-664) splits each root into etl/adhoc/agent/serving/other, each with its own cap.\n- HLD 5.5 promises 「份额合计不超过总量时，各家互不影响」 (204) and says the serving part protects website queries (229).\n\nIn Trino a child group's hard_concurrency_limit is a cap, not a reservation, and a query starts only when its leaf group and every ancestor have room. So:\n- a full adhoc part queues every tenant's adhoc queries, even tenants inside their share;\n- analytic parts that can fill the root leave the serving part nothing.\n\nEvidence from the local setup:\n- Seed: root 16, etl 6 + agent 4 + adhoc 6 = 16 (08-mysql-setup.yaml:67-75).\n- The console's suggested defaults repeat these numbers (TrinoBackstop.java:149), and nothing checks the sum.\n- Locally the website does hit that cluster: cid 10's trino_cluster_serving is trino-local-1, which sits in routing group adhoc (SchemaInitializer.java:81 and :344; the cited :61/:324 are stale line numbers in a file under edit).\n\nOther points:\n- E7 (LLD 735) passes only if the two tenants use different workload types or the shares fit inside one part.\n- The per-part memory limits are a second shared bottleneck that the finding does not mention.\n- Tenant admins cannot see the tree (LLD 927).\n\nOn the suggested fix: it contradicts no owner decision as long as the split by workload type stays. But check (b) as written forces all non-website parts to fit inside root minus serving, which cuts every part's peak.",
+          "betterFix": "Instead of check (b), add one node to the fixed tree: global → serving + analytic, with etl/adhoc/agent/other under analytic. Set analytic's concurrency and memory to root minus serving.\n- The website then always keeps its part, while each workload part can still reach the analytic cap.\n- A forwarding group's total becomes the sum of its clusters' analytic caps (Shares.trinoTotal reads 'global' today).\n\nThen the owner makes one choice:\n1. Part caps equal the analytic node's. Parts keep only weights and queue lengths, and 'shares within the total do not affect each other' becomes true.\n2. Binding part caps. Add one sentence to 5.5 saying a full workload part makes every tenant's queries of that type wait in Trino, and pick E7 numbers that show it.\n\nBoth options keep the owner's split by workload type, so collapsing the tree to website/analytic/other is not needed."
+        },
+        {
+          "id": "goal-fit-2",
+          "verdict": "confirmed",
+          "reason": "What the docs say:\n- Every tenant has exactly one default resource group (LLD 887).\n- A group may target a backend only where its tenant has a share (889).\n- A tenant cannot be deleted while it still has resource groups, service accounts or membership (891).\n- The tenant page edits only basic info, admins, membership and shares (939).\n- A service account's tenant is fixed at registration, with no way to change it (HLD 210, LLD 6.3 line 535).\n\nNothing creates a new tenant's default group, and the default group cannot be removed while the tenant exists, so deleting a tenant deadlocks.\n\nThe console code being written now shows both ends:\n- Creating a tenant inserts only the tenant row (TenantHandler.java:120-141).\n- A query with no group gets 503 (UqpProxyInterceptor.java:490-494).\n- The default group can be neither un-defaulted nor deleted (ResourceGroupHandler.java:142-144, 179-182).\n- Tenant delete tells the admin to delete or move what remains (TenantHandler.java:186-191), but service accounts have no delete route and no tenant field to change (ServiceAccountHandler.java:43-49, 62-73).\n\nThis is a missing flow rather than a design flaw, but it is real.",
+          "betterFix": "As suggested, trimmed:\n1. Create: one save writes the tenant, its first shares and its default resource group, with targets taken from those shares. Membership is accepted only once the default group exists.\n2. Delete: deleting a tenant also removes its resource groups (the default included), rules, shares and admins. Refuse only while membership or service accounts remain.\n3. Move: the platform admin may change a service account's tenant. No new token is needed, because the gateway reads the tenant from its snapshot (gateway TenantResolver.java:46-48).\n\nMoving resource groups between tenants is optional; recreating them is enough. Former members need no extra rule: once their rows are gone, 11.2 already resolves them to the parent department's tenant or to public."
+        },
+        {
+          "id": "goal-fit-3",
+          "verdict": "partly",
+          "reason": "The trade-off is real, but it is already in the docs:\n- HLD 5.5 (204) states both outcomes and leaves the choice to the platform admin per backend.\n- Console already marks a share sum over the total (LLD 892, 939).\n\nThe 'waste' is also much smaller than with a cluster per line. A concurrency cap limits how many queries run at once, but the queries that run can use the whole cluster's CPU.\n\nThe two-number fix does not deliver both goals here. The gateway may not queue and may not kill running queries (HLD 1, line 33: 「网关排队、强杀…」). So a tenant below its guarantee still waits for borrowed queries to finish, which for ETL can be hours. YARN's capacity guarantee likewise relies on preemption. The fix would also add a second number and a gateway-side group total for Trino, which the gateway does not count today (TenantShareStep.java:36-37).\n\nThe fallback suggestion ('state the choice and its cost') is already done. The valid remainder is the public tenant's default share, which equals the whole total (LLD 894): every backend the public tenant uses becomes oversubscribed as soon as another tenant gets a share there.",
+          "betterFix": "Keep one number and add no text to 5.5. Fix only the public tenant's default: when the platform admin gives a tenant a share on a backend where the public tenant still holds the full total, console offers, in the same save, to lower the public share by that amount. Whether sums may exceed the total stays on the owner's open list, where it is already recorded as the designer's call."
+        },
+        {
+          "id": "goal-fit-4",
+          "verdict": "partly",
+          "reason": "Correct on the facts:\n- Between tenants, only the concurrency share and the platform per-query ceiling are allocated (HLD 202, 205, 220, 223).\n- Tenant admins control their own groups' 1-day/7-day limits (LLD 924).\n- 5.5 never says this outright.\n\nBut the impact is overstated. Trino's task executor gives CPU first to tasks with less accumulated time (multilevel split queue). A line running long scans inside its share therefore mostly uses CPU the others leave idle; it does not starve another line's running queries. The cross-tenant contention that does happen goes through the shared workload parts and their memory (goal-fit-1).\n\nThe owner's usage-based rule (2026-11-29) was set for resource groups, and under 方案一 the owner handed usage limits to tenant admins. A platform-level per-tenant usage limit is therefore a new requirement, not a broken one.",
+          "betterFix": "Add one sentence to 5.5: between tenants only the share and the platform per-query ceiling apply; 1-day/7-day limits belong to each tenant's own groups. Offer a per-tenant usage cap to the owner only as an option, for when fairness of CPU time on shared clusters is wanted. If the owner accepts it, the reviewer's optional limit on the share is the lightest form."
+        },
+        {
+          "id": "goal-fit-5",
+          "verdict": "partly",
+          "reason": "Point 2 is half right. The gateway never loads uqp_query_ceiling (LLD 2.1 line 182; no reference in the gateway code), so a group that leaves a value empty is not bound by it:\n- Trino gets nothing and falls back to the cluster's own setting (UqpProxyInterceptor.java:670-681).\n- Spark gets the hard-coded 3 h whatever the ceiling is (line 685).\n- The console code assumes the opposite: 'A group that leaves a limit empty gets the ceiling' (QueryCeiling.java:15).\n\nA ceiling lowered later is covered, though. The save-time rule 'group ≤ ceiling' (LLD 890) applies to every save, and the console code refuses to lower the ceiling below any group (TenantHandler.java:531-543).\n\nPoint 1 is weak. Each Trino cluster's own hard caps already differ per cluster, and Trino applies min(session, server) to memory, CPU and scan. So a big line's own cluster can already allow bigger queries.\n\nPoint 3 is wording only. With no group value, Trino's query.max-memory still bounds each query, so the tenant bound is share × (group value, or the cluster cap when empty).\n\nDropping the Trino ceiling columns would take away console control the owner asked for (2026-11-30: every limit editable in console; only cluster hard caps stay in deployment config).",
+          "betterFix": "One rule closes the real hole: an empty per-query value means the platform ceiling. Two ways to apply it:\n- Lightest: console writes the current ceiling into any value left empty when a group is saved. The gateway already sends whatever the group holds.\n- More robust: add the one-row ceiling to the gateway snapshot and send min(group value, ceiling), or the ceiling when the value is empty.\n\nAlso reword the memory sentence in HLD 5.5 to: the group's per-query memory limit, or the platform ceiling when empty. Keep one platform row; add per-target ceilings only if the owner asks."
+        },
+        {
+          "id": "goal-fit-6",
+          "verdict": "confirmed",
+          "reason": "LLD 6.4 (542) versions all governance config together, including tenants, membership and shares, with one-click rollback to a historical version by platform admins only. LLD 11.4 (942) repeats this, and the change log is invisible to tenant admins (927). With several tenant admins editing, restoring a whole version also undoes everything other tenants saved since then.\n\nThe owner's rule 'edits are validated, versioned and can be rolled back' was set when only platform admins edited. Scoping the rollback keeps that rule.\n\nCode: no version tables exist yet (no config_version anywhere in console), while every change is already logged with before and after values (AuditLog.change; uqp_console_audit, SchemaInitializer.java:287-298).",
+          "betterFix": "Scope rollback instead of dropping it: a rollback restores one item, or one tenant's items, never the whole configuration.\n- Tenant admins see their own tenant's entries in the change log and may restore their own tenant's items.\n- Shares, membership, totals and the ceiling are restored by platform admins only.\n\nRestoring a previous value from the existing change log is the lightest way. It makes the global version tables unnecessary and still meets the owner's 'versioned and can be rolled back'."
+        },
+        {
+          "id": "goal-fit-7",
+          "verdict": "partly",
+          "reason": "The limitation is real, and it follows from the docs' own rules:\n- one account belongs to one tenant (HLD 208; LLD 856-862);\n- work for another line uses that line's service account (HLD 213);\n- only the home tenant's rules are matched (LLD 222).\n\nIn-house YARN platforms do let one user submit to several queues (queue ACLs, queue chosen per job), so asking the owner is fair.\n\nBut it is a deliberate rule, not a hidden gap, and the listed consequences follow from it; writing them into 5.5 would only repeat it. The audit-loss scenario assumes people borrow service-account tokens for manual work, which HLD 12 item 4 already rules out ('人工工具必须带本人 token'). Existing shared accounts landing in public is true (TenantRows.java:68-72), but that is a one-off migration matter, which the owner keeps out of design docs.",
+          "betterFix": "Ask the owner one question: must people who support several lines be able to run on other lines' resources?\n- If no: change nothing, since 5.5 already states the rule.\n- If yes: the reviewer's smallest form fits. The platform admin lists extra tenants for a person, the person names one per connection, and the home tenant applies otherwise."
+        },
+        {
+          "id": "goal-fit-8",
+          "verdict": "partly",
+          "reason": "The behaviour is as described:\n- An unknown department sends a person to public (LLD 899; gateway TenantResolver.java:54-65).\n- When HR fails and the gateway remembers nothing about the person, the department is empty (DefaultAccessAuthorizer.java:164-176, 183-188).\n- With tenancy this changes both the cluster and the share (a different group could already change the Trino group before).\n\nThe likelihood argument is wrong, though. A gateway instance started at a peak still asks HR normally; only an HR outage triggers this, and the docs treat HR as a ready-made enterprise system.\n\nThe direction of the fix is sound. It matches HLD 2.4 item 6, which already returns 503 when the other lookups are unavailable. The code already tells HR's 404 (a definite 'unknown') apart from other failures.",
+          "betterFix": "Keep 'HR does not know this person' → public. When HR did not answer and nothing is remembered, return 503 only if the person has no PERSON assignment; that row decides the tenant without HR. Update HLD 2.4 item 6, which today maps any HR failure to 'department unknown'."
+        },
+        {
+          "id": "goal-fit-9",
+          "verdict": "partly",
+          "reason": "Department moves are followed (LLD 899). Tenant admins (LLD 915) and personal assignments (857-862) are explicit rows that do not follow HR, and keeping them is what an explicit assignment means. So that part is a visibility improvement, not a defect.\n\nThe service-account point is unrelated to tenancy: the responsible owner (责任主体) is separate from the account's tenant and predates tenancy.\n\nDepartments renumbered by HR silently moving people to the parent's tenant or to public is a real hazard. But console cannot check department ids, because the HR contract only looks up employees (EnterpriseDirectory.java:57-77; LLD 2.9).",
+          "betterFix": "Keep only the warning on the tenant page for tenant admins and personally assigned people whose current HR department path no longer falls under that tenant (one HR lookup per listed person, which console already does). Drop the service-account item. For renumbering, one note beside uqp_tenant_member that rows are keyed by HR department ids is enough."
+        },
+        {
+          "id": "goal-fit-10",
+          "verdict": "partly",
+          "reason": "Point 1 is already decided in the docs: only business-table queries take a slot (HLD 5.3 line 184 「仅业务表查询在 Redis 占位」; LLD 11.3 line 908), so SELECT 1 should take none. The code deviates:\n- TrinoSqlAnalyzer.java:214 exempts a statement only when it reads tables and all of them are schema probes.\n- Non-Trino statements are never exempt (UqpProxyInterceptor.java:457), so schema probes on Spark and the extension databases also take slots.\n\nThat is a fix for the code team, not a design gap. Usage would still be metered for exempt statements, because the gateway tags uqp.rg regardless (UqpProxyInterceptor.java:557).\n\nPoint 2 is right. A tenant without a Spark share has groups without a spark_pool (LLD 889). The error then blames the data source: '数据源 cid=… 没有配置可用的 Adapter 组' (UqpProxyInterceptor.java:515-518). The Trino variant names the group but not the tenant or whom to ask (505-507).",
+          "betterFix": "Point 1: no design change. Tell the code team to follow HLD 5.3 on every engine: a statement with no tables, or only schema probes, takes no slot and no share. At most add 'statements that read no table' to the list in LLD 11.3.\n\nPoint 2: keep the catalog list. For both engines, make TARGET_NOT_CONFIGURED say that resource group X of tenant Y has no Trino group or Spark pool for this data source, and that the user should ask the tenant admin."
+        },
+        {
+          "id": "goal-fit-11",
+          "verdict": "partly",
+          "reason": "True that console does not compare a group's concurrency or temporary raise with the tenant's share (LLD 886-892), and that temporary raises cover only groups and accounts (LLD 543).\n\nBut users and tenant admins are told what happened: the 429 for a full share names the tenant, the target, the current count and the share (LLD 907; TenantShareStep.java:205-212).\n\nA group set above the share is not wrong in itself: all of a tenant's groups share one share, and a group's concurrency covers both its Trino and its Spark queries.\n\nExpiring share raises would be a new feature. The platform admin can already raise a share, or let the sum exceed the total.",
+          "betterFix": "Show the tenant's share on the target next to the group's concurrency and on the temporary-raise form, as a hint, not a block. Leave expiring share raises until the owner asks for them; if wanted, reuse uqp_quota_override with a share as its target rather than adding a new mechanism."
+        },
+        {
+          "id": "goal-fit-12",
+          "verdict": "confirmed",
+          "reason": "The three places disagree:\n- HLD 5.5 (223) gives tenant admins only viewing and clearing usage.\n- HLD 5.2 (179) gives them the full set, including 「应急手动释放异常卡死的并发占位」.\n- LLD 11.4 (925, 931) follows 5.2 and adds the expected-resource-group check in the gateway.\n\nThe action is of little use to a business line:\n- Releasing a slot does not stop the query.\n- An abandoned slot expires within 6 minutes (HLD 185).\n- A slot that keeps being renewed belongs to a query that is still paging, where cancel is the right tool.\n\nThe owner's list for tenant admins says 'usage', which viewing and clearing cover.",
+          "betterFix": "The suggested fix is right as it stands: slot release for platform admins only, drop the expected-group check, and make HLD 5.2 say what HLD 5.5 and LLD 11.4 say."
+        },
+        {
+          "id": "goal-fit-13",
+          "verdict": "confirmed",
+          "reason": "1. uqp.default-trino-group is new (LLD 2.5 line 224, 2.8 line 303; not in the code). It names a forwarding group that console manages, from deployment config. That breaks the owner's rule that only cluster hard caps and internal technical parameters stay in deployment config (2026-11-30). (uqp.default-trino-datasource, which predates tenancy, already does the same for a data source: UqpAirConfig.java:418.) Probes take no slot and no share, so any platform Trino group can answer them.\n\n2. uqp.tenant in the tags (LLD 228; HLD 3.2 line 109) breaks the owner-adopted rule that tags carry only resource group, workload type and data source. It also conflicts with 「Trino、Spark…不知道有租户」. Nothing reads it:\n- Trino's selectors match uqp.wl only (08-mysql-setup.yaml:76-82).\n- The meter reads only uqp.rg, uqp.wl and uqp.pool (MeterEvent.java:95-99), and frees share counters using the tenant and group in the slot record (UsageStore.java:142-158).\n- The submission record already carries the tenant.\n- Group names are unique across the platform (LLD 888), so the tenant follows from the group.",
+          "betterFix": "Suggested fix 1 is right. For 2, drop the tag in both LLD 2.5 item 4 and HLD 3.2. Teaching the meter to use it is unnecessary, because the meter already frees share counters from the slot record."
+        },
+        {
+          "id": "goal-fit-14",
+          "verdict": "confirmed",
+          "reason": "No document says every Trino forwarding group serves the same catalogs. Yet an analytic Trino data source has no cluster of its own: uqp_datasource only has trino_cluster_serving (LLD 557), and the query goes to whatever Trino group the matched resource group names (HLD 4.2 table; LLD 224).\n\nBefore tenancy this was implicit in 'one lake with unified metadata' (HLD 2.1 diagram). Dedicated clusters per line make differing catalogs more likely, and a mismatch shows up as Trino's catalog-not-found error. The data-source condition in grouping rules (LLD 3.1) can already pin a data source to a group on a particular cluster, so the heavier per-data-source group list is not needed now.",
+          "betterFix": "Add the one-line rule: every Trino cluster behind the gateway mounts the registered Trino catalogs. If a line's own cluster ever needs a private catalog, a data-source rule can send that data source to a group on that cluster. Add a per-data-source list of forwarding groups only if that proves insufficient."
+        },
+        {
+          "id": "goal-fit-15",
+          "verdict": "confirmed",
+          "reason": "1. The usage API has two definitions: LLD 2.8 (285) lists resourceGroup, account and sparkPool, and 11.4 (937) adds tenant.\n2. LLD 8.3 (664) lists only the five children under global, and 6.5 (607) does not say global is also a row; yet 11.1 (884) reads the root's number. The console code does store global as a part (TrinoBackstop.java:38; Shares.java:106), so only the wording is missing.\n3. HLD 5.5 uses three words for one thing: 租户, 业务线 (200, 213) and 家 (202, 204, 205). The sentence about which data sources website accounts may query appears twice in HLD 5.5 (221, 227) and twice in LLD 11 (927, 951). This goes against the owner's one-name-per-concept and one-place-per-fact rules.",
+          "betterFix": "As suggested. Item 2 needs only one phrase in LLD 8.3/6.5 saying global is a row too. If the analytic node from goal-fit-1 is adopted, the total reads that node instead."
+        }
+      ]
+    },
+    {
+      "lens": "correctness",
+      "overall": "The core mechanism works as written: gateway-only share counting, the Redis keys and one-slot scripts, and every release path through the slot record are sound (the meter code already follows it), and HLD §5.5 and LLD §11 agree with each other. The defects sit at the edges: the platform per-query ceiling is not enforced at run time, versioning and rollback are undefined and unbuilt, the start-up and zero/empty cases are left open (a new tenant without a default group, public shares filled from unknown totals, groups without a Trino target), and the 'sum within total means no interference' promise does not hold against Trino's per-workload backstop. Older LLD sections (§2.5, §2.8, §3.3) and the gateway and console code have not been brought in line with §11.",
+      "findings": [
+        {
+          "id": "correctness-1",
+          "kind": "bug",
+          "severity": "high",
+          "where": "HLD §5.5 份额 (memory bullet); LLD §11.1 uqp_query_ceiling and save checks; LLD §11.2 snapshot contents",
+          "problem": "The platform per-query ceiling is checked only when a resource group is saved in console, and only by comparing numbers. A resource group whose per-query limit is left empty passes that comparison; the gateway then sends no limit to Trino at all, and a hard-coded 3 hours to Spark. Empty is what a new group gets by default. So a tenant admin exceeds the ceiling simply by leaving the field blank, and the HLD's per-tenant memory bound (share × per-query memory limit) is not real. Lowering the ceiling later also leaves existing groups above it: nothing re-checks them and the gateway never loads the ceiling.",
+          "evidence": "HLD §5.5: 「内存不单独分：每个查询都有内存上限（资源组的单查询上限），所以一家最多占用的内存约为「份额 × 单查询内存上限」」. LLD §11.1: 「资源组的单查询上限不能超过平台单查询上限」, listed only under 「console 保存时校验」. LLD §11.2: 「配置快照含 uqp_tenant_member、uqp_tenant_share，以及资源组、服务账号的 tenant 列」 (no uqp_query_ceiling). Code as read 2026-12-01 about 22:00, while it was being edited: D:/code/bigdataprj/trino-gateway/uqp-platform/uqp-console/src/main/java/io/uqp/console/api/ResourceGroupHandler.java:55-59 (per-query fields nullable) and :92-100 (defaults() sets them null); D:/code/bigdataprj/trino-gateway/trino-gateway/uqp-gateway-plugin/src/main/java/io/trino/gateway/uqp/api/UqpProxyInterceptor.java:669-681 (a Trino limit is sent only when the group value is non-null), :105 and :685 (constant 10 800 s for Spark).",
+          "suggestedFix": "Enforce the ceiling where limits are applied: add uqp_query_ceiling to the gateway's 30 s snapshot and always send min(group value, ceiling), using the ceiling itself when the group has no value, for Trino and Spark. Keep the console check as early feedback only. State the initial values of the single ceiling row."
+        },
+        {
+          "id": "correctness-2",
+          "kind": "unclear",
+          "severity": "high",
+          "where": "HLD §5.1 and §5.2 (回滚); LLD §6.4, §6.5, §11.4 版本, §2.1",
+          "problem": "Versioning and rollback are named but never defined, and none of it exists in the code. Tenancy makes the missing parts matter. (1) It is not said whether a version is one platform-wide snapshot or per tenant. Tenant admins now save independently, so a platform-wide rollback silently discards every other tenant's later edits. (2) It is not said which tables are inside. The list covers tenants, membership, shares, pool totals, the ceiling and resource groups. It leaves out the tenant column of service accounts, tenant admins, temporary raises and the Trino backstop values that define a forwarding group's total. (3) Rollback bypasses the save-time checks: it can remove a tenant or resource group that service accounts, admins or active raises still point to. Such a tenant has no default group and its accounts are refused. (4) The gateway reads the entity tables directly, so 'refresh the active version' has no defined meaning.",
+          "evidence": "LLD §6.4: 「所有治理配置（含租户、归属、份额与总量）变更走版本化表（uqp_config_version + uqp_config_active）…支持按历史版本一键回滚恢复原限额（只有平台管理员能回滚）」. LLD §11.4: 「租户、归属、份额、Spark 池总量和平台单查询上限与资源组一起走版本」. LLD §6.5 names the two tables in a comment only, with no columns. LLD §11.1: 「租户下还有资源组、服务账号或归属时不能删」 is a delete check, not a rollback check. HLD §5.1: 「分析网关每 30 秒从配置库刷新生效版本」, while LLD §2.1 and D:/code/bigdataprj/trino-gateway/trino-gateway/uqp-gateway-plugin/src/main/java/io/trino/gateway/uqp/config/UqpAnalyticConfigStore.java:83-98 load uqp_resource_group, uqp_rg_rule and the others directly. D:/code/bigdataprj/trino-gateway/uqp-platform/uqp-console/src/main/java/io/uqp/console/SchemaInitializer.java creates 18 tables, none of them uqp_config_version or uqp_config_active; the console has no rollback API or page.",
+          "suggestedFix": "Define it in a few lines of LLD §6.4. A version is a full copy of an explicitly listed set of tables, written in the same transaction as each save. The gateway keeps reading the entity tables. Rollback restores those tables in one transaction after re-running every §11.1 check against the rows that are not versioned (service accounts, tenant admins, active raises), and refuses if anything would be left pointing at nothing. Say plainly that rollback is platform-wide and show which tenants' later changes will be lost, or make 'restore one tenant's resource groups and rules' the normal case."
+        },
+        {
+          "id": "correctness-3",
+          "kind": "bug",
+          "severity": "medium",
+          "where": "LLD §11.1 save checks; §11.4 接口 (/api/v1/tenants); §11.2",
+          "problem": "A new tenant cannot satisfy its own save checks, and the doc does not say how its first default resource group comes to exist. 'Exactly one default resource group per tenant' is false at the moment the tenant is created. The tenants API carries admins, membership and shares but no resource group, and a resource group in turn needs the tenant and a share first. If the check is skipped at creation, the tenant exists with members but no group, and within 30 seconds those people can no longer query: the gateway finds no rule and no default group and refuses. What the gateway should answer for a tenant without a default group is not stated either.",
+          "evidence": "LLD §11.1: 「每个租户恰有一个默认资源组」, 「资源组的 trino_group、spark_pool 必须有本租户的份额」. LLD §11.4: 「/api/v1/tenants（含管理员、归属、份额）」. LLD §11.2: 「定了租户，再按 §2.5 只在本租户的规则里定资源组」. Code today: D:/code/bigdataprj/trino-gateway/trino-gateway/uqp-gateway-plugin/src/main/java/io/trino/gateway/uqp/api/UqpProxyInterceptor.java:490-494 answers 503 RESOURCE_GROUP_NOT_CONFIGURED when no rule matches and there is no default group.",
+          "suggestedFix": "Make tenant creation one save: the tenant, its shares and its default resource group (targets picked from those shares) in one transaction. Allow membership rows only for a tenant that already has a default group. State the gateway's answer for a tenant with no default group: a clear error that names the tenant."
+        },
+        {
+          "id": "correctness-4",
+          "kind": "inconsistency",
+          "severity": "medium",
+          "where": "LLD §11.3 (份额取值); §11.1 (uqp_tenant_share, 总量, 公共租户补齐)",
+          "problem": "Zero means opposite things. For a share, a missing row counts as 0 and blocks everything. Everywhere else in the code and console a concurrency of 0 means 'no cap', including the Spark pool total that the tenancy pages compare shares against. A builder will hit four things. (1) Reusing the existing script branch turns 'no share' into 'unlimited'. (2) The allowed range of a share is not stated: may it be 0? (3) A pool whose total is 0 (unlimited) shows every share sum as over the total. (4) At start-up console gives the public tenant a share equal to the total. For an unlimited pool, or for a Trino group whose backstop numbers are not yet in uqp_trino_backstop, that total is 0, and the public tenant, which holds all existing users, is locked out with 429.",
+          "evidence": "LLD §11.3: 「份额取 uqp_tenant_share，没有这一行按 0 算」. LLD §11.1: 「max_concurrency INT NOT NULL」 with no range; 「Spark 池的总量是 uqp_spark_pool.max_concurrency」; 「在它的资源组所用的转发组和池上缺份额时，按该转发组或池的总量补上」. Code: D:/code/bigdataprj/trino-gateway/trino-gateway/uqp-gateway-plugin/src/main/java/io/trino/gateway/uqp/quota/RedisQuotaManager.java:66 (「Concurrency 0 means no cap」), :74 and :130 (`if max > 0 and n >= max`); D:/code/bigdataprj/trino-gateway/uqp-platform/uqp-console/src/main/java/io/uqp/console/api/ProtectionHandler.java:37-38 (pool total accepts 0, null becomes 0); D:/code/bigdataprj/trino-gateway/uqp-platform/uqp-console/src/main/java/io/uqp/console/api/Governance.java:173-181 (0 is shown as 不限). uqp_trino_backstop is a new table, while Trino's real rows were written by the deploy job (D:/code/bigdataprj/trino-gateway/uqp-platform/deploy/k8s-local/infra/08-mysql-setup.yaml:66-82).",
+          "suggestedFix": "Say it once in §11.3: a share is an integer of at least 1, no row means no access, and the share script never treats 0 as 'no cap'. Require a pool total of at least 1, or define 'unlimited' explicitly and make the page and the auto-fill handle it. On first start, console copies the existing Trino root limits into uqp_trino_backstop before it computes public shares, and never auto-fills a share of 0."
+        },
+        {
+          "id": "correctness-5",
+          "kind": "inconsistency",
+          "severity": "medium",
+          "where": "HLD §5.5 份额; LLD §11.1 (总量), §8.3 (backstop tree), §11.3, §11.5",
+          "problem": "The promise 'when shares add up to no more than the total, tenants do not affect each other' does not hold on Trino as designed. The total is each cluster's root concurrency, but the backstop also caps each workload type below the root. Website queries use the same root without being counted in any share, and schema probes are uncounted too. A group with several clusters is counted as one sum while each cluster enforces its own limit. Example with the project's own local numbers (root 16, adhoc 6): two tenants with shares 8 and 8, both running ad-hoc queries. The 7th query waits in Trino's queue behind the other tenant although both tenants are within their shares. The console's 'sum versus total' display then tells the platform admin the group is safe when it is not.",
+          "evidence": "HLD §5.5: 「份额合计不超过总量时，各家互不影响」. LLD §11.1: 「转发组的总量是组内各 Trino 集群兜底资源组根组的并发之和」. LLD §8.3: 「global 下分 etl、adhoc、agent、serving、other，由按 uqp.wl 标签的选择器落组」. HLD §5.5: 「网站查询不计入租户份额…Trino 上由各集群自带资源组里的网站组保护」. LLD §11.3: 「SHOW、DESCRIBE 和表结构探测不占份额」. D:/code/bigdataprj/trino-gateway/uqp-platform/deploy/k8s-local/infra/08-mysql-setup.yaml:68-75: global 16, etl 6, agent 4, adhoc 6, serving 6, other 2.",
+          "suggestedFix": "Smallest change: only the root and the website child carry a hard concurrency limit; etl, adhoc and agent get the root's limit and are separated by weight only. Define the total shown in console as the root minus the website child's limit. Otherwise reword the HLD sentence so it promises only that each tenant's in-flight count is bounded, and say that Trino's per-workload backstop can still queue queries. Note that a group's total shrinks when one of its clusters is down."
+        },
+        {
+          "id": "correctness-6",
+          "kind": "risk",
+          "severity": "medium",
+          "where": "HLD §5.2 (② 重置); LLD §11.4 范围 table (释放占位); LLD §3.3 step 4",
+          "problem": "A tenant admin can lift the tenant above its share with the 'release slot' action. Releasing a slot only deletes the Redis entries. The query keeps running on Trino or Spark, and later renewals do not count it again. A tenant that hits its share can release the slots of its long-running queries and admit new ones at once, at the neighbours' expense on a shared backend. This is the natural thing for an admin to try when users see 429. The share is the only platform control over a tenant, so it should not have a switch on the tenant side. Truly dead slots do not need the action: they expire by themselves within 6 minutes.",
+          "evidence": "HLD §5.2: 「平台管理员（租户管理员限本租户）…或应急手动释放异常卡死的并发占位」. LLD §11.4 table: 「用量查看、清零、释放占位 | 全部 | 本租户的资源组」. LLD §3.2: slot record expires after 360 s. Code: D:/code/bigdataprj/trino-gateway/trino-gateway/uqp-gateway-plugin/src/main/java/io/trino/gateway/uqp/quota/RedisQuotaManager.java:402-417 (release claims the record and removes the set members) and :383-387 (renewal does nothing once the record is gone).",
+          "suggestedFix": "Keep manual slot release for platform admins only. Clearing usage and temporary raises can stay with tenant admins: they change only the tenant's own limits and remain bounded by the share."
+        },
+        {
+          "id": "correctness-7",
+          "kind": "risk",
+          "severity": "medium",
+          "where": "LLD §11.2; HLD §2.4 item 6; LLD §9.2 E7",
+          "problem": "When the HR lookup fails, a person is treated as having no department and so lands in the public tenant. That means the wrong default resource group, possibly a different Trino group or Spark pool, and the public tenant's share being used up. Before tenancy, 'department unknown' only meant falling into the default group; now it moves people onto another business line's backends. The code softens this with a remembered identity, but only per gateway pod and for one hour, so new or restarted pods have nothing to fall back on. Separately, the doc does not say that the tenant must be worked out on every submission from the snapshot. If a builder stores it in the identity that is cached for 5 minutes, the E7 expectation (new tenant within 30 seconds) fails.",
+          "evidence": "LLD §11.2: 「都没有（含部门未知）归 public」. HLD §2.4 item 6: 「企业身份查不到部门记未知」. LLD §9.2 E7: 「改部门归属后 30 秒内新查询按新租户计」. Code: D:/code/bigdataprj/trino-gateway/trino-gateway/uqp-gateway-plugin/src/main/java/io/trino/gateway/uqp/spi/DefaultAccessAuthorizer.java:173-176 (HR failure gives an empty department path), :57-60 and :180-189 (identity cached 5 minutes; last complete identity kept 1 hour in pod memory).",
+          "suggestedFix": "Only a definite HR answer (person unknown, or no mapped department) puts someone in public. If HR cannot be reached and no earlier identity is remembered, answer 503 as for token and permission lookups. Add one line to §11.2: the tenant is derived per submission from the snapshot and is not part of the cached identity."
+        },
+        {
+          "id": "correctness-8",
+          "kind": "goal-gap",
+          "severity": "medium",
+          "where": "LLD §8.3; §6.5 uqp_trino_backstop; §9.1",
+          "problem": "The description of how console writes Trino's backstop groups is not enough to build from, and parts of it are not reachable today. (1) Only in-place updates of group rows are described. For a newly registered cluster the six groups and their selectors must be inserted together; groups without selectors make Trino refuse every query. Who writes the selectors is not said. (2) Console is to read the cluster's environment from /v1/info, but console has no network path to Trino, and uqp_trino_backstop has no column to keep the environment, so later edits would depend on the cluster being up. (3) Console has no connection to Trino's resource-group database. (4) 'Alert when Trino fails to refresh' has no source: console cannot see Trino's refresh errors and LLD §9.1 lists no such metric or alert. (5) Two gateway backends that point at the same Trino cluster would get two trees for one environment.",
+          "evidence": "LLD §8.3: 「console 只写行：持 MySQL GET_LOCK，在一个事务里按（environment、父组、组名）原地更新」, 「console 登记集群时读它 GET /v1/info 的 environment」, 「对 Trino 的配置刷新失败告警」. LLD §6.5: 「uqp_trino_backstop(cluster, part, max_concurrency, max_queued, memory_gb, weight)」. D:/code/bigdataprj/trino-gateway/uqp-platform/deploy/k8s-local/infra/08-mysql-setup.yaml:62-64: 「One transaction: groups without selectors would fail every query」; today that deploy job seeds groups and selectors. D:/code/bigdataprj/trino-gateway/uqp-platform/deploy/k8s-local/infra/10-network-policies.yaml:114-127 admits only uqp-gateway, uqp-gateway-serving and uqp-client to Trino. D:/code/bigdataprj/trino-gateway/uqp-platform/uqp-console/src/main/java/io/uqp/console/ConsoleConfig.java:53-95 has one database (UQP_DB_URL), and no console code touches trino_rg.",
+          "suggestedFix": "Add to §8.3: for a new environment console inserts the root, five children and five selectors (four by uqp.wl tag plus the catch-all) in one transaction, before the backend is activated in the gateway; afterwards it updates in place. Store the environment in uqp_trino_backstop and refuse a second backend with the same environment. Name console's connection to the Trino resource-group database and how it learns the environment (allow console to reach Trino's /v1/info, or let the admin enter it). Take the refresh-failure alert from Trino's own JMX metric through monitoring and list it in §9.1."
+        },
+        {
+          "id": "correctness-9",
+          "kind": "inconsistency",
+          "severity": "medium",
+          "where": "LLD §2.5 item 2; §2.8 (uqp.default-trino-group); §11.1",
+          "problem": "It is unclear whether a resource group may have no Trino forwarding group, which decides whether a Spark-only tenant can exist. The LLD lets a group omit it and sends its Trino schema probes to a platform-wide default group. The code does neither: console refuses to save a group without a Trino group, the gateway refuses Trino queries of such a group, and the config key does not exist. With tenancy the rules combine badly: every resource group needs a Trino group and every Trino group needs a share, so a tenant that was given only a Spark pool cannot create any resource group. If the LLD's default group is built instead, one tenant's probes run on a group it has no share on, possibly another tenant's dedicated one.",
+          "evidence": "LLD §2.5: 「资源组未指定 Trino 转发组时，Trino 系统表探测发往 uqp.default-trino-group」. LLD §11.1: 「资源组的 trino_group、spark_pool 必须有本租户的份额」. Code: D:/code/bigdataprj/trino-gateway/uqp-platform/uqp-console/src/main/java/io/uqp/console/api/ResourceGroupHandler.java:108-110 (「请选 Trino 转发组」, required); D:/code/bigdataprj/trino-gateway/trino-gateway/uqp-gateway-plugin/src/main/java/io/trino/gateway/uqp/api/UqpProxyInterceptor.java:503-507 (TARGET_NOT_CONFIGURED); D:/code/bigdataprj/trino-gateway/trino-gateway/uqp-gateway-plugin/src/main/java/io/trino/gateway/uqp/config/UqpAnalyticConfigStore.java:386-389 (「No silent default Trino group」); D:/code/bigdataprj/trino-gateway/trino-gateway/uqp-gateway-plugin/src/main/java/io/trino/gateway/uqp/config/UqpAirConfig.java:418 has uqp.default-trino-datasource but no uqp.default-trino-group.",
+          "suggestedFix": "Decide and state one rule. Either a resource group may omit the Trino group (console allows it, and its Trino probes go to one platform forwarding group documented as open to all tenants and outside shares), or every tenant must hold a Trino share and the default-group sentences are removed from §2.5 and §2.8."
+        },
+        {
+          "id": "correctness-10",
+          "kind": "inconsistency",
+          "severity": "low",
+          "where": "LLD §11.4 租户管理员的写操作 and 接口",
+          "problem": "Two sentences disagree on where the acting tenant comes from: 'the tenant selected in the session' and 'every interface carries tenant'. Console sessions are a stateless signed cookie that holds only the account and the expiry, and console runs two replicas, so there is no session state to hold a selection. An admin of several tenants needs the choice on every request.",
+          "evidence": "LLD §11.4: 「租户取会话里选定的租户，不信请求体」 against 「资源组、规则、提额、用量、服务账号接口都带 tenant，按角色过滤」; LLD §11.1: 「一个账号可管多个租户」; LLD §8.2: 「uqp-console：2 副本 Deployment」. Code: D:/code/bigdataprj/trino-gateway/uqp-platform/uqp-console/src/main/java/io/uqp/console/auth/SessionService.java:19-21 and :29 (cookie is account, expiry and HMAC).",
+          "suggestedFix": "State one rule. On create, the tenant is a request parameter that must be among the caller's current uqp_tenant_admin rows. On update and delete it is taken from the stored row. Drop 'selected in the session'."
+        },
+        {
+          "id": "correctness-11",
+          "kind": "inconsistency",
+          "severity": "low",
+          "where": "LLD §11.4 范围 table; §6.3; §11.5",
+          "problem": "Tenant admins are denied any view of data sources, yet their rule editor and rule preview need the data source list, because rules can match on data source. Their resource-group form also needs the forwarding groups and pools they hold shares on, which today come from the platform-only Trino backend and pool pages. It is also not said whether a tenant admin may register website (SERVING) accounts, which the rest of the doc treats as platform business.",
+          "evidence": "LLD §11.4 table: 「数据源、网站账号能查的数据源、网段、护库规则、Trino 集群及其自带资源组、按人吊销、操作审计 | 全部 | 不可见」. LLD §3.1: rule field 「data_sources（cid 列表）」. LLD §6.3: 「workload ∈ {ETL, AGENT, SERVING}，登记时选定所属租户」 against §11.5 「网站账号能查哪些数据源，由平台管理员定」. Code: D:/code/bigdataprj/trino-gateway/uqp-platform/uqp-console/src/main/resources/ui/pages/rules.js:68 loads /api/v1/datasources; D:/code/bigdataprj/trino-gateway/uqp-platform/uqp-console/src/main/resources/ui/pages/resource-groups.js:135-136 loads /api/v1/spark-pools and /api/v1/trino-backends.",
+          "suggestedFix": "Give tenant admins a read-only list of data sources (cid, name, engine) and build their target choices from their own share rows. Say that tenant admins register ETL and AGENT accounts only."
+        },
+        {
+          "id": "correctness-12",
+          "kind": "inconsistency",
+          "severity": "low",
+          "where": "LLD §2.8 and §2.1 against §11.4",
+          "problem": "The gateway management interfaces in §2.8 were not updated for what §11.4 relies on. Usage has no tenant parameter. Slot release has no 'expected resource group' and still offers release by account, which cannot be limited to one tenant and which the code refuses. The snapshot table list in §2.1 gained the tenant tables but omits temporary raises, which the gateway loads, and the per-query ceiling.",
+          "evidence": "LLD §2.8: 「GET /uqp/v1/usage?resourceGroup=...&account=...&sparkPool=...」 and 「POST /uqp/v1/slots/release：仅 svc_uqp_console，按 queryId（或账号）」. LLD §11.4: 「释放占位带上预期的资源组，网关发现不符就拒绝」 and 「网关 GET /uqp/v1/usage 可按 tenant 查」. Code: D:/code/bigdataprj/trino-gateway/trino-gateway/uqp-gateway-plugin/src/main/java/io/trino/gateway/uqp/api/UqpPlatformResource.java:207-213 (「暂不支持按账号释放并发占位」); D:/code/bigdataprj/trino-gateway/trino-gateway/uqp-gateway-plugin/src/main/java/io/trino/gateway/uqp/config/UqpAnalyticConfigStore.java:92 loads uqp_quota_override.",
+          "suggestedFix": "Update §2.8: usage takes tenant; release takes queryId plus the expected resource group and nothing else. Add uqp_quota_override and uqp_query_ceiling to the §2.1 list."
+        },
+        {
+          "id": "correctness-13",
+          "kind": "risk",
+          "severity": "low",
+          "where": "LLD §11.2 and §11.3; gateway config store",
+          "problem": "The gateway reads each config table with its own query, not in one consistent read. A reload that falls between two related saves (a new share and the resource group that uses it, or a rollback) can see the group without its share. Because a missing share counts as 0, that becomes 429 for that tenant until the next reload.",
+          "evidence": "D:/code/bigdataprj/trino-gateway/trino-gateway/uqp-gateway-plugin/src/main/java/io/trino/gateway/uqp/config/UqpAnalyticConfigStore.java:69-71 (「Each table is loaded on its own」) and :205-209 (one query per table, no transaction). LLD §11.3: 「没有这一行按 0 算」.",
+          "suggestedFix": "Read all governance tables inside one read-only transaction, so a reload sees one moment in time. Report 'resource group targets X but its tenant has no share on X' as a config problem, like the existing ones."
+        },
+        {
+          "id": "correctness-14",
+          "kind": "inconsistency",
+          "severity": "low",
+          "where": "LLD §3.3 step 5; §3.2; §9.2 E2",
+          "problem": "The written order of the meter step differs from the working code and would lose releases or usage if followed. The doc says: write the dedupe key first and skip if it exists, then release, then add usage. A crash after the key is written makes the retry skip everything. The code releases first on every delivery, and marks, checks and adds usage inside one {rg} script. Also, E2 names the dedupe key uqp:metered:{queryId} while §3.2 defines uqp:metered:{rg}:<queryId>. The fallback itself is sound: when the slot record is gone, share members can only wait for expiry, because the completion events carry no forwarding group (Trino) and no tenant (adapter).",
+          "evidence": "LLD §3.3 step 5: 「先写去重键，已存在就跳过；占位记录还在就按记录释放。不在就写墓碑，并按事件里的 sparkPool 释放池集合；本租户份额集合里的成员靠 6 分钟过期回收」. LLD §9.2 E2: 「按 uqp:metered:{queryId} 幂等不双扣」. LLD §3.2: 「uqp:metered:{rg}:<queryId>」. Code, being edited during this review and already carrying tenant and grp: D:/code/bigdataprj/trino-gateway/uqp-platform/uqp-usage-meter/src/main/java/io/uqp/meter/UsageStore.java, apply(): claim the record, release the sets it names, then RECORD_USAGE with SET NX and INCRBY in one script.",
+          "suggestedFix": "Rewrite step 5 in the code's order: take the record; free the sets it names; then, in the {rg} script, free the group sets and add usage once per query. Fix the key name in E2. Optional and cheap: add uqp.grp to the client tags and tenant to the adapter completion record, so the fallback can free share sets without the record."
+        },
+        {
+          "id": "correctness-15",
+          "kind": "risk",
+          "severity": "low",
+          "where": "LLD §3.2 (Hash Tag note)",
+          "problem": "The key layout is correct for Redis Cluster: every script, including the new {grp} and {pool} share scripts, stays in one slot, and all names used inside the braces are limited to characters without braces. But neither Redis client in the code is a cluster client. Against a real Redis Cluster, commands for keys on another node are answered with a redirect. The gateway treats that as 'Redis failed' and admits the query without counting, so shares would silently not be enforced.",
+          "evidence": "LLD §3.2: 「键名中的 {} 是 Redis Cluster 的 Hash Tag」. Code: D:/code/bigdataprj/trino-gateway/trino-gateway/uqp-gateway-plugin/src/main/java/io/trino/gateway/uqp/quota/RedisQuotaManager.java:257 (`new JedisPool(...)`) and :333-338 (any RuntimeException admits and counts a bypass); D:/code/bigdataprj/trino-gateway/uqp-platform/uqp-usage-meter/src/main/java/io/uqp/meter/UsageMeterApp.java:57 (`new JedisPooled(...)`); the local deploy runs a single Redis (D:/code/bigdataprj/trino-gateway/uqp-platform/deploy/k8s-local/infra/02-redis.yaml). Name patterns: D:/code/bigdataprj/trino-gateway/uqp-platform/uqp-console/src/main/java/io/uqp/console/validation/Validation.java:25-35.",
+          "suggestedFix": "Confirm with the Redis owners whether the managed Redis is a Cluster. If yes, both components must use the cluster client. If no, drop the Cluster wording and keep the braces as harmless."
+        },
+        {
+          "id": "correctness-16",
+          "kind": "bug",
+          "severity": "low",
+          "where": "LLD §11.1 save checks",
+          "problem": "'A later group with the same name starts from zero' cannot be guaranteed by clearing usage at delete time. Queries of the deleted group that are still running keep their slots under that name, and their completion events add usage after the clear. If another tenant reuses the name soon after, it inherits those in-flight counts and that usage.",
+          "evidence": "LLD §11.1: 「删资源组时一并清零它的用量，后来同名的组从零开始」. LLD §3.2: every counter is keyed by the resource-group name ({rg}) and kept up to 9 days. LLD §3.3 step 5: the meter adds usage when a query completes.",
+          "suggestedFix": "Simplest: a deleted resource group's name cannot be reused for 9 days, the lifetime of its Redis keys. Then nothing needs clearing at delete time."
+        },
+        {
+          "id": "correctness-17",
+          "kind": "risk",
+          "severity": "low",
+          "where": "HLD §5.5 (独占/共用); HLD §4.2",
+          "problem": "The Trino forwarding group is chosen by the resource group alone; the data source plays no part. Data sources stay platform-wide and every user sees every catalog. So a tenant's dedicated Trino group must serve the catalogs of every Trino data source. Otherwise its users pass all gateway checks and then fail inside Trino because the catalog is missing. The design does not state this precondition.",
+          "evidence": "HLD §4.2 table: 「lake、hive | 10 | Trino | 资源组指定的 Trino 转发组」. HLD §5.5: 「只分给一个租户就是独占」. Code: D:/code/bigdataprj/trino-gateway/trino-gateway/uqp-gateway-plugin/src/main/java/io/trino/gateway/uqp/api/UqpProxyInterceptor.java:503-509 (the target is the resource group's Trino group whatever the data source) and :898-920 (SHOW CATALOGS lists all active catalogs).",
+          "suggestedFix": "Add one line to HLD §5.5: every Trino forwarding group serves the catalogs of all registered Trino data sources; a dedicated group differs in capacity only."
+        }
+      ],
+      "verdicts": [
+        {
+          "id": "correctness-1",
+          "verdict": "confirmed",
+          "reason": "The docs check the ceiling in only one place: LLD §11.1 lists it under 「console 保存时校验」, and the §11.2 snapshot leaves out uqp_query_ceiling. No document says what an empty per-query limit means, or what happens to existing groups when the ceiling is lowered. The code matches the finding. New groups get null per-query limits (D:/code/bigdataprj/trino-gateway/uqp-platform/uqp-console/src/main/java/io/uqp/console/api/ResourceGroupHandler.java:92-100). The gateway sends a Trino limit only when the value is non-null, and uses a fixed 10 800 s for Spark (D:/code/bigdataprj/trino-gateway/trino-gateway/uqp-gateway-plugin/src/main/java/io/trino/gateway/uqp/api/UqpProxyInterceptor.java:105, :666-688). No gateway file mentions the ceiling. The console's new QueryCeiling even says 'A group that leaves a limit empty gets the ceiling' (D:/code/bigdataprj/trino-gateway/uqp-platform/uqp-console/src/main/java/io/uqp/console/tenant/QueryCeiling.java:15, :101), but nothing does this, and its violations() helper is never called. The local Trino caps only memory (query.max-memory=512MB, D:/code/bigdataprj/trino-gateway/uqp-platform/deploy/k8s-local/infra/04-trino.yaml:34). So a blank group runs with no run-time, CPU or scan limit, and Spark stays at 3 h even if the ceiling is set lower. One claim goes too far: each query's memory is still capped by the cluster's own query.max-memory. The HLD §5.5 memory bound is therefore looser than stated, not missing.",
+          "betterFix": "The suggested fix is right and small, and it matches the console code's stated intent that an empty limit follows the ceiling. Also: (1) in HLD §5.5, say the per-query memory limit is the group's value, capped by the platform ceiling; (2) give the initial row as 'on first start, values that cover all existing groups; Spark 3 h', which is what TenantSchema already writes."
+        },
+        {
+          "id": "correctness-2",
+          "verdict": "confirmed",
+          "reason": "HLD §5.1 and §5.2 and LLD §6.4 and §11.4 promise versions and one-click rollback. LLD §6.5 only names uqp_config_version and uqp_config_active. Nothing defines what a version holds, whether it is per tenant, what rollback checks, or what 「刷新生效版本」 means when the gateway reads the entity tables directly (D:/code/bigdataprj/trino-gateway/trino-gateway/uqp-gateway-plugin/src/main/java/io/trino/gateway/uqp/config/UqpAnalyticConfigStore.java:83-98). None of it exists in code: SchemaInitializer.java and tenant/TenantSchema.java create no version tables, there is no rollback API, and the console UI has no version or rollback text. Rollback is a binding owner decision ('validated, versioned and can be rolled back'). Now that tenant admins save on their own, a rollback of the whole configuration would silently undo other tenants' later edits. One claim goes too far: §6.4 says 「所有治理配置」, so the set of tables is vague rather than clearly missing service-account tenants or raises.",
+          "betterFix": "There is a lighter option than copying whole tables. The console already writes one change-log row per save, with the before and after values, in the same transaction (D:/code/bigdataprj/trino-gateway/uqp-platform/uqp-console/src/main/java/io/uqp/console/api/AuditLog.java:15, :42-48). Define rollback as undoing chosen changes: write back the row's 'before' value through the normal save path, so every §11.1 check runs. Because it works row by row, it never touches another tenant's edits. Then drop uqp_config_version and uqp_config_active, and reword HLD §5.1 to say the gateway reloads the current tables every 30 s. Use the reviewer's whole-version design only if the owner wants whole-configuration rollback. This replaces tables the baseline names, so ask the owner first."
+        },
+        {
+          "id": "correctness-3",
+          "verdict": "confirmed",
+          "reason": "LLD §11.1's 「每个租户恰有一个默认资源组」 cannot hold at the moment a tenant is created. /api/v1/tenants (§11.4) carries admins, members and shares but no resource group, and a group needs the tenant and a share first. Nothing says in what order these steps happen. If members are saved before the default group exists, those people move to the new tenant within 30 s and every query they send is refused. The gateway today answers 503 RESOURCE_GROUP_NOT_CONFIGURED when no rule matches and there is no default group (D:/code/bigdataprj/trino-gateway/trino-gateway/uqp-gateway-plugin/src/main/java/io/trino/gateway/uqp/api/UqpProxyInterceptor.java:489-494). The tenant code being written does not close this either: TenantSchema sets up only the public tenant.",
+          "betterFix": "Lighter than one combined create: keep creation in steps (tenant and shares, then the default group, then members), and add one save check. Members and service accounts may point only to a tenant that already has a default group, and that default group cannot be removed while the tenant has members. Then 'no default group' cannot happen in normal use. The gateway keeps its existing refusal, with the tenant named in the message."
+        },
+        {
+          "id": "correctness-4",
+          "verdict": "partly",
+          "reason": "The gaps in the docs are real. LLD §11.1 and §11.3 never give the allowed range of a share. The public-tenant fill rule (「按该转发组或池的总量补上」) does not say what to do when the total is unknown, and at first start it always is, because uqp_trino_backstop is new and empty. But the code being written already avoids each failure the finding predicts. The share script refuses at n >= share and has no '0 = no cap' branch (D:/code/bigdataprj/trino-gateway/trino-gateway/uqp-gateway-plugin/src/main/java/io/trino/gateway/uqp/tenant/TenantShareStep.java:58-65, :72-82). A pool total of 0 is shown as 「不限」 and never flagged as oversubscribed (D:/code/bigdataprj/trino-gateway/uqp-platform/uqp-console/src/main/java/io/uqp/console/tenant/Shares.java:47-50, :117-124). When a total is unknown, the public tenant gets a placeholder share of 1000, not 0 (D:/code/bigdataprj/trino-gateway/uqp-platform/uqp-console/src/main/java/io/uqp/console/tenant/TenantSchema.java:27, :158-159). The docs never say 'concurrency 0 = no cap'; that rule exists only in code. So point (1) is hypothetical, and points (3) and (4) are doc gaps that the code already avoids.",
+          "betterFix": "Do not require shares of at least 1. A share of 0 is useful: it stops a tenant on a target while its groups stay valid, and it lets a Spark-only tenant hold a Trino row for schema probes only (see correctness-9). Add one line to §11.3: 「份额是不小于 0 的整数；0 与没有这一行相同，不能在这里跑业务表查询（和资源组并发的 0 = 不限不同）」. Add one line to §11.1: 「总量未知时（池不限并发、集群还没设兜底数值），公共租户补一个足够大的份额，页面标出待改」. There is no need to copy Trino's rows into uqp_trino_backstop at start."
+        },
+        {
+          "id": "correctness-5",
+          "verdict": "confirmed",
+          "reason": "Checked against the local tree (D:/code/bigdataprj/trino-gateway/uqp-platform/deploy/k8s-local/infra/08-mysql-setup.yaml:67-75: global 16; etl 6, agent 4, adhoc 6, serving 6, other 2) and the console's tree builder (D:/code/bigdataprj/trino-gateway/uqp-platform/uqp-console/src/main/java/io/uqp/console/tenant/TrinoBackstop.java:122-140). Trino runs a query only when its own group and every parent group have room. With shares 8 + 8 = total 16, the 7th ad-hoc query therefore waits in Trino behind the other tenant. Website queries also use root slots and are outside every share. The total also counts clusters an admin has marked active, not clusters that are healthy (Shares.java:98-114). So 「份额合计不超过总量时，各家互不影响」 in HLD §5.5 does not hold. A share is a cap, like a YARN queue's maximum capacity, not a guarantee like YARN capacity with preemption. The reviewer's 'smallest change' would not restore the promise either: each part also has a soft memory limit, and Trino queues new queries once it is exceeded.",
+          "betterFix": "Reword HLD §5.5 rather than change the backstop the owner approved (the per-workload caps stay): 「份额保证每家同时在跑的查询数有上限、一家用满不会占走别家的份额；Trino 上按负载类型的兜底上限和网站查询是各家共用的，同类查询扎堆时仍可能在 Trino 里排队」. Optionally, show the total as the root minus the website part's cap, so the console comparison is less optimistic."
+        },
+        {
+          "id": "correctness-6",
+          "verdict": "confirmed",
+          "reason": "The mechanics check out. Release takes the slot record and removes the counted entries (D:/code/bigdataprj/trino-gateway/trino-gateway/uqp-gateway-plugin/src/main/java/io/trino/gateway/uqp/quota/RedisQuotaManager.java:402-417). Renewal does nothing once the record is gone (:383-397). A released query keeps running but no longer counts, and the share is the only gateway-side limit on a tenant using a shared backend. The docs contradict each other. HLD §5.5 gives tenant admins only 「用量查看与清零」, with no slot release. HLD §5.2 ② and the LLD §11.4 table give them 「释放占位」. Truly dead slots expire within 360 s (LLD §3.2), so the action mostly matters for queries that are still running, which is exactly the case that gets around the share. The fix takes away a right and adds no hardening. It matches the owner's chosen option, where tenant admins manage usage (view and reset).",
+          "betterFix": "As suggested. Also delete 「释放占位带上预期的资源组，网关发现不符就拒绝」 from §11.4; it exists only to keep tenant admins inside their own tenant."
+        },
+        {
+          "id": "correctness-7",
+          "verdict": "partly",
+          "reason": "The code behaves as described. When the HR lookup fails, the department path comes back empty (D:/code/bigdataprj/trino-gateway/trino-gateway/uqp-gateway-plugin/src/main/java/io/trino/gateway/uqp/spi/DefaultAccessAuthorizer.java:173-176). The lookup is retried after 10 s, and each pod keeps the last full identity for 1 hour (:57-60, :180-189). An empty path resolves to the public tenant. So during an HR outage, a person that pod does not remember runs under the public tenant's group, targets and share, which is new with tenancy. But 「企业身份查不到部门记未知」 is the documented baseline (HLD §2.4 item 6). The owner treats enterprise systems as reliable and prefers letting queries through when a dependency fails (the Redis rule). Switching to 503 is therefore a policy change for the owner, not a correctness fix. The second point is not a gap. LLD §11.2 already works out the tenant from the snapshot, and the gateway's resolver is a pure function of the snapshot and the department path, not part of the cached identity (D:/code/bigdataprj/trino-gateway/trino-gateway/uqp-gateway-plugin/src/main/java/io/trino/gateway/uqp/tenant/TenantResolver.java:41-66).",
+          "betterFix": "Keep the fallback and state its effect in one line of §11.2: 「HR 查不到时（且本实例没记住此人上次的部门），这次查询按公共租户算」. Offer 503 to the owner only as an option. No line about caching is needed."
+        },
+        {
+          "id": "correctness-8",
+          "verdict": "partly",
+          "reason": "Real gaps in the docs: the uqp_trino_backstop table in LLD §6.5 has no environment column; 「对 Trino 的配置刷新失败告警」 in §8.3 has no source in §9.1; and two gateway backends that point at the same Trino would write two trees into one environment (the last write wins) and count its total twice. The rest is already covered or is being built. §8.3 already says console 「按它写这个集群的树」 at registration, and the tree includes the selectors. The code being written inserts missing groups and selectors and updates rows in place, in one transaction under a lock (D:/code/bigdataprj/trino-gateway/uqp-platform/uqp-console/src/main/java/io/uqp/console/tenant/TrinoBackstopWriter.java:159-233, :353-404). It stores the environment (TenantSchema.java:88-101), reads it from /v1/info (tenant/TrinoInfoClient.java), and takes a separate connection for Trino's tables (TrinoBackstopWriter.java:99-113). Locally, the console's database user already has full rights on trino_rg (08-mysql-setup.yaml:39). The missing network path (D:/code/bigdataprj/trino-gateway/uqp-platform/deploy/k8s-local/infra/10-network-policies.yaml:110-127) is one deploy rule, not a design problem.",
+          "betterFix": "Three small doc edits: (1) add environment to the uqp_trino_backstop table definition; (2) in §8.3, say a cluster whose environment is already registered cannot be registered again; (3) either drop the refresh-failure alert, since console already checks the tree against Trino's rules before writing, or name its source in §9.1. Also allow console to reach Trino's /v1/info in the network rules."
+        },
+        {
+          "id": "correctness-9",
+          "verdict": "confirmed",
+          "reason": "LLD §2.5 and §2.8 describe uqp.default-trino-group for resource groups that have no Trino forwarding group. The code has no such setting; it has only uqp.default-trino-datasource (D:/code/bigdataprj/trino-gateway/trino-gateway/uqp-gateway-plugin/src/main/java/io/trino/gateway/uqp/config/UqpAirConfig.java:418). Console requires the field (D:/code/bigdataprj/trino-gateway/uqp-platform/uqp-console/src/main/java/io/uqp/console/api/ResourceGroupHandler.java:106-110). The gateway refuses such queries (UqpProxyInterceptor.java:503-508), and the config store reports such groups as a problem (UqpAnalyticConfigStore.java:386-389). Combined with §11.1's share rule, a tenant that was given only a Spark pool cannot create any resource group under the code's rule.",
+          "betterFix": "Pick the code's rule: every resource group names a Trino forwarding group. Schema probes go there, and HLD §4.3 already forbids silent defaults. Delete uqp.default-trino-group from §2.5 and §2.8. A Spark-only tenant gets a Trino share of 0 on some group. Probes take no share (§11.3), so that row lets through only schema probes. No new concept is needed."
+        },
+        {
+          "id": "correctness-10",
+          "verdict": "partly",
+          "reason": "The two sentences can be read together: list endpoints carry the tenant and filter by it, and writes use the selected tenant. The code being written does both: the request body may only repeat the session's tenant (D:/code/bigdataprj/trino-gateway/uqp-platform/uqp-console/src/main/java/io/uqp/console/tenant/TenantScope.java:147-168). The session cookie today holds only the account and the expiry (D:/code/bigdataprj/trino-gateway/uqp-platform/uqp-console/src/main/java/io/uqp/console/auth/SessionService.java:19-21, :61-66). A selection could still be signed into that cookie, so running two replicas is no obstacle. The real point is different: for internal use, 「不信请求体」 adds nothing beyond checking uqp_tenant_admin on every request, which §11.4 already requires.",
+          "betterFix": "The reviewer's rule is simpler and loses nothing. On create, use the tenant named in the request, which must be one the caller administers now. On update and delete, use the stored row's tenant. Drop 「会话里选定」; the page's tenant switcher just decides what the page sends."
+        },
+        {
+          "id": "correctness-11",
+          "verdict": "partly",
+          "reason": "Two points hold. The §11.4 table hides 「数据源」 from tenant admins, yet rules can match on data sources (a list of cid, §3.1), and the rule page loads /api/v1/datasources (D:/code/bigdataprj/trino-gateway/uqp-platform/uqp-console/src/main/resources/ui/pages/rules.js:68). The docs also do not say whether tenant admins may register website (SERVING) accounts (§6.3 against §11.5). One point does not hold. On target choices, the same table already lets tenant admins see their own shares, and §11.1 limits a group's targets to those shares, so the docs cover it. Which pages the UI calls today is an implementation detail.",
+          "betterFix": "One phrase in §11.4: tenant admins see a read-only list of data sources (cid, name, engine), the same list any user already gets from GET /uqp/v1/catalogs. Add either 「网站账号由平台管理员登记」 or 'tenant admins register ETL and AGENT accounts only'."
+        },
+        {
+          "id": "correctness-12",
+          "verdict": "confirmed",
+          "reason": "§2.8 lists the usage endpoint without a tenant, and slot release as 「按 queryId（或账号）」. §11.4 needs usage by tenant and a release that carries the expected resource group. The gateway refuses release by account (D:/code/bigdataprj/trino-gateway/trino-gateway/uqp-gateway-plugin/src/main/java/io/trino/gateway/uqp/api/UqpPlatformResource.java:207-213), and its usage endpoint has no tenant parameter (:128-135). The §2.1 table list leaves out uqp_quota_override, which the gateway does load (UqpAnalyticConfigStore.java:92). That last omission is older than tenancy.",
+          "betterFix": "As suggested, with one change: if correctness-6 is adopted (only platform admins release slots), release takes the queryId alone, with no expected resource group. Add uqp_query_ceiling to §2.1 only if the gateway applies the ceiling (correctness-1)."
+        },
+        {
+          "id": "correctness-13",
+          "verdict": "partly",
+          "reason": "The mechanism is right. Each table is read by its own statement on one connection, without a transaction (D:/code/bigdataprj/trino-gateway/trino-gateway/uqp-gateway-plugin/src/main/java/io/trino/gateway/uqp/config/UqpAnalyticConfigStore.java:241-257). The read order is arbitrary, because QUERIES is built with Map.copyOf. A reload can therefore see some tables before a commit and others after it. But the example of two separate saves is practically impossible: the second save (a group that uses the new share) is a later human action, and a reload takes milliseconds. The real exposure is a single save that changes several tables, such as a rollback or a combined tenant creation. That is rare, and the problem fixes itself at the next reload, within 30 s.",
+          "betterFix": "A code change only: read all tables of one reload inside one read-only transaction, and add 'resource group targets X but its tenant has no share on X' to the store's existing list of config problems. At most one phrase in LLD §2.1; no design change."
+        },
+        {
+          "id": "correctness-14",
+          "verdict": "confirmed",
+          "reason": "LLD §3.3 step 5 writes the dedupe key first and skips everything if the key already exists. A crash right after the key is written therefore loses that query's usage, and its slot is only freed when it expires. The meter does it the other way round: it takes the slot record, frees the counted entries it names, and then one {rg} script removes the group entries, sets the dedupe key only if absent, and adds the usage, all at once (D:/code/bigdataprj/trino-gateway/uqp-platform/uqp-usage-meter/src/main/java/io/uqp/meter/UsageStore.java:63-74, :114-135). E2 (LLD line 730) names the key uqp:metered:{queryId}, while §3.2 (line 373) defines uqp:metered:{rg}:<queryId>.",
+          "betterFix": "Rewrite step 5 in the code's order and fix the key name in E2. Skip the optional extra tags. When the slot record is already gone, the gateway has freed the tenant's share entries itself (at the final page, on cancel, or when binding finds the meter's end marker), or the entries expire together with the record. Only a meter crash between taking the record and freeing the entries leaves any, and for at most 6 minutes."
+        },
+        {
+          "id": "correctness-15",
+          "verdict": "partly",
+          "reason": "True that both components use a single-endpoint Redis client: JedisPool in the gateway (D:/code/bigdataprj/trino-gateway/trino-gateway/uqp-gateway-plugin/src/main/java/io/trino/gateway/uqp/quota/RedisQuotaManager.java:257) and JedisPooled in the meter (D:/code/bigdataprj/trino-gateway/uqp-platform/uqp-usage-meter/src/main/java/io/uqp/meter/UsageMeterApp.java:57). If the client talks to Redis Cluster nodes directly, a key on another node is answered with a redirect, which arrives as a RuntimeException. The gateway then admits the query without counting it (:333-338). The meter treats the error as retryable and gets stuck retrying that record (UsageStore.isRetryable; D:/code/bigdataprj/trino-gateway/uqp-platform/uqp-usage-meter/src/main/java/io/uqp/meter/MeterLoop.java:177). But 'if no, drop the Cluster wording' is wrong for a common managed setup. A cluster behind a proxy is used through a single endpoint and still requires each script's keys to share one slot, so the braces are still needed. The issue is older than tenancy, and 'Redis Cluster hash tags' is a designer default the owner has not confirmed.",
+          "betterFix": "Ask the Redis owners one question: do clients get one endpoint (a single Redis, or a cluster behind a proxy), or do they talk to the cluster nodes directly? Keep the braces either way. Only direct access to cluster nodes needs the cluster client, in both the gateway and the meter."
+        },
+        {
+          "id": "correctness-16",
+          "verdict": "confirmed",
+          "reason": "Console's delete only checks whether the group is the default, whether rules point at it, and whether raises are still active (D:/code/bigdataprj/trino-gateway/uqp-platform/uqp-console/src/main/java/io/uqp/console/api/ResourceGroupHandler.java:169-208). It does not check for running queries. Every concurrency and usage key is named after the group (LLD §3.2), and the meter adds usage when a query finishes (§3.3 step 5). So queries still running after a delete leave their counts, and later their usage, under the old name. A new group with the same name inherits them, and it can belong to any tenant because names are unique across the platform. The promise 「后来同名的组从零开始」 is false. Impact is low: it needs a long-running query and quick reuse of the name.",
+          "betterFix": "Either drop the sentence (the leftovers expire with the 7-day window), or keep a deleted name reserved for 9 days, checked against the console's existing change log (uqp_console_audit already records each delete). That needs no new table and no clearing at delete time."
+        },
+        {
+          "id": "correctness-17",
+          "verdict": "confirmed",
+          "reason": "The Trino target is the resource group's forwarding group, whatever the data source (D:/code/bigdataprj/trino-gateway/trino-gateway/uqp-gateway-plugin/src/main/java/io/trino/gateway/uqp/api/UqpProxyInterceptor.java:503-509). The gateway answers SHOW CATALOGS from the platform-wide snapshot (:343-346, :898). Nothing in HLD §4.2 or §5.5 says every forwarding group must serve every Trino catalog. A business line's dedicated cluster is the new case where that may not hold, and the failure then shows up inside Trino after the query has passed every gateway check. Low severity.",
+          "betterFix": "As suggested: one line in HLD §5.5."
+        }
+      ]
+    },
+    {
+      "lens": "simplicity",
+      "overall": "The core is sound and simple: the platform gives each tenant a concurrency share per Trino forwarding group or Spark pool, tenants subdivide it with their own resource groups, and the engines stay tenant-blind. That is leaner than the usual YARN-queue or Trino resource-group-tree setup, at a price the owner has accepted (reject at the share where those platforms queue, a count where they use capacity, one tenant per account). It is not yet 大道至简 because of what surrounds the core: a second, tenant-blind split of the same Trino clusters by workload type that contradicts both the \"Trino only executes\" principle and the \"tenants do not affect each other\" promise, a tenant-admin slot release that defeats the share, duplicated stores and ceilings, a session-held tenant and whole-config rollback that do not fit delegated admins, and an LLD chapter 11 that restates the base sections with several names for one thing.",
+      "findings": [
+        {
+          "id": "simplicity-1",
+          "kind": "inconsistency",
+          "severity": "high",
+          "where": "HLD §5.2 table, HLD §5.5 (份额); LLD §8.3, LLD §11.1 (definition of 总量)",
+          "problem": "The design's own principle is \"Trino only executes, the gateway governs\", yet Trino keeps a second split of the same cluster: a fixed tree global -> etl/adhoc/agent/serving/other, each with its own concurrency, queue, memory and weight. That split cannot see tenants, and tenant shares cannot see it. So the HLD promise \"when shares add up to no more than the total, tenants do not affect each other\" is false. Example: root 100, etl 40, tenants A and B with a share of 50 each. A runs 45 ETL queries; B's ETL queries then wait in Trino's queue behind A's, and while they wait they still hold B's share, so B soon gets TENANT_SHARE_FULL with almost nothing running. The 总量 is also taken from the root, which includes website and \"other\" queries that no share counts. Workload separation is now defined twice (tenant resource groups by rule, and Trino leaves). In YARN queues or a Trino resource-group tree, tenant and workload sit in one hierarchy, so the limits compose. Cutting the two dimensions in two systems that cannot see each other is the unusual part of this design, and the owner's principle argues against it, not for it.",
+          "evidence": "HLD §5.5: 「网关管份额、定资源组，Trino、Spark 只管执行，不知道有租户」; 「份额合计不超过总量时，各家互不影响」; 「租户内要把不同负载（如调度作业和人工查询）分开，就按负载类型建不同的资源组」. HLD §5.2 table: 「物理保护|Trino 集群总并发与排队（按负载类型）」. LLD §8.3: 「每个集群一棵固定的树：global 下分 etl、adhoc、agent、serving、other，由按 uqp.wl 标签的选择器落组」. LLD §11.1: 「转发组的总量是组内各 Trino 集群兜底资源组根组的并发之和」. Reference seed D:/code/bigdataprj/trino-gateway/uqp-platform/deploy/k8s-local/infra/08-mysql-setup.yaml:67-74: root hard_concurrency_limit 16, leaves etl 6 / agent 4 / adhoc 6 / serving 6 / other 2, so the leaves bind well below the root.",
+          "suggestedFix": "Make Trino's own groups a pure safety net: per cluster one total plus one reserved slice for website queries (the only traffic the gateway does not count). Drop the etl/adhoc/agent/other leaves; tenants already separate workloads with their own resource groups. Define a forwarding group's 总量 as the analytic slice summed over its clusters, so the \"no interference\" sentence becomes true. Add one line on what users see when a shared Trino is over its total (queries wait inside Trino and keep holding the share) versus a Spark pool (429). The owner confirmed \"backstop by workload type\" earlier, so put this to the owner as one plain question. If the workload split stays, correct the promise in §5.5 instead."
+        },
+        {
+          "id": "simplicity-2",
+          "kind": "risk",
+          "severity": "medium",
+          "where": "HLD §5.2 (用量查询、清零与恢复); LLD §11.4 (范围 table, 租户管理员的写操作); LLD §2.8",
+          "problem": "Releasing a slot only removes the count. The query keeps running, and the next renewal does not bring the slot back. If tenant admins may release their own tenant's slots, a tenant can free its share while its queries are still running on a shared Trino or Spark pool, which defeats the one limit the platform sets for that tenant. The feature also forced an extra rule and an extra gateway parameter (the \"expected resource group\"). It buys little: a slot already goes away on the last page, on cancel, through the meter, or after 6 minutes.",
+          "evidence": "LLD §11.4 table: 「用量查看、清零、释放占位 | 全部 | 本租户的资源组」; 「释放占位带上预期的资源组，网关发现不符就拒绝」. HLD §5.2: 「不排队、不强杀在跑查询」 and 「平台管理员（租户管理员限本租户）…或应急手动释放异常卡死的并发占位」. HLD §5.3: 「极端宕机靠 6 分钟 TTL 自动回收」. Code: D:/code/bigdataprj/trino-gateway/trino-gateway/uqp-gateway-plugin/src/main/java/io/trino/gateway/uqp/api/UqpPlatformResource.java:195-230 (release only calls quotaManager.releaseSlot, nothing is cancelled); .../uqp/quota/RedisQuotaManager.java:184-188 (renewal uses ZADD XX: \"a slot released meanwhile is not brought back\").",
+          "suggestedFix": "Keep manual slot release for platform admins only. Tenant admins keep usage view, usage reset and temporary raises, which only touch limits they own. Then delete the \"expected resource group\" rule and parameter from LLD §11.4."
+        },
+        {
+          "id": "simplicity-3",
+          "kind": "inconsistency",
+          "severity": "medium",
+          "where": "LLD §11.4 (租户管理员的写操作, 接口)",
+          "problem": "Two sentences disagree on where a request's tenant comes from: one says it is taken from the tenant selected in the session and the request body is not trusted, the other says all these APIs carry the tenant. A \"current tenant\" held in the session is hidden state. The same API then behaves differently per role, two browser tabs on different tenants conflict, and API callers (the owner wants approval flows and third-party services to integrate through console APIs) would have to select a tenant first. Console sessions today are a stateless signed cookie holding only account and expiry, so this also adds new session state.",
+          "evidence": "LLD §11.4: 「租户取会话里选定的租户，不信请求体」 versus 「资源组、规则、提额、用量、服务账号接口都带 tenant，按角色过滤」. D:/code/bigdataprj/trino-gateway/uqp-platform/uqp-console/src/main/java/io/uqp/console/auth/SessionService.java:19-23: \"Stateless console sessions. The cookie value is base64url(account).expiryEpochSeconds.base64url(hmac)\". HLD §11.2: 「console 侧企业对接点（经 console 接口，非网关 SPI）：配置变更与用量清零接审批流」.",
+          "suggestedFix": "Use one rule: every request names its tenant explicitly (in the path or as a parameter). The server checks that the caller administers that tenant and, for a change, that the object (or its parent resource group or service account) belongs to it before and after. Keep no tenant in the session. The four bullets under 「租户管理员的写操作」 then shrink to this one sentence."
+        },
+        {
+          "id": "simplicity-4",
+          "kind": "unclear",
+          "severity": "medium",
+          "where": "HLD §5.1, HLD §5.2; LLD §6.4, LLD §11.4 (版本)",
+          "problem": "The unit of a version and of a rollback is not defined. The wording (\"versioned together with resource groups\", a version table plus an active pointer) reads as whole-config versions. With several tenant admins editing, rolling the whole config back also undoes every other tenant's later edits. The design patches this with \"only platform admins can roll back\", which leaves tenant admins, who now make most changes, with no undo. They also cannot see the operation log. The code on disk has no version tables; it already stores the before and after of every change.",
+          "evidence": "LLD §6.4: 「所有治理配置（含租户、归属、份额与总量）变更走版本化表（uqp_config_version + uqp_config_active）…支持按历史版本一键回滚恢复原限额（只有平台管理员能回滚）」. LLD §11.4: 「租户、归属、份额、Spark 池总量和平台单查询上限与资源组一起走版本；只有平台管理员能回滚」 and table row 「…操作审计 | 全部 | 不可见」. Code on disk: D:/code/bigdataprj/trino-gateway/uqp-platform/uqp-console/src/main/java/io/uqp/console/SchemaInitializer.java:67-283 creates no version tables; .../console/api/AuditLog.java:41-48 and .../console/api/ResourceGroupHandler.java:163-164 store before/after per change in uqp_console_audit; the gateway reads the tables directly (D:/code/bigdataprj/trino-gateway/trino-gateway/uqp-gateway-plugin/src/main/java/io/trino/gateway/uqp/config/UqpAnalyticConfigStore.java:85-96).",
+          "suggestedFix": "Define rollback per object: \"restore this object's previous values\", taken from the change record console already keeps, and allowed to whoever may edit the object (tenant admins for their own tenant's objects). Let tenant admins see their own tenant's change records. Drop the whole-config version tables and the \"only platform admins can roll back\" rule. This still meets the owner's earlier ask (changes are versioned and can be rolled back). If whole-config versions are kept, say in one sentence what a rollback does to other tenants' later edits."
+        },
+        {
+          "id": "simplicity-5",
+          "kind": "inconsistency",
+          "severity": "medium",
+          "where": "LLD chapter 11 versus LLD §2.5, §2.7, §2.8, §3.1-3.3, §6.4, §6.5, §9.2; HLD §5.5",
+          "problem": "Tenancy was woven into the component sections and then written again as an appended chapter 11, so most tenant facts now have two or three homes, against the owner's rule of one place per fact. The copies have already drifted: the gateway usage and slot-release interfaces in §2.8 do not match what §11.4 says about them. Chapter 11 sits after the bd-cli chapter, which shows the order things were added, not the structure of the design. HLD §5.5 repeats one sentence twice and describes several items as \"unchanged\", which is wording about the change, not about the design.",
+          "evidence": "Share check stated three times: LLD §3.2 key rows (「…（§11.3）」), §3.3 step 1 (「再按目标跑份额脚本并登记：Spark 池跑 {pool} 脚本…Trino 转发组跑 {grp} 脚本」), §11.3 (「在 {rg} 脚本之后按目标再跑一段份额脚本（§3.3）」). Tenant -> rule -> default group: §2.5 item 1, §3.1, §11.2. Website: §2.7 (「不带租户，§11.5」), §11.5, HLD §5.5. Save checks and rollback: §6.4 and §11.1/§11.4. Config tables split between §6.5 and §11.1. Drift: §2.8 「GET /uqp/v1/usage?resourceGroup=...&account=...&sparkPool=...」 has no tenant while §11.4 says 「可按 tenant 查」; §2.8 「POST /uqp/v1/slots/release…按 queryId（或账号）」 while §11.4 adds 「带上预期的资源组」. HLD §5.5 states 「网站账号能查哪些数据源由平台管理员定」 under both 管理 and 与租户无关, and uses 「照旧」「仍按」. LLD §11.6 is a unit-test to-do list.",
+          "suggestedFix": "Fold tenancy into the component chapters and remove chapter 11: tables into §6.5, tenant resolution into §2.5, share counting into §3.3 only, roles/scope/pages into one \"roles and scope\" subsection of §6, the website line into §2.7, E7 stays in §9.2, §11.6 goes. At minimum delete §11.3, §11.5 and §11.6 and make §2.8 the only place for the gateway interfaces. In the HLD, put the tenant model next to §5.1 (the resource line starts with the tenant), cut 「与租户无关」 to one sentence, and write the current design without 「照旧」/「仍」."
+        },
+        {
+          "id": "simplicity-6",
+          "kind": "over-design",
+          "severity": "medium",
+          "where": "LLD §11.1 (uqp_query_ceiling), LLD §11.4 (/api/v1/query-ceiling); HLD §5.5, HLD §5.2",
+          "problem": "The platform per-query ceiling adds a new concept, a one-row table with five columns, its own API and a save-time check. Three of the five numbers (Trino CPU, scan, memory) are already capped by each Trino cluster itself at the smaller of the session value and the cluster setting, which HLD §5.2 already calls the bottom line. A per-cluster cap also fits clusters of different sizes better than one global number. One per-query number now passes four layers: the client may lower it, the resource group sets it, the platform ceiling bounds it, the Trino cluster caps it. The ceiling is only checked when a resource group is saved. The gateway does not load it, and nothing says what happens to existing groups when the ceiling is lowered, so it is not actually a ceiling.",
+          "evidence": "LLD §11.1 uqp_query_ceiling: trino_max_run_time_sec, trino_max_cpu_time_sec, trino_max_scan_bytes, trino_max_memory_bytes, spark_max_run_time_sec; 「资源组的单查询上限不能超过平台单查询上限」. LLD §11.4: 「/api/v1/query-ceiling」. HLD §5.2: 「Trino 集群自有硬上限作底线兜底」. LLD §2.4: 「允许客户端调低 CPU/扫描量/内存上限，提交时与资源组上限取较小者」. LLD §2.1: the tables UqpAnalyticConfigStore loads do not include uqp_query_ceiling. Owner-confirmed note in C:/Users/ouyan/.claude/projects/D--code-bigdataprj-trino-gateway/memory/uqp-design-constraints.md: Trino itself caps CPU, scan and memory at min(session, server).",
+          "suggestedFix": "Keep only what Trino cannot cap by itself: the two run-time ceilings (Trino, and Spark at 3 hours). Let the gateway apply the smaller of the resource group's value and the ceiling when it sets the limit, so the ceiling always holds and no cross-check between two admins' objects is needed. Show the two numbers on the existing platform 「保护上限」 page next to the Spark pool total, without a separate API."
+        },
+        {
+          "id": "simplicity-7",
+          "kind": "inconsistency",
+          "severity": "medium",
+          "where": "HLD §0 glossary, §3.4, §4.1, §5.2, §5.5; LLD §3.1, §9.2 E7, §11.1",
+          "problem": "Several tenancy terms have more than one name or a shifting meaning. (1) 总量 and 总并发 are the same number. (2) The glossary says 转发组 covers Trino cluster groups and Adapter groups, but the tenancy text uses bare 转发组 for Trino only and puts Spark 池 beside it, although a Spark pool's spark-adapter group is itself a 转发组 by the glossary. (3) Shares are defined on Spark pools, yet neither Spark 池 nor 份额 has a glossary row, and the relation pool / SCS / spark-adapter group is stated nowhere. (4) HLD §5.5 says \"standard level token\", while the HLD only ever defines 普通 token and 受信 token. (5) 平台单查询上限 becomes 平台上限 three lines later. (6) A tenant is called 租户, 业务线 and 家 (各家, 别家, 一家, 几家).",
+          "evidence": "(1) HLD §5.5 「转发组和池的总量照旧：…Spark 池总并发由网关计」; HLD §5.2 and LLD §3.1 「Spark 池总并发」 versus LLD §11.1 「Spark 池的总量是 uqp_spark_pool.max_concurrency」. (2) HLD §0: 转发组 = 「一组可互相替代的后端（Trino 集群组，或对应 K8s Headless Service 的 Adapter 组）」, but §5.5 「每个租户在分到的转发组或池上有一个份额」 and §4.1 「目标转发组/Spark 池」. (3) HLD §0 has no row for Spark 池 or 份额. (4) HLD §5.5 「只能签发 standard 等级 token」 versus HLD §3.4 「普通 token…受信 token」. (5) HLD §5.5 「定 Spark 池总量和平台单查询上限」 then 「单查询上限不能超过平台上限」. (6) HLD §5.5 「各家互不影响」「别家能用上」「一家最多占用的内存」「替别的业务线跑的任务，用那条业务线的服务账号」; LLD §9.2 E7 「压满的一家」.",
+          "suggestedFix": "Pick one word each and sweep both documents once: 总并发 (the existing word) or 总量, not both; always write 「Trino 转发组」 and 「Spark 池」 in full in tenancy text; add glossary rows for Spark 池 and 份额 (\"the most queries a tenant may run at once on one Trino forwarding group or Spark pool\"); write 「只能签发普通 token」 in the HLD; use 平台单查询上限 only; define \"租户 = 业务线\" once and then say 租户 everywhere (the public tenant is not a business line)."
+        },
+        {
+          "id": "simplicity-8",
+          "kind": "unclear",
+          "severity": "medium",
+          "where": "HLD §5.5 (管理, 归属); LLD §11.1 (save checks), §6.3, §11.4",
+          "problem": "The documents list the rules a tenant must satisfy but not the order that satisfies them, so a new tenant passes through states nobody defined. A resource group needs a share first, every tenant must have exactly one default group, and members can be assigned at any time. Not stated: who creates the tenant's first (default) resource group (the platform admin who creates the tenant, or the tenant admin later), and what a member's query gets if members are assigned before a share or a default group exists. Also unclear: website (SERVING) accounts are registered with a tenant and fall under \"service accounts of this tenant\", while everything else about the website entry is declared unrelated to tenants.",
+          "evidence": "HLD §5.5: 「建租户、指定租户管理员、定归属、分份额」. LLD §11.1: 「每个租户恰有一个默认资源组」, 「资源组的 trino_group、spark_pool 必须有本租户的份额」. LLD §6.3: 「workload ∈ {ETL, AGENT, SERVING}，登记时选定所属租户」 versus HLD §5.5 「与租户无关…网站账号能查哪些数据源由平台管理员定」 and LLD §11.4 「服务账号与 token | 全部 | 本租户」. Today's gateway answers 503 RESOURCE_GROUP_NOT_CONFIGURED when no rule matches and no default group exists (D:/code/bigdataprj/trino-gateway/trino-gateway/uqp-gateway-plugin/src/main/java/io/trino/gateway/uqp/api/UqpProxyInterceptor.java:489-494); the docs do not say what a tenant without a default group gets.",
+          "suggestedFix": "Make creating a tenant one step: name, admins, at least one share and the default resource group (prefilled with platform defaults) are saved together, and members can only be added to a tenant that has them. Say this in one sentence in HLD §5.5 and as a save check in the LLD. Add one line on SERVING accounts: simplest is that they are managed by platform admins only, like the rest of the website entry."
+        },
+        {
+          "id": "simplicity-9",
+          "kind": "over-design",
+          "severity": "low",
+          "where": "LLD §6.5 (uqp_trino_backstop), LLD §8.3; HLD §2.3",
+          "problem": "The numbers of Trino's own resource groups are stored twice: in the config DB table uqp_trino_backstop and in Trino's resource-group DB, which console also writes. Two stores for one fact can drift after a failed write or a manual edit, and the page would then show numbers Trino is not using. The HLD lists one store and the LLD two. The copy seems to exist only so console can show totals.",
+          "evidence": "HLD §2.3: 「Trino 自带资源组|存于 Trino 资源组库，由 console 写，Trino 每秒重读」. LLD §6.5: 「uqp_trino_backstop(cluster, part, max_concurrency, max_queued, memory_gb, weight)：Trino 自带资源组的兜底数值」. LLD §8.3: 「数值存在配置库 uqp_trino_backstop…console 只写行…原地更新」.",
+          "suggestedFix": "Keep one store. Console reads and writes Trino's resource-group DB directly, shows what Trino actually has, and computes the forwarding group's total from there. If simplicity-1 is accepted this is two or three numbers per cluster. If the copy must stay, say which store wins and that console re-applies it."
+        },
+        {
+          "id": "simplicity-10",
+          "kind": "inconsistency",
+          "severity": "low",
+          "where": "HLD §3.2, HLD §5.5; LLD §2.5 item 4, §3.3 step 5, §3.4, §4.3",
+          "problem": "The gateway sends the tenant to Trino and Spark as a client tag, while the same documents say Trino and Spark do not know about tenants. Nothing in the design reads the tag: the meter extracts only the resource group and workload, share members are cleaned up by expiry, Trino's selectors use the workload tag, and the Adapter completion record has no tenant field (so Trino records carry it and Adapter records do not). The tenant also follows from the resource group, whose name is unique across the platform, and the gateway's submit record already carries it. An earlier owner-approved decision limited the tags to resource group, workload type and data source.",
+          "evidence": "HLD §3.2: 「注入租户、资源组、负载类型、数据源 client tag」. HLD §5.5: 「Trino、Spark 只管执行，不知道有租户」. LLD §2.5 item 4: 「追加 uqp.tenant=<tenant>,uqp.rg=<rg>,uqp.wl=<wl>,uqp.ds=<cid>」. LLD §3.4: the meter extracts 「uqp.rg=、uqp.wl=」 only. LLD §3.3 step 5: 「本租户份额集合里的成员靠 6 分钟过期回收」. LLD §4.3: no tenant in the Adapter completion record. LLD §11.1: 「资源组名全平台唯一」.",
+          "suggestedFix": "Drop the tenant tag. Or keep it and state its single purpose (for example: completion records carry the tenant so usage can be summed without a join), add the same field to the Adapter completion record, and reword \"do not know about tenants\" to \"apply no per-tenant limit\"."
+        },
+        {
+          "id": "simplicity-11",
+          "kind": "over-design",
+          "severity": "low",
+          "where": "LLD §11.1 (last paragraph); HLD §5.5 (归属)",
+          "problem": "The start-up fill for the public tenant is a one-time bootstrap or upgrade step written into the design document, which the owner asked to keep out. It also gives one tenant a special default: its share is set to the whole total of each forwarding group or pool it uses. Any backend it shares with another tenant therefore starts with shares above the total, which contradicts \"like any other tenant\".",
+          "evidence": "LLD §11.1: 「公共租户由 console 在启动时补齐：没有就建；在它的资源组所用的转发组和池上缺份额时，按该转发组或池的总量补上」. HLD §5.5: 「公共租户由平台自带，和其他租户一样要有份额」. Owner rule in C:/Users/ouyan/.claude/projects/D--code-bigdataprj-trino-gateway/memory/lean-design-docs.md: no migration or cutover steps in design docs.",
+          "suggestedFix": "In the design say only: the public tenant always exists, cannot be deleted, and its shares are set by platform admins like any other tenant's. Move the one-time fill to upgrade notes outside the design document."
+        },
+        {
+          "id": "simplicity-12",
+          "kind": "over-design",
+          "severity": "low",
+          "where": "LLD §11.1 (save checks), LLD §11.4 (租户管理员的写操作)",
+          "problem": "Resource-group names live in one flat namespace across all tenants. Tenant admins therefore collide with names chosen by other business lines, and the design adds special handling for it: a deliberately vague \"name already taken\" message and a split between create and update so that a save cannot land on another tenant's group. In YARN (root.tenant.queue) and in Trino's resource-group paths a sub-group name only has to be unique under its tenant. The flat namespace is the unusual choice here; its only justification is keeping today's keys and tags unchanged.",
+          "evidence": "LLD §11.1: 「资源组名全平台唯一，重名时只提示「名称已被占用」。删资源组时一并清零它的用量，后来同名的组从零开始」. LLD §11.4: 「新建和修改分开，新建时 id 已存在就失败」.",
+          "suggestedFix": "Either require the names of a tenant's groups to start with the tenant id (one validation rule, prefilled by console): cross-tenant collisions then cannot happen, ownership is readable in Redis keys, Trino tags and audit records, and nothing else changes. Or keep global names and delete the \"only say the name is taken\" rule, since this is an internal platform."
+        },
+        {
+          "id": "simplicity-13",
+          "kind": "over-design",
+          "severity": "low",
+          "where": "LLD §11.4 (角色)",
+          "problem": "One concept, the administrator, now has two stores and two ways of changing it: platform admins are a deployment setting read at start-up, tenant admins are rows edited online and checked on every request. The owner's rule is that everything configurable is managed online in console.",
+          "evidence": "LLD §11.4: 「平台管理员：UQP_CONSOLE_ADMINS；租户管理员：uqp_tenant_admin，登录时和每次请求都按库里当前名单判断，撤掉立即生效」. D:/code/bigdataprj/trino-gateway/uqp-platform/uqp-console/src/main/java/io/uqp/console/ConsoleConfig.java (UQP_CONSOLE_ADMINS read from the environment at start) and .../console/auth/SessionService.java:38-48 (fixed admin set). Owner decision in uqp-design-constraints.md: 「肯定不能用什么git啊，要在线管理」.",
+          "suggestedFix": "Use one admin table with a scope: a tenant, or the whole platform. The environment setting only seeds the first platform admin. The same page then assigns both kinds. Where platform admins are listed was a designer default the owner never confirmed, so ask first."
+        },
+        {
+          "id": "simplicity-14",
+          "kind": "unclear",
+          "severity": "low",
+          "where": "LLD §3.2, §3.3, §4.2, §6.5, §11.1",
+          "problem": "The identifiers added for tenancy are hard to tell apart. In Redis keys rg means resource group and grp means Trino forwarding group. The same Trino forwarding group has five identifiers across the LLD. The two share key families (pool_t_z, grp_t_z) hide the word \"share\" behind \"_t_\". The backstop table has a column called part with no explanation.",
+          "evidence": "LLD §3.2: 「uqp:conc:rg_z:{rg}」 next to 「uqp:conc:grp_t_z:{grp}:<tenant>」 and 「uqp:conc:pool_t_z:{pool}:<tenant>」; slot fields 「grp（Trino 转发组）或 pool（Spark 池）」. The Trino forwarding group is trino_group (uqp_resource_group, §6.5), grp (Redis, §3.2), forwardGroup (audit, §4.2), target with kind=TRINO (uqp_tenant_share, §11.1) and uqp.default-trino-group (§2.8). LLD §6.5: 「uqp_trino_backstop(cluster, part, …)」.",
+          "suggestedFix": "Use one identifier per thing: trino_group everywhere the Trino forwarding group is meant (also as the Redis field), share in the key names (for example uqp:conc:share_z:trino:{group}:<tenant> and uqp:conc:share_z:spark:{pool}:<tenant>), and describe the check once as \"the target's script: the total where one is set, plus this tenant's share\". Rename part to what it holds."
+        },
+        {
+          "id": "simplicity-15",
+          "kind": "inconsistency",
+          "severity": "low",
+          "where": "HLD §0, §4.1, §5.3; LLD §2.8, §3.2, §3.3 (sections the tenancy change touches)",
+          "problem": "The slot concept that tenancy builds on still has several names (占位, 并发名额, 并发位, 并发槽, 留槽), and its renewal is called 续租, the lease wording the owner replaced with 占位. HLD §5.3 labels the two halves 控制面 and 异步计量面, while the owner's planes are 管理控制面 and 运行面, and slot counting runs in the 运行面. 墓碑, 防抖 and 算力治理单位 are jargon a plain-language reader has to decode.",
+          "evidence": "HLD §0 「并发名额」 and 资源组 = 「算力治理单位」; HLD §4.1 「占并发位」; HLD §5.3 title 「（双轨解耦）」, 「实时并发占位（控制面）」, 「精准用量计量（异步计量面）」, 「按本地防抖每分钟续租一次」; LLD §2.8 「恢复可用并发名额」; LLD §3.2 「墓碑」; LLD §3.3 「续租（翻页非终态，55s 防抖）」; also LLD §2.6 「并发槽」「保守留槽」. Owner rules in lean-design-docs.md and plain-language-summaries.md: one name per concept; 租约 became 占位; the planes are 管理控制面 and 运行面.",
+          "suggestedFix": "Use 占位 only (占位, 续占位, 释放占位). Remove the plane labels and \"双轨解耦\" from HLD §5.3. Say \"已结束标记\" for 墓碑 and \"每个查询最多每分钟续一次\" for 防抖. Define 资源组 as the unit of limits and routing."
+        }
+      ],
+      "verdicts": [
+        {
+          "id": "simplicity-1",
+          "verdict": "partly",
+          "reason": "The core inconsistency is confirmed. HLD §5.5 promises 「份额合计不超过总量时，各家互不影响」, but shares are counted only at the gateway. Each Trino cluster's backstop (LLD §8.3: global -> etl/adhoc/agent/serving/other, chosen by uqp.wl) caps each workload type below the root: the seed at D:/code/bigdataprj/trino-gateway/uqp-platform/deploy/k8s-local/infra/08-mysql-setup.yaml:67-75 has root 16 and etl 6, agent 4, adhoc 6, serving 6, other 2. A query queued inside Trino is not finished, so its slot is renewed on each page (LLD §2.6, §3.3) and keeps holding its tenant's share. Same-workload queries from different tenants therefore queue together in one Trino leaf. HLD §5.5 says the gateway counts 「在跑的查询」, but queued queries are counted too. 总量 (LLD §11.1: the sum of the root concurrency) also covers website queries, metadata probes that take no slot (HLD §5.3) and 'other'. No section qualifies the promise. The reviewer's example overstates the steady state (a Trino leaf queue is first-in-first-out, so B's queries start as A's finish), but the interference is real. Two parts are not confirmed. (a) The workload backstop is an owner decision, not an accident: under this same principle the owner confirmed that Trino has no tenant groups and keeps only the per-cluster backstop by workload type (memory uqp-design-constraints, tenancy entry, 「需要」; earlier, 'Resource groups split by uqp.wl, not by user'). So 'the owner's principle argues against it' is the reviewer's reading, not the owner's. (b) Tenant resource groups split by rule (a tenant's budget) and the Trino backstop (cluster protection) are two layers, not one fact defined twice. The main suggested fix, dropping the etl/adhoc/agent/other leaves, reverses that confirmed decision. Once the fix is a text correction, severity is medium, not high.",
+          "betterFix": "Keep the backstop by workload type and correct the text. In HLD §5.5, replace 「各家互不影响」 with what actually holds, for example 「份额合计不超过总量时，一家不会因为别家占满份额而被网关拒绝；但查询进了 Trino 仍按负载类型共用各集群的兜底并发，同类负载满了就在 Trino 里排队，排队的查询也占着份额」, and write 「在途的查询」 instead of 「在跑的查询」. In LLD §11.1, define a Trino 转发组's 总量 as the root concurrency minus the website part, summed over the group's clusters, and say it is an upper bound because one workload part can fill first. This needs no question to the owner; per-tenant isolation inside Trino would be a new owner decision."
+        },
+        {
+          "id": "simplicity-2",
+          "verdict": "confirmed",
+          "reason": "The code and docs match the claim. D:/code/bigdataprj/trino-gateway/trino-gateway/uqp-gateway-plugin/src/main/java/io/trino/gateway/uqp/api/UqpPlatformResource.java:195-230 only calls quotaManager.releaseSlot(queryId, false) and cancels nothing. In D:/code/bigdataprj/trino-gateway/trino-gateway/uqp-gateway-plugin/src/main/java/io/trino/gateway/uqp/quota/RedisQuotaManager.java, release deletes the slot record (CLAIM_RECORD, line 410), renewSlotDebounced returns early once the record is gone (TOUCH_RECORD, lines 384-387), and RENEW_MEMBER uses ZADD XX (184-188). A released query that is still running is therefore never counted again. A slot that stops being renewed already expires within 6 minutes (HLD §5.3), so a manual release can only free slots that are still being paged, which means live queries. LLD §11.4 lets tenant admins release slots of their own resource groups and adds the 「带上预期的资源组」 check, which the §2.8 interface lacks. HLD §5.5 lists tenant admins only for 「用量查看与清零」, so HLD §5.2 (whose 「租户管理员限本租户」 covers release) and LLD §11.4 also contradict it. The 'defeats the limit' framing leans adversarial, which the owner rules out. The more likely case is a tenant admin releasing slots to unblock users in the belief that it stops queries. The simplification stands either way.",
+          "betterFix": "Adopt the suggested fix: only platform admins may release slots by hand. Delete 「释放占位带上预期的资源组，网关发现不符就拒绝」 from LLD §11.4, remove 释放占位 from the tenant-admin column of the §11.4 scope table, and narrow HLD §5.2's 「（租户管理员限本租户）」 so it covers only viewing and resetting usage. Wherever release is described, add 「只清计数，不停查询」."
+        },
+        {
+          "id": "simplicity-3",
+          "verdict": "confirmed",
+          "reason": "LLD §11.4 says both 「租户取会话里选定的租户，不信请求体」 and 「资源组、规则、提额、用量、服务账号接口都带 tenant，按角色过滤」. The console code now being written shows the effect. TenantScope.tenantForWrite (D:/code/bigdataprj/trino-gateway/uqp-platform/uqp-console/src/main/java/io/uqp/console/tenant/TenantScope.java:147-168) takes the tenant from the request body for a platform admin but only from the session for a tenant admin, so the same API behaves differently by role. Sessions today hold only the account and the expiry (D:/code/bigdataprj/trino-gateway/uqp-platform/uqp-console/src/main/java/io/uqp/console/auth/SessionService.java:19-23). The selected tenant would be new hidden state, shared by every tab that uses the cookie: a stale tab that creates an object without naming a tenant puts it in the tenant selected last. The owner requires integration through console APIs (「到时候还要集成三方的服务的」; the HLD §11.2 approval flow), and a select-a-tenant-first step does not suit API callers. The session tenant was the designer's choice, not an owner decision.",
+          "betterFix": "The suggested fix is right and lighter. Lists and creates name the tenant in the path or as a parameter. An update or delete uses the tenant of the stored row. The server checks that the caller administers that tenant, and also the new tenant when a row moves to another tenant or resource group. The page may remember the chosen tenant on the client side. This one sentence replaces the four bullets. The create/update split and the expected-resource-group clause are no longer needed, because the stored-row check already blocks writes into another tenant's rows."
+        },
+        {
+          "id": "simplicity-4",
+          "verdict": "confirmed",
+          "reason": "The docs never define what one version covers. LLD §6.4 puts 「所有治理配置（含租户、归属、份额与总量）」 under one version table and one active pointer (uqp_config_version + uqp_config_active). That reads as whole-config versions, so restoring an old version would also undo other tenants' later edits, and no sentence says otherwise. The docs also disagree on how a version takes effect: HLD §5.1 says the gateway reloads the 「生效版本」, while LLD §2.1 has the gateway read the live tables and lists no version table. HLD §5.1 implies tenant admins can roll back (「由平台管理员或本租户的管理员…维护（…留版本、支持试算与回滚）」), but HLD §5.2 and LLD §11.4 allow only platform admins. Tenant admins cannot see 操作审计 (LLD §11.4 table). The code follows the simpler model. D:/code/bigdataprj/trino-gateway/uqp-platform/uqp-console/src/main/java/io/uqp/console/SchemaInitializer.java creates no version tables. Every change is stored with its before and after values (AuditLog.change in D:/code/bigdataprj/trino-gateway/uqp-platform/uqp-console/src/main/java/io/uqp/console/api/AuditLog.java:41-48; ResourceGroupHandler.java:163-164). The gateway reads the tables directly (UqpAnalyticConfigStore.java:85-96). The owner asked only that edits be versioned and possible to roll back; the version tables and the platform-only rollback are not owner decisions.",
+          "betterFix": "Adopt the suggested fix: keep history and roll back per object, using the change records console already keeps. A rollback is an ordinary save of the earlier values, runs the same checks, and is allowed to anyone who may edit that object. Tenant admins see the change records of their own tenant. Remove uqp_config_version and uqp_config_active (LLD §6.4, §6.5), the platform-only rollback rule (HLD §5.2, LLD §6.4, §11.4) and 「生效版本」 (HLD §5.1). If the owner prefers to keep whole-config versions, state in one sentence that a rollback also undoes every later edit, including other tenants' edits."
+        },
+        {
+          "id": "simplicity-5",
+          "verdict": "confirmed",
+          "reason": "Every duplicate the reviewer cites is in the text. Share counting appears in LLD §2.5 item 3, §3.3 step 1 and §11.3. Tenant, then rules, then default group appears in §2.5 item 1, §3.1 and §11.2. The website line appears in §2.7, §11.5, the §11.4 table and twice in HLD §5.5 (under 管理 and under 与租户无关). Save checks appear in §6.4 and §11.1; tables in §6.5 and §11.1. The copies have already drifted. §2.8's usage API has no tenant parameter, while §11.4 says the gateway usage API can be queried by tenant. §2.8 releases slots by queryId or account, while §11.4 adds an expected resource group (and the code accepts only queryId). HLD §5.5's 「照旧」 and 「仍按」 describe a change, which the owner's plain-language rule excludes. All of this breaks the owner's rule of one place per fact.",
+          "betterFix": "Folding all of chapter 11 into the component chapters is more work than needed; use the reviewer's minimum. Keep LLD §11 as the one home for facts that exist only because of tenancy: the tables, how the tenant is found, and the console roles, scope and pages. Let §2.5, §3.1 and §6.4 point to it in one clause. Delete §11.3 after moving into §3.3 the two facts it lacks: a missing share counts as 0, and what the 429 reason names. Delete §11.5, since §2.7 and HLD §5.5 cover it, and §11.6, since E7 is already in §9.2. Make §2.8 the only description of the gateway interfaces and add the tenant parameter there. In HLD §5.5, state the website line once and drop 「照旧」 and 「仍」."
+        },
+        {
+          "id": "simplicity-6",
+          "verdict": "confirmed",
+          "reason": "uqp_query_ceiling has five columns and its own API (LLD §11.1, §11.4), and it is enforced only as a console save check (「资源组的单查询上限不能超过平台单查询上限」 under 「console 保存时校验」). No text says the gateway applies it, or what happens to existing groups when it is lowered. Trino caps CPU, scan and memory at the smaller of the session value and the server setting (owner-confirmed, memory 2026-11-30), and HLD §5.2 already names the cluster caps as the floor. The owner keeps the cluster hard caps in deployment config, so a second, online cap for those three numbers is not required. Run time is different: Trino lets the session value exceed its config, which is why the gateway rejects client time-limit settings (LLD §2.4). Trino and Spark run time are therefore the only per-query numbers that need a platform bound. The ceiling was the designer's call, which the owner may veto, and the memory bound in HLD §5.5 uses the resource group's own limit, not the ceiling. One caveat: the table list in LLD §2.1 is incomplete (it also omits uqp_quota_override, which the gateway must read), so 'the gateway does not load it' rests on the save-check wording, not on that list.",
+          "betterFix": "Adopt the suggested fix: keep only the Trino and Spark run-time ceilings (Spark at 3 hours). The gateway sets the smaller of the resource group's value and the ceiling, so a lowered ceiling applies at once and no cross-check between two admins' objects is needed. Show both numbers on the existing 保护上限 page, and drop /api/v1/query-ceiling and the three Trino CPU, scan and memory columns."
+        },
+        {
+          "id": "simplicity-7",
+          "verdict": "partly",
+          "reason": "Most of the finding is confirmed. 总量 and 总并发 name the same number: HLD §5.5 uses both in one sentence, and LLD §3.1 says 「Spark 池总并发」 where §11.1 says 「Spark 池的总量」. In the tenancy text, a bare 转发组 means only the Trino 转发组, although the HLD §0 glossary's 转发组 also covers Adapter groups. The glossary has no row for Spark 池 or 份额. HLD §5.5 writes `standard`, while the HLD defines only 普通 token and 受信 token (§3.4). 平台单查询上限 later becomes 平台上限 (HLD §5.5). 租户 alternates with 业务线 and 家 (HLD §5.5, LLD §9.2 E7). One claim is refuted: 'the relation pool / SCS / spark-adapter group is stated nowhere'. HLD §0 (the SCS row: one SCS per Spark 池), §4.2 (each Spark 池 has its spark-adapter group) and §6.2 (spark-adapter is deployed per Spark 池) state it, though in three places. 业务线 is the glossary's own definition of 租户, so that one use is correct. These are wording fixes, so severity is low, not medium.",
+          "betterFix": "Do the suggested sweep once over both documents: use 总并发 only; write 「Trino 转发组」 in full in tenancy text; add glossary rows for Spark 池 (one line naming its SCS and its spark-adapter group) and for 份额; write 「普通 token」; use 平台单查询上限 only; write 租户 instead of 家. Keep 业务线 only in the 租户 definition and in goal 6."
+        },
+        {
+          "id": "simplicity-8",
+          "verdict": "confirmed",
+          "reason": "The docs do not state how a new tenant becomes valid. LLD §11.1 requires 「每个租户恰有一个默认资源组」 and requires that a group's Trino 转发组 and Spark 池 carry the tenant's share. HLD §5.5 assigns tenants, admins, members and shares to platform admins, and resource groups to tenant admins. No one is named to create the first (default) group, and the docs do not say at which save the default-group check runs. In today's code, a tenant without a default group would give its members 503 RESOURCE_GROUP_NOT_CONFIGURED (D:/code/bigdataprj/trino-gateway/trino-gateway/uqp-gateway-plugin/src/main/java/io/trino/gateway/uqp/api/UqpProxyInterceptor.java:489-494), and a group with no Trino 转发组 fails with TARGET_NOT_CONFIGURED (lines 503-508); the docs describe neither state. Website accounts are also unclear. LLD §6.3 registers SERVING accounts with a tenant, and §11.4 lets tenant admins manage their tenant's service accounts. Yet HLD §5.5 calls the website entry unrelated to tenants, and LLD §11.4 hides website data-source grants from tenant admins. A tenant admin can therefore create a website account and token that do nothing until a platform admin grants data sources. This is unclear rather than wrong.",
+          "betterFix": "For creating a tenant, adopt the suggestion: one save creates the tenant together with its admins, at least one share and its default resource group (prefilled with platform defaults). State it in one sentence in HLD §5.5 and as a save check in LLD §11.1. For website accounts, do not make them platform-admin-only, because that narrows the owner's decision that tenant admins manage their service accounts. Add one line instead: a website account's tenant decides only who registers it and issues its tokens; platform admins grant its data sources, and its queries count against no share."
+        },
+        {
+          "id": "simplicity-9",
+          "verdict": "confirmed",
+          "reason": "LLD §6.5 and §8.3 keep the backstop numbers in uqp_trino_backstop in the config DB, and console also writes them into Trino's resource-group DB, while HLD §0 and §2.3 name only the Trino resource-group DB. The docs do not say which store wins or how a failed write is repaired. The console code now being written already has to track the drift: D:/code/bigdataprj/trino-gateway/uqp-platform/uqp-console/src/main/java/io/uqp/console/tenant/TrinoBackstopWriter.java defines a Sync state (IN_SYNC, OUT_OF_SYNC, NOT_WRITTEN, UNKNOWN), and it already reads Trino's tables to plan each write. The owner decided only that Trino's own groups use Trino's database configuration, written by console. The copy is the designer's choice.",
+          "betterFix": "Adopt the suggested fix: keep the numbers only in Trino's resource-group DB, and have console read them back for the page and for the Trino 转发组 total. The one thing still needed is each cluster's environment, used to find its rows; keep it on the cluster's registration row (the §6.5 table does not say where it lives today). If the copy stays, add one line: the config DB copy wins, and console rewrites Trino's rows when they differ."
+        },
+        {
+          "id": "simplicity-10",
+          "verdict": "confirmed",
+          "reason": "Nothing in the design reads uqp.tenant. Trino's backstop selectors match uqp.wl (LLD §8.3). The meter extracts only uqp.rg and uqp.wl (§3.4). Share members are left to expire (§3.3 step 5). Usage by tenant comes from the submission record (HLD §5.5, §8.1). The Adapter completion record has no tenant field (§4.3). The tenant can also be derived from the resource group, whose name is unique (§11.1). The owner adopted the rule that the tags carry only 资源组, workload type and data source (memory, 2026-11-30), so the tenant tag is a designer addition that goes against an adopted decision. The gateway today adds only uqp.rg, uqp.wl and uqp.ds (UqpProxyInterceptor.java:557-559).",
+          "betterFix": "Drop the tenant tag (the reviewer's first option): remove it from HLD §3.2 and LLD §2.5 item 4, and remove 「不带租户」 from LLD §2.7 and §11.5. HLD §5.5's 「不知道有租户」 then holds as written and needs no rewording."
+        },
+        {
+          "id": "simplicity-11",
+          "verdict": "confirmed",
+          "reason": "The fill in LLD §11.1 changes anything only at the first start with tenancy, or on a fresh install. After that, the save checks already block a resource group whose target has no share and block deleting a share that is in use. It is an upgrade or bootstrap step, which the owner's lean-doc rule keeps out of design documents. Setting the public share to the whole total also departs from 「和其他租户一样」 (HLD §5.5): once another tenant gets a share on the same backend, the sum exceeds the total until someone lowers the public share. The console code now being written does the same for the ceiling (QueryCeiling.DEFAULTS in D:/code/bigdataprj/trino-gateway/uqp-platform/uqp-console/src/main/java/io/uqp/console/tenant/QueryCeiling.java: 'Written once, at the first start with tenancy'), which confirms this is upgrade logic.",
+          "betterFix": "Adopt the suggested fix. The design says only that the public tenant always exists, cannot be deleted, and has shares that platform admins set like any other tenant's. Move the first-start fill, and the matching ceiling fill, to upgrade notes outside the design."
+        },
+        {
+          "id": "simplicity-12",
+          "verdict": "partly",
+          "reason": "Part of the finding is confirmed. Resource-group names are global (LLD §11.1), and 「重名时只提示「名称已被占用」」 hides which tenant owns a name. That is protection between internal tenants, which the owner said not to build. Three claims do not hold. First, the create/update split (LLD §11.4) does not follow from the flat namespace: service-account names are global anyway, because they are identities in tokens, and the stored-row check (「先读库里现有的行，它当前所属的租户必须归他管」) already stops a save from landing on another tenant's row. Second, the tenant-prefix option does not leave 'nothing else' unchanged: groups that become the public tenant's at upgrade would break the rule or need renaming, and a renamed group's usage keys in Redis start from zero. Third, the YARN comparison is loose: the Capacity Scheduler long addressed queues by leaf name, and leaf names had to be unique.",
+          "betterFix": "Keep global names, which keep keys, tags and audit records simple. Delete only the rule that the error must hide who owns the name; a plain 'name already used' error is enough. The create/update bullet goes away with the simplicity-3 fix. Do not add a tenant prefix."
+        },
+        {
+          "id": "simplicity-13",
+          "verdict": "confirmed",
+          "reason": "The facts hold. Platform admins come from UQP_CONSOLE_ADMINS, read from the environment at start-up (D:/code/bigdataprj/trino-gateway/uqp-platform/uqp-console/src/main/java/io/uqp/console/ConsoleConfig.java:67) into a fixed set (SessionService.java:38-48). Tenant admins are rows in uqp_tenant_admin (LLD §11.4). Changing a platform admin therefore needs a redeploy, which goes against the owner's 「要在线管理」 rule. Where platform admins are listed is on the memory's list of designer defaults that are 'NOT yet confirmed by the user... Ask before changing any of these', so the reviewer is right to ask first. Two roles kept in two stores is not duplication in itself; the online-management rule is the real reason to change it.",
+          "betterFix": "Adopt the suggested fix, but ask the owner first. If the owner agrees: one admin table with a scope (one tenant, or the whole platform); the environment setting only seeds the first platform admin; one page assigns both kinds of admin."
+        },
+        {
+          "id": "simplicity-14",
+          "verdict": "partly",
+          "reason": "Part of the finding is confirmed. In LLD §3.2, rg (resource group) sits next to grp (Trino 转发组). The share key families pool_t_z and grp_t_z hide the word 'share' behind '_t_'. The part column of uqp_trino_backstop is not explained in §6.5; only the tree in §8.3 implies its meaning. One claim is overstated: forwardGroup (audit, §4.2) and target (uqp_tenant_share) are generic on purpose. forwardGroup also carries the Adapter group for non-Trino queries (UqpProxyInterceptor.java:519 sets it to the Adapter group's name), and target also holds Spark 池 names, so renaming them to trino_group would be wrong. The names that mean only the Trino 转发组 are trino_group, uqp.default-trino-group and grp. The impact is low.",
+          "betterFix": "Rename the two share key families as the reviewer proposes: uqp:conc:share_z:trino:{group}:<tenant> and uqp:conc:share_z:spark:{pool}:<tenant>. The part in braces stays the Redis hash tag, so the Spark share key still lands in the same slot as the pool total. Use trino_group instead of grp for the slot-record field and the placeholder. In §6.5, say that part is one group of the fixed tree (global, etl, adhoc, agent, serving, other). Leave forwardGroup and target unchanged."
+        },
+        {
+          "id": "simplicity-15",
+          "verdict": "confirmed",
+          "reason": "All the cited wording is present: 并发名额 (HLD §0, LLD §2.8); 并发位 (HLD §4.1); 并发槽 and 留槽 (LLD §2.6, HLD §2.4); 续租 (HLD §5.3, LLD §3.2, §3.3), although the owner replaced the lease wording with 占位; 墓碑 (LLD §3.2); 防抖 (HLD §5.3, LLD §3.3); and 资源组 = 「算力治理单位」 (HLD §0). HLD §5.3's 「控制面」 label is wrong, not merely a synonym. In the owner's two planes, the 管理控制面 is console and the 运行面 is the gateway, the Adapters and the engines, and slot counting runs in the 运行面. The owner's rules are one name per concept, no coined terms, and plain words.",
+          "betterFix": "Adopt the suggested fix in one sweep: use only 占位, 续占位 and 释放占位; drop 「双轨解耦」 and both plane labels from HLD §5.3; write 「已结束标记」 instead of 墓碑 and 「每个查询最多每分钟续一次占位」 instead of 防抖; and define 资源组 in HLD §0 as the unit of limits and routing, in the owner's own wording."
+        }
+      ]
+    }
+  ],
+  "workflowProgress": [
+    {
+      "type": "workflow_phase",
+      "index": 1,
+      "title": "Review"
+    },
+    {
+      "type": "workflow_phase",
+      "index": 2,
+      "title": "Verify"
+    },
+    {
+      "type": "workflow_agent",
+      "index": 1,
+      "label": "fable:goal-fit",
+      "phaseIndex": 1,
+      "phaseTitle": "Review",
+      "agentId": "ac20cb56910c9c2c8",
+      "model": "claude-fable-5-2",
+      "state": "done",
+      "startedAt": 1796183249182,
+      "queuedAt": 1796183248264,
+      "attempt": 1,
+      "lastToolName": "StructuredOutput",
+      "lastToolSummary": "The design follows what the owner chose (shares enforced on…",
+      "promptPreview": "Context: UQP is a unified query platform built on trino-gateway, used inside one enterprise. Security only needs trustworthy identity; there is no adversarial hardening.\nThe owner is a Chinese-speaking platform lead. They asked for multi-tenancy:\n- 「各业务线独立的资源，按租户分配和管理 / 单独建设trino，也可能会有浪费」\n- 「不是纯硬件隔离的那种，就是后台的这些trino+spark独立资源的概念」\nThey chose this approach:\n- Platform admins give each tenant (a busin…",
+      "promptFramed": true,
+      "lastProgressAt": 1796184476881,
+      "tokens": 324755,
+      "toolCalls": 34,
+      "durationMs": 1227698,
+      "resultPreview": "{\"findings\":[{\"id\":\"goal-fit-1\",\"kind\":\"goal-gap\",\"severity\":\"high\",\"where\":\"HLD §5.5 (份额, 与租户无关); LLD §11.1 (总量), §8.3 (Trino 自带资源组), §11.5, §9.2 E7\",\"problem\":\"Shares are compared with a forwarding group's 'total', defined as the root number of each Trino cluster's own resource-group tree. That tree is split by workload type (ETL, ad hoc, agent, website, other) and every part has its own cap. Tw…"
+    },
+    {
+      "type": "workflow_agent",
+      "index": 2,
+      "label": "fable:correctness",
+      "phaseIndex": 1,
+      "phaseTitle": "Review",
+      "agentId": "af77d9b5a81d090c9",
+      "model": "claude-fable-5-2",
+      "state": "done",
+      "startedAt": 1796183249183,
+      "queuedAt": 1796183248265,
+      "attempt": 1,
+      "lastToolName": "StructuredOutput",
+      "lastToolSummary": "The core mechanism works as written: gateway-only share cou…",
+      "promptPreview": "Context: UQP is a unified query platform built on trino-gateway, used inside one enterprise. Security only needs trustworthy identity; there is no adversarial hardening.\nThe owner is a Chinese-speaking platform lead. They asked for multi-tenancy:\n- 「各业务线独立的资源，按租户分配和管理 / 单独建设trino，也可能会有浪费」\n- 「不是纯硬件隔离的那种，就是后台的这些trino+spark独立资源的概念」\nThey chose this approach:\n- Platform admins give each tenant (a busin…",
+      "promptFramed": true,
+      "lastProgressAt": 1796184665735,
+      "tokens": 408370,
+      "toolCalls": 49,
+      "durationMs": 1414756,
+      "resultPreview": "{\"findings\":[{\"id\":\"correctness-1\",\"kind\":\"bug\",\"severity\":\"high\",\"where\":\"HLD §5.5 份额 (memory bullet); LLD §11.1 uqp_query_ceiling and save checks; LLD §11.2 snapshot contents\",\"problem\":\"The platform per-query ceiling is checked only when a resource group is saved in console, and only by comparing numbers. A resource group whose per-query limit is left empty passes that comparison; the gateway t…"
+    },
+    {
+      "type": "workflow_agent",
+      "index": 3,
+      "label": "fable:simplicity",
+      "phaseIndex": 1,
+      "phaseTitle": "Review",
+      "agentId": "ae7b0e513c03caefb",
+      "model": "claude-fable-5-2",
+      "state": "done",
+      "startedAt": 1796183249183,
+      "queuedAt": 1796183248265,
+      "attempt": 1,
+      "lastToolName": "StructuredOutput",
+      "lastToolSummary": "The core is sound and simple: the platform gives each tenan…",
+      "promptPreview": "Context: UQP is a unified query platform built on trino-gateway, used inside one enterprise. Security only needs trustworthy identity; there is no adversarial hardening.\nThe owner is a Chinese-speaking platform lead. They asked for multi-tenancy:\n- 「各业务线独立的资源，按租户分配和管理 / 单独建设trino，也可能会有浪费」\n- 「不是纯硬件隔离的那种，就是后台的这些trino+spark独立资源的概念」\nThey chose this approach:\n- Platform admins give each tenant (a busin…",
+      "promptFramed": true,
+      "lastProgressAt": 1796184455856,
+      "tokens": 315659,
+      "toolCalls": 33,
+      "durationMs": 1204875,
+      "resultPreview": "{\"findings\":[{\"id\":\"simplicity-1\",\"kind\":\"inconsistency\",\"severity\":\"high\",\"where\":\"HLD §5.2 table, HLD §5.5 (份额); LLD §8.3, LLD §11.1 (definition of 总量)\",\"problem\":\"The design's own principle is \\\"Trino only executes, the gateway governs\\\", yet Trino keeps a second split of the same cluster: a fixed tree global -> etl/adhoc/agent/serving/other, each with its own concurrency, queue, memory and wei…"
+    },
+    {
+      "type": "workflow_agent",
+      "index": 4,
+      "label": "verify:simplicity",
+      "phaseIndex": 2,
+      "phaseTitle": "Verify",
+      "agentId": "aeff8d0daeca392d3",
+      "model": "claude-opus-5-5",
+      "state": "done",
+      "startedAt": 1796184455886,
+      "queuedAt": 1796184455863,
+      "attempt": 1,
+      "lastToolName": "StructuredOutput",
+      "promptPreview": "Context: UQP is a unified query platform built on trino-gateway, used inside one enterprise. Security only needs trustworthy identity; there is no adversarial hardening.\nThe owner is a Chinese-speaking platform lead. They asked for multi-tenancy:\n- 「各业务线独立的资源，按租户分配和管理 / 单独建设trino，也可能会有浪费」\n- 「不是纯硬件隔离的那种，就是后台的这些trino+spark独立资源的概念」\nThey chose this approach:\n- Platform admins give each tenant (a busin…",
+      "promptFramed": true,
+      "lastProgressAt": 1796185347221,
+      "tokens": 287385,
+      "toolCalls": 35,
+      "durationMs": 891335,
+      "resultPreview": "{\"verdicts\":[{\"id\":\"simplicity-1\",\"verdict\":\"partly\",\"reason\":\"The core inconsistency is confirmed. HLD §5.5 promises 「份额合计不超过总量时，各家互不影响」, but shares are counted only at the gateway. Each Trino cluster's backstop (LLD §8.3: global -> etl/adhoc/agent/serving/other, chosen by uqp.wl) caps each workload type below the root: the seed at D:/code/bigdataprj/trino-gateway/uqp-platform/deploy/k8s-local/in…"
+    },
+    {
+      "type": "workflow_agent",
+      "index": 5,
+      "label": "verify:goal-fit",
+      "phaseIndex": 2,
+      "phaseTitle": "Verify",
+      "agentId": "a8d560423fefa2583",
+      "model": "claude-opus-5-5",
+      "state": "done",
+      "startedAt": 1796184476894,
+      "queuedAt": 1796184476888,
+      "attempt": 1,
+      "lastToolName": "StructuredOutput",
+      "promptPreview": "Context: UQP is a unified query platform built on trino-gateway, used inside one enterprise. Security only needs trustworthy identity; there is no adversarial hardening.\nThe owner is a Chinese-speaking platform lead. They asked for multi-tenancy:\n- 「各业务线独立的资源，按租户分配和管理 / 单独建设trino，也可能会有浪费」\n- 「不是纯硬件隔离的那种，就是后台的这些trino+spark独立资源的概念」\nThey chose this approach:\n- Platform admins give each tenant (a busin…",
+      "promptFramed": true,
+      "lastProgressAt": 1796185487613,
+      "tokens": 328476,
+      "toolCalls": 43,
+      "durationMs": 1010718,
+      "resultPreview": "{\"verdicts\":[{\"id\":\"goal-fit-1\",\"verdict\":\"confirmed\",\"reason\":\"The cited text and numbers check out.\\n- LLD 11.1 (line 884) defines a forwarding group's total as the sum of its clusters' backstop root concurrency.\\n- LLD 8.3 (663-664) splits each root into etl/adhoc/agent/serving/other, each with its own cap.\\n- HLD 5.5 promises 「份额合计不超过总量时，各家互不影响」 (204) and says the serving part protects website…"
+    },
+    {
+      "type": "workflow_agent",
+      "index": 6,
+      "label": "verify:correctness",
+      "phaseIndex": 2,
+      "phaseTitle": "Verify",
+      "agentId": "a8511dd2896cab00e",
+      "model": "claude-opus-5-5",
+      "state": "done",
+      "startedAt": 1796184665752,
+      "queuedAt": 1796184665747,
+      "attempt": 1,
+      "lastToolName": "StructuredOutput",
+      "promptPreview": "Context: UQP is a unified query platform built on trino-gateway, used inside one enterprise. Security only needs trustworthy identity; there is no adversarial hardening.\nThe owner is a Chinese-speaking platform lead. They asked for multi-tenancy:\n- 「各业务线独立的资源，按租户分配和管理 / 单独建设trino，也可能会有浪费」\n- 「不是纯硬件隔离的那种，就是后台的这些trino+spark独立资源的概念」\nThey chose this approach:\n- Platform admins give each tenant (a busin…",
+      "promptFramed": true,
+      "lastProgressAt": 1796185592396,
+      "tokens": 372813,
+      "toolCalls": 61,
+      "durationMs": 926644,
+      "resultPreview": "{\"verdicts\":[{\"id\":\"correctness-1\",\"verdict\":\"confirmed\",\"reason\":\"The docs check the ceiling in only one place: LLD §11.1 lists it under 「console 保存时校验」, and the §11.2 snapshot leaves out uqp_query_ceiling. No document says what an empty per-query limit means, or what happens to existing groups when the ceiling is lowered. The code matches the finding. New groups get null per-query limits (D:/cod…"
+    }
+  ],
+  "totalTokens": 2037458,
+  "totalToolCalls": 255
+}

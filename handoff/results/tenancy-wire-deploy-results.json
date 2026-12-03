@@ -1,0 +1,74 @@
+{
+  "summary": "Deploy-side tenancy wiring: Trino backstop seed, console access to the Trino resource-group DB",
+  "agentCount": 1,
+  "logs": [],
+  "result": {
+    "done": [
+      "Task 1, Trino backstop seed: done. infra/08-mysql-setup.yaml now seeds one tree for environment uqp_local_trino. Root global: 16 running, 100 queued, 560MB, weighted. Its parts are all 'fair': analytic (12 running / 60 queued / 420MB, weight 3; selectors uqp.wl=ETL priority 50, AGENT 40, ADHOC 30), serving (6 / 20 / 210MB, weight 2; SERVING 20) and other (2 / 10 / 70MB, weight 1; catch-all, priority 1). Memory is absolute and sized from the measured local query pool (726,571,418 bytes at -Xmx1g), which works out to about 80/60/30/10 %. The seed writes only while that environment has no groups. It uses the console writer's protocol: MySQL lock 'uqp-trino-backstop', then one transaction whose locking read decides. Re-runs and a racing console write therefore never insert twice. The job prints 'seeded Trino resource groups' or 'Trino resource groups already present, left unchanged'. If the lock stays busy for 60 s, the job exits 1 with a message.",
+      "Task 2, console read/write access to trino_rg: done. init-certs-and-secrets.py adds the value console-trino-rg-password. It is created only when missing and never regenerated, rotation is opt-in with --rotate, and rotating it restarts deploy/uqp-console. The script renders a new Secret uqp-console-trino-rg with keys url, user and password. The setup job creates MySQL user uqp_console_rg with SELECT, INSERT, UPDATE, DELETE ON trino_rg.* only. It re-applies the password on every deploy and reads it from uqp-console-trino-rg/password.",
+      "Task 3, NetworkPolicy: done. The uqp-trino policy blocked the console. It now also admits app=uqp-console on 8080. On that port only GET /v1/info answers without the gateway JWT.",
+      "Task 4, build.ps1 / deploy.ps1: checked, no change needed. deploy.ps1 step 1 runs the secrets script (which adds the new value and Secret) and applies the bundle and 10-network-policies.yaml before the setup job (step 4) and the console (step 5). build.ps1 has no inputs from these changes. Both still parse with 0 errors.",
+      "Also updated: the deploy README (secret list, the new account, rotation table, Trino network row, Trino backstop section) and the resource-groups comment in infra/04-trino.yaml. Read-only kubectl shows the live cluster has never used Trino resource groups: there is no resource-groups.properties, no uqp-trino-secret and no setup job, and the captured Trino events show the default group 'global'. So the first deploy seeds empty tables and nothing needs migrating from the old five-part seed."
+    ],
+    "files": [
+      "D:/code/bigdataprj/trino-gateway/uqp-platform/deploy/k8s-local/infra/08-mysql-setup.yaml",
+      "D:/code/bigdataprj/trino-gateway/uqp-platform/deploy/k8s-local/infra/10-network-policies.yaml",
+      "D:/code/bigdataprj/trino-gateway/uqp-platform/deploy/k8s-local/infra/04-trino.yaml (comment only)",
+      "D:/code/bigdataprj/trino-gateway/uqp-platform/deploy/k8s-local/scripts/init-certs-and-secrets.py",
+      "D:/code/bigdataprj/trino-gateway/uqp-platform/deploy/k8s-local/scripts/tests/test_init_certs_and_secrets.py",
+      "D:/code/bigdataprj/trino-gateway/uqp-platform/deploy/k8s-local/scripts/tests/test_manifests.py",
+      "D:/code/bigdataprj/trino-gateway/uqp-platform/deploy/k8s-local/scripts/tests/test_network_policies.py",
+      "D:/code/bigdataprj/trino-gateway/uqp-platform/deploy/k8s-local/README.md",
+      "Checked, unchanged: D:/code/bigdataprj/trino-gateway/uqp-platform/deploy/k8s-local/scripts/build.ps1, D:/code/bigdataprj/trino-gateway/uqp-platform/deploy/k8s-local/scripts/deploy.ps1",
+      "Test harnesses (scratch): C:/Users/ouyan/AppData/Local/Temp/claude/2c62955d75e6a95b/dda11bfe-74b1-41cd-8c5e-02e99a40b4a9/scratchpad/wd-rt/mutate.py, C:/Users/ouyan/AppData/Local/Temp/claude/2c62955d75e6a95b/dda11bfe-74b1-41cd-8c5e-02e99a40b4a9/scratchpad/wd-rt/jdbc/RgCheck.java"
+    ],
+    "tests": "pytest in a throwaway python:3.12 container (sources copied by tar, without .generated): 87/87 passed, up from 82. New tests: test_trino_backstop_seed_is_global_analytic_serving_other, test_console_has_its_own_account_on_trino_rg, test_console_trino_rg_account_is_added_to_an_existing_directory, test_console_trino_rg_rotation_restarts_only_the_console, and the flow uqp-console -> uqp-trino:8080. The first-run secrets test now also checks the new Secret. A mutation run on a container copy caught 16/16, among them: ADHOC moved to serving, a percentage memory, no locking read, no named lock, an unguarded insert, the catch-all outranking a tag, the wrong environment, a swallowed SQL error, ALL granted to the console account, the wrong Secret, the password not applied, the console cut from Trino, the url key dropped, Trino's password reused, the console restart forgotten, and the value regenerated on every run.\n\nkubectl create --dry-run=client --validate=strict: 20/20 passed (11 infra, 8 apps, and a throwaway rendered bundle that contains uqp-console-trino-rg). kubectl kustomize apps builds.\n\nRuntime test on throwaway containers with the pinned mysql:8.4 and trinodb/trino:484 images, using the manifests' configs minus the JWT; the containers and network were removed afterwards:\n- Trino's Flyway created the tables, the job script from the manifest (user 999, read-only root) seeded them, and Trino loaded the tree with no errors after the seed.\n- Tagged queries landed as intended: ETL, ADHOC and AGENT in [global, analytic], SERVING in [global, serving], untagged in [global, other] (system.runtime.queries).\n- A re-run left the rows unchanged (4 groups, 5 selectors). With a rotated console password, the old one was refused and the new one worked.\n- Two seeds raced on an empty environment: one seeded, the other waited about 4 s and then found the rows. Without the named lock the loser hit an InnoDB deadlock, which is why the lock is there. With the lock held elsewhere, the job exited 1 with its message.\n\nConsole account, over TLSv1.3:\n- Its grants are exactly SELECT, INSERT, UPDATE, DELETE on trino_rg.*.\n- The writer's statements all work: GET_LOCK, the information_schema columns read, FOR UPDATE reads, UPDATE, INSERT and DELETE.\n- CREATE, ALTER, DROP and any read of uqp_gateway are refused.\n- The Secret's exact JDBC URL with the console's driver (mysql-connector-j 9.1.0, JDK 25 builder image, m2 cache mounted read-only) connects to trino_rg and gets generated keys.\n\nRehearsal of the secrets script on a container copy of the real .generated (names printed only): this change adds only values/console-trino-rg-password, next to the pending round-2 additions and the removal of internal-api-token. No existing file changes, and a second run changes nothing.\n\nCluster: read-only get and logs only. No Maven build was needed, since no Java changed.",
+    "e2e_changes": [
+      "No pre-deploy step for this change: deploy.ps1 creates the console-trino-rg-password value and the Secret uqp-console-trino-rg itself, and no rotation is needed.",
+      "Setup job: `kubectl -n uqp logs job/uqp-mysql-setup` must end with 'seeded Trino resource groups' on the first deploy and 'Trino resource groups already present, left unchanged' on every later deploy. It must never contain 'another writer held the Trino resource-group lock', and the job must be Complete.",
+      "Backstop routing (new check). The gateway refuses system.runtime.* with SYSTEM_TABLE_DENIED, and uqp-client cannot reach Kafka, so read Trino's completed events inside the broker pod. Run three queries and keep their query ids:\n(a) GW_ANALYTIC, person-vip token, X-Uqp-Data-Source: 10, `SELECT count(*) FROM tpch.tiny.nation`;\n(b) the same query on GW_ANALYTIC with an ETL or AGENT service-account token;\n(c) the same query on GW_SERVING, svc_web_portal SERVING token, cid 10 (granted in the demo seed).\nWait about 5 s, then run `kubectl -n uqp exec statefulset/uqp-kafka -- sh -c 'KAFKA_HEAP_OPTS=-Xmx64m /opt/kafka/bin/kafka-console-consumer.sh --bootstrap-server localhost:9092 --topic uqp-audit-trino --from-beginning --timeout-ms 15000'`. Parse each line as JSON and match eventPayload.metadata.queryId. eventPayload.context.resourceGroupId must be [\"global\",\"analytic\"] for (a) and (b), and [\"global\",\"serving\"] for (c).",
+      "Console to Trino through the NetworkPolicy, once CONSOLE has wired TrinoBackstopHandler: with an admin session, GET https://uqp-console.uqp.svc.cluster.local:8443/api/v1/trino-backstop/trino-local-1/environment must return 200 with environment 'uqp_local_trino'. A 502 with TRINO_UNREACHABLE means the console cannot reach http://uqp-trino.uqp.svc.cluster.local:8080/v1/info.",
+      "Keep round 2's NetworkPolicy checks from uqp-client unchanged: uqp-trino:8080 must still connect for M1's direct-call 401 check. The new console-to-Trino flow is covered by the environment call above.",
+      "Optional, console account: `kubectl -n uqp exec statefulset/uqp-mysql -- sh -c 'mysql -uroot -p\"$MYSQL_ROOT_PASSWORD\" -N -e \"SHOW GRANTS FOR uqp_console_rg@\\\"%\\\"\"'` must list only USAGE and `GRANT SELECT, INSERT, UPDATE, DELETE ON trino_rg.*`."
+    ],
+    "open": [
+      "CONSOLE, wiring 03-console.yaml. Secret uqp-console-trino-rg, keys url, user, password:\n- UQP_TRINO_RG_DB_URL from key url (value jdbc:mysql://uqp-mysql.uqp.svc.cluster.local:3306/trino_rg?sslMode=REQUIRED);\n- UQP_TRINO_RG_DB_USER from key user (value uqp_console_rg);\n- UQP_TRINO_RG_DB_PASSWORD from key password.\nWire each as valueFrom.secretKeyRef {name: uqp-console-trino-rg, key: <key>}. The URL already selects database trino_rg, so the writer's schema can be null (DATABASE()) or 'trino_rg'. This account cannot read uqp_gateway, so uqp_trino_backstop must stay on the main UQP_DB_* connection (the writer's first Jdbi).",
+      "CONSOLE, TrinoBackstop must move to the three-part tree. For check() to report IN_SYNC against the seed, it must produce exactly these rows:\n- root global, scheduling_policy 'weighted', no weight;\n- analytic, serving and other, each 'fair' with a weight;\n- selectors: analytic has three (client_tags [\"uqp.wl=ETL\"] priority 50, [\"uqp.wl=AGENT\"] 40, [\"uqp.wl=ADHOC\"] 30), serving has [\"uqp.wl=SERVING\"] 20, other has a NULL catch-all at priority 1.\nTrinoBackstopWriter.plan() today keeps one selector per group (the oldest), so it must match selectors by group and tags to handle analytic's three. Keep LOCK_NAME 'uqp-trino-backstop'; the seed takes the same lock.",
+      "CONSOLE: the local cluster has about 0.7 GB of query memory, so the seed writes MB sizes (560MB, 420MB, 210MB, 70MB). The console stores whole GB (memory_gb) and writes '<n>GB', so it cannot express these values. Saving the local cluster on the page writes at least 1GB per part, and memory limits then never take effect locally. Either accept that or store MB. Until the cluster is saved, the console has no numbers for it and the seed stands. The local Trino forwarding group's total concurrency (the sum of the analytic parts, HANDOFF §4.1) is 12.",
+      "uqp_admin still has ALL on trino_rg.*. I kept it so a console without UQP_TRINO_RG_DB_* still works. Once the console uses the new account nothing needs it, and the setup job can drop it with `REVOKE IF EXISTS ALL PRIVILEGES ON trino_rg.* FROM 'uqp_admin'@'%'`.",
+      "Finding outside these four tasks, not changed: Trino's pod has a 1-CPU limit and 1536Mi, so the JVM picks SerialGC (the test JVM showed the 'copy' and 'marksweepcompact' collectors), and jvm.config's -XX:G1HeapRegionSize=32M is ignored. If G1 is intended, add -XX:+UseG1GC to jvm.config in infra/04-trino.yaml.",
+      "DOCS: LLD 8.3 still lists the five parts and should name the console's account (Secret uqp-console-trino-rg, user uqp_console_rg, rows only on trino_rg) and the console-to-Trino 8080 flow for /v1/info. The local seed numbers live only in infra/08-mysql-setup.yaml."
+    ]
+  },
+  "workflowProgress": [
+    {
+      "type": "workflow_phase",
+      "index": 1,
+      "title": "Build"
+    },
+    {
+      "type": "workflow_agent",
+      "index": 1,
+      "label": "wire:deploy",
+      "phaseIndex": 1,
+      "phaseTitle": "Build",
+      "agentId": "a3a5ace426051185c",
+      "model": "claude-opus-5-5",
+      "state": "done",
+      "startedAt": 1796186374791,
+      "queuedAt": 1796186373819,
+      "attempt": 1,
+      "lastToolName": "StructuredOutput",
+      "lastToolSummary": "pytest in a throwaway python:3.12 container (sources copied…",
+      "promptPreview": "You are the DEPLOY engineer for the tenancy wiring. Read these first:\n- D:/code/bigdataprj/trino-gateway/handoff/HANDOFF.md, sections 2, 4 and 5;\n- D:/code/bigdataprj/trino-gateway/handoff/briefs/wiring-brief.md, part DEPLOY, the ownership rules and \"Owner priority\";\n- the round-2 deploy checker's result: the check:deploy result line in C:/Users/ouyan/.claude/projects/D--code-bigdataprj-trino-gate…",
+      "promptFramed": true,
+      "lastProgressAt": 1796188034546,
+      "tokens": 363768,
+      "toolCalls": 103,
+      "durationMs": 1659753,
+      "resultPreview": "{\"done\":[\"Task 1, Trino backstop seed: done. infra/08-mysql-setup.yaml now seeds one tree for environment uqp_local_trino. Root global: 16 running, 100 queued, 560MB, weighted. Its parts are all 'fair': analytic (12 running / 60 queued / 420MB, weight 3; selectors uqp.wl=ETL priority 50, AGENT 40, ADHOC 30), serving (6 / 20 / 210MB, weight 2; SERVING 20) and other (2 / 10 / 70MB, weight 1; catch-a…"
+    }
+  ],
+  "totalTokens": 363768,
+  "totalToolCalls": 103
+}

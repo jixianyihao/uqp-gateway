@@ -1,0 +1,209 @@
+---
+name: uqp-design-constraints
+description: "User's binding decisions for the unified query platform (UQP) built on trino-gateway; HLD/LLD v2 locations"
+metadata:
+  node_type: memory
+  type: project
+  originSessionId: c948aa53-a5ba-48f7-9690-dfe2bbfdbf04
+  modified: 2026-12-02T03:44:53.928Z
+---
+
+The user is designing a unified multi-engine query platform on top of trino-gateway. As of 2026-11-28 the current design docs are `D:\code\bigdataprj\trino-gateway\unified-query-gateway-hld-v2.md` and `...-lld-v2.md` (Chinese). On 2026-12-01 the user had the old v1 docs cleaned up (「把旧的清理掉」). The v1 HLD on the Desktop, the v1 HLD/LLD in the project folder and all scratch backups were moved to the Recycle Bin. The project folder now holds only the upstream source, hld-v2.md, the user's hld-v2.zip and lld-v2.md.
+
+Baseline since 2026-12-01: Antigravity (the user's other coding agent) rewrote both docs on purpose to match its implementation (HLD about 300 lines, LLD about 820 lines). The user confirmed that these on-disk versions are the baseline: 「就是Antigravity 它改过啊，你按最新的来进行实现啊」. My older HLD, including the §8.3 SQL templating and SQL 智能服务, survives only inside the user's hld-v2.zip. My older synced LLD survives only in the Recycle Bin (scratchpad lldsync/lld-merged.md). Where an entry below conflicts with the current docs, the docs win. Don't bring back removed content without asking.
+
+User decisions (binding):
+- Internal enterprise use: security only needs trustworthy identity, no adversarial hardening. Reinforced 2026-11-29:
+  - 「这是企业内部用的，不要搞成ToC」;
+  - 「一些ddos攻击的这种，其实就可以不用考虑」;
+  - 「用户绞尽脑汁去伪造身份的也不要费劲心机搞」.
+  Don't design against DDoS or malicious load; normal business peaks still count. Don't go out of the way to defeat deliberate identity forgery beyond trustworthy tokens. Don't add consumer-grade ceremony.
+- trino-gateway must authenticate all Trino-protocol traffic and its own UI/API; inbound auth is JWT only (entry JWT from query-console; SSO later via an IdentityProvider implementation). Final 2026-11-29 (「gateway 到trino的认证，不要和客户端扯上关系，要复用已有的trino-gateway机制，提前预设好就行」, then 「按这个改」): backends trust only the gateway. Gateway→backend auth is the upstream client-certificate JWT bridge with its binding unpatched, preset in config: one key pair and kid, jwtIssuer, jwtAudiences=[trino, adapter], overrideTrinoUser and clientCertificateRequired true. Trino and the Adapters pre-place the public key. Identity comes from UqpAuthFilter setting `ClientCertificateUserResolver.MAPPED_USER_ATTRIBUTE` = sub; the bridge reads that attribute before looking for a certificate. Pass-through was tried and rejected because it ties backend auth to client credentials. Client-tag rewriting and stripping the entry JWT on bridge-exempt paths live in a module servlet Filter (Airlift 457 `Set<Filter>`), not on the auth hook. So CP-1 ① (the OptionalBinder for ProxyRequestAuthenticator) is gone. Since 2026-11-30 the query_history hook is gone too: console registers Adapters with a path prefix in proxyTo, so upstream does not record them, and there is no upstream code change at all. See [[use-upstream-supported-mechanisms]].
+- (Superseded 2026-11-28) Client-certificate binding was planned as a reserved hook. It was dropped by the K8s-only decision below.
+- Kafka required; plain HPA only (no KEDA/Kueue).
+- Redis is required. Updated 2026-11-29 (「redis一定是好的」): treat Redis (platform-managed) as always available and design nothing around its failures. Keep a single fallback rule: if a call fails anyway, let the query through and count it. There are no degradation tables, failure-matrix rows, Redis chaos drills or Redis paging alerts.
+- Generalized 2026-11-29 (「数据库也是现成好的，主备容错都是做好的，你看看设计中做了这种中间件容错的，要去掉，我们要专注核心的逻辑」): every middleware (Redis, Kafka, the MySQL config DB, the backend databases) is ready-made, with HA and failover already done. Remove middleware fault-tolerance design: degradation logic, failover windows, buffers for outages, special timeouts, failure-matrix rows, chaos drills. Focus the docs on core logic.
+- No global queue or hot key; Adapters don't write query_history.
+- 2026-11-29, HLD review (「这些其他数据库的adapter不要作为主要功能 / spark+trino是以后的趋势」): Trino and Spark are the main line. The MySQL/CK/Doris db-adapter, and the SERVING website entry that depends on it, are on-demand extensions, not main features. In the HLD, Spark has its own §6.2, which also holds the shared Adapter mechanics; db-adapter is §6.3 「扩展」 and SERVING is §7 「（扩展）」. The phased-rollout section was deleted, so risks are now HLD §12. The knowledge base (later) writes lake tables queried via Trino, not CK.
+- 2026-11-29 (「按占用时长限」): Spark gets usage quotas too, measured as occupancy time. That is the cumulative `stats.elapsedTimeMillis` that spark-adapter reports in each page, charged incrementally at lease renewals and on the terminal page, the same way as Trino CPU. It uses the same 1-day and 7-day natural-day windows, per A×wl and per person, and returns 429 over the limit. Spark Connect doesn't return CPU, and this needs nothing from the Spark platform. Extension DBs are not charged.
+- 2026-11-29 (「合成一份」): a lake table needs one permission, whether it is reached via Trino or Spark. The data source service registers a permission name (权限名) for each catalog. By default it is the catalog itself; a Spark catalog registers the Trino catalog that reads the same metastore. The gateway swaps the catalog for that name before asking the permission center. SQL is not rewritten, so this is not the 「catalog 别名」 listed under 不做.
+- 2026-11-30 (「底层感知这个主要是dfx关联而已，权限也不再trino上做」): backends see the real user only for DFX correlation (logs, query history, audit). No permission of any kind is enforced on Trino.
+  - Trino runs its default access control, which only denies impersonation, and has no rules file.
+  - The gateway owns every permission-like rule. It rejects client session settings only for the time limits, resource_overcommit and retry_policy; Trino itself caps CPU, scan and memory at min(session, server) (2026-11-30). It exposes only /v1/statement and /v1/info; /v1/query is closed. It exempts only information_schema, system.jdbc and system.metadata from table authz, and rejects other system tables.
+  - Resource groups split by uqp.wl, not by user.
+- 2026-11-30 (「肯定不能用什么git啊，要在线管理，到时候还要集成三方的服务的」): no Git, files, ConfigMaps or pipelines for anything that is configured. Everything is managed online in console, through pages and APIs, so third-party services can integrate later. The user answered the follow-up questions as follows:
+  - Adapter groups (instance count, per-instance limit) are managed in console, which calls the container platform to scale and registers/deregisters the instances with the gateway; Adapters hold no admin rights and get their per-instance limit as a startup parameter.
+  - Only platform admins may edit 资源组 and rules. Edits are validated, versioned and can be rolled back. They can also clear counted usage by hand (「额度管理员可以手动重置吧？」, 2026-11-30): a whole 资源组 with every person in it, or one person in it; today only or with the last 7 days; immediate and logged; console calls the gateway admin API, which clears the Redis counters.
+  - Entry CIDR allowlists also live in console.
+- 2026-11-30 (「保留单独一组」): the website entry (SERVING) keeps its own gateway instance group. It runs the same code and image as the analytic group with a different config, so analytic bursts cannot slow websites. In the HLD diagram the website is drawn as just another caller of 「网关」, and §7 explains the separate group.
+- 2026-11-30 (「人的部门要进一步抽象…权限组…资源组…VIP用户可能会有单独的资源配置…要和其他系统对接集成」, then 「那要求conosle要时刻在线么？最好是网关的一个SPI模块，我们给一个默认实现」): each query is mapped to one permission group and one resource group by a gateway SPI, 归属解析, with a default implementation from us.
+  - Default implementation: the permission group is the user.
+  - Resource groups are defined independently in console (corrected 「资源组不一定是部门呢，部门内部也有可能分成多个资源组」). Members can be people, service accounts or departments, and one department may be split across several groups.
+  - Default resolution uses priority rules (「我建议搞一个优先级，这样可以单独配置的」), replacing an earlier fixed order.
+    - Each rule has conditions (person/account, department incl. sub-departments, workload type, data source, time window), a target resource group and a priority.
+    - The first match by priority wins; with no match the query goes to the default group.
+    - VIP is a high-priority person rule, and time windows cover the earlier 「随时间变化」 requirement.
+    - Resource groups are no longer split by workload type; use rules instead.
+  - Rule conditions also include the enterprise user group or role (「加上」).
+  - The enterprise splits these facts across two systems (「分在两个系统，HR 管组织，权限系统管角色…定义成插拔集成」).
+  - The final abstraction uses the user's terms (「是数据角色，资源配额组，和企业身份映射」), renamed on 2026-11-30 (「配额组？是指的资源组吧？没有这么多概念，就权限和资源两个」): 资源配额组 is now 资源组, and under the identity root there are only two lines, 权限 (数据角色) and 资源 (资源组), with no separate 配额/额度 concept (限额 is the word for limiting). Each is an SPI with our default implementation:
+    - 企业身份映射: user → enterprise person (employee id, department path, employment status). Defaults to the HR system; console uses it to revoke departed staff.
+    - 数据角色: a bundle of table grants, with tables granted to data roles; people and service accounts may hold several. Authz is per table: allow if any held role grants the needed R/W (「表对应的数据角色，人有这个数据角色权限就行」). No single role is picked per query, and audit records the granting role per table. Defaults to 权限中心.
+    - Service accounts are independent identities, not tied to a person, and are attached to a 责任主体 (「不挂在人身份…挂靠一个责任主体」).
+    - Relationship (「这一层非常关键」): identity is the root; 权限 (data roles) and 资源 (资源组) are independent and the dependency is one-way (rules may use the data roles a person holds, regardless of the query's tables). HLD §5.1 opens with this model.
+    - 资源组: the limit and routing unit (concurrency and 1-day/7-day usage limits for the group and for each person in it). Defaults to console priority 分组规则.
+  - Use these names everywhere; the earlier 权限组, 资源配额组, 归属解析, 组织信息, 角色信息 and 组织目录 are retired. Trino's own resource groups are called 「Trino 自带的资源组」.
+  - This matches enterprise big-data practice (Trino selectors with priority, YARN placement rules).
+  - The user said 「你不要参考toC的，我们是对接企业的」: don't cite public-cloud or consumer products (cloud IAM simulators, Snowflake); use enterprise in-house platforms and enterprise-integration patterns as references.
+  - Nested resource groups are deliberately not done, to keep one group counter per operation.
+  - A console 「试算」 rule preview was added (「加上」). It shows which group and rule a person or account at a given time would hit. It is preview only, unlike the rejected dry-run enforcement mode.
+  - Resource-group config is edited in console, but gateways cache it, so console need not be online all the time.
+  - Table authz asks by permission group. Quotas count by (resource group, workload type).
+  - The routing group is called 「转发组」 in the HLD.
+- 2026-11-30 (「SQL 模板作业 这个名字不够专业，你要统一下名称」): our components use one Chinese name in prose plus an uqp- deployment name:
+  - 网关 uqp-gateway
+  - spark-adapter uqp-spark-adapter
+  - SQL 解析服务 uqp-sql-parser
+  - SQL 智能服务 uqp-sql-intelligence (the user's name, 「SQL智能服务」). It builds the SQL 模板库 lake tables and later hosts the AI rewrite.
+    - The user stressed 「这个服务不影响已有服务」: it is never on the query path.
+    - Rewrite plans are published to console and applied locally by gateways.
+  - SPIs approved (「按你的改」), in addition to identity, 归属解析, table authz, source check, config source and query rewrite: 数据源目录, 库的账号密码, 审计输出, 用量计量, and the Adapter 执行驱动 SPI.
+  - Console exposes APIs for the enterprise approval flow and messaging (these are not SPIs).
+  - console uqp-console
+  - db-adapter uqp-db-adapter
+  Enterprise systems keep their own names. Avoid amateur-sounding labels such as 「…作业」.
+- 2026-11-30 (「SQLglot解析SQL，构建模板的这个也加一下吧」): the SQL parsing service also produces SQL templates. A scheduled job turns audit SQL into template tables (lake tables) that users can query through the gateway.
+- 2026-11-30 (「到时候还会有智能改写服务…替换引擎或者SQL，主要是trino，spark…这些基础的信息允许用户查询的」): a future AI rewrite service will replace slow queries' SQL or engine (Trino↔Spark) after validating that results match. The HLD reserves a 查询改写 SPI (default: no rewrite), placed after authz and before routing, and 「SQL 改写」 is no longer under 不做. The user confirmed the SPI constraints (「按你提的」):
+  - only replacements validated offline with matching results;
+  - authz is checked on the original SQL, and the replacement may read only the same tables;
+  - usage is charged to the engine that actually runs;
+  - audit records both the original and the executed SQL.
+- 2026-11-30 (「要灵活，我之前的统一查询不够灵活」): flexibility is a top goal (HLD goal 6): config online, pluggable SPIs, data sources usable as soon as they are registered. The user's old unified query service failed on this.
+- 2026-11-30 (「kakka的消费端呢？」): the data platform consumes Kafka and writes the audit tables; we only define the event format. The HLD diagram shows Kafka → 数据平台审计表.
+- 2026-11-30 (「到时候记入mysql的实例不需要重启吧？不是说支持新的类型」): adding another instance of an engine type we already support must not require a restart. Examples are another MySQL instance, a new Spark pool or a new Trino cluster. The instance is registered in the data source service or through the gateway backend API, and running gateways and Adapters pick it up from their 30s snapshots. Only a brand-new engine type needs code. This is stated in HLD §2.4 principle 3.
+- Table-level auth is best-effort; reject SQL that can't be fully parsed.
+- Added 2026-11-28 (「中间件不要我们管，涉及到配置复杂的」): the team doesn't operate middleware or own complex middleware/infra config (no Envoy sidecars, NetworkPolicy, mTLS PKI, per-Pod LBs). Use managed middleware as a client and hand the rest to the owning team, keeping only the contract in our docs.
+- Added 2026-11-28: the enterprise already has a login/auth system and a permission system that lists the tables a user may access. Identity and table permission must be pluggable adapters the user can implement against those systems.
+- 2026-11-29 (「用本机的docker destop的k8s吧？」): development and verification run on the local Docker Desktop K8s. It is kind mode with 1 control plane and 3 workers, v1.36.1, 16 CPU and about 31 GiB, and has no ingress controller or metrics-server yet. The docs stay vendor-neutral; the ACK/APIG/ALB specifics were removed.
+- 2026-11-29 (「这个有点疑问，不按用量来么？1天，7天的这样，有些并发低，但是每次都是全表查询」): quotas stay usage-based. For Trino, usage is CPU from `stats.cpuTimeMillis` (Spark was added later by occupancy time; see the 「按占用时长限」 entry), charged incrementally at renewals and on the terminal page. There are 1-day and 7-day natural-day windows, each for the department (A×wl) and for the person. Concurrency limits stay. Per-query CPU and scan caps are set on the Trino side.
+- 2026-11-29 (「不写入」): Adapter queries in the analytic group do not write query_history, so CP-1 ② (the RoutingManager hook) stays.
+- 2026-11-29 (「客户端自己重试，简单点，不要引入过多复杂性」 and 「429，说明原因」):
+  - At the drain cap, the Adapter cancels in-flight queries and exits, and clients retry on their own. There is no special error code, terminal-page wait, or read/write distinction.
+  - Retryable rejections use HTTP status: 429 for quota, concurrency and a full Adapter gate (with Retry-After and a plain-text reason), and 503 for a dependency that is temporarily unavailable.
+  - Everything else stays HTTP 200 + Trino FAILED.
+  - There is no message-prefix contract.
+- 2026-11-29 (「全部照改」, after a two-model complexity review), these simplifications were accepted:
+  - the single routing rule ships in the image;
+  - the admin API uses the pipeline's normal service-account token through our auth chain, with no admin-aud token;
+  - one EXECUTE IMMEDIATE splitter, from trino-wire-core;
+  - Spark groups use a fixed per-Pod limit, the Adapter drains itself on SIGTERM, and changing replicas means changing one number;
+  - upstream default Flyway migration;
+  - HPA scale-down window of 1h and maxUnavailable 0 instead of manual freezes;
+  - no Redis per-shard breaker and no lookup executor;
+  - the engine/group check runs once;
+  - ClickHouse uses the official JDBC driver and sets no result-row cap (that cap had silently truncated subqueries);
+  - calibration is a fixed two-week observation and quota dryRun does not place leases.
+- 2026-11-29 (「没有sidecar，全部独立的服务」): no sidecars. sqlglot runs as an independent service with one Deployment each for analytic and SERVING.
+- 2026-11-29: these complexity-review simplifications were accepted: Adapter fixed per-Pod gate P (no Redis `{c:cid}`); one Trino re-parse; full 30s snapshot pulls; page-only token issuance in phase 1; Adapter drain capped at 30 min; gateway UI and /api/public return 403; single 6-min lease TTL with no module executor; one 503 window; trimmed config, alerts and tests. Decided 2026-11-29 (「改成报失败」): a result over an Adapter guardrail's row or byte cap fails with EXCEEDED_RESULT_LIMIT, and the message tells the user to add LIMIT. Results are never truncated. Before cutover, the SERVING shadow replay must show that callers that relied on truncation have added LIMIT.
+- Added 2026-11-28 (「TLS，是trino-gateway配置到ingress，这个需要我们处理，公司可以申请证书，但是需要我们自己配置」): client TLS terminates at the Kubernetes Ingress in front of trino-gateway, not in the gateway Pod. The team writes the Ingress config itself, using a certificate requested from the company. The Ingress is ingress-nginx, which was retired upstream in March 2026.
+- Added 2026-11-28 (「是，只在 K8s」, clarified 「不允许他们在本地使用的，每个人都有一个云端的机器」): only callers inside the company's K8s clusters or on each person's own cloud machine can reach the platform. Local laptops and the office network are not allowed; people's clients run on their cloud machine. Restriction is network-level: an intranet-only entry with an allowlist of the K8s clusters' egress CIDRs. Cert binding is dropped; per-account IP binding is a possible later addition. People's tools must call with each person's own token.
+- Added 2026-11-28 (「不允许他们在本地使用的，每个人都有一个云端的机器」): local use is forbidden. Each person works from their own cloud machine, so the allowlist must also cover the cloud-machine network. Binding each personal token to that person's machine IP at issuance would be practical, but the user decided 「先不绑」(2026-11-28): no per-account IP binding for now; restriction stays network-level only. Later the user added 「绑定不了，云端的是不固定的」: cloud-machine IPs are dynamic, so per-person IP binding isn't feasible. Allowlist by network segment; per-machine restriction would need client certificates, which are out of scope.
+- Added 2026-11-28 (「留一个token可以不校验IP的口子，极少数内部可信的」): a few trusted internal tokens must be able to skip the source-network check. So the check runs in the gateway after token verification (client IP from ingress-nginx's X-Real-IP vs. allowed CIDRs per entry), not in an LB or Ingress allowlist. The entry stays intranet-only. Exempt tokens carry a flag set at issuance (admin-only, short-lived, revocable, every use audited). The user generalized this (「其实就是按照分发的token来进行不同的验证等级」): each token gets a verification level at issuance. `standard` = token plus source check; `trusted` = token only. No level means standard; an unknown level is rejected. The gateway maps each level to its checks in a small config table.
+- 2026-11-30 (「人的账号的是否可以传过来Oauth2.0 的access-token…免得每次普通用户都要先来我们系统注册登记」, then 「用户每次传递的都是有效的，我们不管失效，失效了客户端负责刷新」): people authenticate with the enterprise 统一登录 OAuth 2.0 access token and need no registration with us. The gateway acts as a resource server: JWT tokens are verified locally via the IdP's keys; opaque tokens go to IdP introspection, cached until expiry. The audience must be our platform.
+  - Approved refinement (「OK，那就行」), after the user's question about a fixed token file the client re-reads: on submit the token must be valid (401 otherwise, and the client refreshes). On paging and cancel, an expired token is accepted if it belongs to the query's submitter.
+    - This relies on Trino's native unguessable nextUri slug; the Adapters mimic it.
+    - Neither the protocol nor the backends change.
+    - The user had challenged both 「改了协议吧」 and the 「随机串」; answer such challenges with what is native to Trino.
+  - Console tokens are only for service accounts. Token type, and how tools obtain tokens, are left to integration and clients.
+- 2026-11-30, the user's answers after an external review plus a Fable review:
+  - The SSO token is opaque.
+  - Final token handling for people (supersedes the earlier paging-grace, Redis-record and platform-token ideas):
+    - One background refresher per machine keeps /root/.oauth_cache/token.json valid (「我会保证/root/.oauth_cache/token.json的access会一直有效」, 「我有十几个这样的工具，总不能每个工具都执行一遍这样的登录吧」). It also writes the token into ~/.trino_config for the stock CLI and registers each new token with the gateway right away. Tools read the token once at start; pasting a token into a tool for a long-lived connection is not allowed (「就不会允许他们直接这样连接工具」). There is no browser external-auth flow.
+    - SSO tokens live only 30 minutes and native CLI/JDBC read the token once, so the gateway keeps its own mapping (the user's idea: 「我们网关内部做个映射不行么？即使access_token失效了…在我们网关内部没有失效」). It introspects a token on first sight (it must be valid then), stores token→identity in the config DB with a per-instance local cache (not Redis), and trusts it for 12h from first validation (configurable), ignoring SSO-side expiry.
+    - Since 2026-11-30 (「按修正后的改」) only submission checks the token, source and revocation list; paging and cancel follow native Trino and rely on the nextUri slug, so accepted queries always finish. Revoke-by-person is a (person, time) entry; long-term blocking is SSO disabling the account.
+    - I first wrongly claimed trino-cli needed no adaptation, then proposed exchanging for a platform token; the user preferred the gateway-side mapping.
+  - Design for about 4M queries/day.
+  - Unmatched queries share one company-wide default 资源组.
+  - A 责任主体 can be a person or a team.
+  - Also adopted:
+    - Console registers and deregisters Adapter backends; Adapters hold no admin API rights.
+    - The gateway sends a submission record per admitted query, joined with the executor's completion record by query id; the tags carry only 资源组, workload type and data source.
+    - 是否在职 is dropped.
+    - The page limit is an explicit 16MB.
+    - The template ID includes the data source and the tables.
+    - Normalization runs in-process inside SQL 智能服务 with a versioned package shared with SQL 解析服务 (2026-11-30; the separate parser group was dropped).
+  - Rejected from the external review: Kafka-based metering, and the claim that USE is ambiguous.
+- Added 2026-11-28 (「到时候都在页面上管理」): token issuance (with level), revocation, per-entry allowed CIDRs and service-account registration are managed on a web page (query-console). Since 2026-11-30 console writes the effective configs (allowlists, revocations, 资源组 and rules) into the config DB and the gateways read them every 30 s, so console can be offline.
+- Corrected 2026-11-28 (「不是管理和控制分离，是管理控制和运行面分离」): there are two planes. The 管理控制面 is console pages, APIs, storage and pipelines; it defines and issues config and control actions. The 运行面 is the gateway, the Adapters, and Trino/Spark execution; it only executes from snapshots and has no human-facing management UI. Recommendation: humans stop using the gateway's own UI.
+- Added 2026-11-28 (「trino-gateway本身就有rules…不灵活，没有随时间的变化」): routing must be able to vary over time. Put optional time windows into policy entries, each overriding groups and concurrency limits. The module evaluates them at submission time and in-flight queries stay sticky. Keep the single fixed upstream rule; FILE rules can't use java.time and EXTERNAL routing would need an extra service.
+- Added 2026-11-28 (「一定要可拓展，管理控制分离」, naming superseded by the line above): keep the management plane separate from the control plane. The management plane (console pages, APIs, DB) validates, approves, versions and publishes config. The control plane (gateway, Adapters) only pulls versioned snapshots, keeps the last good one, and never calls management per request. Extensibility: ConfigSource<kind> is file (Git) or console per kind; AccessCheck SPI behind verification levels; auth and permission adapters. Default: quota, routing and Adapter groups stay in Git and can move to the page later by flipping their source.
+- Added 2026-11-28 (「都能直连」): every database is directly reachable from the gateway's cluster. All Adapters therefore run in the gateway's own K8s cluster, grouped by analytic/SERVING × the target DB's datacenter. No cross-cluster per-Pod exposure and no cross-DC TLS to Adapters.
+- Added 2026-11-28 (「审计落库交给数据平台，Spark 也交出去」): the data platform owns audit storage; we only produce Kafka events and keep the event schema as the contract. The Spark platform team owns Spark Operator and the per-pool SparkConnectServer; we keep only spark-adapter and the connection contract.
+- 2026-11-28: a forked session (local_a9ef97a9…) became the single writer for the HLD/LLD v2 revision; this session sends it research deltas.
+
+- 2026-11-30 (「按修正后的改」, after a critical self-review the user corrected): also adopted: 429 for usage over the limit carries no Retry-After, while concurrency or Adapter full carries a few seconds; Trino's Kafka listener sends completion events only; health checks time out after 5 s; ingress cookie affinity; the Adapter protocol layer reuses Trino client-library classes (not Kyuubi). query_history keeps SQL per the upstream default; the user rejected truncating it (「错了吧」). SQL 智能服务 stays our own service (the user doubted a PySpark job: 「你确定么？」).
+- 2026-11-30, after an independent review:
+  - Routing inside a forwarding group is left to trino-gateway's own strategy (「trino的gateway有自己策略，你不要管」). My earlier load-based routing pick is withdrawn: it would need a health-check account on Trino.
+  - Each Spark pool's total concurrency is counted by the gateway in Redis. The user picked 「池的总并发由网关计」 when I asked. A full pool returns 429 with a few seconds of Retry-After. Each spark-adapter keeps only a looser safety cap.
+  - Heartbeats follow native Trino. The gateway forwards them and renews the slot.
+  - The token refresher on each cloud machine is existing software, not ours (「云端机器那边已有的」). It must also write ~/.trino_config and call the token registration endpoint.
+  - query_history retention is configured to 8h; the upstream default is 4h.
+  - Both routing fallbacks are turned off.
+  - The backend-list cache is turned on.
+- 2026-11-30 (「这些配额，限制都要有UI控制啊」): platform admins edit every quota and limit in console pages, and nothing restarts.
+  - Per-query limits belong to the 资源组. The gateway carries them on each submission (Trino session properties).
+  - Trino's own resource groups use Trino's database configuration, written by console.
+  - 护库规则 moved from the data source service to console.
+  - Adapters store no limit config: the gateway carries per-instance caps and guard rules on each request.
+  - Only Trino cluster hard caps and internal technical parameters stay in deployment config.
+  - console also shows current usage.
+- 2026-11-30 (「sqlglot模板化…怎么提取共性的」, then 「多个条件，顺序不一样，维度不一样的，过滤条件包含关系的这种呢？」): templating is defined in HLD §8.3 and was verified with sqlglot.
+  - A template erases constants, lists, LIMIT/OFFSET, comments (hints kept), formatting, identifier case, table-name qualification (to permission names), table aliases and the order of AND/OR conditions.
+  - Different dimensions or filters give different templates, grouped into a family (same tables and joins).
+  - Within a family, B is narrower than A when B's filters strictly contain A's. Value-range containment is not visible in templates.
+- 2026-12-01 (「开始同步」): the LLD v2 was rewritten to match the HLD. It has chapters 0–9 and no process information. The pre-sync LLD backup went to the Recycle Bin with the 2026-12-01 cleanup.
+  - Defaults I chose during the sync, NOT yet confirmed by the user:
+    - a team 责任主体 is an HR department;
+    - platform admins are listed in console.admin-accounts;
+    - the offboarding flow gets a revoke-only account (console.revoke-accounts);
+    - console calls the gateway management APIs through in-cluster Services; only /v1/statement, /v1/info and /uqp/v1/token are on the ingress;
+    - the website group reads our uqp_* tables from the analytic config DB;
+    - Redis Cluster hash tags, with separate scripts for the 资源组 and the Spark 池;
+    - two-step PREPARE is unsupported on non-Trino data sources;
+    - console sends overrun notifications by polling usage every minute;
+    - changing a db Adapter group's instance count needs an approval reference;
+    - 护库规则 defaults come from HLD §6.4.
+  - Ask before changing any of these.
+- 2026-12-01, the user's decisions on the Antigravity implementation (code in D:/code/bigdataprj/trino-gateway/uqp-platform and the gateway plugin on branch feat/uqp-gateway):
+  - Upstream changes are allowed: the user said 「没说不改上游代码」. Keep the trino-gateway core extension points and fix their bugs. The HLD's 「不改上游代码」 wording was my overstatement and must be corrected.
+  - Metering stays Kafka-based, in the separate uqp-usage-meter. This overrides the HLD's gateway-side metering.
+  - The website entry uses the standard Trino protocol first. Sync/async HTTP query APIs come later as an addition (「先走trino，但是后续要增加同步异步接口」).
+  - Implement the real Spark Connect driver now and test it against a real local Spark Connect server, even at 1-2 GB extra memory (「现在就接真实驱动」).
+  - The user wants a mature project delivered (「最后交付给我一个成熟的工程」): core code reviewed, a console UI that controls every limit, build/deploy scripts, docs and tests.
+  - The user asked to keep the local K8s lean (「k8s里面缩减下资源」). Gateways and the serving db-adapter run 1 replica locally; the Trino heap is 1g.
+
+- 2026-12-01, tenancy requested (「还要加入租户的能力 / 不是纯硬件隔离的那种，就是后台的这些trino+spark独立资源的概念」). Why (「各业务线独立的资源，按租户分配和管理 / 单独建设trino，也可能会有浪费」):
+  - a tenant is a business line (业务线) with its own Trino and Spark resources, allocated and managed per tenant;
+  - backends must be shareable between tenants, because a Trino cluster per business line would be wasteful.
+  - The user picked 方案一 (「按方案一」): platform admins give tenants shares on Trino forwarding groups and Spark pools, and tenant admins manage their own resource groups, rules, temporary raises, usage and service accounts. This explicitly reverses "only platform admins edit 资源组/rules". Each tenant also has its own default resource group.
+  - The design is in HLD §5.5 and LLD §11, revised after a four-way review. It is awaiting the user's approval; no code before that.
+  - Quota model, final (2026-12-01 22:35). The user said 「配额不要和物理资源强绑定」, then 「恩，大道至简，不要过度抽象过度管理」:
+    - A tenant's quota is a logical cap per engine: the most queries running at once on Trino, and the most on Spark. It is not tied to any cluster or pool.
+    - Which Trino forwarding groups and Spark pools a tenant may use is a separate allow-list with no numbers. One tenant on a backend makes it dedicated; several make it shared.
+    - Physical capacity is protected separately: Trino's own backstop resource groups (global → analytic/serving/other) and the Spark pool total that the gateway counts.
+    - Quotas are not reconciled with capacity. There are no guarantees or reservations, and no sum-versus-total display.
+    - The gateway counts each tenant per engine in Redis (uqp:conc:tenant_z:{tenant}:<engine>) and returns 429 when full.
+  - Principle the user confirmed (「trino只管执行的，gateway才会做一些这些管理分流的，gateway意义也是这个吧」, then 「需要」 to my proposal):
+    - Trino and Spark only execute; the gateway does all governance and routing.
+    - Tenant shares are therefore enforced only in the gateway: Redis counts in-flight queries per tenant on each Trino forwarding group and Spark pool, and returns 429 when a share is full.
+    - Trino has no tenant groups. It keeps only the per-cluster backstop by workload type, which console writes.
+    - A tenant's memory is bounded indirectly, by share × per-query memory limit.
+  - My calls, which the user can veto:
+    - share sums may exceed the total, at the platform admin's choice per backend (first come when busy);
+    - website queries stay outside tenant shares (the serving group uses no Redis; Trino's backstop serving group protects it);
+    - only platform admins edit which data sources website accounts may query;
+    - a platform per-query ceiling bounds tenant admins (Spark ≤ 3 h);
+    - backstop memory values are written as absolute GB, because percentage changes don't hot-reload in Trino 484.
+
+**Why:** these came from the user's own replies during the v2 rewrite and override anything in v1.
+**How to apply:** keep later edits consistent with these and with the v2 docs; don't add security hardening beyond identity unless asked. See [[lean-design-docs]].

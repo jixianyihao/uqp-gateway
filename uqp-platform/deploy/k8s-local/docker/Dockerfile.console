@@ -1,0 +1,7 @@
+FROM amazoncorretto:25@sha256:d4b9047349107b5c5a3c67f89853c48a83d4c769d4196a03f675a4c365737f7b
+WORKDIR /app
+COPY uqp-console/target/uqp-console-1.0.0-SNAPSHOT.jar /app/uqp-console.jar
+# Runs as a fixed non-root user; the root filesystem can be read-only (the JVM only writes to /tmp).
+USER 10001:10001
+EXPOSE 8443
+ENTRYPOINT ["java", "-XX:+UseG1GC", "-XX:MaxRAMPercentage=75.0", "-XX:+ExitOnOutOfMemoryError", "-jar", "/app/uqp-console.jar"]

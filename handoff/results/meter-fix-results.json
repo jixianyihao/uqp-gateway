@@ -1,0 +1,250 @@
+{
+  "summary": "Fix the confirmed usage-meter findings (the owner keeps Kafka-based metering), then check the fixes",
+  "agentCount": 2,
+  "logs": [],
+  "result": {
+    "fix": {
+      "results": [
+        {
+          "id": "F04",
+          "status": "fixed",
+          "files": "D:/code/bigdataprj/trino-gateway/uqp-platform/uqp-usage-meter/src/main/java/io/uqp/meter/MeterEvent.java (new; cpuTimeMs)",
+          "test": "TestMeterEvent.cpuTimeIsDecimalSecondsAtAnySize (0.193, 9999, 10000, 12345.678, 24000, 1e6...), realTrinoListenerRecord (real Trino 484 record, \"cpuTime\":1.732000000), cpuTimeStringsNeedAnExplicitUnitOrIsoForm, invalidCpuTimeIsAFormatError",
+          "note": "A numeric cpuTime is now always read as decimal seconds, using exact BigDecimal. The '< 10000' guess is gone. A string needs a unit (ns/us/ms/s/m/h/d) or ISO form (PT1.5S); a bare number string also means seconds. Negative, missing, garbage or absurdly large values are counted as parse_error and skipped; they never crash the loop."
+        },
+        {
+          "id": "F05",
+          "status": "fixed",
+          "files": "D:/code/bigdataprj/trino-gateway/uqp-platform/uqp-usage-meter/src/main/java/io/uqp/meter/MeterLoop.java (new), D:/code/bigdataprj/trino-gateway/uqp-platform/uqp-usage-meter/src/main/java/io/uqp/meter/UsageStore.java (new; isRetryable)",
+          "test": "TestMeterLoop.redisOutageRewindsAndLosesNothing, badRecordsAreCountedAndDoNotBlockTheRest, aFailedCommitIsNotFatal; TestUsageStore.outagesAreRetriedAndRecordDataErrorsAreNot, retryAfterTheSlotRecordWasTakenStillFreesEverything",
+          "note": "Offsets are committed per partition only up to the last record actually applied (commitSync(Map)). On any Redis outage the rest of the batch is rewound with seek() and retried with back-off from 1 s to 30 s. Outages include connection loss, timeouts, OOM, READONLY, LOADING, BUSY, CLUSTERDOWN, auth errors and unknown errors. Only record-specific data errors (WRONGTYPE, not an integer) and unparseable records are skipped and counted (redis_error, parse_error). Re-applying is safe because of the dedupe mark and the idempotent release. A failed commit is logged, not fatal. On real Redis 7.4, OOM and READONLY fail before any write, so a rewind leaves nothing half done."
+        },
+        {
+          "id": "F06",
+          "status": "fixed (meter part)",
+          "files": "D:/code/bigdataprj/trino-gateway/uqp-platform/uqp-usage-meter/src/main/java/io/uqp/meter/MeterLoop.java, D:/code/bigdataprj/trino-gateway/uqp-platform/uqp-usage-meter/src/main/java/io/uqp/meter/UsageMeterApp.java",
+          "test": "TestMeterLoop.livenessFollowsPolling (HTTP /livez 200, then 503 after 120 s without a poll, 200 again, 503 once dead), stopEndsTheLoopAndOtherErrorsEscape; smoke run of the shaded jar (/livez 200 while Kafka is unreachable)",
+          "note": "If any exception escapes the consumer loop, the meter logs it, closes the consumer and Redis, and exits with code 1. /livez returns 503 when the loop is dead or no poll has completed for 120 s. Batches stop after 30 s so polls keep coming. Kafka or Redis outages do not fail /livez, because a restart would not help; they show in the lag gauge instead. The manifest probe change and the gateway's release on a terminal POST are listed under other changes."
+        },
+        {
+          "id": "F07",
+          "status": "fixed (meter part)",
+          "files": "D:/code/bigdataprj/trino-gateway/uqp-platform/uqp-usage-meter/src/main/java/io/uqp/meter/MeterEvent.java",
+          "test": "TestMeterEvent.websiteAndUntaggedTrinoQueriesAreNotCharged, trinoRecordWithoutClientTagsIsNotCharged, websiteAndNonCompletionAdapterRecordsAreNotCharged, theGatewaysTagsComeLastAndWin; TestMeterLoop.websiteRecordsNeverReachRedis",
+          "note": "These records are skipped before any Redis call: Trino records with no uqp.rg tag or with uqp.wl=SERVING, and adapter records with an empty or missing resourceGroup or marked as website (usage=serving, workload=SERVING or entry=serving). No rg_default fallback remains. Today's adapter output is already handled, because website queries carry workload/usage. If tags repeat, the last one wins, which is the gateway's."
+        },
+        {
+          "id": "F08",
+          "status": "fixed (meter part)",
+          "files": "D:/code/bigdataprj/trino-gateway/uqp-platform/uqp-usage-meter/src/main/java/io/uqp/meter/MeterEvent.java (sparkOccupancyMs)",
+          "test": "TestMeterEvent.failedOrCancelledSparkIsChargedItsOccupancy (FAILED/CANCELED with sparkExecTimeMs 0, wallTimeMs 7,200,000 gives 7,200,000), finishedSparkUsesExecutionTime, lldAdapterFieldsWin; TestMeterLoop.appliesAndCommitsEveryRecord",
+          "note": "The Spark charge is the first positive value of: usageMs (LLD §4.3), sparkExecTimeMs, elapsedMs, wallTimeMs. A sparkExecTimeMs that is present but 0 no longer blocks the fallback to wall time. What the adapter must send is listed under other changes."
+        },
+        {
+          "id": "F14",
+          "status": "fixed",
+          "files": "D:/code/bigdataprj/trino-gateway/uqp-platform/uqp-usage-meter/src/main/java/io/uqp/meter/MeterEvent.java (end time), D:/code/bigdataprj/trino-gateway/uqp-platform/uqp-usage-meter/src/main/java/io/uqp/meter/UsageStore.java (usageDay, expireAt), D:/code/bigdataprj/trino-gateway/uqp-platform/uqp-usage-meter/src/main/java/io/uqp/meter/MeterLoop.java, D:/code/bigdataprj/trino-gateway/uqp-platform/uqp-usage-meter/src/main/java/io/uqp/meter/UsageMeterApp.java",
+          "test": "TestUsageStore.cpuIsChargedToTheDayTheQueryEnded (a query ending 23:59:59 yesterday at +08:00 is charged to yesterday though processed today), usageDayFollowsTheEndTimeAndTheSevenDayWindow; TestMeterLoop.recordsOlderThanTheWindowAreSkipped; TestMeterEvent.endTimeFormats, unusableEndTimeFallsBackToTheKafkaRecordTime",
+          "note": "The day is taken from the query's end time in UQP_USAGE_DAY_OFFSET. Sources, in order: Trino endTime; adapter endTime, timestamp or recordTime; otherwise the Kafka record time. A future day counts as today. A record whose day has left the 7-day window is skipped and counted as stale. A new consumer group still starts from the oldest record, which is now safe: records count in their own day, stop counting after 7 days, and are deduplicated while their day bucket exists. A replay therefore only fills gaps, and can rebuild usage after a Redis data loss."
+        },
+        {
+          "id": "F15",
+          "status": "fixed (meter part)",
+          "files": "D:/code/bigdataprj/trino-gateway/uqp-platform/uqp-usage-meter/src/main/java/io/uqp/meter/UsageStore.java (CLAIM_SLOT, RECORD_USAGE, apply)",
+          "test": "TestUsageStore.releasesTheSlotTheGatewayHolds, completionBeforeBindLeavesATombstone, dbAdapterRecordsReleaseWithoutUsage, theSlotRecordWinsWhenItDiffersFromTheEvent, retryAfterTheSlotRecordWasTakenStillFreesEverything; both scripts also run by hand on real Redis 7.4.10",
+          "note": "Implemented as in LLD §3.3(5). If uqp:slot:q:{qid} exists, the meter reads rg/acct/pool from it, deletes it, and removes the query from the group set, the account set and that pool's set. If it does not exist, the meter writes uqp:done:{qid} for 60 s so a late bind releases at once. The pool comes from the slot record, falling back to the event's sparkPool; the hard-coded pool-a is gone. The slot record is taken before the sets are cleared, so a renewal running at the same time cannot put the query back."
+        },
+        {
+          "id": "F16",
+          "status": "fixed (the Redis Cluster client switch and batch pipelining are open items)",
+          "files": "D:/code/bigdataprj/trino-gateway/uqp-platform/uqp-usage-meter/src/main/java/io/uqp/meter/MeterMetrics.java (new), D:/code/bigdataprj/trino-gateway/uqp-platform/uqp-usage-meter/src/main/java/io/uqp/meter/UsageMeterApp.java (/metrics), D:/code/bigdataprj/trino-gateway/uqp-platform/uqp-usage-meter/src/main/java/io/uqp/meter/UsageStore.java (keys, per-slot scripts, EVALSHA)",
+          "test": "TestMeterLoop.livenessFollowsPolling (/metrics content), redisOutageRewindsAndLosesNothing (lag 5 s during the outage, 0 once caught up); TestUsageStore.keyLayoutMatchesTheGatewayAndEachCallStaysInOneClusterSlot, scriptsAreReloadedAfterTheScriptCacheIsFlushed, cpuIsChargedToTheDayTheQueryEnded (TTLs)",
+          "note": "Metrics, served on /metrics on the health port (8081 in the manifest): uqp_usage_meter_processed_total{meter=cpu|spark|none, result=ok|duplicate|skipped|stale|parse_error|redis_error}, uqp_usage_meter_redis_retries_total, uqp_usage_meter_lag_seconds (age of the record being applied, 0 when caught up) and uqp_slot_released_total{trigger=meter_fallback}. Cluster safety: every call declares its keys and stays in one slot. Hash tags are {queryId} for the slot record and tombstone, {rg} for the sets, usage and dedupe mark, and {pool} for the pool set. Scripts run with EVALSHA and reload on NOSCRIPT. Gateway's current code is still untagged, so the layout follows LLD §3.2 (see other changes). Dedupe: the key is now uqp:metered:{rg}:<qid>, so marking and adding stay in one atomic script. The mark and that day's totals expire together at the start of day+9; with the 7-day cutoff no replay can be counted twice. Each Trino or Spark query leaves one key of about 110 bytes for at most 9 days; db-adapter records leave none."
+        },
+        {
+          "id": "F27",
+          "status": "fixed (meter part)",
+          "files": "D:/code/bigdataprj/trino-gateway/uqp-platform/uqp-usage-meter/src/test/java/io/uqp/meter/TestMeterEvent.java, D:/code/bigdataprj/trino-gateway/uqp-platform/uqp-usage-meter/src/test/java/io/uqp/meter/TestUsageStore.java, D:/code/bigdataprj/trino-gateway/uqp-platform/uqp-usage-meter/src/test/java/io/uqp/meter/TestMeterLoop.java, D:/code/bigdataprj/trino-gateway/uqp-platform/uqp-usage-meter/src/test/java/io/uqp/meter/Fixtures.java, D:/code/bigdataprj/trino-gateway/uqp-platform/uqp-usage-meter/src/test/resources/trino-query-completed.json, D:/code/bigdataprj/trino-gateway/uqp-platform/uqp-usage-meter/pom.xml (test dependency com.github.fppt:jedis-mock:1.1.11); deleted TestUsageMeterParsing.java",
+          "test": "92 tests: TestMeterEvent 72, TestUsageStore 12, TestMeterLoop 8",
+          "note": "Parsing is tested with a real Trino 484 listener record (plan fields cut) and the real adapter record shape. The Redis scripts run for real in jedis-mock 1.1.11, the last release built on the same jedis 5.2.0; it is test scope only and not in the shaded jar. The consumer loop is driven by Kafka's MockConsumer, with Redis connection drops injected on chosen commands. /livez and /metrics are tested over HTTP. The scripts were also run once against redis:7-alpine (7.4.10) with the same results. jedis-mock differs from real Redis on HMGET of a missing key; the claim script checks EXISTS first, which is correct on both. The E2E part of F27 is not mine."
+        },
+        {
+          "id": "F12 (meter log line)",
+          "status": "fixed",
+          "files": "D:/code/bigdataprj/trino-gateway/uqp-platform/uqp-usage-meter/src/main/java/io/uqp/meter/UsageMeterApp.java",
+          "test": "Smoke run of the shaded jar with redis://:secret-pw@...: the startup line logs redis=127.0.0.1:2, and the password appears 0 times",
+          "note": "The F12 finding also asked to stop logging the full Redis URI. The startup line now logs host and port only. The parent-pom SLF4J fix is the deploy fixer's; with it, the meter's logs now appear."
+        }
+      ],
+      "build": "Built in the Docker builder: image uqp-maven-builder:25, Maven cache uqp-m2-cache, sources (parent pom + uqp-usage-meter, no target/) copied in with tar. Command: mvn -B -T 1 -f uqp-usage-meter/pom.xml verify. Result: BUILD SUCCESS. Tests run: 92, Failures: 0, Errors: 0, Skipped: 0. The parent's SLF4J dependencyConvergence rule passed. The shaded jar builds, and the test-only Redis is not shaded into it. Smoke run of the shaded jar with Kafka and Redis unreachable: the startup line is logged with Redis host:port only, /livez answers 200, /metrics serves all series, and SIGTERM shuts down cleanly. The Lua scripts were also run against a real Redis 7.4.10 (redis:7-alpine, one container) and matched the unit tests: claim/tombstone with TTL 60, dedupe, EXPIREAT, release-only. WRONGTYPE is reported as a record error; OOM and READONLY fail at the claim step before any write. No cluster changes and no git commits were made. Only files under uqp-platform/uqp-usage-meter were edited.",
+      "other_changes_needed": [
+        "GATEWAY (GW-ROUTE, quota/RedisQuotaManager.java), required in the same deploy. Use exactly these Redis keys; the braces are Cluster hash tags. (1) Slot record uqp:slot:q:{<queryId>}: a hash that keeps the field names rg, acct and pool; the meter reads it and deletes it. (2) Tombstone uqp:done:{<queryId>}: the meter writes it for 60 s; bind must check it. (3) Concurrency sets uqp:conc:rg_z:{<rg>}, uqp:conc:acct_z:{<rg>}:<account> and uqp:conc:pool_z:{<pool>}. (4) Usage uqp:usage:rg:{<rg>}:<cpu|spark>:<yyyyMMdd> (string) and uqp:usage:acct:{<rg>}:<cpu|spark>:<yyyyMMdd> (hash, account -> ms); acquire (7 days), queryUsage and resetUsage must read these names. uqp:metered:{<rg>}:<queryId> is used only by the meter. Today RedisQuotaManager still uses untagged names. If the gateway ships without this change, the gateway never sees the usage (limits never trigger and e2e E2 'cpu1dMs > 0' fails), and the meter's fallback release finds nothing. If GW-ROUTE prefers other spellings, the eight key builders in uqp-usage-meter/src/main/java/io/uqp/meter/UsageStore.java and the layout test are the only places to change.",
+        "GATEWAY (GW-ROUTE), bind when split per Cluster slot: check uqp:done:{qid} and write uqp:slot:q:{qid} in one {qid}-slot script. Add the queryId to the ZSETs before that step, and remove it again if the result is ALREADY_DONE. Then a completion the meter processes in between cannot leave a member behind. The current single-script BIND_LUA already behaves this way on single-node Redis.",
+        "GATEWAY (GW-ROUTE, UQP-GW-10): when the adapter returns the whole result in the POST response (no nextUri), release the pending slot in onQuerySubmitted instead of binding it. Fast db-adapter queries then do not depend on the meter or on Kafka (the F06 slot-leak consequence, HLD §5.3).",
+        "GATEWAY (GW-ROUTE, UQP-GW-26): when client tags are passed through, keep stripping client-supplied uqp.* tags, and append the gateway's uqp.rg/uqp.wl/uqp.ds/uqp.pool tags last. The meter takes the last occurrence of each.",
+        "ADAPTER (AdapterServer.publishAuditOnce), for F07 and F08. Send recordType=COMPLETED. Send account (the JWT subject). Send resourceGroup only from the uqp.rg tag; omit it or send an empty value when the tag is missing, never the invented rg_default. Send sparkPool from the uqp.pool tag. For Spark, send usageMs = milliseconds from submit to the terminal state, for FINISHED, FAILED and CANCELED alike; for db-adapter, omit it or send 0. Send endTime at the terminal state, as an ISO-8601 instant or epoch milliseconds. Keep engine, workload and usage. Publish exactly one COMPLETED per query, including cancel, the idle reaper and drain timeout; otherwise those Spark queries are never charged and their slots wait for the TTL.",
+        "DEPLOY (deploy/k8s-local/apps/07-usage-meter.yaml), for F06. Keep livenessProbe httpGet /livez on port 8081; it now returns 503 when the consumer loop is dead or has not polled for 120 s. Add timeoutSeconds: 3 and failureThreshold: 3 (periodSeconds 10). The process also exits with code 1 when the loop dies, so the default restartPolicy restarts it. Optionally scrape /metrics on the same port. LLD §8.2 says 8090; to follow it, set UQP_HEALTH_PORT=8090 and move the probe port, containerPort and Dockerfile.meter EXPOSE together.",
+        "DEPLOY (Redis sizing, infra/02-redis.yaml): every charged Trino or Spark query keeps one dedupe key of about 110 bytes for up to 9 days, roughly 1 GB per million charged queries per day. 256 MB is fine locally. Keep maxmemory-policy noeviction, because eviction would drop slots and usage.",
+        "E2E (deploy/k8s-local/scripts/verify-all-e2e.py): no change needed, provided the gateway reads the same keys in the same deploy. Optional: add the LLD E2 replay step (deliver the same COMPLETED record twice and check that usage does not change); the meter now supports it."
+      ],
+      "open": [
+        "The gateway's Redis layout has not changed yet: RedisQuotaManager.java is untouched since 10:22, and GW-ROUTE had not started when I finished. The meter and the gateway must ship together, or metering silently stops affecting limits. Old untagged keys in the local Redis become unused; they are harmless and can be deleted after the switch.",
+        "No Redis Cluster client switch was added. All keys and calls are Cluster-safe, but the meter still uses a single-node client (JedisPooled via UnifiedJedis), like the gateway. Switch both together if Redis Cluster is adopted.",
+        "No per-batch pipelining. Each record takes up to 3-4 short round trips, about 1,500 records/s per replica. That covers the HLD peak with 2 replicas; add pipelining only if the lag gauge shows a need.",
+        "LLD text to update by the owner. §3.2: the dedupe key is uqp:metered:{rg}:<queryId> and lasts until the start of the event's day + 9, not 48 h. §3.3(5): record_usage is split into calls of one Cluster slot each (claim slot record, group usage, pool). §3.4: records whose day has left the 7-day window are skipped. §9.1: add the stale and redis_error results, uqp_usage_meter_redis_retries_total, and the /livez rule (503 when the loop is dead or has not polled for 120 s). /metrics is served on the health port (8081) rather than 8090.",
+        "Not scripted: after a Redis data loss, operators can reset the meter's consumer group to 7 days back to rebuild usage. This is safe by design, but the procedure is not documented in an ops script."
+      ]
+    },
+    "check": {
+      "results": [
+        {
+          "id": "F04",
+          "status": "fixed (verified, no change needed)",
+          "files": "D:/code/bigdataprj/trino-gateway/uqp-platform/uqp-usage-meter/src/main/java/io/uqp/meter/MeterEvent.java (cpuTimeMs)",
+          "test": "TestMeterEvent.cpuTimeIsDecimalSecondsAtAnySize (0.193, 9999, 10000, 12345.678, 24000, 1e6 ...), realTrinoListenerRecord (real Trino 484 record, \"cpuTime\":1.732000000 -> 1732 ms), cpuTimeStringsNeedAnExplicitUnitOrIsoForm, invalidCpuTimeIsAFormatError. Checker's real-Redis run also applied the real Trino record end to end (+1732 ms in the group's day bucket).",
+          "note": "Confirmed. A numeric cpuTime is always read as decimal seconds, using exact BigDecimal, so the old jump at 10,000 s is gone (24,000 s is now charged 24,000,000 ms). A string needs a unit or the PT... form. Negative, missing, garbage or absurdly large values count as parse_error and are skipped; they never stop the loop."
+        },
+        {
+          "id": "F05",
+          "status": "fixed (verified; checker made one small correction)",
+          "files": "D:/code/bigdataprj/trino-gateway/uqp-platform/uqp-usage-meter/src/main/java/io/uqp/meter/MeterLoop.java; D:/code/bigdataprj/trino-gateway/uqp-platform/uqp-usage-meter/src/main/java/io/uqp/meter/UsageStore.java (isRetryable; checker narrowed RECORD_DATA_ERROR); D:/code/bigdataprj/trino-gateway/uqp-platform/uqp-usage-meter/src/test/java/io/uqp/meter/TestUsageStore.java; D:/code/bigdataprj/trino-gateway/uqp-platform/uqp-usage-meter/src/test/java/io/uqp/meter/TestMeterLoop.java",
+          "test": "TestMeterLoop.redisOutageRewindsAndLosesNothing, badRecordsAreCountedAndDoNotBlockTheRest, aFailedCommitIsNotFatal, offsetsAreNeverAutoCommitted (new); TestUsageStore.outagesAreRetriedAndRecordDataErrorsAreNot (extended with real Redis 7.4 replies, 'ERR DB index is out of range', MASTERDOWN, 'would overflow', 'hash value is not an integer'), retryAfterTheSlotRecordWasTakenStillFreesEverything. Checker's real Redis 7.4.10 run: OOM and READONLY are retried and write nothing; WRONGTYPE is a record error.",
+          "note": "Confirmed: offsets are committed per partition only up to the last applied record; on a Redis outage the rest of the batch is rewound and retried with a 1-30 s back-off. Checker fix: the rule that decides 'drop this record' matched any reply containing 'out of range', so a setup error such as 'ERR DB index is out of range' would have dropped every record and lost the usage instead of retrying. It now matches only WRONGTYPE, 'not an integer' and 'would overflow' (an overflowing total, which before would have been retried forever). Correction to the fixer's note: on real Redis 7.4, OOM stops the claim before any write only when a tombstone must be written; when the slot record exists, the record is applied in full despite OOM. Either way nothing is left half done, and every step is safe to repeat. Added a test that auto-commit stays off, since this guarantee depends on it."
+        },
+        {
+          "id": "F06",
+          "status": "fixed (meter part, verified)",
+          "files": "D:/code/bigdataprj/trino-gateway/uqp-platform/uqp-usage-meter/src/main/java/io/uqp/meter/MeterLoop.java; D:/code/bigdataprj/trino-gateway/uqp-platform/uqp-usage-meter/src/main/java/io/uqp/meter/UsageMeterApp.java",
+          "test": "TestMeterLoop.livenessFollowsPolling (HTTP /livez 200, 503 after 120 s without a poll, 200 again, 503 once dead), stopEndsTheLoopAndOtherErrorsEscape. Checker's smoke run of the shaded jar: with no topics the loop dies, 'Consumer loop died' is logged and the process exits with code 1; with Kafka and Redis unreachable /livez answers 200; SIGTERM exits after a clean close.",
+          "note": "Confirmed. If the consumer loop dies, the meter logs the error, closes the consumer and Redis, and exits with code 1. /livez returns 503 when the loop is dead or has not polled for 120 s. Correction to the fixer's note: a Redis outage shows in the lag gauge and in uqp_usage_meter_redis_retries_total, but a Kafka outage does not raise the lag gauge (it stays 0 while nothing can be fetched). The probe change and the gateway's release on a terminal POST are listed under other changes."
+        },
+        {
+          "id": "F07",
+          "status": "fixed (meter part, verified)",
+          "files": "D:/code/bigdataprj/trino-gateway/uqp-platform/uqp-usage-meter/src/main/java/io/uqp/meter/MeterEvent.java; D:/code/bigdataprj/trino-gateway/uqp-platform/uqp-usage-meter/src/test/java/io/uqp/meter/TestMeterEvent.java (checker added currentAdapterRecords)",
+          "test": "TestMeterEvent.websiteAndUntaggedTrinoQueriesAreNotCharged, trinoRecordWithoutClientTagsIsNotCharged, websiteAndNonCompletionAdapterRecordsAreNotCharged, theGatewaysTagsComeLastAndWin, currentAdapterRecords (new: the adapter's current COMPLETED record with workload SERVING and the invented rg_default is not charged); TestMeterLoop.websiteRecordsNeverReachRedis",
+          "note": "Confirmed. These records are skipped before any Redis call: Trino records without a uqp.rg tag or with uqp.wl=SERVING, and adapter records with no resourceGroup or marked as website. The adapter's current record no longer has the 'usage' field and still fills in rg_default when the tag is missing. Website records are still skipped because the adapter sets workload=SERVING on the website entry; the new contract test pins this. The analytic entry rejects SERVING accounts, so skipping SERVING never drops analytic usage."
+        },
+        {
+          "id": "F08",
+          "status": "fixed (meter part, verified)",
+          "files": "D:/code/bigdataprj/trino-gateway/uqp-platform/uqp-usage-meter/src/main/java/io/uqp/meter/MeterEvent.java (sparkOccupancyMs); D:/code/bigdataprj/trino-gateway/uqp-platform/uqp-usage-meter/src/test/java/io/uqp/meter/TestMeterEvent.java",
+          "test": "TestMeterEvent.failedOrCancelledSparkIsChargedItsOccupancy (FAILED/CANCELED, sparkExecTimeMs 0, wallTimeMs 7,200,000 -> 7,200,000), finishedSparkUsesExecutionTime, lldAdapterFieldsWin, currentAdapterRecords (new: the adapter's current FAILED Spark record with usageMs 7200000 and sparkExecTimeMs 0 is charged 7,200,000 ms to pool-a); TestMeterLoop.appliesAndCommitsEveryRecord",
+          "note": "Confirmed. The Spark charge is the first positive value of usageMs, sparkExecTimeMs, elapsedMs and wallTimeMs, so a present 0 no longer blocks the fallback. The adapter's current code now sends usageMs (submit to terminal) for Spark in every outcome, and that value wins. Older records fall back to execution time when it is above 0, else to wall time."
+        },
+        {
+          "id": "F14",
+          "status": "fixed (verified, no change needed)",
+          "files": "D:/code/bigdataprj/trino-gateway/uqp-platform/uqp-usage-meter/src/main/java/io/uqp/meter/MeterEvent.java; D:/code/bigdataprj/trino-gateway/uqp-platform/uqp-usage-meter/src/main/java/io/uqp/meter/UsageStore.java (usageDay, expireAt); D:/code/bigdataprj/trino-gateway/uqp-platform/uqp-usage-meter/src/main/java/io/uqp/meter/MeterLoop.java; D:/code/bigdataprj/trino-gateway/uqp-platform/uqp-usage-meter/src/main/java/io/uqp/meter/UsageMeterApp.java",
+          "test": "TestUsageStore.cpuIsChargedToTheDayTheQueryEnded, usageDayFollowsTheEndTimeAndTheSevenDayWindow; TestMeterLoop.recordsOlderThanTheWindowAreSkipped; TestMeterEvent.endTimeFormats, unusableEndTimeFallsBackToTheKafkaRecordTime. Real Redis 7.4.10: EXPIRETIME of the usage and dedupe keys equals the start of day + 9 (+08:00).",
+          "note": "Confirmed. Usage counts in the day the query ended (in UQP_USAGE_DAY_OFFSET), taken from Trino endTime, then the adapter's endTime/timestamp/recordTime, then the Kafka record time. Records whose day has left the 7-day window are skipped as stale. Starting a new consumer group from the oldest record is safe: replayed records count in their own day and are deduplicated while their day bucket exists."
+        },
+        {
+          "id": "F15",
+          "status": "fixed (meter part, verified)",
+          "files": "D:/code/bigdataprj/trino-gateway/uqp-platform/uqp-usage-meter/src/main/java/io/uqp/meter/UsageStore.java (CLAIM_SLOT, RECORD_USAGE, apply)",
+          "test": "TestUsageStore.releasesTheSlotTheGatewayHolds, completionBeforeBindLeavesATombstone, dbAdapterRecordsReleaseWithoutUsage, theSlotRecordWinsWhenItDiffersFromTheEvent, retryAfterTheSlotRecordWasTakenStillFreesEverything. Checker's real Redis 7.4.10 run (single node and one-node Cluster): pool taken from the slot record, slot record deleted, tombstone with TTL 60 s, a slot record without a pool field also works.",
+          "note": "Confirmed. The meter takes the gateway's slot record (rg/acct/pool), deletes it and removes the query from the group, account and real pool sets. If there is no slot record, it writes uqp:done:{qid} for 60 s. Checked against GW-ROUTE's new RedisQuotaManager (in progress, 20:00), whose bind writes the sets first and the slot record last, checks the same tombstone in that step, and removes the members on ALREADY_DONE. Its renew uses ZADD XX and its release takes the slot record the same way. In every interleaving with the meter's order (claim, then sets, then pool), nothing is left behind."
+        },
+        {
+          "id": "F16",
+          "status": "fixed (verified; Redis Cluster client switch, batch pipelining and compact dedupe storage are open items)",
+          "files": "D:/code/bigdataprj/trino-gateway/uqp-platform/uqp-usage-meter/src/main/java/io/uqp/meter/MeterMetrics.java; D:/code/bigdataprj/trino-gateway/uqp-platform/uqp-usage-meter/src/main/java/io/uqp/meter/UsageMeterApp.java (/metrics); D:/code/bigdataprj/trino-gateway/uqp-platform/uqp-usage-meter/src/main/java/io/uqp/meter/UsageStore.java (keys, per-slot scripts, EVALSHA)",
+          "test": "TestUsageStore.keyLayoutMatchesTheGatewayAndEachCallStaysInOneClusterSlot, scriptsAreReloadedAfterTheScriptCacheIsFlushed, cpuIsChargedToTheDayTheQueryEnded; TestMeterLoop.livenessFollowsPolling (/metrics), redisOutageRewindsAndLosesNothing (lag 5 s during the outage, 0 when caught up). Checker ran UsageStore through JedisCluster on a one-node Redis Cluster 7.4.10, which enforces same-slot rules inside scripts: every call was accepted, and CLUSTER KEYSLOT on the server agreed for each call's keys. The smoke run served all /metrics series.",
+          "note": "Confirmed. /metrics on the health port serves processed_total{meter,result}, redis_retries_total, lag_seconds and slot_released_total{trigger=meter_fallback}. The fixer's note that the gateway is still untagged is out of date: GW-ROUTE's in-progress RedisQuotaManager (rechecked 20:05) uses exactly the same key names and slot-record fields. The dedupe mark uqp:metered:{rg}:<qid> lives until the start of the event's day + 9, longer than the 7-day window, so replays are never counted twice. It takes one key of about 110 bytes per charged query."
+        },
+        {
+          "id": "F27",
+          "status": "fixed (meter part, verified)",
+          "files": "D:/code/bigdataprj/trino-gateway/uqp-platform/uqp-usage-meter/src/test/java/io/uqp/meter/TestMeterEvent.java; D:/code/bigdataprj/trino-gateway/uqp-platform/uqp-usage-meter/src/test/java/io/uqp/meter/TestUsageStore.java; D:/code/bigdataprj/trino-gateway/uqp-platform/uqp-usage-meter/src/test/java/io/uqp/meter/TestMeterLoop.java; D:/code/bigdataprj/trino-gateway/uqp-platform/uqp-usage-meter/src/test/java/io/uqp/meter/Fixtures.java; D:/code/bigdataprj/trino-gateway/uqp-platform/uqp-usage-meter/src/test/resources/trino-query-completed.json; D:/code/bigdataprj/trino-gateway/uqp-platform/uqp-usage-meter/pom.xml (test-only jedis-mock 1.1.11)",
+          "test": "94 tests: TestMeterEvent 73, TestUsageStore 12, TestMeterLoop 9",
+          "note": "Confirmed: parsing is tested with a real Trino 484 listener record, the Lua scripts run in jedis-mock, and the consumer loop runs on Kafka's MockConsumer with injected Redis drops. Checker added currentAdapterRecords (the adapter's current COMPLETED record, nulls included) and offsetsAreNeverAutoCommitted, and extended the retry test with real Redis 7.4 replies. jedis-mock is test-only: 0 of its classes are in the shaded jar. The E2E part of F27 is not the meter's."
+        },
+        {
+          "id": "F12 (meter log line)",
+          "status": "fixed (verified)",
+          "files": "D:/code/bigdataprj/trino-gateway/uqp-platform/uqp-usage-meter/src/main/java/io/uqp/meter/UsageMeterApp.java",
+          "test": "Checker's smoke run of the shaded jar with UQP_REDIS_URI=redis://:s3cr3t-pw@127.0.0.1:2/0: the startup line shows redis=127.0.0.1:2, and the password appears 0 times in the log.",
+          "note": "Confirmed. The startup line logs only the Redis host and port. With the parent pom's SLF4J fix, the meter's log lines appear."
+        }
+      ],
+      "build": "Checker rebuilt in the Docker builder (image uqp-maven-builder:25, cache volume uqp-m2-cache). The parent pom and uqp-usage-meter were copied into the container with tar, without target/. Command: mvn -B -T 1 -f uqp-usage-meter/pom.xml verify. The fixer's code as delivered: BUILD SUCCESS, 92 tests, 0 failures, so the claim holds. After the checker's changes: BUILD SUCCESS, Tests run: 94, Failures: 0, Errors: 0, Skipped: 0 (TestMeterEvent 73, TestUsageStore 12, TestMeterLoop 9). The SLF4J dependencyConvergence rule passed, and the shaded jar contains 0 jedis-mock classes. Smoke run of the shaded jar inside the builder: with Kafka and Redis unreachable, /livez answers 200 and /metrics serves all series (29 lines); the startup line shows only redis=127.0.0.1:2 (password 0 times); SIGTERM exits with 143 after closing. With no topics, the loop dies, 'Consumer loop died' is logged and the process exits with code 1. Independent real-Redis check (a scratchpad program that is not part of the module: C:/Users/ouyan/AppData/Local/Temp/claude/2c62955d75e6a95b/dda11bfe-74b1-41cd-8c5e-02e99a40b4a9/scratchpad/meter-check/RealRedisCheck.java, log real2.log in the same folder) on redis:7-alpine 7.4.10, both a single node and a one-node Redis Cluster: all 78 checks passed. The throwaway Redis containers and Docker network were removed afterwards. No cluster changes and no git commits were made. Only files under uqp-platform/uqp-usage-meter were edited: UsageStore.java, TestUsageStore.java, TestMeterEvent.java, TestMeterLoop.java.",
+      "other_changes_needed": [
+        "GATEWAY (GW-ROUTE, quota/RedisQuotaManager.java): already done in their in-progress file (20:00, rechecked 20:05); keep it exactly as it is. It uses the same key names as the meter (the braces are Cluster hash tags): uqp:slot:q:{<queryId>}, uqp:done:{<queryId>}, uqp:conc:rg_z:{<rg>}, uqp:conc:acct_z:{<rg>}:<account>, uqp:conc:pool_z:{<pool>}, uqp:usage:rg:{<rg>}:<cpu|spark>:<yyyyMMdd> and uqp:usage:acct:{<rg>}:<cpu|spark>:<yyyyMMdd>. The slot record keeps the fields rg, acct and pool. Bind writes the sets first and the slot record last, checks uqp:done in that step, and removes the members on ALREADY_DONE. Renew uses ZADD XX. The gateway and the meter must ship in the same deploy; otherwise the gateway never sees usage, limits never trigger, and e2e E2 'cpu1dMs > 0' fails. uqp:metered:{<rg>}:<queryId> is used only by the meter.",
+        "GATEWAY (GW-ROUTE, UQP-GW-10; UqpProxyInterceptor not changed yet): when the adapter returns the whole result in the POST response (no nextUri), release the pending slot in onQuerySubmitted instead of binding it. Fast db-adapter queries then do not depend on the meter or on Kafka (the slot consequence of F06, HLD §5.3).",
+        "GATEWAY (GW-ROUTE, UQP-GW-26; not changed yet): if client tags are passed through, strip client-supplied uqp.* tags and append the gateway's uqp.rg/uqp.wl/uqp.ds/uqp.pool tags last, because the meter takes the last occurrence. Today's behaviour, which replaces the client's tags, is also safe.",
+        "ADAPTER (AdapterServer): already done in the current code: recordType=COMPLETED; account (the JWT subject); sparkPool from the uqp.pool tag; usageMs from submit to the terminal state for Spark in every outcome, FAILED included; endTime in epoch milliseconds; one COMPLETED per terminal transition. Still to do for F07: AdapterServer.java:397 still falls back to resourceGroup rg_default when the uqp.rg tag is missing; send no resourceGroup in that case. Keep workload=SERVING on the website entry: the COMPLETED record no longer carries 'usage', so workload is what keeps website queries out of analytic groups.",
+        "DEPLOY (deploy/k8s-local/apps/07-usage-meter.yaml), for F06: keep livenessProbe httpGet /livez on port 8081, which returns 503 when the consumer loop is dead or has not polled for 120 s. Add timeoutSeconds: 3 and failureThreshold: 3 (periodSeconds 10). The process also exits with code 1 when the loop dies (checked on the jar), so the default restartPolicy restarts it. Optionally scrape /metrics on the same port. LLD §8.2 says 8090; to follow it, set UQP_HEALTH_PORT=8090 and move the probe port, containerPort and Dockerfile.meter EXPOSE together.",
+        "DEPLOY (Redis sizing, infra/02-redis.yaml): each charged Trino or Spark query keeps one dedupe key of about 110 bytes until the start of its day + 9. That is roughly 1 GB per million charged queries per day; at the HLD's 4 million analytic queries per day it is up to about 4 GB if most of them are Trino or Spark. 256 MB is fine locally. Keep maxmemory-policy noeviction, because eviction would drop slots and usage.",
+        "E2E (deploy/k8s-local/scripts/verify-all-e2e.py): no change is needed when the gateway and the meter ship together, because usage is read through the console and gateway API. Optional: add the LLD E2 replay step (deliver the same COMPLETED record twice and check that usage does not change)."
+      ],
+      "open": [
+        "The gateway and the meter must be deployed together because both switch to the new key names. After the switch, the old usage keys are no longer read, so daily and 7-day usage starts again from zero. If the owner wants the last 7 days kept, the meter can be pointed at a new consumer group (for example the LLD's uqp-usage-meter-v1, which starts from the oldest record); it then counts those 7 days again, exactly once, into the new keys. This takes about one second per 1,500 records per replica, and fresh usage waits until the catch-up is done.",
+        "The meter still connects to a single Redis node, like the gateway. Its keys and calls were checked on a one-node Redis Cluster and work there. If Redis Cluster is adopted, switch both services to a cluster client; for the meter, only the connection setup in UsageMeterApp changes.",
+        "Records are not batched into one Redis round trip. Each record takes 2 to 4 round trips, about 1,500 records per second per replica, which covers the HLD's bursts of 2,000 queries per second with 2 replicas.",
+        "The duplicate-check mark is one Redis key per charged query, which is safe against replays across days. At the HLD's volume, per-day sets would use about half the memory. Owner decision.",
+        "The lag gauge follows LLD §9.1: the age of the record being applied. It stays at 0 while nothing can be fetched from Kafka, so a stall on the Kafka side does not show there; Kafka's own consumer-group lag covers that case.",
+        "LLD text for the owner to update: §3.2, the duplicate-check key is uqp:metered:{rg}:<queryId> and lasts until the start of the event's day + 9, not 48 h. §3.3(5), record_usage is split into calls that each stay in one Cluster slot. §3.4, records whose day has left the 7-day window are skipped. §9.1, add the stale and redis_error results, uqp_usage_meter_redis_retries_total and the /livez rule. /metrics is served on the health port 8081 rather than 8090.",
+        "Not scripted: after a Redis data loss, operators can reset the meter's consumer group to 7 days back to rebuild usage. This is safe by design, but the steps are not written down in an ops script."
+      ]
+    }
+  },
+  "workflowProgress": [
+    {
+      "type": "workflow_phase",
+      "index": 1,
+      "title": "Fix"
+    },
+    {
+      "type": "workflow_phase",
+      "index": 2,
+      "title": "Check"
+    },
+    {
+      "type": "workflow_agent",
+      "index": 1,
+      "label": "fix:meter",
+      "phaseIndex": 1,
+      "phaseTitle": "Fix",
+      "agentId": "a7b9873de5679a50d",
+      "model": "claude-opus-5-5",
+      "state": "done",
+      "startedAt": 1796173565591,
+      "queuedAt": 1796173564585,
+      "attempt": 1,
+      "lastToolName": "StructuredOutput",
+      "lastToolSummary": "Built in the Docker builder: image uqp-maven-builder:25, Ma…",
+      "promptPreview": "Read the fix brief for the general rules (ownership, building in the Docker builder, tests, no cluster changes, no git commits): C:/Users/ouyan/AppData/Local/Temp/claude/2c62955d75e6a95b/dda11bfe-74b1-41cd-8c5e-02e99a40b4a9/scratchpad/ui/fix-brief.md\nThe owner has now decided to KEEP Kafka-based metering in the separate uqp-usage-meter service. You own only D:/code/bigdataprj/trino-gateway/uqp-pla…",
+      "promptFramed": true,
+      "lastProgressAt": 1796175842048,
+      "tokens": 420324,
+      "toolCalls": 93,
+      "durationMs": 2276456,
+      "resultPreview": "{\"results\":[{\"id\":\"F04\",\"status\":\"fixed\",\"files\":\"D:/code/bigdataprj/trino-gateway/uqp-platform/uqp-usage-meter/src/main/java/io/uqp/meter/MeterEvent.java (new; cpuTimeMs)\",\"test\":\"TestMeterEvent.cpuTimeIsDecimalSecondsAtAnySize (0.193, 9999, 10000, 12345.678, 24000, 1e6...), realTrinoListenerRecord (real Trino 484 record, \\\"cpuTime\\\":1.732000000), cpuTimeStringsNeedAnExplicitUnitOrIsoForm, invali…"
+    },
+    {
+      "type": "workflow_agent",
+      "index": 2,
+      "label": "check:meter",
+      "phaseIndex": 2,
+      "phaseTitle": "Check",
+      "agentId": "ae25d08274f5954af",
+      "model": "claude-opus-5-5",
+      "state": "done",
+      "startedAt": 1796175842071,
+      "queuedAt": 1796175842066,
+      "attempt": 1,
+      "lastToolName": "StructuredOutput",
+      "lastToolSummary": "Checker rebuilt in the Docker builder (image uqp-maven-buil…",
+      "promptPreview": "Read the fix brief for the general rules (ownership, building in the Docker builder, tests, no cluster changes, no git commits): C:/Users/ouyan/AppData/Local/Temp/claude/2c62955d75e6a95b/dda11bfe-74b1-41cd-8c5e-02e99a40b4a9/scratchpad/ui/fix-brief.md\nThe owner has now decided to KEEP Kafka-based metering in the separate uqp-usage-meter service. You own only D:/code/bigdataprj/trino-gateway/uqp-pla…",
+      "promptFramed": true,
+      "lastProgressAt": 1796177213349,
+      "tokens": 344803,
+      "toolCalls": 82,
+      "durationMs": 1371278,
+      "resultPreview": "{\"results\":[{\"id\":\"F04\",\"status\":\"fixed (verified, no change needed)\",\"files\":\"D:/code/bigdataprj/trino-gateway/uqp-platform/uqp-usage-meter/src/main/java/io/uqp/meter/MeterEvent.java (cpuTimeMs)\",\"test\":\"TestMeterEvent.cpuTimeIsDecimalSecondsAtAnySize (0.193, 9999, 10000, 12345.678, 24000, 1e6 ...), realTrinoListenerRecord (real Trino 484 record, \\\"cpuTime\\\":1.732000000 -> 1732 ms), cpuTimeString…"
+    }
+  ],
+  "totalTokens": 765127,
+  "totalToolCalls": 175
+}

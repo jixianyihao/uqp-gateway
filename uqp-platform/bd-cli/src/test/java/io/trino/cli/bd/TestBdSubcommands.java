@@ -1,0 +1,327 @@
+package io.trino.cli.bd;
+
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import io.trino.cli.Console;
+import io.trino.cli.QueryRunner;
+import io.trino.cli.TableNameCompleter;
+import io.trino.cli.Theme;
+import io.trino.cli.Trino;
+import io.trino.client.ClientSession;
+import io.trino.client.uri.TrinoUri;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+import picocli.CommandLine;
+
+import java.io.ByteArrayOutputStream;
+import java.io.PrintStream;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.HashMap;
+import java.util.Map;
+import java.util.concurrent.TimeUnit;
+import java.util.logging.Level;
+import java.util.logging.Logger;
+
+import static org.assertj.core.api.Assertions.assertThat;
+
+/** catalogs, history (top, export, import), save, run, rerun and the REPL commands. */
+class TestBdSubcommands
+{
+    private static final ObjectMapper MAPPER = new ObjectMapper();
+
+    @TempDir
+    Path temp;
+
+    private FakeGateway gateway;
+    private Map<String, String> env;
+    private String userHome;
+
+    @BeforeEach
+    void start()
+            throws Exception
+    {
+        gateway = new FakeGateway();
+        env = new HashMap<>();
+        env.put(BdEnv.SERVER, gateway.url());
+        env.put(BdEnv.TOKEN, "person-alice");
+        env.put(BdEnv.HOME, temp.resolve("home").toString());
+        env.put(BdEnv.CA_FILE, TestCerts.rotationBundle().toString());
+        userHome = System.getProperty("user.home");
+        System.setProperty("user.home", temp.resolve("user").toString());
+    }
+
+    @AfterEach
+    void stop()
+    {
+        gateway.close();
+        System.setProperty("user.home", userHome);
+        BdEnv.override(null);
+        BdCli.reset();
+    }
+
+    private CliRun run(String... args)
+    {
+        return CliRun.run(env, args);
+    }
+
+    private BdHistoryStore store()
+            throws Exception
+    {
+        return BdHistoryStore.open(temp.resolve("home").resolve("history.db"));
+    }
+
+    @Test
+    void catalogsListsTheDirectoryAsATableOrJson()
+            throws Exception
+    {
+        CliRun table = run("catalogs");
+        assertThat(table.code).as(table.toString()).isZero();
+        assertThat(table.stdout).contains("tpch", "c48", "spark_default", "MYSQL", "(4 rows)");
+        CliRun json = run("catalogs", "--output-format", "json");
+        assertThat(json.code).isZero();
+        JsonNode rows = MAPPER.readTree(json.stdout);
+        assertThat(rows).hasSize(4);
+        assertThat(rows.get(2).get("cid").asText()).isEqualTo("48");
+        assertThat(rows.get(2).get("dialect").asText()).isEqualTo("mysql");
+        assertThat(gateway.calls("GET")).allSatisfy(c -> assertThat(c.headers()).containsEntry("authorization", "Bearer person-alice"));
+        // connection options go after the subcommand, like every other option
+        assertThat(run("catalogs", "--access-token", "other").code).isZero();
+        assertThat(gateway.calls("GET").get(2).headers()).containsEntry("authorization", "Bearer other");
+        CliRun before = run("--agent", "catalogs");
+        assertThat(before.code).isEqualTo(2);
+        assertThat(before.stderr).contains("选项要写在子命令后面");
+    }
+
+    @Test
+    void savedQueryRunsWithVariablesOnItsDatasourceAndSchema()
+            throws Exception
+    {
+        CliRun saved = run("save", "daily", "--sql", "SELECT region, SUM(gmv) FROM daily_sales WHERE dt = '${dt}';", "--cid", "c48",
+                "--schema", "uqp_biz", "--desc", "每日销售", "--tags", "sales,daily");
+        assertThat(saved.code).as(saved.toString()).isZero();
+        assertThat(saved.stdout).contains("已保存书签 daily（cid=48，schema=uqp_biz）");
+
+        CliRun missing = run("run", "daily");
+        assertThat(missing.code).isEqualTo(2);
+        assertThat(missing.stderr).contains("书签里的变量没有给值：dt");
+        assertThat(gateway.calls("POST")).isEmpty();
+
+        CliRun result = run("run", "daily", "--var", "dt=2026-11-30", "--output-format", "json");
+        assertThat(result.code).as(result.toString()).isZero();
+        FakeGateway.Call call = gateway.submitted();
+        assertThat(call.body()).isEqualTo("SELECT region, SUM(gmv) FROM daily_sales WHERE dt = '2026-11-30'");
+        assertThat(call.headers()).containsEntry("x-trino-catalog", "c48").containsEntry("x-trino-schema", "uqp_biz");
+        assertThat(result.lines()).hasSize(10);
+        assertThat(MAPPER.readTree(result.lines().get(0)).get("id").asLong()).isEqualTo(1);
+        try (BdHistoryStore store = store()) {
+            assertThat(store.saved("daily").orElseThrow().useCount).isEqualTo(1);
+            assertThat(store.saved("daily").orElseThrow().tags).isEqualTo("sales,daily");
+        }
+
+        CliRun dryRun = run("run", "daily", "--var", "dt=2026-12-01", "--dry-run");
+        assertThat(dryRun.code).isZero();
+        assertThat(dryRun.stdout).contains("数据源：48，schema：uqp_biz", "dt = '2026-12-01'");
+        assertThat(gateway.calls("POST")).hasSize(1);
+
+        CliRun unknown = run("run", "nope");
+        assertThat(unknown.code).isEqualTo(2);
+        assertThat(unknown.stderr).contains("找不到书签：nope");
+    }
+
+    @Test
+    void historyEntryCanBeSavedAndRerunOnItsOwnDatasource()
+            throws Exception
+    {
+        assertThat(run("--cid", "48", "--schema", "uqp_biz", "--execute", "SELECT * FROM daily_sales").code).isZero();
+        long id;
+        try (BdHistoryStore store = store()) {
+            id = store.latest().orElseThrow().id;
+        }
+        assertThat(run("save", "sales", "--from", String.valueOf(id)).code).isZero();
+        assertThat(run("save", "bad", "--from", String.valueOf(id), "--cid", "10").code).isEqualTo(2);
+        assertThat(run("save", "bad name", "--sql", "SELECT 1").code).isEqualTo(2);
+
+        CliRun dryRun = run("rerun", String.valueOf(id), "--dry-run");
+        assertThat(dryRun.stdout).contains("数据源：48，schema：uqp_biz", "SELECT * FROM daily_sales");
+
+        CliRun rerun = run("rerun", String.valueOf(id), "--output-format", "TSV");
+        assertThat(rerun.code).as(rerun.toString()).isZero();
+        assertThat(gateway.calls("POST")).hasSize(2).allSatisfy(c -> assertThat(c.headers())
+                .containsEntry("x-trino-catalog", "c48")
+                .containsEntry("x-trino-schema", "uqp_biz"));
+        assertThat(rerun.lines()).hasSize(10).first().isEqualTo("1\t" + gateway.text(1));
+
+        // an explicit target wins over the saved one
+        assertThat(run("run", "sales", "--cid", "spark_default").code).isZero();
+        assertThat(gateway.calls("POST").get(2).headers()).containsEntry("x-trino-catalog", "spark_default");
+
+        assertThat(run("rerun", "999").code).isEqualTo(2);
+    }
+
+    @Test
+    void historyListsFiltersAndRanks()
+            throws Exception
+    {
+        assertThat(run("--cid", "48", "--execute", "SELECT * FROM uqp_biz.daily_sales").code).isZero();
+        assertThat(run("--cid", "48", "--execute", "SELECT * FROM uqp_biz.daily_sales").code).isZero();
+        gateway.errorName = "TABLE_NOT_FOUND";
+        assertThat(run("--cid", "spark_default", "--execute", "SELECT * FROM missing").code).isEqualTo(1);
+
+        JsonNode all = MAPPER.readTree(run("history", "--output-format", "JSON").stdout);
+        assertThat(all).hasSize(3);
+        assertThat(all.get(0).get("status").asText()).isEqualTo("FAILED");
+        assertThat(all.get(0).get("errorCode").asText()).isEqualTo("TABLE_NOT_FOUND");
+        assertThat(MAPPER.readTree(run("history", "--status", "ok", "--output-format", "JSON").stdout)).hasSize(2);
+        assertThat(MAPPER.readTree(run("history", "--cid", "c48", "--output-format", "JSON").stdout)).hasSize(2);
+        assertThat(MAPPER.readTree(run("history", "--search", "daily_sales", "--output-format", "JSON").stdout)).hasSize(2);
+        CliRun table = run("history", "--limit", "1");
+        assertThat(table.stdout).contains("FAILED", "(1 row)");
+
+        JsonNode top = MAPPER.readTree(run("history", "top", "--output-format", "JSON").stdout);
+        assertThat(top.get("queries")).hasSize(1);
+        assertThat(top.get("queries").get(0).get("runs").asInt()).isEqualTo(2);
+        assertThat(top.get("tables").get(0).get("table").asText()).isEqualTo("uqp_biz.daily_sales");
+        assertThat(run("history", "top").stdout).contains("常用 SQL", "常用表", "uqp_biz.daily_sales");
+        assertThat(run("history", "--status", "maybe").code).isEqualTo(2);
+        assertThat(run("history", "--limit", "0").code).isEqualTo(2);
+    }
+
+    @Test
+    void exportAndImportCarryHistoryToAnotherHome()
+            throws Exception
+    {
+        assertThat(run("--cid", "48", "--execute", "SELECT * FROM uqp_biz.daily_sales").code).isZero();
+        assertThat(run("save", "daily", "--sql", "SELECT 1", "--cid", "48").code).isZero();
+        Path file = temp.resolve("history-export.json");
+        CliRun exported = run("history", "export", file.toString());
+        assertThat(exported.code).as(exported.toString()).isZero();
+
+        env.put(BdEnv.HOME, temp.resolve("new-home").toString());
+        CliRun imported = run("history", "import", file.toString());
+        assertThat(imported.code).as(imported.toString()).isZero();
+        assertThat(imported.stdout).contains("已导入 1 个书签、1 条历史");
+        assertThat(MAPPER.readTree(run("history", "--output-format", "JSON").stdout)).hasSize(1);
+        assertThat(run("run", "daily", "--dry-run").stdout).contains("SELECT 1");
+    }
+
+    @Test
+    void replPromptAndCommands()
+            throws Exception
+    {
+        // a REPL session as Console.run sets it up
+        BdEnv.override(env);
+        Console console = new Console();
+        CommandLine commandLine = Trino.createCommandLine(console);
+        CommandLine.ParseResult parsed = commandLine.parseArgs("--cid", "48", "--schema", "uqp_biz");
+        BdCli.prepare(console.clientOptions, parsed);
+        TrinoUri uri = console.clientOptions.getTrinoUri();
+        try (QueryRunner runner = new QueryRunner(Theme.NONE, uri, console.clientOptions.toClientSession(uri), false, 100, 100)) {
+            BdCli.attach(uri, runner);
+            assertThat(BdRepl.prompt("bd", runner.getSession())).isEqualTo("bd:c48.uqp_biz> ");
+            assertThat(BdRepl.prompt("bd", ClientSession.builder(runner.getSession()).catalog(null).build())).isEqualTo("bd:uqp_biz> ");
+
+            String out = capture(() -> assertThat(BdRepl.handle("cid 10", runner, () -> {}).handled()).isTrue());
+            assertThat(out).contains("已切换到 tpch");
+            assertThat(runner.getSession().getCatalog()).contains("tpch");
+            assertThat(runner.getSession().getSchema()).isEmpty();
+            assertThat(BdCli.skipCompletion(runner.getSession())).isFalse();
+
+            try (BdHistoryStore store = store()) {
+                BdHistoryStore.SavedQuery query = new BdHistoryStore.SavedQuery();
+                query.name = "daily";
+                query.cid = "48";
+                query.schema = "uqp_biz";
+                query.sql = "SELECT * FROM daily_sales WHERE dt = '${dt}'";
+                store.save(query, 1);
+            }
+            BdRepl.Action[] action = new BdRepl.Action[1];
+            capture(() -> action[0] = BdRepl.handle("run daily dt=2026-11-30", runner, () -> {}));
+            assertThat(action[0].handled()).isFalse();
+            assertThat(action[0].statement()).contains("SELECT * FROM daily_sales WHERE dt = '2026-11-30';");
+            assertThat(runner.getSession().getCatalog()).contains("c48");
+            assertThat(runner.getSession().getSchema()).contains("uqp_biz");
+            assertThat(BdCli.skipCompletion(runner.getSession())).isTrue();
+
+            assertThat(capture(() -> BdRepl.handle("catalogs", runner, () -> {}))).contains("spark_default");
+            assertThat(capture(() -> BdRepl.handle("history", runner, () -> {}))).contains("(0 rows)");
+            assertThat(capture(() -> BdRepl.handle("help", runner, () -> {}))).contains("RERUN <id>", "USE [<catalog>.]<schema>");
+            assertThat(BdRepl.handle("select 1", runner, () -> {}).handled()).isFalse();
+            assertThat(BdRepl.handle("select 1", runner, () -> {}).statement()).isEmpty();
+        }
+    }
+
+    @Test
+    void completerProbesOnlyTrinoCatalogs()
+            throws Exception
+    {
+        BdEnv.override(env);
+        Console console = new Console();
+        CommandLine.ParseResult parsed = Trino.createCommandLine(console).parseArgs("--cid", "48", "--schema", "uqp_biz");
+        BdCli.prepare(console.clientOptions, parsed);
+        TrinoUri uri = console.clientOptions.getTrinoUri();
+        // the fake answers the probes with a bigint first column, which the completer's cache refresh only logs
+        Logger cacheLog = Logger.getLogger("com.google.common.cache.LocalCache");
+        Level cacheLogLevel = cacheLog.getLevel();
+        cacheLog.setLevel(Level.OFF);
+        try (QueryRunner runner = new QueryRunner(Theme.NONE, uri, console.clientOptions.toClientSession(uri), false, 100, 100);
+                TableNameCompleter completer = new TableNameCompleter(runner)) {
+            // c48 is a MySQL datasource: no SHOW FUNCTIONS or information_schema probes
+            completer.populateCache();
+            // a Trino catalog: both probes run (in the background)
+            runner.setSession(ClientSession.builder(runner.getSession()).catalog("tpch").schema("tiny").build());
+            completer.populateCache();
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+            while (gateway.calls("POST").size() < 2 && System.nanoTime() < deadline) {
+                Thread.sleep(20);
+            }
+            Thread.sleep(300);
+        }
+        finally {
+            cacheLog.setLevel(cacheLogLevel);
+        }
+        assertThat(gateway.calls("POST")).hasSize(2).allSatisfy(c -> assertThat(c.headers()).containsEntry("x-trino-catalog", "tpch"));
+    }
+
+    private static String capture(Runnable action)
+    {
+        PrintStream original = System.out;
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        System.setOut(new PrintStream(out, true, StandardCharsets.UTF_8));
+        try {
+            action.run();
+        }
+        finally {
+            System.setOut(original);
+        }
+        return out.toString(StandardCharsets.UTF_8);
+    }
+
+    @Test
+    void unknownSubcommandArgumentsAreUsageErrors()
+    {
+        assertThat(run("history", "--bogus").code).isEqualTo(2);
+        assertThat(run("save", "x").code).isEqualTo(2);
+        assertThat(run("save", "x", "--from", "1", "--sql", "SELECT 1").code).isEqualTo(2);
+        // an option of "history" written before "top" / "export" would be ignored: refused like root options
+        CliRun beforeTop = run("history", "--output-format", "JSON", "top");
+        assertThat(beforeTop.code).isEqualTo(2);
+        assertThat(beforeTop.stderr).contains("选项要写在子命令后面", "bd-cli history top");
+        assertThat(run("history", "--cid", "30", "export", temp.resolve("x.json").toString()).code).isEqualTo(2);
+        assertThat(temp.resolve("x.json")).doesNotExist();
+        assertThat(gateway.calls).isEmpty();
+    }
+
+    @Test
+    void helpListsTheSubcommands()
+            throws Exception
+    {
+        CliRun help = run("--help");
+        assertThat(help.code).isZero();
+        assertThat(help.stdout).contains("bd-cli", "--cid", "--agent", "catalogs", "history", "rerun").doesNotContain("--server=");
+        assertThat(Files.exists(temp.resolve("home").resolve("history.db"))).isFalse();
+    }
+}

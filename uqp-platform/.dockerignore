@@ -1,0 +1,17 @@
+# Keep key material, local state and build caches out of every Docker build context rooted here.
+**/.generated
+**/*.key
+**/*.pem
+**/*.crt
+**/*.csr
+**/*.srl
+**/*.p12
+**/*.jks
+**/.git
+**/.idea
+**/.vscode
+**/node_modules
+**/__pycache__
+**/*.pyc
+**/.pytest_cache
+**/.venv

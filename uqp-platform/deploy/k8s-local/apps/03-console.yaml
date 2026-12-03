@@ -1,0 +1,176 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: uqp-console
+  namespace: uqp
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: uqp-console
+  template:
+    metadata:
+      labels:
+        app: uqp-console
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: console
+          image: uqp-console:local   # tag set by deploy.ps1
+          imagePullPolicy: IfNotPresent
+          env:
+            # HTTPS only (LLD 8.2): certificate from Secret uqp-console-tls, signed by the platform CA.
+            - name: UQP_CONSOLE_PORT
+              value: "8443"
+            - name: UQP_TLS_CERT_FILE
+              value: "/etc/uqp/tls/tls.crt"
+            - name: UQP_TLS_KEY_FILE
+              value: "/etc/uqp/tls/tls.key"
+            - name: UQP_DB_URL
+              value: "jdbc:postgresql://uqp-postgres.uqp.svc.cluster.local:5432/uqp_gateway?sslmode=disable"
+            - name: UQP_DB_USER
+              value: "uqp_admin"
+            - name: UQP_DB_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: uqp-postgres-secret
+                  key: password
+            # Trino's resource-group database (LLD 8.3): the console writes each Trino cluster's backstop tree there,
+            # with its own PostgreSQL role uqp_console_rg (rows of trino_rg only). Secret made by init-certs-and-secrets.py.
+            - name: UQP_TRINO_RG_DB_URL
+              valueFrom:
+                secretKeyRef:
+                  name: uqp-console-trino-rg
+                  key: url
+            - name: UQP_TRINO_RG_DB_USER
+              valueFrom:
+                secretKeyRef:
+                  name: uqp-console-trino-rg
+                  key: user
+            - name: UQP_TRINO_RG_DB_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: uqp-console-trino-rg
+                  key: password
+            - name: UQP_MASTER_KEY_DIR
+              value: "/etc/uqp/master-key"
+            - name: UQP_CONSOLE_SIGN_DIR
+              value: "/etc/uqp/console-sign"
+            - name: UQP_CONSOLE_SIGN_KID
+              value: "c1"
+            # One token per caller (Secret uqp-internal-tokens): "serving" opens only /internal/v1/serving/**,
+            # "adapter" only /internal/v1/datasources/**; neither opens /api/**.
+            - name: UQP_INTERNAL_TOKENS_DIR
+              value: "/etc/uqp/internal-tokens"
+            - name: UQP_GATEWAY_ANALYTIC_URL
+              value: "https://uqp-gateway.uqp.svc.cluster.local:8443"
+            - name: UQP_CA_CERT_FILE
+              value: "/etc/uqp/ca/ca.crt"
+            # Console login: admins paste an enterprise SSO token issued to the platform. Accounts listed here are platform
+            # admins; tenant admins come from uqp_tenant_admin (set on the 租户 page) and may sign in too.
+            - name: UQP_SSO_INTROSPECT_URL
+              value: "http://uqp-mock-enterprise.uqp.svc.cluster.local:8091/sso/introspect"
+            - name: UQP_SSO_AUDIENCE
+              value: "uqp-gateway"
+            - name: UQP_CONSOLE_ADMINS
+              value: "vip_admin"
+            # Used by the grouping-rule preview (试算) to see a person the way the gateway does.
+            - name: UQP_HR_URL
+              value: "http://uqp-mock-enterprise.uqp.svc.cluster.local:8091/hr"
+            - name: UQP_AUTHZ_URL
+              value: "http://uqp-mock-enterprise.uqp.svc.cluster.local:8091/authz"
+            # Must equal the gateways' uqp.usage.day-offset: rule time windows are read in this offset.
+            - name: UQP_USAGE_DAY_OFFSET
+              value: "+08:00"
+            # Must equal the gateways' uqp.config.reload-interval (seconds): the pages say "保存后约 N 秒生效".
+            - name: UQP_CONFIG_RELOAD_SECONDS
+              value: "10"
+            # Local demo only: a new config database gets the demo data sources, accounts and the local Trino cluster.
+            - name: UQP_SEED_DEMO
+              value: "true"
+          ports:
+            - containerPort: 8443
+              name: https
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+            - name: tls
+              mountPath: /etc/uqp/tls
+              readOnly: true
+            - name: master-key
+              mountPath: /etc/uqp/master-key
+              readOnly: true
+            - name: console-sign
+              mountPath: /etc/uqp/console-sign
+              readOnly: true
+            - name: internal-tokens
+              mountPath: /etc/uqp/internal-tokens
+              readOnly: true
+            - name: ca-bundle
+              mountPath: /etc/uqp/ca
+              readOnly: true
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: 8443
+              scheme: HTTPS
+            initialDelaySeconds: 5
+            periodSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: 8443
+              scheme: HTTPS
+            initialDelaySeconds: 30
+            periodSeconds: 20
+            timeoutSeconds: 3
+            failureThreshold: 3
+          resources:
+            requests:
+              cpu: 100m
+              memory: 192Mi
+            limits:
+              cpu: 500m
+              memory: 384Mi
+      volumes:
+        - name: tmp
+          emptyDir:
+            sizeLimit: 64Mi
+        - name: tls
+          secret:
+            secretName: uqp-console-tls
+        - name: master-key
+          secret:
+            secretName: uqp-console-master-key
+        - name: console-sign
+          secret:
+            secretName: uqp-console-sign-private
+        - name: internal-tokens
+          secret:
+            secretName: uqp-internal-tokens
+        - name: ca-bundle
+          configMap:
+            name: uqp-ca-bundle
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: uqp-console
+  namespace: uqp
+spec:
+  selector:
+    app: uqp-console
+  ports:
+    - port: 8443
+      targetPort: 8443
+      name: https

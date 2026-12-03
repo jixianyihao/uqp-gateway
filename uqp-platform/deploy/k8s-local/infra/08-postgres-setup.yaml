@@ -1,0 +1,237 @@
+# Run by deploy.ps1 on every deploy (it deletes the previous job first). Idempotent: creates the platform
+# databases and roles with passwords from the Secrets (re-applying them, so a rotated password takes effect),
+# waits for Trino to create its resource-group tables, and seeds the local cluster's tree only while it has none.
+# A rotated superuser password (init-certs-and-secrets.py --rotate postgres-superuser-password) is applied here:
+# the Secret then also holds the previous one, which still opens PostgreSQL once.
+# uqp_admin (gateway and console) gets uqp_gateway only: the console writes trino_rg with its own role
+# uqp_console_rg, so uqp_admin has no privileges on trino_rg.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: uqp-postgres-setup
+  namespace: uqp
+data:
+  setup.sh: |
+    set -eu
+    umask 077
+    export PGHOST=uqp-postgres.uqp.svc.cluster.local
+    export PGPORT=5432
+    export PGUSER=postgres
+    export PGSSLMODE=disable
+
+    psql_run() { PGPASSWORD="$POSTGRES_SUPERUSER_PASSWORD" psql -v ON_ERROR_STOP=1 -Atq "$@"; }
+
+    for i in $(seq 1 60); do
+      pg_isready -h "$PGHOST" -p "$PGPORT" -U "$PGUSER" -q && break
+      echo "waiting for uqp-postgres ($i)"; sleep 3
+    done
+
+    if ! psql_run -d postgres -c 'SELECT 1' >/dev/null 2>&1 && [ -n "${POSTGRES_PREVIOUS_SUPERUSER_PASSWORD:-}" ]; then
+      PGPASSWORD="$POSTGRES_PREVIOUS_SUPERUSER_PASSWORD" psql -v ON_ERROR_STOP=1 -d postgres -c \
+        "ALTER ROLE postgres WITH PASSWORD '${POSTGRES_SUPERUSER_PASSWORD}';"
+      echo "superuser password switched to the rotated one"
+    fi
+
+    psql_run -d postgres <<SQL
+    DO \$\$
+    BEGIN
+      IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'uqp_admin') THEN
+        CREATE ROLE uqp_admin LOGIN PASSWORD '${UQP_ADMIN_PASSWORD}';
+      END IF;
+      IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'trino_rg') THEN
+        CREATE ROLE trino_rg LOGIN PASSWORD '${TRINO_RG_PASSWORD}';
+      END IF;
+      IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'uqp_console_rg') THEN
+        CREATE ROLE uqp_console_rg LOGIN PASSWORD '${CONSOLE_RG_PASSWORD}';
+      END IF;
+    END
+    \$\$;
+    ALTER ROLE uqp_admin WITH LOGIN PASSWORD '${UQP_ADMIN_PASSWORD}';
+    ALTER ROLE trino_rg WITH LOGIN PASSWORD '${TRINO_RG_PASSWORD}';
+    ALTER ROLE uqp_console_rg WITH LOGIN PASSWORD '${CONSOLE_RG_PASSWORD}';
+    SELECT 'CREATE DATABASE uqp_gateway OWNER uqp_admin ENCODING ''UTF8'''
+    WHERE NOT EXISTS (SELECT 1 FROM pg_database WHERE datname = 'uqp_gateway')\gexec
+    SELECT 'CREATE DATABASE trino_rg OWNER trino_rg ENCODING ''UTF8'''
+    WHERE NOT EXISTS (SELECT 1 FROM pg_database WHERE datname = 'trino_rg')\gexec
+    ALTER DATABASE uqp_gateway OWNER TO uqp_admin;
+    ALTER DATABASE trino_rg OWNER TO trino_rg;
+    REVOKE ALL ON DATABASE uqp_gateway FROM PUBLIC;
+    REVOKE ALL ON DATABASE trino_rg FROM PUBLIC;
+    REVOKE ALL ON DATABASE trino_rg FROM uqp_admin;
+    GRANT ALL PRIVILEGES ON DATABASE uqp_gateway TO uqp_admin;
+    GRANT ALL PRIVILEGES ON DATABASE trino_rg TO trino_rg;
+    GRANT CONNECT ON DATABASE trino_rg TO uqp_console_rg;
+    SQL
+
+    psql_run -d uqp_gateway <<SQL
+    ALTER SCHEMA public OWNER TO uqp_admin;
+    REVOKE ALL ON SCHEMA public FROM PUBLIC;
+    GRANT ALL ON SCHEMA public TO uqp_admin;
+    SQL
+
+    psql_run -d trino_rg <<SQL
+    ALTER SCHEMA public OWNER TO trino_rg;
+    REVOKE ALL ON SCHEMA public FROM PUBLIC;
+    REVOKE ALL ON SCHEMA public FROM uqp_admin;
+    GRANT ALL ON SCHEMA public TO trino_rg;
+    GRANT USAGE ON SCHEMA public TO uqp_console_rg;
+    ALTER DEFAULT PRIVILEGES FOR ROLE trino_rg IN SCHEMA public
+      GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO uqp_console_rg;
+    ALTER DEFAULT PRIVILEGES FOR ROLE trino_rg IN SCHEMA public
+      GRANT USAGE, SELECT ON SEQUENCES TO uqp_console_rg;
+    SQL
+    echo "databases and users are in place"
+
+    # Trino creates the tables with its own migrations at start-up; the last one adds selectors.query_text_regex.
+    ready=0
+    for i in $(seq 1 200); do
+      ready=$(psql_run -d trino_rg -c "SELECT COUNT(*) FROM information_schema.columns WHERE table_schema='public' AND table_name='selectors' AND column_name='query_text_regex'")
+      [ "$ready" = 1 ] && break
+      echo "waiting for Trino to create its resource-group tables ($i)"; sleep 3
+    done
+    [ "$ready" = 1 ] || { echo "Trino did not create trino_rg tables in time" >&2; exit 1; }
+
+    psql_run -d trino_rg <<SQL
+    GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO uqp_console_rg;
+    GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO uqp_console_rg;
+    SQL
+
+    result=$(psql_run -d trino_rg < /setup/trino-resource-groups.sql)
+    case "$result" in
+      seeded) echo "seeded Trino resource groups" ;;
+      present) echo "Trino resource groups already present, left unchanged" ;;
+      *) echo "another writer held the Trino resource-group lock for 60 s; run the job again" >&2; exit 1 ;;
+    esac
+  # Trino's own resource groups only guard the whole cluster (LLD 8.3). One tree per cluster, under its
+  # node.environment (04-trino.yaml): global splits into analytic (uqp.wl ETL, ADHOC or AGENT), serving (SERVING)
+  # and other (everything else), by the uqp.wl client tag the gateways set. Memory is absolute; the numbers fit the
+  # single local node (1 GB heap, about 0.7 GB of it for queries). The console's Trino backstop page owns the rows
+  # afterwards. Written only while the cluster has no group, the way the console writes: under its advisory lock,
+  # in one transaction with a locking read. So a second run or a console write waits and then finds the rows,
+  # and Trino never sees groups without selectors.
+  trino-resource-groups.sql: |
+    CREATE TEMP TABLE _uqp_seed_result (status TEXT NOT NULL);
+    DO $$
+    DECLARE
+      v_global BIGINT;
+      v_analytic BIGINT;
+      v_serving BIGINT;
+      v_other BIGINT;
+      v_existing BIGINT;
+    BEGIN
+      SET LOCAL lock_timeout = '60s';
+      PERFORM pg_advisory_xact_lock(hashtext('uqp-trino-backstop'));
+      PERFORM 1 FROM resource_groups WHERE environment = 'uqp_local_trino' FOR UPDATE;
+      SELECT COUNT(*) INTO v_existing FROM resource_groups WHERE environment = 'uqp_local_trino';
+      IF v_existing = 0 THEN
+        INSERT INTO resource_groups (name, soft_memory_limit, max_queued, hard_concurrency_limit, scheduling_policy, environment)
+        VALUES ('global', '560MB', 100, 16, 'weighted', 'uqp_local_trino')
+        RETURNING resource_group_id INTO v_global;
+
+        INSERT INTO resource_groups (name, soft_memory_limit, max_queued, hard_concurrency_limit, scheduling_policy, scheduling_weight, parent, environment)
+        VALUES ('analytic', '420MB', 60, 12, 'fair', 3, v_global, 'uqp_local_trino')
+        RETURNING resource_group_id INTO v_analytic;
+
+        INSERT INTO resource_groups (name, soft_memory_limit, max_queued, hard_concurrency_limit, scheduling_policy, scheduling_weight, parent, environment)
+        VALUES ('serving', '210MB', 20, 6, 'fair', 2, v_global, 'uqp_local_trino')
+        RETURNING resource_group_id INTO v_serving;
+
+        INSERT INTO resource_groups (name, soft_memory_limit, max_queued, hard_concurrency_limit, scheduling_policy, scheduling_weight, parent, environment)
+        VALUES ('other', '70MB', 10, 2, 'fair', 1, v_global, 'uqp_local_trino')
+        RETURNING resource_group_id INTO v_other;
+
+        INSERT INTO selectors (resource_group_id, priority, client_tags) VALUES
+          (v_analytic, 50, '["uqp.wl=ETL"]'),
+          (v_analytic, 40, '["uqp.wl=AGENT"]'),
+          (v_analytic, 30, '["uqp.wl=ADHOC"]'),
+          (v_serving,  20, '["uqp.wl=SERVING"]'),
+          (v_other,     1, NULL);
+
+        INSERT INTO _uqp_seed_result VALUES ('seeded');
+      ELSE
+        INSERT INTO _uqp_seed_result VALUES ('present');
+      END IF;
+    EXCEPTION
+      WHEN lock_not_available THEN
+        INSERT INTO _uqp_seed_result VALUES ('busy');
+    END
+    $$;
+    SELECT status FROM _uqp_seed_result;
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: uqp-postgres-setup
+  namespace: uqp
+spec:
+  backoffLimit: 2
+  activeDeadlineSeconds: 900
+  template:
+    metadata:
+      labels:
+        app: uqp-postgres-setup
+    spec:
+      restartPolicy: Never
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 999
+        runAsGroup: 999
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: setup
+          image: postgres:15@sha256:868b5ee219026c0f34c99d696d4494ccb3705cf1a18bed1e0b9de64d9c011ccd
+          imagePullPolicy: IfNotPresent
+          command: ["sh", "/setup/setup.sh"]
+          env:
+            - name: POSTGRES_SUPERUSER_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: uqp-postgres-secret
+                  key: superuser-password
+            - name: POSTGRES_PREVIOUS_SUPERUSER_PASSWORD   # only while a superuser password rotation is pending
+              valueFrom:
+                secretKeyRef:
+                  name: uqp-postgres-secret
+                  key: previous-superuser-password
+                  optional: true
+            - name: UQP_ADMIN_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: uqp-postgres-secret
+                  key: password
+            - name: TRINO_RG_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: uqp-trino-secret
+                  key: rg-db-password
+            - name: CONSOLE_RG_PASSWORD   # the console's role on trino_rg (Secret uqp-console-trino-rg)
+              valueFrom:
+                secretKeyRef:
+                  name: uqp-console-trino-rg
+                  key: password
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: setup
+              mountPath: /setup
+              readOnly: true
+            - name: tmp
+              mountPath: /tmp
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              cpu: 500m
+              memory: 256Mi
+      volumes:
+        - name: setup
+          configMap:
+            name: uqp-postgres-setup
+        - name: tmp
+          emptyDir:
+            sizeLimit: 16Mi

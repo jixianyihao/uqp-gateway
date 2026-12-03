@@ -1,0 +1,524 @@
+/*
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+package io.trino.gateway.ha.handler;
+
+import com.google.common.collect.ImmutableMap;
+import io.airlift.http.client.HttpClient;
+import io.trino.gateway.ha.config.GatewayCookieConfiguration;
+import io.trino.gateway.ha.config.GatewayCookieConfigurationPropertiesProvider;
+import io.trino.gateway.ha.config.HaGatewayConfiguration;
+import io.trino.gateway.ha.config.ProxyBackendConfiguration;
+import io.trino.gateway.ha.config.RequestAnalyzerConfig;
+import io.trino.gateway.ha.config.RulesExternalConfiguration;
+import io.trino.gateway.ha.handler.schema.RoutingTargetResponse;
+import io.trino.gateway.ha.router.NoHealthyBackendException;
+import io.trino.gateway.ha.router.OAuth2RoutingStore;
+import io.trino.gateway.ha.router.RoutingGroupSelector;
+import io.trino.gateway.ha.router.RoutingManager;
+import io.trino.gateway.ha.router.schema.ExternalRouterResponse;
+import io.trino.gateway.proxyserver.MultiReadHttpServletRequest;
+import jakarta.servlet.http.HttpServletRequest;
+import jakarta.ws.rs.HttpMethod;
+import jakarta.ws.rs.WebApplicationException;
+import org.junit.jupiter.api.BeforeAll;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.TestInstance;
+import org.junit.jupiter.api.extension.ExtendWith;
+import org.mockito.Mockito;
+import org.mockito.junit.jupiter.MockitoExtension;
+
+import java.util.Collections;
+import java.util.List;
+import java.util.Map;
+
+import static io.trino.gateway.ha.handler.HttpUtils.USER_HEADER;
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
+
+@ExtendWith(MockitoExtension.class)
+@TestInstance(TestInstance.Lifecycle.PER_CLASS)
+class TestRoutingTargetHandler
+{
+    private RoutingManager routingManager;
+    private HttpClient httpClient;
+    private HttpServletRequest request;
+
+    private RoutingTargetHandler handler;
+    private HaGatewayConfiguration config;
+
+    static HaGatewayConfiguration provideGatewayConfiguration()
+    {
+        HaGatewayConfiguration config = new HaGatewayConfiguration();
+        config.setRequestAnalyzerConfig(new RequestAnalyzerConfig());
+
+        config.getRouting().setDefaultRoutingGroup("default-group");
+
+        // Configure excluded headers
+        RulesExternalConfiguration rulesExternalConfig = new RulesExternalConfiguration();
+        rulesExternalConfig.setExcludeHeaders(List.of("Authorization", "Cookie"));
+        rulesExternalConfig.setUrlPath("http://localhost:8080/api/routing");
+        config.getRoutingRules().setRulesExternalConfiguration(rulesExternalConfig);
+
+        // Initialize cookie configuration
+        GatewayCookieConfiguration cookieConfig = new GatewayCookieConfiguration();
+        cookieConfig.setEnabled(false); // Disable cookies for testing
+        GatewayCookieConfigurationPropertiesProvider.getInstance().initialize(cookieConfig);
+
+        return config;
+    }
+
+    private HttpServletRequest prepareMockRequest()
+    {
+        HttpServletRequest mockRequest = Mockito.mock(HttpServletRequest.class);
+        when(mockRequest.getMethod()).thenReturn(HttpMethod.GET);
+        when(mockRequest.getHeader(USER_HEADER)).thenReturn("test-user");
+
+        // Set up header names enumeration
+        List<String> headerNames = List.of(
+                USER_HEADER,
+                "Authorization",
+                "Cookie");
+        when(mockRequest.getHeaderNames()).thenReturn(Collections.enumeration(headerNames));
+
+        // Set up individual header values
+        when(mockRequest.getHeader("Authorization")).thenReturn("secret-token");
+        when(mockRequest.getHeader("Cookie")).thenReturn("session-id");
+
+        // Set up header values enumeration for each header
+        when(mockRequest.getHeaders(USER_HEADER)).thenReturn(Collections.enumeration(List.of("test-user")));
+        when(mockRequest.getHeaders("Authorization")).thenReturn(Collections.enumeration(List.of("secret-token")));
+        when(mockRequest.getHeaders("Cookie")).thenReturn(Collections.enumeration(List.of("session-id")));
+
+        return mockRequest;
+    }
+
+    private static HttpServletRequest prepareCaseInsensitiveMockRequest(Map<String, String> headers)
+    {
+        // Servlet containers keep the header name casing sent by the client but look up headers case-insensitively
+        HttpServletRequest mockRequest = Mockito.mock(HttpServletRequest.class);
+        when(mockRequest.getMethod()).thenReturn(HttpMethod.GET);
+        when(mockRequest.getHeaderNames()).thenAnswer(_ -> Collections.enumeration(headers.keySet()));
+        when(mockRequest.getHeader(anyString())).thenAnswer(invocation -> {
+            List<String> values = headerValues(headers, invocation.getArgument(0));
+            return values.isEmpty() ? null : values.getFirst();
+        });
+        when(mockRequest.getHeaders(anyString())).thenAnswer(invocation -> Collections.enumeration(headerValues(headers, invocation.getArgument(0))));
+        return mockRequest;
+    }
+
+    private static List<String> headerValues(Map<String, String> headers, String name)
+    {
+        return headers.entrySet().stream()
+                .filter(entry -> entry.getKey().equalsIgnoreCase(name))
+                .map(Map.Entry::getValue)
+                .toList();
+    }
+
+    // Collects the values that would be forwarded to the backend, the same way ProxyRequestHandler copies headers
+    private static List<String> forwardedHeaderValues(HttpServletRequest request, String name)
+    {
+        return Collections.list(request.getHeaderNames()).stream()
+                .filter(headerName -> headerName.equalsIgnoreCase(name))
+                .flatMap(headerName -> Collections.list(request.getHeaders(headerName)).stream())
+                .toList();
+    }
+
+    @BeforeAll
+    void setUp()
+    {
+        config = provideGatewayConfiguration();
+        httpClient = Mockito.mock(HttpClient.class);
+        routingManager = Mockito.mock(RoutingManager.class);
+        request = prepareMockRequest();
+
+        // Initialize the handler with the configuration
+        handler = new RoutingTargetHandler(
+                routingManager,
+                Mockito.mock(OAuth2RoutingStore.class),
+                RoutingGroupSelector.byRoutingExternal(httpClient, config.getRoutingRules().getRulesExternalConfiguration(), config.getRequestAnalyzerConfig()),
+                config);
+    }
+
+    @BeforeEach
+    void resetMocks()
+    {
+        Mockito.reset(routingManager);
+        when(routingManager.provideBackendConfiguration(any(), any())).thenReturn(new ProxyBackendConfiguration());
+        config.getRoutingRules().getRulesExternalConfiguration().setPropagateErrors(false);
+    }
+
+    @Test
+    void testBasicHeaderModification()
+            throws Exception
+    {
+        // Setup routing group selector response
+        Map<String, String> modifiedHeaders = ImmutableMap.of(
+                "X-Original-Header", "new-value",
+                "X-New-Header", "new-value");
+        ExternalRouterResponse mockResponse = new ExternalRouterResponse(
+                "test-group",
+                List.of(),
+                modifiedHeaders);
+        when(httpClient.execute(any(), any())).thenReturn(mockResponse);
+
+        // Execute
+        RoutingTargetResponse response = handler.resolveRouting(request);
+
+        // Verify
+        assertThat(response.modifiedRequest().getHeader("X-Original-Header"))
+                .isEqualTo("new-value");
+        assertThat(response.modifiedRequest().getHeader("X-New-Header"))
+                .isEqualTo("new-value");
+    }
+
+    @Test
+    void testExcludedHeaders()
+            throws Exception
+    {
+        // Setup routing group selector response
+        Map<String, String> modifiedHeaders = ImmutableMap.of(
+                "Authorization", "new-token",
+                "Cookie", "new-session");
+        ExternalRouterResponse mockResponse = new ExternalRouterResponse(
+                "test-group",
+                List.of(),
+                modifiedHeaders);
+        when(httpClient.execute(any(), any())).thenReturn(mockResponse);
+
+        // Execute
+        RoutingTargetResponse response = handler.resolveRouting(request);
+
+        // Verify sensitive headers are not modified
+        assertThat(response.modifiedRequest().getHeader("Authorization"))
+                .isEqualTo("secret-token");
+        assertThat(response.modifiedRequest().getHeader("Cookie"))
+                .isEqualTo("session-id");
+    }
+
+    @Test
+    void testHeaderModificationIgnoresCase()
+            throws Exception
+    {
+        assertHeaderReplaced("X-Trino-Source", "x-trino-source");
+        assertHeaderReplaced("x-trino-source", "X-Trino-Source");
+    }
+
+    private void assertHeaderReplaced(String clientHeaderName, String routerHeaderName)
+            throws Exception
+    {
+        HttpServletRequest caseInsensitiveRequest = prepareCaseInsensitiveMockRequest(ImmutableMap.of(
+                USER_HEADER, "test-user",
+                clientHeaderName, "client-value"));
+        ExternalRouterResponse mockResponse = new ExternalRouterResponse(
+                "test-group",
+                List.of(),
+                ImmutableMap.of(routerHeaderName, "router-value"));
+        when(httpClient.execute(any(), any())).thenReturn(mockResponse);
+
+        RoutingTargetResponse response = handler.resolveRouting(caseInsensitiveRequest);
+
+        assertThat(response.modifiedRequest().getHeader("X-Trino-Source"))
+                .isEqualTo("router-value");
+        assertThat(forwardedHeaderValues(response.modifiedRequest(), "X-Trino-Source"))
+                .containsExactly("router-value");
+    }
+
+    @Test
+    void testExcludedHeadersIgnoreCase()
+            throws Exception
+    {
+        HttpServletRequest caseInsensitiveRequest = prepareCaseInsensitiveMockRequest(ImmutableMap.of(
+                USER_HEADER, "test-user",
+                "Authorization", "secret-token"));
+        ExternalRouterResponse mockResponse = new ExternalRouterResponse(
+                "test-group",
+                List.of(),
+                ImmutableMap.of(
+                        "authorization", "new-token",
+                        "X-New-Header", "new-value"));
+        when(httpClient.execute(any(), any())).thenReturn(mockResponse);
+
+        RoutingTargetResponse response = handler.resolveRouting(caseInsensitiveRequest);
+
+        assertThat(forwardedHeaderValues(response.modifiedRequest(), "Authorization"))
+                .containsExactly("secret-token");
+        assertThat(response.modifiedRequest().getHeader("X-New-Header"))
+                .isEqualTo("new-value");
+    }
+
+    @Test
+    void testNoHeaderModification()
+            throws Exception
+    {
+        // Setup routing group selector response with no header modifications
+        ExternalRouterResponse mockResponse = new ExternalRouterResponse(
+                "test-group",
+                List.of(),
+                ImmutableMap.of());
+        when(httpClient.execute(any(), any())).thenReturn(mockResponse);
+
+        // Execute
+        RoutingTargetResponse response = handler.resolveRouting(request);
+
+        // Verify original headers are preserved
+        assertThat(response.modifiedRequest().getHeader("X-Original-Header"))
+                .isNull();
+    }
+
+    @Test
+    void testEmptyHeader()
+            throws Exception
+    {
+        // Setup routing group selector response
+        Map<String, String> modifiedHeaders = ImmutableMap.of(
+                "X-Empty-Header", "",
+                "X-New-Header", "new-value");
+        ExternalRouterResponse mockResponse = new ExternalRouterResponse(
+                "test-group",
+                List.of(),
+                modifiedHeaders);
+        when(httpClient.execute(any(), any())).thenReturn(mockResponse);
+
+        // Execute
+        RoutingTargetResponse response = handler.resolveRouting(request);
+
+        // Verify
+        assertThat(response.modifiedRequest().getHeader("X-Empty-Header"))
+                .isEmpty();
+        assertThat(response.modifiedRequest().getHeader("X-New-Header"))
+                .isEqualTo("new-value");
+    }
+
+    @Test
+    void testEmptyRoutingGroup()
+            throws Exception
+    {
+        // Setup routing group selector response with empty routing group
+        Map<String, String> modifiedHeaders = ImmutableMap.of(
+                "X-Empty-Group-Header", "should-be-set");
+        ExternalRouterResponse mockResponse = new ExternalRouterResponse(
+                "",
+                List.of(),
+                modifiedHeaders);
+        when(httpClient.execute(any(), any())).thenReturn(mockResponse);
+
+        // Execute
+        RoutingTargetResponse response = handler.resolveRouting(request);
+
+        // Verify that when no routing group header is set, we default to "adhoc"
+        assertThat(response.routingDestination().routingGroup()).isEqualTo("default-group");
+        assertThat(response.modifiedRequest().getHeader("X-Empty-Group-Header"))
+                .isEqualTo("should-be-set");
+    }
+
+    @Test
+    void testResponsePropertiesNull()
+    {
+        ExternalRouterResponse mockResponse = new ExternalRouterResponse(null, null, ImmutableMap.of());
+        when(httpClient.execute(any(), any())).thenReturn(mockResponse);
+
+        RoutingTargetResponse result = handler.resolveRouting(request);
+
+        assertThat(result.routingDestination().routingGroup()).isEqualTo("default-group");
+    }
+
+    @Test
+    void testResponseGroupSetResponseErrorsNull()
+    {
+        ExternalRouterResponse mockResponse = new ExternalRouterResponse(
+                "test-group", null, ImmutableMap.of());
+        when(httpClient.execute(any(), any())).thenReturn(mockResponse);
+
+        RoutingTargetResponse result = handler.resolveRouting(request);
+
+        assertThat(result.routingDestination().routingGroup()).isEqualTo("test-group");
+    }
+
+    @Test
+    void testPropagateErrorsFalseResponseGroupNullResponseErrorsSet()
+    {
+        ExternalRouterResponse mockResponse = new ExternalRouterResponse(null, List.of("some-error"), ImmutableMap.of());
+        when(httpClient.execute(any(), any())).thenReturn(mockResponse);
+
+        RoutingTargetResponse result = handler.resolveRouting(request);
+
+        assertThat(result.routingDestination().routingGroup()).isEqualTo("default-group");
+    }
+
+    @Test
+    void testPropagateErrorsFalseResponseGroupAndErrorsSet()
+    {
+        ExternalRouterResponse mockResponse = new ExternalRouterResponse("test-group", List.of("some-error"), ImmutableMap.of());
+        when(httpClient.execute(any(), any())).thenReturn(mockResponse);
+
+        RoutingTargetResponse result = handler.resolveRouting(request);
+
+        assertThat(result.routingDestination().routingGroup()).isEqualTo("test-group");
+    }
+
+    @Test
+    void testPropagateErrorsTrueResponseGroupNullResponseErrorsSet()
+    {
+        RoutingTargetHandler handler = createHandlerWithPropagateErrorsTrue();
+
+        config.getRoutingRules().getRulesExternalConfiguration().setPropagateErrors(true);
+        ExternalRouterResponse mockResponse = new ExternalRouterResponse(null, List.of("some-error"), ImmutableMap.of());
+        when(httpClient.execute(any(), any())).thenReturn(mockResponse);
+
+        assertThatThrownBy(() -> handler.resolveRouting(request))
+                .isInstanceOf(WebApplicationException.class);
+    }
+
+    @Test
+    void testPropagateErrorsTrueResponseGroupAndErrorsSet()
+    {
+        RoutingTargetHandler handler = createHandlerWithPropagateErrorsTrue();
+
+        ExternalRouterResponse response = new ExternalRouterResponse("test-group", List.of("some-error"), ImmutableMap.of());
+        when(httpClient.execute(any(), any())).thenReturn(response);
+
+        assertThatThrownBy(() -> handler.resolveRouting(request))
+                .isInstanceOf(WebApplicationException.class);
+    }
+
+    @Test // regression test for https://github.com/trinodb/trino-gateway/issues/920
+    void testResolveRoutingWithKnownQueryIdAndFailingFallback()
+    {
+        // Simulate a request to /ui/query.html?queryId where the query ID is known
+        // but the fallback routing (getRoutingTargetResponse) would fail because
+        // there are no backends for the resolved routing group.
+        // This tests that the eagerly-evaluated fallback does not throw when
+        // previousCluster is present.
+        String queryId = "20240101_000000_00001_aaaaa";
+        String backendUrl = "https://trino-backend.example.com";
+
+        HttpServletRequest uiRequest = Mockito.mock(HttpServletRequest.class);
+        when(uiRequest.getMethod()).thenReturn(HttpMethod.GET);
+        when(uiRequest.getRequestURI()).thenReturn("/ui/query.html");
+        when(uiRequest.getQueryString()).thenReturn(queryId);
+
+        // Query ID is known — cache returns the backend
+        when(routingManager.findBackendForQueryId(queryId)).thenReturn(backendUrl);
+        when(routingManager.findRoutingGroupForQueryId(queryId)).thenReturn("test-group");
+        when(routingManager.findExternalUrlForQueryId(queryId)).thenReturn(backendUrl);
+
+        // Fallback routing would throw (no backends for the routing group)
+        when(routingManager.provideBackendConfiguration(any(), any()))
+                .thenThrow(new IllegalStateException("Number of active backends found zero"));
+
+        RoutingTargetResponse response = handler.resolveRouting(uiRequest);
+        assertThat(response.routingDestination().clusterHost()).isEqualTo(backendUrl);
+    }
+
+    @Test
+    void testUnmatchedRequestRejectedWhenUnmatchedFallbackDisabled()
+    {
+        HaGatewayConfiguration gatewayConfig = provideGatewayConfiguration();
+        gatewayConfig.getRouting().setUnmatchedRequestFallbackEnabled(false);
+        RoutingTargetHandler handler = createHandler(gatewayConfig);
+        when(httpClient.execute(any(), any())).thenReturn(new ExternalRouterResponse(null, List.of(), ImmutableMap.of()));
+
+        assertThatThrownBy(() -> handler.resolveRouting(prepareStatementSubmission()))
+                .isInstanceOfSatisfying(WebApplicationException.class, e -> assertThat(e.getResponse().getStatus()).isEqualTo(400));
+        verify(routingManager, never()).provideBackendConfiguration(any(), any());
+    }
+
+    @Test
+    void testUnmatchedNonQueryRequestRoutedWhenUnmatchedFallbackDisabled()
+    {
+        HaGatewayConfiguration gatewayConfig = provideGatewayConfiguration();
+        gatewayConfig.getRouting().setUnmatchedRequestFallbackEnabled(false);
+        RoutingTargetHandler handler = createHandler(gatewayConfig);
+        when(httpClient.execute(any(), any())).thenReturn(new ExternalRouterResponse(null, List.of(), ImmutableMap.of()));
+
+        for (String path : List.of("/ui/", "/oauth2/callback", "/v1/info")) {
+            HttpServletRequest nonQueryRequest = Mockito.mock(HttpServletRequest.class);
+            when(nonQueryRequest.getMethod()).thenReturn(HttpMethod.GET);
+            when(nonQueryRequest.getRequestURI()).thenReturn(path);
+
+            RoutingTargetResponse result = handler.resolveRouting(nonQueryRequest);
+
+            assertThat(result.routingDestination().routingGroup()).as(path).isEqualTo("default-group");
+        }
+    }
+
+    @Test
+    void testMatchedRequestRoutedWhenUnmatchedFallbackDisabled()
+    {
+        HaGatewayConfiguration gatewayConfig = provideGatewayConfiguration();
+        gatewayConfig.getRouting().setUnmatchedRequestFallbackEnabled(false);
+        RoutingTargetHandler handler = createHandler(gatewayConfig);
+        when(httpClient.execute(any(), any())).thenReturn(new ExternalRouterResponse("test-group", List.of(), ImmutableMap.of()));
+
+        RoutingTargetResponse result = handler.resolveRouting(request);
+
+        assertThat(result.routingDestination().routingGroup()).isEqualTo("test-group");
+    }
+
+    @Test
+    void testUnmatchedRequestUsesDefaultGroupWhenOnlyUnavailableGroupFallbackDisabled()
+    {
+        HaGatewayConfiguration gatewayConfig = provideGatewayConfiguration();
+        gatewayConfig.getRouting().setUnavailableGroupFallbackEnabled(false);
+        RoutingTargetHandler handler = createHandler(gatewayConfig);
+        when(httpClient.execute(any(), any())).thenReturn(new ExternalRouterResponse(null, List.of(), ImmutableMap.of()));
+
+        RoutingTargetResponse result = handler.resolveRouting(request);
+
+        assertThat(result.routingDestination().routingGroup()).isEqualTo("default-group");
+    }
+
+    @Test
+    void testNoHealthyBackendReturnsServiceUnavailable()
+    {
+        when(httpClient.execute(any(), any())).thenReturn(new ExternalRouterResponse("test-group", List.of(), ImmutableMap.of()));
+        when(routingManager.provideBackendConfiguration(any(), any())).thenThrow(new NoHealthyBackendException("No healthy backend"));
+
+        assertThatThrownBy(() -> handler.resolveRouting(request))
+                .isInstanceOfSatisfying(WebApplicationException.class, e -> assertThat(e.getResponse().getStatus()).isEqualTo(503));
+    }
+
+    private static HttpServletRequest prepareStatementSubmission()
+    {
+        HttpServletRequest mockRequest = Mockito.mock(HttpServletRequest.class);
+        when(mockRequest.getMethod()).thenReturn(HttpMethod.POST);
+        when(mockRequest.getRequestURI()).thenReturn("/v1/statement");
+        return new MultiReadHttpServletRequest(mockRequest, "SELECT 1");
+    }
+
+    private RoutingTargetHandler createHandler(HaGatewayConfiguration gatewayConfig)
+    {
+        return new RoutingTargetHandler(
+                routingManager,
+                Mockito.mock(OAuth2RoutingStore.class),
+                RoutingGroupSelector.byRoutingExternal(httpClient, gatewayConfig.getRoutingRules().getRulesExternalConfiguration(), gatewayConfig.getRequestAnalyzerConfig()),
+                gatewayConfig);
+    }
+
+    private RoutingTargetHandler createHandlerWithPropagateErrorsTrue()
+    {
+        config.getRoutingRules().getRulesExternalConfiguration().setPropagateErrors(true);
+        return new RoutingTargetHandler(
+                routingManager,
+                Mockito.mock(OAuth2RoutingStore.class),
+                RoutingGroupSelector.byRoutingExternal(httpClient, config.getRoutingRules().getRulesExternalConfiguration(), config.getRequestAnalyzerConfig()),
+                config);
+    }
+}

@@ -1,0 +1,103 @@
+# Platform PostgreSQL 15: uqp_gateway (gateway and console) and trino_rg (Trino's own resource groups).
+# Only the postgres superuser is created at first start; databases, roles and grants come from uqp-postgres-setup (08).
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: uqp-postgres
+  namespace: uqp
+spec:
+  serviceName: uqp-postgres
+  replicas: 1
+  selector:
+    matchLabels:
+      app: uqp-postgres
+  template:
+    metadata:
+      labels:
+        app: uqp-postgres
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 999   # postgres user of the official image
+        runAsGroup: 999
+        fsGroup: 999
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: postgres
+          image: postgres:15@sha256:868b5ee219026c0f34c99d696d4494ccb3705cf1a18bed1e0b9de64d9c011ccd
+          imagePullPolicy: IfNotPresent
+          args:
+            - -c
+            - max_connections=500
+            - -c
+            - timezone=UTC
+          env:
+            - name: POSTGRES_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: uqp-postgres-secret
+                  key: superuser-password
+            - name: PGDATA
+              value: /var/lib/postgresql/data/pgdata
+          ports:
+            - containerPort: 5432
+              name: postgres
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: data
+              mountPath: /var/lib/postgresql/data
+            - name: run
+              mountPath: /var/run/postgresql
+            - name: tmp
+              mountPath: /tmp
+          readinessProbe:
+            exec:
+              command: ["pg_isready", "-h", "127.0.0.1", "-p", "5432", "-U", "postgres"]
+            initialDelaySeconds: 10
+            periodSeconds: 5
+          livenessProbe:
+            exec:
+              command: ["pg_isready", "-h", "127.0.0.1", "-p", "5432", "-U", "postgres"]
+            initialDelaySeconds: 60
+            periodSeconds: 20
+            failureThreshold: 6
+          resources:
+            requests:
+              cpu: 100m
+              memory: 256Mi
+            limits:
+              cpu: "1"
+              memory: 768Mi
+      volumes:
+        - name: run
+          emptyDir:
+            sizeLimit: 16Mi
+        - name: tmp
+          emptyDir:
+            sizeLimit: 256Mi
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        resources:
+          requests:
+            storage: 2Gi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: uqp-postgres
+  namespace: uqp
+spec:
+  selector:
+    app: uqp-postgres
+  ports:
+    - port: 5432
+      targetPort: 5432
+      name: postgres

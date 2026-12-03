@@ -1,0 +1,79 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: uqp-sql-parser
+  namespace: uqp
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: uqp-sql-parser
+  template:
+    metadata:
+      labels:
+        app: uqp-sql-parser
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: sql-parser
+          image: uqp-sql-parser:local   # tag set by deploy.ps1
+          imagePullPolicy: IfNotPresent
+          env:
+            # One sync worker per CPU of the limit below; the parse budget is CPU time, so a throttled worker
+            # would turn normal statements into timeouts.
+            - name: WEB_CONCURRENCY
+              value: "1"
+          ports:
+            - containerPort: 8090
+              name: http
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp   # Python temp files (gunicorn heartbeats are in /dev/shm)
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: 8090
+            initialDelaySeconds: 3
+            periodSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /livez
+              port: 8090
+            initialDelaySeconds: 15
+            periodSeconds: 20
+            failureThreshold: 3
+          resources:   # requests = limits: the worker always gets the CPU it is sized for
+            requests:
+              cpu: "1"
+              memory: 256Mi
+            limits:
+              cpu: "1"
+              memory: 256Mi
+      volumes:
+        - name: tmp
+          emptyDir:
+            medium: Memory
+            sizeLimit: 16Mi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: uqp-sql-parser
+  namespace: uqp
+spec:
+  selector:
+    app: uqp-sql-parser
+  ports:
+    - port: 8090
+      targetPort: 8090
+      name: http

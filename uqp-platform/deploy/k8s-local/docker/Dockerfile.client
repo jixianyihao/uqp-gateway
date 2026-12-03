@@ -1,0 +1,26 @@
+# Where people and agents run bd-cli (LLD 10), plus python3 and jq for the e2e suite. Runs as uid 10001 with a
+# read-only root filesystem: only /tmp and $HOME (~/.bd-cli: config, history.db, spill files) are written.
+FROM amazoncorretto:25@sha256:d4b9047349107b5c5a3c67f89853c48a83d4c769d4196a03f675a4c365737f7b
+# uid 10001 gets a name, so the CLI's default user (X-Trino-User) is "uqp" rather than "?"
+RUN dnf install -y jq python3 && dnf clean all \
+    && echo 'uqp:x:10001:10001:uqp:/home/uqp:/sbin/nologin' >> /etc/passwd \
+    && echo 'uqp:x:10001:' >> /etc/group \
+    && mkdir -p /home/uqp && chown 10001:10001 /home/uqp
+COPY bd-cli/target/bd-cli-1.0.0-SNAPSHOT.jar /usr/lib/bd-cli/bd-cli.jar
+# LLD 10.3: C1 only plus the AppCDS archive below keep one --execute at about half a second of start-up
+RUN printf '%s\n' '#!/bin/sh' \
+        'exec java -XX:TieredStopAtLevel=1 -XX:SharedArchiveFile=/usr/lib/bd-cli/bd-cli.jsa -Xmx256m -jar /usr/lib/bd-cli/bd-cli.jar "$@"' \
+        > /usr/local/bin/bd-cli \
+    && chmod 755 /usr/local/bin/bd-cli
+# AppCDS training run: nothing listens on port 9, so the agent query fails fast after loading the option parsing,
+# TLS, HTTP, JSON and SQLite history classes; the archive is written when the JVM exits.
+RUN BD_CLI_HOME=/tmp/bd-cli-train java -XX:ArchiveClassesAtExit=/usr/lib/bd-cli/bd-cli.jsa -XX:TieredStopAtLevel=1 -Xmx256m \
+        -jar /usr/lib/bd-cli/bd-cli.jar --server https://127.0.0.1:9 --access-token train --agent --execute 'SELECT 1' \
+        > /dev/null 2>&1; \
+    test -s /usr/lib/bd-cli/bd-cli.jsa \
+    && chmod 644 /usr/lib/bd-cli/bd-cli.jsa \
+    && rm -rf /tmp/bd-cli-train /tmp/sqlite-* /tmp/*.so /tmp/*.lck
+ENV HOME=/home/uqp
+USER 10001:10001
+WORKDIR /home/uqp
+ENTRYPOINT ["sleep", "infinity"]

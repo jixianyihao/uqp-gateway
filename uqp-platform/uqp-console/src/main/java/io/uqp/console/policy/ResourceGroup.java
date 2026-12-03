@@ -1,0 +1,28 @@
+package io.uqp.console.policy;
+
+/**
+ * A resource group as the gateway sees it (UqpModels.ResourceGroupMeta), with usage limits kept in seconds as stored.
+ * Concurrency caps of 0 mean "no cap"; a null usage limit means "no limit"; a usage limit of 0 blocks everything.
+ * Every group belongs to one tenant; a query is matched only against its own tenant's rules and default group.
+ */
+public record ResourceGroup(
+        String name,
+        String tenant,
+        boolean isDefault,
+        int maxConcurrency,
+        int maxConcurrencyPerAccount,
+        Long cpu1dSec,
+        Long cpu7dSec,
+        Long accountCpu1dSec,
+        Long accountCpu7dSec,
+        Long spark1dSec,
+        Long spark7dSec,
+        Long accountSpark1dSec,
+        Long accountSpark7dSec,
+        Integer trinoMaxRunTimeSec,
+        Integer trinoMaxCpuTimeSec,
+        Long trinoMaxScanBytes,
+        Long trinoMaxMemoryBytes,
+        Integer sparkMaxRunTimeSec,
+        String trinoGroup,
+        String sparkPool) {}

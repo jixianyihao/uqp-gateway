@@ -1,0 +1,154 @@
+# Local Spark Connect server (SCS) for the Spark pool pool-a (datasource cid 30, catalog c30): a real Spark 4.0.5
+# driver in local[2] mode, gRPC on 15002. Clients authenticate with the shared token of Secret uqp-scs-token
+# (Spark's spark.connect.authenticate.token, read from SPARK_CONNECT_AUTHENTICATE_TOKEN at start; restart after a
+# rotation). The web UI is off (LLD §5.4). The demo tables live in the in-memory catalog and are seeded on every start.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: uqp-spark-connect-code
+  namespace: uqp
+data:
+  serve.py: |
+    """Seeds the demo tables, then serves Spark Connect in this driver (as PySpark does for a local server)."""
+    import os
+    import shutil
+    import time
+
+    from pyspark.sql import SparkSession
+
+    # The in-memory catalog starts empty on every start; old table files would block CREATE TABLE.
+    shutil.rmtree(os.environ.get("UQP_WAREHOUSE_DIR", "/tmp/warehouse"), ignore_errors=True)
+
+    spark = SparkSession.builder.getOrCreate()
+    with open(os.environ.get("UQP_SEED_SQL", "/app/seed.sql"), encoding="utf-8") as f:
+        for statement in f.read().split(";"):
+            if statement.strip():
+                spark.sql(statement)
+    spark.sparkContext._jvm.org.apache.spark.sql.connect.service.SparkConnectService.start(spark.sparkContext._jsc.sc())
+    print("uqp: demo tables are ready and Spark Connect is serving", flush=True)
+    while True:
+        time.sleep(3600)
+  seed.sql: |
+    CREATE TABLE default.spark_sales (dt DATE, region STRING, category STRING, orders INT, revenue DECIMAL(12,2)) USING parquet;
+    INSERT INTO default.spark_sales VALUES
+      (DATE'2026-11-29', 'EAST',  'ELECTRONICS', 120,  98500.50),
+      (DATE'2026-11-29', 'SOUTH', 'APPAREL',      85,  31200.00),
+      (DATE'2026-11-30', 'EAST',  'ELECTRONICS', 142, 118400.25),
+      (DATE'2026-11-30', 'NORTH', 'HOME',         64,  42150.00),
+      (DATE'2026-12-01', 'EAST',  'APPAREL',      96,  38900.80),
+      (DATE'2026-12-01', 'SOUTH', 'ELECTRONICS', 110,  91200.00);
+    CREATE TABLE default.spark_events (event_id BIGINT, user_id STRING, event_type STRING, ts TIMESTAMP) USING parquet;
+    INSERT INTO default.spark_events VALUES
+      (1, 'alice', 'QUERY',  TIMESTAMP'2026-12-01 08:00:00'),
+      (2, 'bob',   'VIEW',   TIMESTAMP'2026-12-01 08:05:00'),
+      (3, 'alice', 'EXPORT', TIMESTAMP'2026-12-01 08:10:00')
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: uqp-spark-connect
+  namespace: uqp
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate   # never two 1.5 GiB drivers at once on the local node
+  selector:
+    matchLabels:
+      app: uqp-spark-connect
+  template:
+    metadata:
+      labels:
+        app: uqp-spark-connect
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 185   # the image's spark user
+        runAsGroup: 185
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: spark-connect
+          image: apache/spark:4.0.5@sha256:45eb1b8261a89bc7692be05aa4664676856f1c886cecc7b97b4e10f635b45b3c   # scala2.13-java17-python3-ubuntu
+          imagePullPolicy: IfNotPresent
+          command: ["/opt/spark/bin/spark-submit"]
+          args:
+            - --master
+            - local[2]
+            - --driver-memory
+            - 1g
+            - --conf
+            - spark.ui.enabled=false
+            - --conf
+            - spark.sql.shuffle.partitions=4
+            - --conf
+            - spark.sql.catalogImplementation=in-memory
+            - --conf
+            - spark.sql.warehouse.dir=/tmp/warehouse
+            - --conf
+            - spark.local.dir=/tmp/spark-local
+            - --conf
+            - spark.connect.grpc.binding.port=15002
+            # sessions are released by the adapter after each query; this only bounds what a crashed adapter leaves
+            # behind, and stays above the 3 h Spark run-time limit
+            - --conf
+            - spark.connect.session.manager.defaultSessionTimeout=4h
+            - /app/serve.py
+          env:
+            - name: SPARK_CONNECT_AUTHENTICATE_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: uqp-scs-token
+                  key: token
+          ports:
+            - containerPort: 15002
+              name: grpc
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: code
+              mountPath: /app
+              readOnly: true
+            - name: tmp
+              mountPath: /tmp   # shuffle and spill files, the demo tables, native libraries (Snappy) unpacked at run time
+          # the port opens only after the demo tables are seeded
+          readinessProbe:
+            tcpSocket:
+              port: 15002
+            initialDelaySeconds: 10
+            periodSeconds: 5
+          livenessProbe:
+            tcpSocket:
+              port: 15002
+            initialDelaySeconds: 90
+            periodSeconds: 20
+            failureThreshold: 3
+          resources:
+            requests:
+              cpu: 250m
+              memory: 1280Mi
+            limits:
+              cpu: "2"
+              memory: 1536Mi   # 1 GiB heap plus about 400 MiB outside it; peak about 800 MiB in tests
+      volumes:
+        - name: code
+          configMap:
+            name: uqp-spark-connect-code
+        - name: tmp
+          emptyDir:
+            sizeLimit: 1Gi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: uqp-spark-connect
+  namespace: uqp
+spec:
+  selector:
+    app: uqp-spark-connect
+  ports:
+    - port: 15002
+      targetPort: 15002
+      name: grpc

@@ -1,0 +1,33 @@
+# Prometheus JMX agent for both gateways (port 9404, LLD 8.1). Exports the JVM and the uqp-gateway-plugin
+# MBeans under the LLD 9.1 names; everything else the gateway registers (Jetty, HTTP clients) is left out.
+lowercaseOutputName: true
+lowercaseOutputLabelNames: true
+includeObjectNames:
+  - "io.trino.gateway.uqp.*:*"
+rules:
+  - pattern: 'io\.trino\.gateway\.uqp\.config<name=UqpAnalyticConfigStore><>ConfigAgeSeconds'
+    name: uqp_config_age_seconds
+    type: GAUGE
+    labels:
+      kind: analytic
+  - pattern: 'io\.trino\.gateway\.uqp\.config<name=UqpAnalyticConfigStore><>ReloadFailures'
+    name: uqp_config_reload_failures_total
+    type: COUNTER
+  - pattern: 'io\.trino\.gateway\.uqp\.config<name=UqpAnalyticConfigStore><>ConfigProblems'
+    name: uqp_config_problems
+    type: GAUGE
+  - pattern: 'io\.trino\.gateway\.uqp\.config<name=UqpServingSnapshotStore><>SnapshotAgeSeconds'
+    name: uqp_serving_snapshot_age_seconds
+    type: GAUGE
+  - pattern: 'io\.trino\.gateway\.uqp\.quota<name=RedisQuotaManager><>SlotBypassed'
+    name: uqp_slot_bypassed_total
+    type: COUNTER
+  - pattern: 'io\.trino\.gateway\.uqp\.spi<name=KafkaAuditPublisher><>DroppedCount'
+    name: uqp_audit_dropped_total
+    type: COUNTER
+    labels:
+      source: gateway
+  # Any other plugin MBean attribute, e.g. one added later: uqp_<class>_<attribute>.
+  - pattern: 'io\.trino\.gateway\.uqp\.\w+<name=(\w+)><>(\w+)'
+    name: uqp_$1_$2
+    type: GAUGE

@@ -1,0 +1,62 @@
+# Where people and agents run bd-cli. It gets only the CA bundle: no internal API token, which would unlock
+# decrypted datasource passwords at the console.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: uqp-client
+  namespace: uqp
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: uqp-client
+  template:
+    metadata:
+      labels:
+        app: uqp-client
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: client
+          image: uqp-client:local   # tag set by deploy.ps1
+          imagePullPolicy: IfNotPresent
+          env:
+            - name: BD_CLI_SERVER
+              value: "https://uqp-gateway.uqp.svc.cluster.local:8443"
+            - name: BD_CLI_CA_FILE
+              value: "/etc/uqp/ca/ca.crt"
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: ca-bundle
+              mountPath: /etc/uqp/ca
+              readOnly: true
+            - name: home
+              mountPath: /home/uqp   # bd-cli history, bookmarks and spilled results
+            - name: tmp
+              mountPath: /tmp
+          resources:
+            requests:
+              cpu: 50m
+              memory: 128Mi
+            limits:
+              cpu: 500m
+              memory: 384Mi
+      volumes:
+        - name: ca-bundle
+          configMap:
+            name: uqp-ca-bundle
+        - name: home
+          emptyDir:
+            sizeLimit: 512Mi
+        - name: tmp
+          emptyDir:
+            sizeLimit: 256Mi
