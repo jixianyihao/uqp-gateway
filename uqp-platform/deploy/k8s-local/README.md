@@ -10,7 +10,7 @@ cd uqp-platform\deploy\k8s-local\scripts
 
 - 只构建一部分：`.\build.ps1 -Only gateway,adapter`；跳过单元测试：`-SkipTests`。
 - 部署指定标签：`.\deploy.ps1 -Tag 20261201-193000`。
-- 部署顺序：Secret 和网络隔离规则 → PostgreSQL 15、Redis、Kafka、Spark Connect、模拟服务 → 建 Kafka 审计主题（任务 `uqp-kafka-topics`）→ 建库建用户（任务 `uqp-postgres-setup`）与 Trino → 平台服务 → 删除已退役的 Secret。
+- 部署顺序：Secret 和网络隔离规则 → PostgreSQL 15、Redis、Kafka、Spark Connect、模拟服务 → 建 Kafka 审计主题（任务 `uqp-kafka-topics`）→ 建库建用户（任务 `uqp-postgres-setup`）与 Trino → 平台服务。
 - 平台服务的镜像标签由 deploy.ps1 通过 kustomize 写入；`apps/` 下新增清单时同时加进 `apps/kustomization.yaml`。
 - PostgreSQL、Redis、Kafka 的数据，以及网站入口最近一次拿到的配置快照，都在 PVC 上，重启不丢。
 
@@ -32,7 +32,7 @@ python scripts\verify-all-e2e.py spark e2   # 只跑这几部分
 
 全部由 `scripts/init-certs-and-secrets.py` 生成，放在 `.generated/`（不进 git，也不进 Docker 构建上下文）。deploy.ps1 每次先运行它：
 
-- 只补缺少的，已有的一律保留，然后写出 `.generated/00-secrets.yaml` 供部署使用。不再使用的旧值（如 `internal-api-token`）会被删掉。
+- 只补缺少的，已有的一律保留，然后写出 `.generated/00-secrets.yaml` 供部署使用。
 - 包括：内部 CA（10 年）和 4 张叶子证书（5 年：网关、console、两个跨集群中转）、转发签名密钥 `k1`、console 签发密钥 `c1`、数据源加密主密钥（按版本保存）、两个 console 内部 token、SCS token、网站查询号 HMAC 密钥、Redis 密码、PostgreSQL 的 postgres / uqp_admin / trino_rg / uqp_console_rg 密码、Trino 节点间共享密钥、业务模拟库 root 密码。token 和密码都是随机生成的。
 - console 内部 token 一个调用方一份（Secret `uqp-internal-tokens`）：网站网关只挂 `serving`，只能取配置快照；db-adapter 只挂 `adapter`，只能取数据源凭据；console 两份都挂；Spark adapter 不需要。两份都打不开 console 的管理接口，管理接口要先登录。
 - console 写 Trino 资源组用自己的数据库账号（Secret `uqp-console-trino-rg`，含 `url`、`user`、`password`）：角色 `uqp_console_rg` 只能增删改查 `trino_rg` 库里的行（及对应序列），表由 Trino 自己建。
@@ -123,3 +123,14 @@ kubectl --context docker-desktop -n uqp rollout restart <上一步脚本打印�
 
 - 网站网关走标准 Trino 协议；自定义的同步/异步 HTTP 接口（`/uqp/v1/query/**`）默认关闭，返回 403。
 - 它不连配置库、Redis 和解析服务，每 30 秒通过 HTTPS 从 console 拉一次配置快照，存到 PVC `uqp-gateway-serving-cache`。console、PostgreSQL、Redis 都停了也照常服务；重启后先用 PVC 上的快照，PVC 也没有时才用 `apps/02-gateway-serving.yaml` 里的种子快照。
+
+## 演示业务线租户初始化
+
+新环境默认只有 `public`（公共租户）。开启 `port-forward svc/uqp-console 8443` 后，可幂等导入 7 个演示业务线租户（平板PC测试、IOT、Nova、穿戴测试、旗舰测试、2012海思、软工）及其资源组、分组规则与服务账号：
+
+```powershell
+python scripts\seed-realistic-tenants.py
+```
+
+- 不会修改 `public` 租户及 `alice`/`bob` 的测试归属，执行后 `verify-all-e2e.py --tenancy` 依然全量通过。
+- 可用 `person-vip`（平台管理员）查看全部租户，或用 `person-tablet`、`person-iot`、`person-nova`、`person-wearable`、`person-flagship`、`person-hisilicon`、`person-swe` 体验对应租户管理员视角与规则试算。

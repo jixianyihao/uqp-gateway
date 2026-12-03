@@ -1,7 +1,7 @@
 # 基于 Trino Gateway 的统一多引擎查询平台 — 概要设计
 
 ## 0 文档说明
-**范围**：只写平台是什么、为什么这样设计；实现细节见详细设计（LLD）。平台基于开源 `trino-gateway` 二次开发，按高内聚、低耦合原则解耦平台业务与代理内核（§11）。
+**范围**：只写平台是什么、为什么这样设计；实现细节见 [详细设计（LLD）](unified-query-gateway-lld-v2.md)。平台基于开源 `trino-gateway` 二次开发，按高内聚、低耦合原则解耦平台业务与代理内核（§11）。
 
 |术语|含义|
 |---|---|
@@ -12,7 +12,7 @@
 |SCS|Spark 平台给每个 Spark 池常驻提供的 Spark 服务（Spark Connect），`spark-adapter` 经它执行 SQL|
 |Spark 池|Spark 平台的一个资源池：一个常驻 SCS 加一组 `spark-adapter`（一个 Adapter 组）；总并发由网关计（§5.2）|
 |转发组|网关转发查询的目标：一组可互相替代的后端（Trino 集群组，或对应 K8s Headless Service 的 Adapter 组）；网关先定转发组，再发给组里健康的后端|
-|数据源|一个可查询的引擎入口（湖上的 Trino、Spark）或一个扩展库（经 `db-adapter` 接入的 MySQL、CK、Doris 库），以全局唯一 `cid` 标识（平滑承接老统一查询服务），调用方只传 `cid` 不感知底层连接与账号密码；统一在 `console` 维护目录与加密凭据。Trino 数据源的 catalog 就是 Trino 自己的；Spark 和扩展库的 catalog（默认 `c<cid>`）只是网关上用来选数据源的名字，SQL 里不写（§4.2）|
+|数据源|一个可查询的引擎入口（湖上的 Trino、Spark）或一个扩展库（经 `db-adapter` 接入的 MySQL、CK、Doris 库），以全局唯一 `cid` 标识，调用方只传 `cid` 不感知底层连接与账号密码；统一在 `console` 维护目录与加密凭据。Trino 数据源的 catalog 就是 Trino 自己的；Spark 和扩展库的 catalog（默认 `c<cid>`）只是网关上用来选数据源的名字，SQL 里不写（§4.2）|
 |权限名|在 `console` 数据源管理里给每个 catalog 登记的逻辑名，网关问表权限时用它代替 catalog，让同一张湖表经 Trino、Spark 只需一份权限（§5.4）|
 |负载类型|ADHOC 人工查询、ETL 调度作业、AGENT 智能体、SERVING 网站|
 |平台账号|提交查询的人或服务账号；正文单说「账号」都指它|
@@ -25,7 +25,7 @@
 
 ## 1 目标与范围
 **目标**
-1. **统一入口、多协议收口**：分析/调度/AI Agent 走标准 Trino 协议（现有 CLI、JDBC、Python、BI 直接可用，并提供自研增强命令行 `bd-cli`）；网站/看板/运营后台/数据产品走独立部署的网站服务组，同样用标准 Trino 协议；兼容老统一查询服务的 HTTP 同步/异步 JSON 接口以后再做（§7）。
+1. **统一入口、多协议收口**：分析/调度/AI Agent 走标准 Trino 协议（现有 CLI、JDBC、Python、BI 直接可用，并提供自研增强命令行 `bd-cli`）；网站/看板/运营后台/数据产品走独立部署的网站服务组，同样用标准 Trino 协议（同步/异步 JSON 接口默认关闭，§7）。
 2. **数据面极致轻薄，计量与智能异步离线**：翻页路径 100% 零拷贝流式透传（绝不在网关缓存 16MB 响应体拆统计）；仅窥探响应流头 4KB 当场释放占位，1 天/7 天精准用量由极轻量的 Kafka 消费者异步累加回 Redis（§5.3）。
 3. **网关是唯一治理点，后端只信网关**：认证、权限、限额集中在网关；后端只认网关转发签名。只在企业内部使用，安全上只求身份可信。
 4. **主线原生执行**：Trino、Spark（经 SCS）各自原生执行，不做 Trino 联邦查询；MySQL/CK/Doris 经 `db-adapter` 接入并护库。
@@ -38,41 +38,73 @@
 ### 2.1 架构图
 ```mermaid
 flowchart TB
-  MGT["console(含数据源管理)、统一登录、权限中心、HR 系统"]
-  U["人 / bd-cli / 调度 / AI Agent"] --> GW["分析网关组 uqp-gateway\n(Trino 协议 · 流式零拷贝)"]
-  W["网站 / 看板 / 数据产品"] --> GWS["网站服务组 uqp-gateway-serving\n(同镜像独立部署 · Trino 协议\n零 Redis · 零配置库 · 不调解析服务)"]
+  subgraph L1["L1 · 客户端与接入层"]
+    U["分析与智能体客户端\n(人 / bd-cli / JDBC / BI / 调度 / AI Agent)"]
+    W["网站 / 看板 / 数据产品\n(标准 Trino 协议)"]
+  end
 
-  MGT -.-> GW
-  SNAP["只读快照 / 本地 ConfigMap\n(console 导出 + 本地兜底)"] -.-> GWS
+  subgraph L2["L2 · 统一网关层（同镜像双态物理隔离）"]
+    GW["分析网关组 uqp-gateway\n(Trino 协议 · 流式零拷贝 · 8443)"]
+    GWS["网站服务组 uqp-gateway-serving\n(零 Redis · 零配置库 · 不调解析服务 · 8443)"]
+  end
 
-  GW --- MID["Redis(并发+用量) · 配置库 · uqp-sql-parser(仅非Trino)"]
-  GW --> TR["Trino"] & SPA["spark-adapter\n(StatefulSet)"] & DBA["db-adapter 分析池\n(StatefulSet)"]
-  GWS --> DBAS["db-adapter 网站池\n(固定副本控连接)"]
+  subgraph L3["L3 · 控制面、SQL 解析与异步计量层"]
+    CON["console（uqp-console · 8443）\n数据源凭据 · 租户/资源组/规则 · Token · 快照导出"]
+    SP["SQL 解析服务（uqp-sql-parser · 8090）\n仅服务分析侧非 Trino SQL"]
+    UM["异步用量计量（uqp-usage-meter · 8081）\n兜底释放占位 · INCRBY 1d/7d 用量"]
+  end
+
+  subgraph L4["L4 · 引擎执行代理层（StatefulSet + Headless Service）"]
+    SPA["spark-adapter\n(uqp-spark-adapter-* · 8080)"]
+    DBA["db-adapter 分析池\n(uqp-db-adapter-* · 8080)"]
+    DBAS["db-adapter 网站池\n(固定副本控连接 · 8080)"]
+  end
+
+  subgraph L5["L5 · 计算引擎、基础设施与企业外部系统"]
+    TR["Trino 集群"]
+    SCS["SCS（Spark 平台）"]
+    LAKE[("湖表（统一元数据）")]
+    DB[("MySQL / CK / Doris")]
+    PG[("PostgreSQL 15\n配置库 / Trino 资源组库")]
+    RD[("Redis 主备\n并发占位 + 1d/7d 用量")]
+    K[["Kafka（审计与完成记录）"]]
+    DP[("审计湖表（数据平台）")]
+    ENT["企业外部系统（SPI）\n统一登录 · HR · 权限中心"]
+  end
+
+  U --> GW
+  W --> GWS
+  GW --> TR & SPA & DBA
+  GWS --> DBAS
   GWS -.->|湖查询按需| TR & SPA
+  SPA --> SCS
+  TR & SCS --> LAKE
+  DBA & DBAS --> DB
 
-  SPA --> SCS["SCS（Spark 平台）"]
-  TR & SCS --> LAKE[("湖表（统一元数据）")]
-  DBA & DBAS --> DB[("MySQL / CK / Doris")]
-
-  GW & GWS & TR & SPA & DBA & DBAS -.->|审计记录| K[["Kafka"]]
-  K -.->|轻量异步计账| UM["uqp-usage-meter"] -.->|INCRBY 用量| MID
-  K -.->|消费落表| DP[("审计湖表（数据平台）")]
+  GW --- SP & PG & RD
+  GW -.-> ENT
+  CON --- PG
+  CON -.->|30s 只读快照 + 本地兜底| GWS
+  CON -.->|凭据拉取| DBA & DBAS
+  GW & GWS & TR & SPA & DBA & DBAS -.->|审计/完成记录| K
+  K -.-> UM -.-> RD
+  K -.->|消费落表| DP
 ```
-实线：在线查询请求与执行；虚线：配置同步、审计投递与异步计量。分析网关组与网站服务组**同代码、物理彻底隔离**：哪怕配置库、Redis、SQL 解析服务、HR 与权限中心全部故障，网站服务组依然正常提供查询。
+实线：在线查询请求与执行；虚线：配置同步、外部鉴权、审计投递与异步计量。分析网关组与网站服务组**同代码、物理彻底隔离**：哪怕配置库、Redis、SQL 解析服务、HR 与权限中心全部故障，网站服务组依然正常提供查询。
 
-### 2.2 组件与职责
-我们自己的组件（部署名统一以 `uqp-` 开头，命令行工具为 `bd-cli`）：
+### 2.2 微服务分层与职责
+平台自研组件（部署名统一以 `uqp-` 开头，命令行工具为 `bd-cli`）按 4 个运行层划分：
 
-|组件|部署名|形态|职责|
-|---|---|---|---|
-|网关（分析模式）|`uqp-gateway`|常驻 Deployment|分析/调度/Agent 的唯一入口：认证、表权限、租户与资源组、并发占位、流式零拷贝转发与 4KB 流头窥探释放占位、转发签名、审计提交|
-|网关（网站模式）|`uqp-gateway-serving`|独立 Deployment（同镜像）|网站/看板/运营后台统一查询入口：走标准 Trino 协议（自定义同步/异步 JSON 接口默认关闭），零 Redis、零配置库、不调 SQL 解析服务，做服务账号认证、数据源白名单、只读检查后直接无状态中转|
-|异步用量计量|`uqp-usage-meter`|极轻 Deployment（2 副本）|消费 Kafka 后端完成记录：兜底释放还没释放的占位，再把 Trino CPU / Spark 占用时长按 `queryId` 只累加一次回 Redis|
-|`spark-adapter`|`uqp-spark-adapter-*`|StatefulSet + Headless Service|把 Trino 协议转成 Spark Connect 调用在 SCS 执行，按池部署、排空平滑退出、发完成审计|
-|`db-adapter`|`uqp-db-adapter-*`|StatefulSet + Headless Service|执行 MySQL/CK/Doris 查询并护库（超时/行数/字节/每库并发）；按分析池与网站池分开固定副本部署，严格收敛数据库连接数|
-|SQL 解析服务|`uqp-sql-parser`|轻量 Deployment|基于锁定版本 `sqlglot`，**仅服务分析网关组的非 Trino SQL**，只做“提表名 + 判读写 + 拒多语句/catalog 前缀”（Trino SQL 网关内直接解析，网站查询不调本服务）|
-|`console`|`uqp-console`|Deployment|轻量配置、数据源与 Token 后台：**统一管理全部数据源（`cid` 目录、引擎、权限名、Adapter 组映射与 AES-GCM 加密凭据，平滑承接老统一查询服务的数据源库）**；服务账号登记与 Token 签发/吊销；租户（配额与允许清单）、资源组/规则/限额/网段/Trino 转发组管理；用量查看与清零（平台管理员管全部，租户管理员只管本租户，§5.5）；向网站服务组与 `db-adapter` 提供只读快照/凭据接口（HTTPS，每个调用方一个内部令牌，只能调自己的接口）；**不编排容器副本**|
-|`bd-cli`|`bd-cli`|客户端二进制|基于官方 `trino-cli` 484 二次开发，内置网关 HTTPS 地址与内部 CA，支持 `--cid` 切换数据源（调用方不感知连接与账号密码）、AI Agent 只读与三道截断、本地 SQLite 个人查询历史与常用书签|
+|层级|组件|部署名|形态|职责|
+|---|---|---|---|---|
+|L1 客户端接入|`bd-cli`|`bd-cli`|客户端二进制|基于官方 `trino-cli` 484 二次开发，内置网关 HTTPS 地址与内部 CA，支持 `--cid` 切换数据源（调用方不感知连接与账号密码）、AI Agent 只读与三道截断、本地 SQLite 个人查询历史与常用书签|
+|L2 统一网关|网关（分析模式）|`uqp-gateway`|常驻 Deployment|分析/调度/Agent 的唯一入口：认证、表权限、租户与资源组、并发占位、流式零拷贝转发与 4KB 流头窥探释放占位、转发签名、审计提交|
+|L2 统一网关|网关（网站模式）|`uqp-gateway-serving`|独立 Deployment（同镜像）|网站/看板/运营后台统一查询入口：走标准 Trino 协议（同步/异步 JSON 接口默认关闭），零 Redis、零配置库、不调 SQL 解析服务，做服务账号认证、数据源白名单、只读检查后直接无状态中转|
+|L3 控制与解析计量|`console`|`uqp-console`|Deployment|轻量配置、数据源与 Token 后台：统一管理全部数据源（`cid` 目录、引擎、权限名、Adapter 组映射与 AES-GCM 加密凭据）；服务账号登记与 Token 签发/吊销；租户（配额与允许清单）、资源组/规则/限额/网段/Trino 转发组与兜底资源组管理；用量查看与清零（平台管理员管全部，租户管理员只管本租户，§5.5）；向网站服务组与 `db-adapter` 提供只读快照/凭据接口（HTTPS，每个调用方一个内部令牌）；**不编排容器副本**|
+|L3 控制与解析计量|SQL 解析服务|`uqp-sql-parser`|轻量 Deployment|基于锁定版本 `sqlglot`，**仅服务分析网关组的非 Trino SQL**，只做“提表名 + 判读写 + 拒多语句/catalog 前缀”（Trino SQL 网关内直接解析，网站查询不调本服务）|
+|L3 控制与解析计量|异步用量计量|`uqp-usage-meter`|极轻 Deployment（2 副本）|消费 Kafka 后端完成记录：兜底释放还没释放的占位，再把 Trino CPU / Spark 占用时长按 `queryId` 只累加一次回 Redis|
+|L4 引擎执行代理|`spark-adapter`|`uqp-spark-adapter-*`|StatefulSet + Headless Service|把 Trino 协议转成 Spark Connect 调用在 SCS 执行，按池部署、排空平滑退出、发完成审计|
+|L4 引擎执行代理|`db-adapter`|`uqp-db-adapter-*`|StatefulSet + Headless Service|执行 MySQL/CK/Doris 查询并护库（超时/行数/字节/每库并发）；按分析池与网站池分开固定副本部署，严格收敛数据库连接数|
 
 企业已有系统沿用原名：统一登录（SSO）、HR 系统、权限中心、Spark 平台（SCS）、数据平台（审计湖表落表与保管），经 4 个对外企业边界 SPI 对接（§11）。
 
@@ -262,7 +294,7 @@ flowchart TB
 
 |维度|网站服务组（`uqp-gateway-serving`）设计|
 |---|---|
-|协议接口|标准 Trino 协议：`POST /v1/statement` 提交、按 `nextUri` 翻页，Trino JDBC、Python 等客户端直接可用；按 `cid` 指定数据源，调用方不感知底层账号密码。兼容老统一查询服务的 HTTP 同步/异步 JSON 接口（`/uqp/v1/query/*`）以后再做，默认关闭|
+|协议接口|标准 Trino 协议：`POST /v1/statement` 提交、按 `nextUri` 翻页，Trino JDBC、Python 等客户端直接可用；按 `cid` 指定数据源，调用方不感知底层账号密码。HTTP 同步/异步 JSON 接口（`/uqp/v1/query/*`）默认关闭|
 |认证与安全|只接受 `SERVING` 服务账号 JWT（本地挂载 `console` 公钥目录纯离线验签）+ 来源网段校验；**跳过表级读权限与 SQL 解析服务**，改用**应用级 `cid` 数据源白名单**（只允许访问授权给该服务账号的 `cid`）+ **毫秒级词法只读硬保护**（仅放行 `SELECT`/`WITH`/`EXPLAIN`/`SHOW`，禁止多语句分号）+ DB 侧只读账号兜底|
 |配置与发现|无配置库、无 Flyway：所需元数据（`cid → 引擎与 Adapter 组`、允许网段、`cid` 白名单、护库规则、吊销列表）默认每 30 秒从 `console` 拉取只读 JSON 快照并**持久化到本地文件兜底**（同时支持纯本地挂载 K8s ConfigMap 离线模式）；即便 `console` 与配置库双双宕机，网站服务组依然靠本地缓存快照正常启动与服务|
 |无状态中转|网关 Pod 100% 无状态（可随时 HPA 扩缩、秒级滚动重启），直接把请求中转给固定副本的 `uqp-db-adapter-serving`（按机房/库收敛连接池，避免网关扩容打爆数据库）；查 Trino、Spark 的直接中转至对应后端；Adapter 查询翻页按查询号里的实例标识找回原 Pod（同 §4.4），**零 `query_history` 读写**|

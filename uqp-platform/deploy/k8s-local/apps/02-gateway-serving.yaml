@@ -51,7 +51,7 @@ metadata:
 data:
   # Website entry (Trino protocol): no config DB, no Redis, no SQL parser. It runs on the console's snapshot,
   # pulled every 30 s over HTTPS (CA at /etc/uqp/ca/ca.crt) and kept on the PVC, so it keeps serving while the
-  # console, MySQL and Redis are down. uqp.serving.http-api.enabled stays at its default (false):
+  # console, PostgreSQL and Redis are down. uqp.serving.http-api.enabled stays at its default (false):
   # /uqp/v1/query/** answers 403 PATH_DENIED.
   config.yaml: |
     serverConfig:

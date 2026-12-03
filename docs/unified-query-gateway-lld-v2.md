@@ -2,10 +2,10 @@
 
 ## 0 文档说明
 
-对应 [概要设计（HLD）](file:///d:/code/bigdataprj/trino-gateway/unified-query-gateway-hld-v2.md)，给出各组件的实现规约、接口契约、数据结构、脚本与部署参数。
+对应 [概要设计（HLD）](unified-query-gateway-hld-v2.md)，给出各组件的实现规约、接口契约、数据结构、脚本与部署参数。
 
 **代码与运行基线**：
-- 网关：基于开源 `trino-gateway`（基线 commit `1ba1d8f`，`pom.xml` 目标 **JDK 25**）按高内聚、低耦合原则开放清晰扩展点（§1.1），平台业务收拢于独立 Maven 模块 `uqp-gateway-plugin`；同一份镜像按 `uqp.mode` 分别以 **分析模式（`analytic`）** 与 **网站独立模式（`serving`，零配置库、零 Redis、不调 SQL 解析服务）** 运行；JDK 25。
+- 网关：基于开源 `trino-gateway`（基线 commit `878b2a4`，`pom.xml` 目标 **JDK 25**）按高内聚、低耦合原则开放清晰扩展点（§1.1），平台业务收拢于独立 Maven 模块 `uqp-gateway-plugin`；同一份镜像按 `uqp.mode` 分别以 **分析模式（`analytic`）** 与 **网站独立模式（`serving`，零配置库、零 Redis、不调 SQL 解析服务）** 运行；JDK 25。
 - 后端引擎与代理：Trino 484（仅改配置）；`uqp-spark-adapter`、`uqp-db-adapter`、`uqp-usage-meter`、`uqp-console`（统一 JDK 25，或 JDK 21+）；`uqp-sql-parser`（Python 3.12 + 锁定版本 `sqlglot`，仅分析非 Trino）；`bd-cli`（基于官方 `trino-cli` 484 源码二次开发，JDK 25 编译、字节码目标 Java 11）。
 
 ---

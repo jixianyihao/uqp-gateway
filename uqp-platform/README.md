@@ -2,8 +2,8 @@
 
 基于开源 trino-gateway 的统一查询入口：人、调度、AI Agent 和网站都经网关查询 Trino 和 Spark，按需也能查 MySQL、ClickHouse、Doris。本文写给接手的工程师：代码在哪，怎么构建、部署、测试和运维。设计以这两份文档为准：
 
-- 概要设计：[unified-query-gateway-hld-v2.md](../unified-query-gateway-hld-v2.md)
-- 详细设计：[unified-query-gateway-lld-v2.md](../unified-query-gateway-lld-v2.md)
+- 概要设计：[docs/unified-query-gateway-hld-v2.md](../docs/unified-query-gateway-hld-v2.md)
+- 详细设计：[docs/unified-query-gateway-lld-v2.md](../docs/unified-query-gateway-lld-v2.md)
 
 ## 1 平台是什么
 
@@ -19,7 +19,7 @@
 
 | 位置 | 内容 |
 |---|---|
-| `../trino-gateway/` | 网关，在上游 trino-gateway 仓库的分支 `feat/uqp-gateway` 上；上游自带的网页界面不构建、不使用 |
+| `../trino-gateway/` | 基于开源 `trino-gateway` 的网关工程（含 `gateway-ha` 扩展点与 `uqp-gateway-plugin` 模块）；上游自带网页界面不构建、不使用 |
 | `../trino-gateway/gateway-ha/` | 上游内核，加了扩展点：`io.trino.gateway.proxyserver.extension` 包和几处内核改动（清单见概要设计 §11.1、详细设计 §1.1），扩展点有契约测试 |
 | `../trino-gateway/uqp-gateway-plugin/` | 平台模块（入口 `io.trino.gateway.uqp.UqpGatewayModule`）：认证、表权限、租户与资源组、Redis 并发占位、选路、网站模式；按配置里的 `uqp.mode` 跑成分析网关或网站网关 |
 | `uqp-console/` | console：管理接口和网页（网页在 `src/main/resources/ui/`） |
@@ -113,7 +113,7 @@ kubectl -n uqp port-forward svc/uqp-console 8443
 ```
 
 - 浏览器打开 `https://localhost:8443/ui/`，先让浏览器信任 `deploy/k8s-local/.generated/ca.crt`（平台内部 CA）。
-- 登录时贴一个统一登录的 token。本机用的是模拟的统一登录，测试 token 和对应账号在 `deploy/k8s-local/infra/05-mock-enterprise.yaml` 的 `USERS` 里。
+- 登录时贴一个统一登录的 token。本机用的是模拟的统一登录，测试 token 和对应账号在 `deploy/k8s-local/infra/05-mock-enterprise.yaml` 的 `USERS` 里：平台管理员可用 `person-vip`；若已运行 `python deploy/k8s-local/scripts/seed-realistic-tenants.py` 导入演示业务线租户，还可用 `person-hisilicon`、`person-flagship`、`person-tablet`、`person-iot`、`person-nova`、`person-wearable`、`person-swe` 以各自租户管理员视角登录。
 - 能登录的是平台管理员和租户管理员：平台管理员是 `deploy/k8s-local/apps/03-console.yaml` 里 `UQP_CONSOLE_ADMINS` 列出的账号，租户管理员在「租户」页设置。
 
 ## 8 日常运维

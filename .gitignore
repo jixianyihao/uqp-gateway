@@ -13,6 +13,7 @@ trino-gateway-version.txt
 .DS_Store
 Thumbs.db
 
-# Local archives & temp logs
+# Local archives, process notes & temp logs
 *.zip
 *.log
+handoff/
