@@ -59,6 +59,7 @@ public record UqpConfig(
         String servingInternalTokenFile,
         String servingHmacKeyFile,
         boolean servingHttpApiEnabled,
+        boolean servingTrinoSingleCoordinatorRequired,
         String gatewayInstanceId)
 {
     public enum Mode
@@ -106,6 +107,7 @@ public record UqpConfig(
                 c.getServingInternalTokenFile().trim(),
                 c.getServingHmacKeyFile().trim(),
                 c.isServingHttpApiEnabled(),
+                c.isServingTrinoSingleCoordinatorRequired(),
                 podName == null || podName.isBlank() ? "uqp-gw-local" : podName);
     }
 

@@ -1,0 +1,185 @@
+import copy
+import hashlib
+import re
+import unittest
+
+import yaml
+
+from render import DB_ANALYTIC, DB_SERVING, GATEWAY, IMAGES, METER, PARSER, SERVING, SPARK, render
+
+
+class ProductionRendering(unittest.TestCase):
+    def setUp(self):
+        self.release = {"namespace": "warehouse", "images": {
+            name: "registry.example.org/team/" + name + "@sha256:" + hashlib.sha256(name.encode()).hexdigest()
+            for name in IMAGES
+        }}
+        self.objects = {(obj["kind"], obj["metadata"]["name"]): obj for obj in render(self.release)}
+
+    def test_only_application_workloads_are_included(self):
+        self.assertEqual({kind for kind, _ in self.objects},
+                         {"Deployment", "StatefulSet", "Service", "NetworkPolicy", "ConfigMap", "PodDisruptionBudget"})
+        workloads = {name: obj for (kind, name), obj in self.objects.items() if kind in {"Deployment", "StatefulSet"}}
+        self.assertEqual(set(workloads), {GATEWAY, SERVING, SPARK, DB_ANALYTIC, DB_SERVING, "uqp-console", METER, PARSER})
+        self.assertEqual(set(workloads), {name for kind, name in self.objects if kind == "NetworkPolicy"})
+        self.assertEqual({obj["metadata"]["namespace"] for obj in self.objects.values()}, {"warehouse"})
+        for obj in workloads.values():
+            pod = obj["spec"]["template"]["spec"]
+            self.assertIn(pod["containers"][0]["image"], self.release["images"].values())
+            self.assertFalse(any("persistentVolumeClaim" in volume for volume in pod.get("volumes", [])))
+        manifest = yaml.safe_dump(list(self.objects.values()))
+        for literal in (":local", "mock-enterprise", "vip_admin", "uqp-client", "trino-local", ".uqp.svc.cluster.local",
+                        "uqp-gateway-serving-seed", "sslmode=disable", "redis://default:"):
+            self.assertNotIn(literal, manifest)
+        console = workloads["uqp-console"]["spec"]["template"]["spec"]["containers"][0]
+        self.assertIn({"name": "UQP_SEED_DEMO", "value": "false"}, console["env"])
+        self.assertEqual(console["readinessProbe"]["httpGet"], {"scheme": "HTTPS", "port": 8443, "path": "/readyz"})
+        self.assertGreater(console["readinessProbe"]["timeoutSeconds"], 11)
+        self.assertEqual(console["livenessProbe"]["httpGet"], {"scheme": "HTTPS", "port": 8443, "path": "/healthz"})
+        meter = workloads["uqp-usage-meter"]["spec"]["template"]["spec"]["containers"][0]
+        self.assertEqual(meter["readinessProbe"]["httpGet"], {"port": 8081, "path": "/readyz"})
+
+    def test_meter_can_subscribe_to_recovery_and_audit_topics(self):
+        for (kind, name), workload in self.objects.items():
+            if kind not in {"Deployment", "StatefulSet"}:
+                continue
+            container, = workload["spec"]["template"]["spec"]["containers"]
+            topics = [entry for entry in container["env"] if entry["name"] == "UQP_KAFKA_TOPICS"]
+            expected = [{"name": "UQP_KAFKA_TOPICS", "valueFrom": {"configMapKeyRef": {
+                "name": "uqp-production-settings", "key": "UQP_KAFKA_TOPICS", "optional": True}}}]
+            self.assertEqual(topics, expected if name == METER else [])
+
+    def test_replica_defaults_overrides_and_disruption_budgets(self):
+        overrides = {GATEWAY: 3, DB_ANALYTIC: 1}
+        for counts in ({}, overrides):
+            with self.subTest(counts=counts):
+                objects = render({**self.release, "replicas": counts}) if counts else list(self.objects.values())
+                workloads = [obj for obj in objects if obj["kind"] in {"Deployment", "StatefulSet"}]
+                budgets = {obj["metadata"]["name"]: obj for obj in objects if obj["kind"] == "PodDisruptionBudget"}
+                for workload in workloads:
+                    name = workload["metadata"]["name"]
+                    spec = workload["spec"]
+                    self.assertEqual(spec["replicas"], counts.get(name, 2))
+                    self.assertEqual(spec["template"]["spec"]["topologySpreadConstraints"], [{
+                        "maxSkew": 1, "topologyKey": "kubernetes.io/hostname", "whenUnsatisfiable": "ScheduleAnyway",
+                        "labelSelector": spec["selector"],
+                    }])
+                    if spec["replicas"] == 1:
+                        self.assertNotIn(name, budgets)
+                    else:
+                        budget = budgets.pop(name)
+                        self.assertEqual(budget["apiVersion"], "policy/v1")
+                        self.assertEqual(budget["metadata"]["namespace"], "warehouse")
+                        self.assertEqual(budget["spec"], {"selector": spec["selector"], "maxUnavailable": 1})
+                self.assertFalse(budgets)
+
+    def test_replica_input_requires_known_names_and_positive_integer_counts(self):
+        for counts in ([], None, {"typo": 2}, *({SERVING: n} for n in (0, -1, True, "2", 1.5, 2**31))):
+            with self.subTest(counts=counts), self.assertRaises(ValueError):
+                render({**self.release, "replicas": counts})
+
+    def test_gateway_configuration_and_mounted_properties(self):
+        for name, mode in ((GATEWAY, "analytic"), (SERVING, "serving")):
+            content = self.objects["ConfigMap", "uqp-gateway-" + mode + "-config"]["data"]["config.yaml"]
+            pod = self.objects["Deployment", name]["spec"]["template"]["spec"]
+            names = {v["name"] for v in pod["containers"][0]["env"]}
+            placeholders = set(re.findall(r"\$\{ENV:(\w+)}", content))
+            self.assertLessEqual(placeholders, names)
+            # Match the launcher's substitution order, including otherwise significant YAML punctuation.
+            punctuation = 'P@ss: # [a]"\\'
+            config = yaml.safe_load(re.sub(r"\$\{ENV:\w+}", lambda _: punctuation, content))
+            server = config["serverConfig"]
+            self.assertEqual(server["uqp.kafka.client-config-file"], "/etc/uqp/kafka/client.properties")
+            if mode == "analytic":
+                self.assertEqual(config["dataStore"]["password"], punctuation)
+                self.assertNotIn("uqp.serving.trino-protocol.require-single-coordinator", server)
+            else:
+                self.assertEqual(server["uqp.serving.trino-protocol.require-single-coordinator"], "true")
+                self.assertNotIn("uqp.serving.snapshot-fallback-file", server)
+                self.assertNotIn("dataStore", config)
+                cache = next(v for v in pod["volumes"] if v["name"] == "snapshot-cache")
+                self.assertIn("emptyDir", cache)
+        for name in (GATEWAY, SERVING, DB_ANALYTIC, DB_SERVING, SPARK, METER):
+            kind = "StatefulSet" if name in (DB_ANALYTIC, DB_SERVING, SPARK) else "Deployment"
+            container = self.objects[kind, name]["spec"]["template"]["spec"]["containers"][0]
+            self.assertTrue(any(m["mountPath"] == "/etc/uqp/kafka" and m["readOnly"] for m in container["volumeMounts"]))
+
+    def test_spark_tls_can_use_the_existing_ca_bundle(self):
+        pod = self.objects["StatefulSet", SPARK]["spec"]["template"]["spec"]
+        container, = pod["containers"]
+        self.assertIn({"name": "UQP_SPARK_CA_FILE", "valueFrom": {"configMapKeyRef": {
+            "name": "uqp-production-settings", "key": "UQP_SPARK_CA_FILE", "optional": True}}}, container["env"])
+        self.assertIn({"name": "spark-ca", "mountPath": "/etc/uqp/ca", "readOnly": True}, container["volumeMounts"])
+        self.assertIn({"name": "spark-ca", "configMap": {"name": "uqp-ca-bundle", "optional": True}}, pod["volumes"])
+
+    def test_only_engine_adapters_can_use_the_independent_receipt_token(self):
+        for (kind, name), obj in self.objects.items():
+            if kind not in {"Deployment", "StatefulSet"}:
+                continue
+            pod = obj["spec"]["template"]["spec"]
+            volumes = {v["name"]: v for v in pod.get("volumes", [])}
+            adapter = name in {SPARK, DB_ANALYTIC, DB_SERVING}
+            self.assertEqual("usage-receipt-token" in volumes, adapter)
+            if adapter:
+                self.assertTrue(volumes["usage-receipt-token"]["secret"]["optional"])
+                container, = pod["containers"]
+                env = {v["name"]: v for v in container["env"]}
+                self.assertTrue(env["UQP_USAGE_RECEIPT_URL"]["valueFrom"]["configMapKeyRef"]["optional"])
+                self.assertEqual(env["UQP_USAGE_RECEIPT_TOKEN_FILE"]["value"], "/etc/uqp/usage-receipt/token")
+                if name in {DB_ANALYTIC, DB_SERVING}:
+                    self.assertTrue(env["UQP_JDBC_RESOURCE_TRACE_ENABLED"]["valueFrom"]["configMapKeyRef"]["optional"])
+                else:
+                    self.assertNotIn("UQP_JDBC_RESOURCE_TRACE_ENABLED", env)
+
+    def test_query_paths_are_separate(self):
+        def peers(app, port):
+            rules = self.objects["NetworkPolicy", app]["spec"]["ingress"]
+            return [p for rule in rules if rule["ports"][0]["port"] == port for p in rule["from"]]
+
+        for app, port, gateway in ((PARSER, 8090, GATEWAY), (DB_ANALYTIC, 8080, GATEWAY),
+                                    (SPARK, 8080, GATEWAY), (DB_SERVING, 8080, SERVING)):
+            self.assertEqual(peers(app, port), [{"podSelector": {"matchLabels": {"app": gateway}}}])
+        for app, peer_name in ((GATEWAY, "analytic"), (SERVING, "serving")):
+            self.assertEqual([p["namespaceSelector"] for p in peers(app, 8443) if "namespaceSelector" in p],
+                             [{"matchLabels": {f"uqp.io/{peer_name}-client": "true"}}])
+
+    def test_adapter_metrics_are_scraped_on_a_monitoring_only_pod_port(self):
+        monitoring = {"namespaceSelector": {"matchLabels": {"uqp.io/monitoring-client": "true"}}}
+        for app, gateway in ((DB_ANALYTIC, GATEWAY), (DB_SERVING, SERVING), (SPARK, GATEWAY)):
+            with self.subTest(app=app):
+                pod = self.objects["StatefulSet", app]["spec"]["template"]
+                annotations = pod["metadata"]["annotations"]
+                self.assertEqual(annotations["prometheus.io/scrape"], "true")
+                self.assertEqual(annotations["prometheus.io/path"], "/metrics")
+                self.assertEqual(annotations["prometheus.io/port"], "8090")
+                container, = pod["spec"]["containers"]
+                self.assertEqual({p["name"]: p["containerPort"] for p in container["ports"]},
+                                 {"http": 8080, "metrics": 8090})
+                self.assertIn({"name": "UQP_METRICS_PORT", "value": "8090"}, container["env"])
+                self.assertEqual(container["readinessProbe"]["httpGet"]["port"], 8080)
+                self.assertEqual(self.objects["Service", app]["spec"]["ports"],
+                                 [{"port": 8080, "targetPort": 8080, "name": "http"}])
+                policy = self.objects["NetworkPolicy", app]["spec"]
+                self.assertEqual(policy["podSelector"], {"matchLabels": {"app": app}})
+                self.assertCountEqual(policy["ingress"], [
+                    {"from": [{"podSelector": {"matchLabels": {"app": gateway}}}],
+                     "ports": [{"port": 8080, "protocol": "TCP"}]},
+                    {"from": [monitoring], "ports": [{"port": 8090, "protocol": "TCP"}]},
+                ])
+
+    def test_rejects_unsafe_or_incomplete_inputs(self):
+        for image in ("uqp-gateway:latest", "registry.example.org/gateway@sha256:1234"):
+            bad = copy.deepcopy(self.release)
+            bad["images"][GATEWAY] = image
+            with self.subTest(image=image), self.assertRaises(ValueError):
+                render(bad)
+        bad = copy.deepcopy(self.release)
+        del bad["images"][PARSER]
+        with self.assertRaises(ValueError):
+            render(bad)
+        with self.assertRaises(ValueError):
+            render({**self.release, "trustedProxyCidrs": {"serving": ["0.0.0.0/0"]}})
+
+
+if __name__ == "__main__":
+    unittest.main()

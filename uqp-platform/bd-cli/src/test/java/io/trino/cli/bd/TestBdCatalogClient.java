@@ -1,17 +1,20 @@
 package io.trino.cli.bd;
 
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ObjectNode;
+import io.trino.cli.ClientOptions;
 import io.trino.client.uri.TrinoUri;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
+import java.net.URI;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
-import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Supplier;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -23,8 +26,9 @@ class TestBdCatalogClient
 
     @BeforeEach
     void home()
+            throws Exception
     {
-        BdEnv.override(Map.of(BdEnv.HOME, temp.toString()));
+        BdEnv.override(Map.of(BdEnv.HOME, temp.toString(), BdEnv.CA_FILE, TestCerts.rotationBundle().toString()));
     }
 
     @AfterEach
@@ -48,42 +52,111 @@ class TestBdCatalogClient
     }
 
     @Test
-    void cidMapsToCPrefixedCatalogOrToTheTrinoDatasourcesOwnCatalog()
+    void catalogDirectoryIsIsolatedAcrossColdWarmAndOfflineGateways()
             throws Exception
     {
-        AtomicInteger lookups = new AtomicInteger();
-        Supplier<TrinoUri> unreachable = () -> {
-            lookups.incrementAndGet();
-            throw new IllegalStateException("gateway down");
-        };
-        // gateway down and no cache: a number becomes c<cid>, a name stays as it is
-        assertThat(BdCatalogClient.catalogFor("10", unreachable)).isEqualTo("c10");
-        assertThat(BdCatalogClient.catalogFor("tpch", unreachable)).isEqualTo("tpch");
-        assertThat(lookups.get()).isEqualTo(1);
+        TrinoUri firstUri;
+        TrinoUri secondUri;
+        try (FakeGateway first = new FakeGateway(); FakeGateway second = new FakeGateway()) {
+            firstUri = uri(first);
+            secondUri = uri(second);
+            assertThat(BdCatalogClient.catalogFor("10", () -> firstUri)).isEqualTo("tpch");
+            assertThat(BdCatalogClient.cidOf(secondUri.getHttpUri(), Optional.of("memory"))).isEmpty();
+            assertThat(BdCatalogClient.engineOf(secondUri.getHttpUri(), "48")).isEmpty();
 
-        Files.writeString(temp.resolve("catalogs.json"), "{\"fetchedAt\":" + System.currentTimeMillis() + ",\"entries\":" + FakeGateway.CATALOGS + "}");
-        assertThat(BdCatalogClient.catalogFor("10", unreachable)).isEqualTo("tpch");
-        assertThat(BdCatalogClient.catalogFor("48", unreachable)).isEqualTo("c48");
-        assertThat(BdCatalogClient.catalogFor("30", unreachable)).isEqualTo("c30");
-        assertThat(lookups.get()).as("a fresh cache answers without the gateway").isEqualTo(1);
+            // A cold second gateway cannot borrow the warm first gateway's directory, even on failure.
+            second.catalogsBody = "{}";
+            assertThat(BdCatalogClient.catalogFor("10", () -> secondUri)).isEqualTo("c10");
+            second.catalogsBody = "[{\"cid\":\"10\",\"catalog\":\"iceberg\",\"engine\":\"TRINO\"},"
+                    + "{\"cid\":\"48\",\"catalog\":\"reporting\",\"engine\":\"DORIS\"}]";
+            assertThat(BdCatalogClient.catalogFor("10", () -> secondUri)).isEqualTo("iceberg");
 
-        // unknown cid: asked once more; a stale cache still answers when the gateway is down
-        assertThat(BdCatalogClient.catalogFor("501", unreachable)).isEqualTo("c501");
-        assertThat(lookups.get()).isEqualTo(2);
-        Files.writeString(temp.resolve("catalogs.json"), "{\"fetchedAt\":1,\"entries\":" + FakeGateway.CATALOGS + "}");
-        assertThat(BdCatalogClient.catalogFor("10", unreachable)).isEqualTo("tpch");
-        assertThat(lookups.get()).isEqualTo(3);
+            assertThat(BdCatalogClient.catalogFor("10", () -> firstUri)).isEqualTo("tpch");
+            assertThat(BdCatalogClient.catalogFor("48", () -> firstUri)).isEqualTo("c48");
+            assertThat(BdCatalogClient.catalogFor("30", () -> firstUri)).isEqualTo("c30");
+            assertThat(BdCatalogClient.catalogFor("10", () -> secondUri)).isEqualTo("iceberg");
+            assertThat(BdCatalogClient.cidOf(firstUri.getHttpUri(), Optional.of("memory"))).contains("10");
+            assertThat(BdCatalogClient.cidOf(secondUri.getHttpUri(), Optional.of("memory"))).isEmpty();
+            assertThat(BdCatalogClient.engineOf(firstUri.getHttpUri(), "48")).contains("MYSQL");
+            assertThat(BdCatalogClient.engineOf(secondUri.getHttpUri(), "48")).contains("DORIS");
+            assertThat(first.calls("GET")).hasSize(1);
+            assertThat(second.calls("GET")).hasSize(2);
+        }
+        // Both listeners are closed. Each lookup may fall back only to that origin's stale directory.
+        expireDirectory(firstUri);
+        expireDirectory(secondUri);
+        assertThat(BdCatalogClient.catalogFor("10", () -> firstUri)).isEqualTo("tpch");
+        assertThat(BdCatalogClient.catalogFor("10", () -> secondUri)).isEqualTo("iceberg");
+        assertThat(BdCatalogClient.catalogFor("501", () -> firstUri)).isEqualTo("c501");
     }
 
     @Test
-    void sessionCatalogNamesItsDatasource()
+    void legacyReplayUsesTheCurrentGatewayAndExactTargetsNeedNoDirectory()
             throws Exception
     {
-        Files.writeString(temp.resolve("catalogs.json"), "{\"fetchedAt\":1,\"entries\":" + FakeGateway.CATALOGS + "}");
-        assertThat(BdCatalogClient.cidOf(Optional.of("c48"))).contains("48");
-        assertThat(BdCatalogClient.cidOf(Optional.of("memory"))).contains("10");
-        assertThat(BdCatalogClient.cidOf(Optional.of("unknown"))).isEmpty();
-        assertThat(BdCatalogClient.cidOf(Optional.empty())).isEmpty();
-        assertThat(BdCatalogClient.engineOf("30")).contains("SPARK");
+        try (FakeGateway gateway = new FakeGateway()) {
+            gateway.catalogsBody = "[{\"cid\":\"31\",\"engine\":\"TRINO\",\"catalog\":\"iceberg\"}]";
+            TrinoUri uri = uri(gateway);
+            assertThat(BdCatalogClient.replayCatalog("31", null, () -> uri)).isEqualTo("iceberg");
+            assertThat(BdCatalogClient.replayCatalog("c31", null, () -> uri)).isEqualTo("iceberg");
+            assertThat(gateway.calls("GET")).hasSize(1);
+        }
+        Supplier<TrinoUri> offline = () -> { throw new AssertionError("unexpected directory lookup"); };
+        assertThat(BdCatalogClient.replayCatalog("memory", null, offline)).isEqualTo("memory");
+        assertThat(BdCatalogClient.replayCatalog("31", "memory", offline)).isEqualTo("memory");
+    }
+
+    @Test
+    void ignoresUnscopedFilesAndUnknownGatewayOrigins()
+            throws Exception
+    {
+        Files.writeString(temp.resolve("catalogs.json"), "{\"fetchedAt\":" + System.currentTimeMillis()
+                + ",\"entries\":" + FakeGateway.CATALOGS + "}");
+        try (FakeGateway gateway = new FakeGateway()) {
+            TrinoUri uri = uri(gateway);
+            assertThat(BdCatalogClient.cidOf(uri.getHttpUri(), Optional.of("memory"))).isEmpty();
+            assertThat(BdCatalogClient.engineOf(uri.getHttpUri(), "30")).isEmpty();
+            gateway.catalogsBody = "[]";
+            assertThat(BdCatalogClient.catalogFor("10", () -> uri)).isEqualTo("c10");
+            assertThat(gateway.calls("GET")).hasSize(1);
+
+            gateway.catalogsBody = FakeGateway.CATALOGS;
+            BdCatalogClient.fetch(uri);
+            assertThat(BdCatalogClient.cidOf(uri.getHttpUri(), Optional.of("memory"))).contains("10");
+            assertThat(BdCatalogClient.cidOf(null, Optional.of("memory"))).isEmpty();
+            assertThat(BdCatalogClient.cidOf(null, Optional.of("c48"))).contains("48");
+            assertThat(BdCatalogClient.cidOf(null, Optional.empty())).isEmpty();
+            assertThat(BdCatalogClient.engineOf(null, "30")).isEmpty();
+            assertThat(BdCatalogClient.catalogFor("10", () -> { throw new IllegalStateException("no gateway URI"); })).isEqualTo("c10");
+        }
+    }
+
+    @Test
+    void cacheFileDependsOnlyOnNormalizedSchemeHostAndPort()
+    {
+        Path secure = BdCatalogClient.cacheFile(URI.create("https://analytics.example"));
+        assertThat(BdCatalogClient.cacheFile(URI.create("HTTPS://ANALYTICS.EXAMPLE:443/catalog/schema?source=cli"))).isEqualTo(secure);
+        assertThat(BdCatalogClient.cacheFile(URI.create("https://analytics.example:8443"))).isNotEqualTo(secure);
+        assertThat(BdCatalogClient.cacheFile(URI.create("https://other.example"))).isNotEqualTo(secure);
+        Path plain = BdCatalogClient.cacheFile(URI.create("http://analytics.example"));
+        assertThat(BdCatalogClient.cacheFile(URI.create("http://ANALYTICS.EXAMPLE:80/"))).isEqualTo(plain);
+        assertThat(plain).isNotEqualTo(secure);
+    }
+
+    private static TrinoUri uri(FakeGateway gateway)
+    {
+        ClientOptions options = BdCli.clientOptions(List.of("--server", gateway.url()));
+        BdCli.connectionDefaults(options);
+        return options.getTrinoUri();
+    }
+
+    private static void expireDirectory(TrinoUri uri)
+            throws Exception
+    {
+        Path cache = BdCatalogClient.cacheFile(uri.getHttpUri());
+        ObjectMapper mapper = new ObjectMapper();
+        ObjectNode directory = (ObjectNode) mapper.readTree(Files.readString(cache));
+        directory.put("fetchedAt", 1);
+        Files.writeString(cache, mapper.writeValueAsString(directory));
     }
 }

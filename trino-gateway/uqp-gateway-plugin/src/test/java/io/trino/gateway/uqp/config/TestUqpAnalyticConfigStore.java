@@ -271,7 +271,7 @@ class TestUqpAnalyticConfigStore
         rows.put("uqp_adapter_group", List.of(
                 row("name", "g1", "group_slug", "g1", "stateful_set", "s", "headless_service", "h", "strategy", "least-load"),
                 row("name", "g2", "group_slug", "g2", "stateful_set", "s", "headless_service", "h", "strategy", "WEIGHTED"),
-                row("name", "g3", "group_slug", "g3", "stateful_set", "s", "headless_service", "h", "strategy", "random")));
+                row("name", "g3", "group_slug", "g3", "kind", "DB", "entry", "analytic", "stateful_set", "s", "headless_service", "h", "strategy", "random")));
         rows.put("uqp_rg_rule", List.of(
                 row("id", 1L, "priority", 1, "resource_group", "rg_vip", "accounts", "[\"vip_admin\""),
                 row("id", 2L, "priority", 2, "resource_group", "rg_vip", "accounts", "[null]"),
@@ -297,6 +297,27 @@ class TestUqpAnalyticConfigStore
         assertThat(result.problems()).anySatisfy(p -> assertThat(p).contains("uqp_datasource [11]", "unknown engine CK"));
         assertThat(result.problems()).anySatisfy(p -> assertThat(p).contains("catalog tpch already belongs to cid 10"));
         assertThat(result.problems()).anySatisfy(p -> assertThat(p).contains("uqp_adapter_group [g2]", "WEIGHTED"));
+    }
+
+    @Test
+    void onlyAnalyticGroupsAreDiscoveredAndOnlySparkGroupsClaimPools()
+    {
+        Map<String, List<Map<String, Object>>> rows = goodRows();
+        rows.put("uqp_adapter_group", List.of(
+                groupRow("wrongentry", "spark", "SPARK", "serving"),
+                groupRow("unknown", "spark", "OTHER", "analytic"),
+                groupRow("db", "db", "DB", "analytic"),
+                groupRow("spark", "spark", "SPARK", "analytic")));
+        AnalyticSnapshot snap = UqpAnalyticConfigStore.build(rows, AnalyticSnapshot.EMPTY).snapshot();
+        assertThat(snap.adapterGroupsByName()).containsOnlyKeys("db", "spark");
+        assertThat(snap.adapterGroupsBySlug()).containsOnlyKeys("db", "spark");
+        assertThat(snap.adapterGroupsBySparkPool().get("shared").name()).isEqualTo("spark");
+    }
+
+    private static Map<String, Object> groupRow(String name, String slug, String kind, String entry)
+    {
+        return row("name", name, "group_slug", slug, "kind", kind, "entry", entry, "stateful_set", name,
+                "headless_service", name, "spark_pool", "shared");
     }
 
     @Test

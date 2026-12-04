@@ -37,7 +37,6 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
-import java.nio.file.attribute.FileTime;
 import java.security.KeyStore;
 import java.security.cert.Certificate;
 import java.security.cert.CertificateFactory;
@@ -86,7 +85,7 @@ public class UqpServingSnapshotStore
     private final UqpConfig config;
     private final HttpClient httpClient;
     private final AtomicReference<Current> current = new AtomicReference<>();
-    private final AtomicReference<String> lastEtag = new AtomicReference<>("");
+    private String lastEtag = "";
     private final AtomicLong reloadFailures = new AtomicLong();
     private final AtomicLong problemCount = new AtomicLong();
     private final AtomicReference<Set<String>> reportedProblems = new AtomicReference<>(Set.of());
@@ -173,7 +172,7 @@ public class UqpServingSnapshotStore
     }
 
     /**
-     * Refresh cycles that did not confirm a snapshot: console unreachable, refused or invalid.
+     * Refresh cycles that could not confirm a snapshot or persist a valid console response.
      */
     @Managed
     public long getReloadFailures()
@@ -245,15 +244,14 @@ public class UqpServingSnapshotStore
         }
     }
 
-    private void refreshFromConsole()
+    private synchronized void refreshFromConsole()
     {
         HttpRequest.Builder request = HttpRequest.newBuilder(URI.create(config.servingSnapshotUrl()))
                 .timeout(REQUEST_TIMEOUT)
                 .header("Accept", "application/json")
                 .GET();
-        String etag = lastEtag.get();
-        if (!etag.isEmpty() && current.get() != null) {
-            request.header("If-None-Match", etag);
+        if (!lastEtag.isEmpty()) {
+            request.header("If-None-Match", lastEtag);
         }
         // C2: the serving gateway's own token, read on every pull so a rotated Secret takes effect without a restart
         readToken().ifPresent(token -> request.header("Authorization", "Bearer " + token));
@@ -274,11 +272,15 @@ public class UqpServingSnapshotStore
         long now = System.currentTimeMillis();
         if (response.statusCode() == 304) {
             Current c = current.get();
-            if (c != null) {
-                current.compareAndSet(c, new Current(c.snapshot(), c.source(), now));
-                touchCache(now);
-                recovered();
+            if (lastEtag.isEmpty() || c == null || c.source() != Source.CONSOLE
+                    || !response.headers().firstValue("ETag").orElse(lastEtag).equals(lastEtag)) {
+                lastEtag = "";
+                failed("console answered 304 without a matching snapshot validator");
+                return;
             }
+            // A 304 confirms the in-memory snapshot. The cache mtime records the last complete write.
+            current.set(new Current(c.snapshot(), c.source(), now));
+            recovered();
             return;
         }
         if (response.statusCode() != 200) {
@@ -294,9 +296,20 @@ public class UqpServingSnapshotStore
             failed("console snapshot refused (" + e.getMessage() + "); keeping " + describeCurrent());
             return;
         }
+        // Apply revocations immediately. A failed cache write must leave the next download unconditional.
         use(parsed, Source.CONSOLE, now);
-        lastEtag.set(response.headers().firstValue("ETag").orElse(""));
-        persistCache(response.body());
+        lastEtag = "";
+        String cacheFile = config.servingSnapshotCacheFile();
+        if (!cacheFile.isBlank()) {
+            try {
+                persistCache(Path.of(cacheFile), response.body());
+                lastEtag = response.headers().firstValue("ETag").orElse("");
+            }
+            catch (IOException | RuntimeException e) {
+                failed("cannot write the serving snapshot cache " + cacheFile + ": " + e.getMessage());
+                return;
+            }
+        }
         recovered();
     }
 
@@ -336,38 +349,18 @@ public class UqpServingSnapshotStore
         return c == null ? "no snapshot (not ready)" : "snapshot " + c.snapshot().version() + " from " + c.source();
     }
 
-    private void persistCache(String body)
+    private static void persistCache(Path target, String body)
+            throws IOException
     {
-        String cacheFile = config.servingSnapshotCacheFile();
-        if (cacheFile.isBlank()) {
-            return;
-        }
+        Path directory = target.toAbsolutePath().getParent();
+        Files.createDirectories(directory);
+        Path tmp = Files.createTempFile(directory, ".serving-snapshot-", ".tmp");
         try {
-            Path target = Path.of(cacheFile);
-            if (target.getParent() != null) {
-                Files.createDirectories(target.getParent());
-            }
-            Path tmp = target.resolveSibling(target.getFileName() + ".tmp");
             Files.writeString(tmp, body, StandardCharsets.UTF_8);
             Files.move(tmp, target, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
         }
-        catch (IOException | RuntimeException e) {
-            failed("cannot write the serving snapshot cache " + cacheFile + ": " + e.getMessage());
-        }
-    }
-
-    // An unchanged snapshot (304) is still confirmed: the cache's time is its age after a restart
-    private void touchCache(long nowMillis)
-    {
-        String cacheFile = config.servingSnapshotCacheFile();
-        if (cacheFile.isBlank() || !Files.isRegularFile(Path.of(cacheFile))) {
-            return;
-        }
-        try {
-            Files.setLastModifiedTime(Path.of(cacheFile), FileTime.fromMillis(nowMillis));
-        }
-        catch (IOException | RuntimeException e) {
-            log.debug(e, "Cannot update the time of %s", cacheFile);
+        finally {
+            Files.deleteIfExists(tmp);
         }
     }
 

@@ -5,6 +5,7 @@ import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import io.uqp.console.http.Json;
 import org.jdbi.v3.core.Handle;
+import org.jdbi.v3.core.statement.Update;
 
 import java.util.LinkedHashMap;
 import java.util.Locale;
@@ -35,8 +36,12 @@ public final class AuditLog
     /** A change of one tenant's object (or of the tenant itself). */
     public void recordFor(Handle handle, String tenant, String operator, String action, String targetType, String targetId, Object detail)
     {
-        JsonNode masked = mask(detail == null ? null : Json.MAPPER.valueToTree(detail));
-        handle.createUpdate("""
+        insertFor(handle, tenant, operator, action, targetType, targetId, detail).execute();
+    }
+
+    Update insertFor(Handle handle, String tenant, String operator, String action, String targetType, String targetId, Object detail)
+    {
+        return handle.createUpdate("""
                         INSERT INTO uqp_console_audit (operator, action, target_type, target_id, detail_json, tenant, created_at)
                         VALUES (:operator, :action, :targetType, :targetId, :detail, :tenant, CURRENT_TIMESTAMP(3) AT TIME ZONE 'UTC')
                         """)
@@ -44,9 +49,13 @@ public final class AuditLog
                 .bind("action", action)
                 .bind("targetType", targetType)
                 .bind("targetId", targetId == null ? null : abbreviate(targetId, 255))
-                .bind("detail", masked == null ? null : Json.write(masked))
-                .bind("tenant", tenant)
-                .execute();
+                .bind("detail", maskedJson(detail))
+                .bind("tenant", tenant);
+    }
+
+    static String maskedJson(Object detail)
+    {
+        return detail == null ? null : Json.write(mask(Json.MAPPER.valueToTree(detail)));
     }
 
     /** The usual detail of a change: the object before and after (either may be null). */

@@ -97,6 +97,7 @@ import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
@@ -251,6 +252,27 @@ class TestUqpProxyInterceptor
     }
 
     @Test
+    void auditGrantsKeepTheExactTableAndOperation()
+    {
+        TableAccess first = new TableAccess("p", "A.B", "T\"", false);
+        TableAccess second = new TableAccess("p", "A", "B.T\"", true);
+        var decision = new AuthzDecision(true, List.of(
+                new TableGrantResult("p.A.\"B.T\"\"\"", true, true, List.of("writer")),
+                new TableGrantResult("p.\"A.B\".\"T\"\"\"", false, true, List.of("reader"))), List.of());
+        assertThat(UqpProxyInterceptor.auditTables(List.of(first, second), decision)).containsExactly(
+                Map.of("name", "p.\"A.B\".\"T\"\"\"", "access", "READ", "grantedBy", List.of("reader")),
+                Map.of("name", "p.A.\"B.T\"\"\"", "access", "WRITE", "grantedBy", List.of("writer")));
+    }
+
+    @Test
+    void externalMetadataExemptionRequiresAKnownSystemSchema()
+    {
+        assertThat(UqpProxyInterceptor.isExternalMetadataSchema(EngineType.MYSQL, "information_schema")).isTrue();
+        assertThat(UqpProxyInterceptor.isExternalMetadataSchema(EngineType.CLICKHOUSE, "Information_Schema")).isFalse();
+        assertThat(UqpProxyInterceptor.isExternalMetadataSchema(EngineType.SPARK, "information_schema")).isFalse();
+    }
+
+    @Test
     void everySessionHeaderIsCheckedAndOneMergedHeaderIsForwarded()
             throws Exception
     {
@@ -281,8 +303,8 @@ class TestUqpProxyInterceptor
     void clientTagsAreKeptAndOnlyTheGatewaySetsUqpTags()
             throws Exception
     {
-        InterceptResult result = interceptor.beforeRoute(submit("SELECT 1", Map.of("X-Trino-Client-Tags", List.of("team=bi,uqp.rg=rg_vip", "nightly"))));
-        assertThat(result.headerOverrides()).containsEntry("X-Trino-Client-Tags", "team=bi,nightly,uqp.rg=rg_default,uqp.wl=ADHOC,uqp.ds=10");
+        InterceptResult result = interceptor.beforeRoute(submit("SELECT 1", Map.of("X-Trino-Client-Tags", List.of("team=bi,uqp.rg=rg_vip", "nightly,UQP.TENANT=other"))));
+        assertThat(result.headerOverrides()).containsEntry("X-Trino-Client-Tags", "team=bi,nightly,uqp.rg=rg_default,uqp.tenant=public,uqp.wl=ADHOC,uqp.ds=10");
     }
 
     @Test
@@ -291,6 +313,7 @@ class TestUqpProxyInterceptor
     {
         for (String sql : List.of("/* pick */ USE tpch.tiny", "USE\ttpch.tiny", "\n  use tpch.tiny")) {
             Response response = local(submit(sql, Map.of()));
+            assertThat(((Map<?, ?>) response.getEntity()).get("updateType")).isEqualTo("USE");
             assertThat(response.getHeaderString("X-Trino-Set-Catalog")).isEqualTo("tpch");
             assertThat(response.getHeaderString("X-Trino-Set-Schema")).isEqualTo("tiny");
         }
@@ -307,23 +330,27 @@ class TestUqpProxyInterceptor
     {
         assertThat(local(submit("SHOW CATALOGS", Map.of())).getEntity())
                 .extracting(entity -> ((Map<?, ?>) entity).get("data"))
-                .isEqualTo(List.of(List.of("c48"), List.of("memory"), List.of("spark_default"), List.of("tpch")));
+                .isEqualTo(List.of(List.of("c48", "MYSQL"), List.of("memory", "TRINO"), List.of("spark_default", "SPARK"), List.of("tpch", "TRINO")));
         assertThat(local(submit("SHOW CATALOGS LIKE 'c%'", Map.of())).getEntity())
                 .extracting(entity -> ((Map<?, ?>) entity).get("data"))
-                .isEqualTo(List.of(List.of("c48")));
+                .isEqualTo(List.of(List.of("c48", "MYSQL")));
+        assertThat(local(submit("SHOW CATALOGS LIKE 'absent%'", Map.of())).getEntity())
+                .extracting(entity -> ((Map<?, ?>) entity).get("data"))
+                .isEqualTo(List.of());
     }
 
     @Test
-    void showCatalogsColumnIsAnUnboundedVarchar()
+    void showCatalogsColumnsAreUnboundedVarchars()
             throws Exception
     {
         // trino-jdbc reads argument 0 of every varchar signature (R07); TestTrinoJdbcCompatibility runs the real driver
         Map<?, ?> body = (Map<?, ?>) local(submit("SHOW CATALOGS", Map.of())).getEntity();
-        Map<?, ?> column = (Map<?, ?>) ((List<?>) body.get("columns")).getFirst();
-        assertThat(column.get("type")).isEqualTo("varchar");
-        assertThat(column.get("typeSignature")).isEqualTo(Map.of(
+        Map<String, Object> varchar = Map.of(
                 "rawType", "varchar",
-                "arguments", List.of(Map.of("kind", "LONG", "value", Integer.MAX_VALUE))));
+                "arguments", List.of(Map.of("kind", "LONG", "value", Integer.MAX_VALUE)));
+        assertThat(body.get("columns")).isEqualTo(List.of(
+                Map.of("name", "Catalog", "type", "varchar", "typeSignature", varchar),
+                Map.of("name", "Engine", "type", "varchar", "typeSignature", varchar)));
     }
 
     @Test
@@ -371,11 +398,15 @@ class TestUqpProxyInterceptor
                 try (Statement statement = connection.createStatement();
                         ResultSet rows = statement.executeQuery("SHOW CATALOGS")) {
                     assertThat(rows.getMetaData().getColumnType(1)).isEqualTo(Types.VARCHAR);
+                    assertThat(rows.getMetaData().getColumnType(2)).isEqualTo(Types.VARCHAR);
                     List<String> names = new ArrayList<>();
+                    List<String> engines = new ArrayList<>();
                     while (rows.next()) {
                         names.add(rows.getString(1));
+                        engines.add(rows.getString("Engine"));
                     }
                     assertThat(names).containsExactly("c48", "memory", "spark_default", "tpch");
+                    assertThat(engines).containsExactly("MYSQL", "TRINO", "SPARK", "TRINO");
                 }
             }
         }
@@ -445,6 +476,62 @@ class TestUqpProxyInterceptor
                 Map.of("X-Uqp-Data-Source", List.of("48"), "X-Trino-Schema", List.of("uqp_biz"))));
         assertThat(result.directDestination()).isPresent();
         verify(authorizer).authorizeTables(any(), eq(List.of(new TableAccess("c48", "uqp_biz", "daily_sales", false))));
+    }
+
+    @Test
+    void externalCatalogAliasesCannotSelectAnotherPermissionNamespace()
+            throws Exception
+    {
+        String sql = "SELECT * FROM sales.orders";
+        when(parser.analyze("mysql", sql, null)).thenReturn(parsed(true, "SELECT", new ParsedTable("sales", "orders", false)));
+        useMysqlAliases("Lake", "lake");
+        for (Map<String, List<String>> headers : List.of(
+                Map.of("X-Uqp-Data-Source", List.of("48")),
+                Map.of("X-Trino-Catalog", List.of("c48")),
+                Map.of("X-Trino-Catalog", List.of("orders_a")),
+                Map.of("X-Trino-Catalog", List.of("orders_b")),
+                Map.of("X-Uqp-Data-Source", List.of("48"), "X-Trino-Catalog", List.of("orders_b")))) {
+            assertThatThrownBy(() -> interceptor.beforeRoute(submit(sql, headers)))
+                    .isInstanceOfSatisfying(WebApplicationException.class, e -> assertThat(e.getResponse().getStatus()).isEqualTo(503));
+            assertThat(audit.records("REJECTED").getLast()).containsEntry("reason", "AMBIGUOUS_PERMISSION_NAME");
+        }
+        var byCid = Map.of("X-Uqp-Data-Source", List.of("48"));
+        String metadata = "SELECT * FROM information_schema.tables";
+        when(parser.analyze("mysql", metadata, null)).thenReturn(parsed(true, "SELECT", new ParsedTable("information_schema", "tables", false)));
+        when(parser.analyze("mysql", "SELECT 1", null)).thenReturn(parsed(true, "SELECT"));
+        assertThat(interceptor.beforeRoute(submit(metadata, byCid)).directDestination()).isPresent();
+        assertThat(interceptor.beforeRoute(submit("SELECT 1", byCid)).directDestination()).isPresent();
+        verify(authorizer, never()).authorizeTables(any(), anyList());
+
+        useMysqlAliases("Lake", "Lake");
+        assertThat(interceptor.beforeRoute(submit(sql, Map.of("X-Trino-Catalog", List.of("orders_b")))).directDestination()).isPresent();
+        verify(authorizer).authorizeTables(any(), eq(List.of(new TableAccess("Lake", "sales", "orders", false))));
+    }
+
+    @Test
+    void wrongDatabaseAdapterRouteIsRejectedBeforeDiscovery()
+            throws Exception
+    {
+        when(parser.analyze("mysql", "SELECT 1", null)).thenReturn(parsed(true, "SELECT"));
+        AnalyticSnapshot snap = spy(store.getSnapshot());
+        AdapterGroupMeta website = new AdapterGroupMeta("web", "web", "DB", "serving", null, "web", "web", 8080, SelectionStrategy.ROUND_ROBIN);
+        for (AdapterGroupMeta wrong : List.of(SPARK_GROUP, website)) {
+            doReturn(Map.of(DB_GROUP.name(), wrong)).when(snap).adapterGroupsByName();
+            when(store.getSnapshot()).thenReturn(snap);
+            assertThat(errorMessage(submit("SELECT 1", Map.of("X-Uqp-Data-Source", List.of("48"))))).startsWith("[TARGET_NOT_CONFIGURED]");
+        }
+        verify(discovery, never()).selectHealthyInstance(any());
+    }
+
+    private void useMysqlAliases(String firstPermission, String secondPermission)
+    {
+        DataSourceMeta mysql = new DataSourceMeta("48", "orders", EngineType.MYSQL,
+                List.of(new CatalogMeta("orders_a", firstPermission), new CatalogMeta("orders_b", secondPermission)),
+                DB_GROUP.name(), null, null, true);
+        AnalyticSnapshot snapshot = spy(snapshot(Map.of("rg_default", RG_DEFAULT), List.of(), Map.of()));
+        doReturn(Map.of("48", mysql)).when(snapshot).dataSourcesByCid();
+        doReturn(Map.of("orders_a", mysql, "orders_b", mysql)).when(snapshot).dataSourcesByCatalog();
+        when(store.getSnapshot()).thenReturn(snapshot);
     }
 
     @Test
@@ -739,8 +826,7 @@ class TestUqpProxyInterceptor
         // Only bi's groups are matched: its default group and that group's forwarding group
         assertThat(result.routingGroupOverride()).hasValue("bi_trino");
         verify(quota).acquireSlot(anyString(), eq(BI_DEFAULT), eq("alice"), eq(new TenantQuota("bi", "trino", 4)), isNull(), anyInt(), eq("cpu"));
-        // No tenant tag: the tags carry only the resource group, the workload and the data source
-        assertThat(result.headerOverrides()).containsEntry("X-Trino-Client-Tags", "uqp.rg=bi_default,uqp.wl=ADHOC,uqp.ds=10");
+        assertThat(result.headerOverrides()).containsEntry("X-Trino-Client-Tags", "uqp.rg=bi_default,uqp.tenant=bi,uqp.wl=ADHOC,uqp.ds=10");
 
         interceptor.onQuerySubmitted(r, destination(), 200, Optional.of("20261201_101010_00009_abcde"), Optional.of(true));
         assertThat(audit.records("SUBMITTED").getLast()).containsEntry("tenant", "bi").containsEntry("resourceGroup", "bi_default");
@@ -989,7 +1075,7 @@ class TestUqpProxyInterceptor
     {
         List<TableGrantResult> results = new ArrayList<>();
         for (TableAccess t : tables) {
-            results.add(new TableGrantResult((t.permissionName() + "." + t.schema() + "." + t.table()).toLowerCase(java.util.Locale.ENGLISH), t.write(), true, List.of("r_analyst")));
+            results.add(new TableGrantResult(t.tableId().fullName(), t.write(), true, List.of("r_analyst")));
         }
         return new AuthzDecision(true, results, List.of());
     }

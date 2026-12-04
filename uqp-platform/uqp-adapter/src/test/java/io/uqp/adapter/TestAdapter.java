@@ -33,6 +33,7 @@ import java.util.Map;
 import java.util.Properties;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.BooleanSupplier;
+import java.util.function.Function;
 
 import static org.junit.jupiter.api.Assertions.fail;
 
@@ -49,6 +50,7 @@ final class TestAdapter
     final AuditPublisher audit;
     /** secretVersion of the connection specs the console hands out from now on. */
     final AtomicInteger secretVersion = new AtomicInteger(1);
+    final AtomicInteger specLookups = new AtomicInteger();
     final AdapterServer adapter;
     final String base;
     private final Javalin server;
@@ -73,12 +75,24 @@ final class TestAdapter
     TestAdapter(Path keyDir, AdapterServer.Settings settings, Producer<String, String> producer, SSLContext tls, QueryEngineDriver engine)
             throws Exception
     {
+        this(keyDir, settings, producer, tls, engine, UsageReceiptPublisher.disabled());
+    }
+
+    TestAdapter(Path keyDir, AdapterServer.Settings settings, Producer<String, String> producer, SSLContext tls, QueryEngineDriver engine,
+            UsageReceiptPublisher receipts) throws Exception
+    {
+        this(keyDir, settings, producer, tls, engine, receipts, null);
+    }
+
+    TestAdapter(Path keyDir, AdapterServer.Settings settings, Producer<String, String> producer, SSLContext tls, QueryEngineDriver engine,
+            UsageReceiptPublisher receipts, Function<String, ConnectionCache.ConnectionSpec> connections) throws Exception
+    {
         keys = new TestKeys("k1");
         keys.writePublicKey(keyDir);
         GatewayKeyStore keyStore = new GatewayKeyStore(keyDir);
         keyStore.reload();
-        audit = new AuditPublisher(producer != null ? producer : kafka, "uqp-audit-adapter");
-        adapter = new AdapterServer(settings, engine != null ? engine : driver, this::spec, keyStore, audit);
+        audit = new AuditPublisher(producer != null ? producer : kafka, "uqp-audit-adapter", receipts);
+        adapter = new AdapterServer(settings, engine != null ? engine : driver, connections == null ? this::spec : connections, keyStore, audit);
         server = adapter.httpServer(config -> {
             if (tls != null) {
                 httpsOnly(config, tls);
@@ -103,8 +117,13 @@ final class TestAdapter
 
     static AdapterServer.Settings settings(String usage, String kind, int maxConcurrency, long admissionWaitMs, long idleTimeoutMs, long drainTimeoutMs)
     {
+        return settings(usage, kind, maxConcurrency, admissionWaitMs, idleTimeoutMs, drainTimeoutMs, 64L << 20);
+    }
+
+    static AdapterServer.Settings settings(String usage, String kind, int maxConcurrency, long admissionWaitMs, long idleTimeoutMs, long drainTimeoutMs, long resultCacheMaxBytes)
+    {
         return new AdapterServer.Settings("dbag1", 0, "db-analytic-g1", "uqp-db-adapter-analytic-0", usage, kind,
-                maxConcurrency, admissionWaitMs, idleTimeoutMs, drainTimeoutMs, 60_000);
+                maxConcurrency, admissionWaitMs, idleTimeoutMs, drainTimeoutMs, 60_000, resultCacheMaxBytes);
     }
 
     static AdapterServer.Settings defaults()
@@ -114,6 +133,7 @@ final class TestAdapter
 
     private ConnectionCache.ConnectionSpec spec(String cid)
     {
+        specLookups.incrementAndGet();
         if ("404".equals(cid)) {
             throw new IllegalStateException("No connection available for cid=404 usage=analytic");
         }
@@ -139,7 +159,7 @@ final class TestAdapter
         try (ServerSocket socket = new ServerSocket(0, 1, InetAddress.getLoopbackAddress())) {
             closedPort = socket.getLocalPort();
         }
-        Properties config = AuditPublisher.producerConfig("127.0.0.1:" + closedPort);
+        Properties config = AuditPublisher.producerConfig("127.0.0.1:" + closedPort, "");
         config.put(ProducerConfig.MAX_BLOCK_MS_CONFIG, String.valueOf(maxBlockMs));
         return new KafkaProducer<>(config);
     }

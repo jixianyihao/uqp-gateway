@@ -93,6 +93,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.TreeMap;
+import java.util.TreeSet;
 import java.util.UUID;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -323,7 +324,7 @@ public class UqpProxyInterceptor
                 return new InterceptResult(Optional.of(dest), Optional.empty(), Map.of(), FORWARDED_HEADERS, true);
             }
             if (config.mode() == Mode.SERVING) {
-                Optional<Map.Entry<String, String>> trino = onlyWebsiteTrinoCluster();
+                Optional<Map.Entry<String, String>> trino = onlyWebsiteTrinoCluster(servingSnapshot());
                 if (trino.isPresent()) {
                     String url = trino.get().getValue();
                     RoutingDestination dest = new RoutingDestination("uqp-serving-trino:" + trino.get().getKey(), url, URI.create(url + pathAndQuery), url);
@@ -339,9 +340,8 @@ public class UqpProxyInterceptor
      * The website entry's only Trino cluster, when its Trino data sources all run on one. With no query_history there,
      * this is what lets any website gateway pod page a Trino query, not only the pod that took it.
      */
-    private Optional<Map.Entry<String, String>> onlyWebsiteTrinoCluster()
+    private static Optional<Map.Entry<String, String>> onlyWebsiteTrinoCluster(ServingSnapshot snap)
     {
-        ServingSnapshot snap = servingSnapshot();
         Map<String, String> clustersByUrl = new TreeMap<>();
         for (ServingDataSource ds : snap.datasources().values()) {
             String url = ds.engine() == EngineType.TRINO ? snap.trinoBackends().get(ds.trinoCluster()) : null;
@@ -421,6 +421,10 @@ public class UqpProxyInterceptor
         Target target = admitted.target();
         s.context.put("engine", admitted.datasource().engine().name());
         s.context.put("forwardGroup", target.forwardGroup());
+        if (target.isTrino() && config.servingTrinoSingleCoordinatorRequired() && onlyWebsiteTrinoCluster(snap).isEmpty()) {
+            throw s.rejectQuery("FORWARD", "MULTIPLE_SERVING_TRINO_COORDINATORS",
+                    "网站标准协议当前配置了多个 Trino 协调器地址，无法保证跨网关副本取页。请联系管理员将网站 Trino 数据源配置到同一协调器。");
+        }
 
         Map<String, String> limits = ServingAdmission.sessionLimits(admitted.datasource().engine(), admitted.guardRule(), admitted.guardRule().maxRunTimeSec());
         String session;
@@ -597,7 +601,7 @@ public class UqpProxyInterceptor
                             "catalog " + ref.catalog() + " 没有登记在数据源 cid=" + ds.cid() + " 下");
                 }
                 if (!TrinoSqlAnalyzer.isSchemaProbe(ref)) {
-                    tableAccesses.add(new TableAccess(own.permissionName(), ref.schema(), ref.table(), ref.write()));
+                    tableAccesses.add(new TableAccess(own.permissionName(), ref.schema().toLowerCase(Locale.ENGLISH), ref.table().toLowerCase(Locale.ENGLISH), ref.write()));
                 }
             }
         }
@@ -630,14 +634,18 @@ public class UqpProxyInterceptor
             statementType = pr.statementType();
             bypassSlotAndAuthz = false;
             String permName = ds.catalogs().isEmpty() ? ("c" + ds.cid()) : ds.catalogs().getFirst().permissionName();
+            boolean conflictingPermissions = ds.catalogs().stream().anyMatch(catalog -> !permName.equals(catalog.permissionName()));
             for (ParsedTable pt : pr.tables()) {
                 if (pt.schema().isBlank()) {
                     // The adapter would run it in the connection's own database, which the gateway cannot see (LLD 2.4 item 3)
                     throw s.rejectQuery("PARSE", "PARSE_INCOMPLETE", "表 " + pt.table() + " 没写库名，会话里也没有设置库；请写成 库名.表名，或先 USE " + "c" + ds.cid() + ".库名");
                 }
-                if (!pt.write() && "information_schema".equalsIgnoreCase(pt.schema())) {
-                    // HLD 5.4: schema probes need no table permission
+                if (!pt.write() && isExternalMetadataSchema(ds.engine(), pt.schema())) {
                     continue;
+                }
+                if (conflictingPermissions) {
+                    throw s.reject("PERMISSION", "AMBIGUOUS_PERMISSION_NAME", jsonError(503, "AMBIGUOUS_PERMISSION_NAME",
+                            "数据源 cid=" + ds.cid() + " 的 catalog 别名配置了不同的权限名，请在管理台统一权限名"), null);
                 }
                 tableAccesses.add(new TableAccess(permName, pt.schema(), pt.table(), pt.write()));
             }
@@ -686,7 +694,7 @@ public class UqpProxyInterceptor
             adapterGroup = ds.engine() == EngineType.SPARK
                     ? (sparkPool != null ? snap.adapterGroupsBySparkPool().get(sparkPool) : null)
                     : (ds.adapterGroupAnalytic() != null ? snap.adapterGroupsByName().get(ds.adapterGroupAnalytic()) : null);
-            if (adapterGroup == null) {
+            if (adapterGroup == null || !adapterGroup.servesEntry("analytic") || !adapterGroup.supports(ds.engine())) {
                 throw s.rejectTrinoError("FORWARD", "TARGET_NOT_CONFIGURED", 65536, "GENERIC_INTERNAL_ERROR",
                         "数据源 cid=" + ds.cid() + " 没有配置可用的 Adapter 组");
             }
@@ -732,6 +740,7 @@ public class UqpProxyInterceptor
         removed.add("X-Trino-Routing-Group");
         List<String> tags = new ArrayList<>(clientTags);
         tags.add("uqp.rg=" + rg.name());
+        tags.add("uqp.tenant=" + tenant);
         tags.add("uqp.wl=" + enterpriseId.workload());
         tags.add("uqp.ds=" + ds.cid());
         if (sparkPool != null && !sparkPool.isBlank()) {
@@ -938,19 +947,28 @@ public class UqpProxyInterceptor
         return cap != null ? cap : fallback;
     }
 
-    private static List<Map<String, Object>> auditTables(List<TableAccess> accesses, AuthzDecision decision)
+    static boolean isExternalMetadataSchema(EngineType engine, String schema)
     {
-        Map<String, List<String>> grantedBy = new HashMap<>();
+        return switch (engine) {
+            case MYSQL, DORIS, CLICKHOUSE -> "information_schema".equals(schema);
+            case SPARK, TRINO -> false;
+        };
+    }
+
+    static List<Map<String, Object>> auditTables(List<TableAccess> accesses, AuthzDecision decision)
+    {
+        record AuditKey(String fullName, boolean write) {}
+        Map<AuditKey, List<String>> grantedBy = new HashMap<>();
         for (TableGrantResult result : decision.results()) {
-            grantedBy.put(result.fullName() + (result.write() ? ":W" : ":R"), result.grantedBy());
+            grantedBy.put(new AuditKey(result.fullName(), result.write()), result.grantedBy());
         }
         List<Map<String, Object>> tables = new ArrayList<>();
         for (TableAccess access : accesses) {
-            String name = access.permissionName() + "." + access.schema() + "." + access.table();
+            String name = access.tableId().fullName();
             Map<String, Object> table = new LinkedHashMap<>();
             table.put("name", name);
             table.put("access", access.write() ? "WRITE" : "READ");
-            table.put("grantedBy", grantedBy.getOrDefault(name.toLowerCase(Locale.ENGLISH) + (access.write() ? ":W" : ":R"), List.of()));
+            table.put("grantedBy", grantedBy.getOrDefault(new AuditKey(name, access.write()), List.of()));
             tables.add(table);
         }
         return tables;
@@ -1105,6 +1123,7 @@ public class UqpProxyInterceptor
         Map<String, Object> body = Map.of(
                 "id", qid,
                 "infoUri", INFO_URI,
+                "updateType", "USE",
                 "stats", Map.of("state", "FINISHED", "queued", false, "scheduled", false, "nodes", 1));
         return Response.ok(body)
                 .type(MediaType.APPLICATION_JSON_TYPE)
@@ -1117,7 +1136,7 @@ public class UqpProxyInterceptor
     private static Response buildShowCatalogsResponse(AnalyticSnapshot snap, ShowCatalogsInfo show)
     {
         String qid = "uqp_local_" + UUID.randomUUID().toString().replace("-", "").substring(0, 12);
-        List<String> names = new ArrayList<>();
+        Set<String> names = new TreeSet<>();
         for (DataSourceMeta ds : snap.dataSourcesByCid().values()) {
             if (!ds.active()) {
                 continue;
@@ -1127,13 +1146,22 @@ public class UqpProxyInterceptor
             }
             ds.catalogs().forEach(c -> names.add(c.name()));
         }
-        List<List<String>> rows = names.stream().filter(show::matches).distinct().sorted().map(List::of).toList();
+        List<List<String>> rows = new ArrayList<>();
+        for (String name : names) {
+            // A registered catalog can shadow a c<cid> alias. Report the engine USE would select.
+            DataSourceMeta owner = resolveCatalog(snap, name);
+            if (owner != null && owner.active() && show.matches(name)) {
+                rows.add(List.of(name, owner.engine().name()));
+            }
+        }
         // An unbounded varchar carries its length as a LONG argument; trino-jdbc reads argument 0 of every varchar
         Map<String, Object> varchar = Map.of("rawType", "varchar", "arguments", List.of(Map.of("kind", "LONG", "value", VARCHAR_UNBOUNDED_LENGTH)));
         Map<String, Object> body = Map.of(
                 "id", qid,
                 "infoUri", INFO_URI,
-                "columns", List.of(Map.of("name", "Catalog", "type", "varchar", "typeSignature", varchar)),
+                "columns", List.of(
+                        Map.of("name", "Catalog", "type", "varchar", "typeSignature", varchar),
+                        Map.of("name", "Engine", "type", "varchar", "typeSignature", varchar)),
                 "data", rows,
                 "stats", Map.of("state", "FINISHED", "queued", false, "scheduled", false, "nodes", 1));
         return Response.ok(body).type(MediaType.APPLICATION_JSON_TYPE).build();

@@ -31,7 +31,6 @@ public interface GatewayBackendDao
             """
             SELECT * FROM gateway_backend
             WHERE name = :name
-            LIMIT 1
             """)
     GatewayBackend findFirstByName(String name);
 

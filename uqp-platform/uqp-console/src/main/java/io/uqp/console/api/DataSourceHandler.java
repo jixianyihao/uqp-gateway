@@ -119,29 +119,37 @@ public final class DataSourceHandler
      * {@code [{name, permissionName}]}: names are required and unique (case-insensitive, as the gateway looks catalogs
      * up in lower case); a missing permission name defaults to the catalog name.
      */
-    static String parseCatalogs(JsonNode v)
+    static String parseCatalogs(String engine, JsonNode v)
     {
         ObjectNode wrapper = Json.MAPPER.createObjectNode();
         if (v != null) {
             wrapper.set("catalogs", v);
         }
-        return encodeCatalogs(Validation.bind(wrapper, CatalogsOnly.class).catalogs());
+        return encodeCatalogs(engine, Validation.bind(wrapper, CatalogsOnly.class).catalogs());
     }
 
-    private static String encodeCatalogs(List<CatalogInput> catalogs)
+    private static String encodeCatalogs(String engine, List<CatalogInput> catalogs)
     {
         ArrayNode out = Json.MAPPER.createArrayNode();
         if (catalogs == null) {
             return Json.write(out);
         }
         Set<String> seen = new HashSet<>();
+        String firstPermissionName = null;
         for (CatalogInput item : catalogs) {
             if (!seen.add(item.name().toLowerCase(Locale.ROOT))) {
                 throw ApiException.invalid("catalogs", "catalog " + item.name() + " 写了两次");
             }
+            String permissionName = item.permissionName() == null ? item.name() : item.permissionName();
+            if (firstPermissionName == null) {
+                firstPermissionName = permissionName;
+            }
+            else if (!"TRINO".equalsIgnoreCase(engine) && !firstPermissionName.equals(permissionName)) {
+                throw ApiException.invalid("catalogs", "同一个非 Trino 数据源的所有 catalog 别名必须使用相同的权限名，区分大小写");
+            }
             ObjectNode entry = out.addObject();
             entry.put("name", item.name());
-            entry.put("permissionName", item.permissionName() == null ? item.name() : item.permissionName());
+            entry.put("permissionName", permissionName);
         }
         return Json.write(out);
     }
@@ -244,7 +252,7 @@ public final class DataSourceHandler
             Validation.validate(new NewCidCheck(cid));
         }
         DataSourceInput in = Validation.merge(body, creating ? defaults() : json(current), DataSourceInput.class);
-        String catalogsJson = encodeCatalogs(in.catalogs());
+        String catalogsJson = encodeCatalogs(in.engine(), in.catalogs());
         Map<String, Object> row = new LinkedHashMap<>();
         row.put("cid", cid);
         row.put("name", in.name());
@@ -254,18 +262,13 @@ public final class DataSourceHandler
         row.put("adapter_group_serving", in.adapterGroupServing());
         row.put("trino_cluster_serving", in.trinoClusterServing());
         row.put("status", in.status());
-        if (body.has("adapterGroupAnalytic")) {
-            checkAdapterGroup(h, "adapterGroupAnalytic", row.get("adapter_group_analytic"), "analytic");
-        }
-        if (body.has("adapterGroupServing")) {
-            checkAdapterGroup(h, "adapterGroupServing", row.get("adapter_group_serving"), "serving");
-        }
+        checkAdapterGroup(h, "adapterGroupAnalytic", in.adapterGroupAnalytic(), "analytic", in.engine());
+        checkAdapterGroup(h, "adapterGroupServing", in.adapterGroupServing(), "serving", in.engine());
         if (body.has("catalogs")) {
             checkCatalogsFree(h, cid, catalogsJson);
         }
-        Object cluster = row.get("trino_cluster_serving");
-        if (cluster != null && (creating || !cluster.equals(Rows.text(current.get("trino_cluster_serving"))))) {
-            checkTrinoCluster(h, cluster.toString(), row.get("engine").toString());
+        if (in.trinoClusterServing() != null) {
+            checkTrinoCluster(h, in.trinoClusterServing(), in.engine());
         }
         if (creating) {
             Sql.insert(h, "uqp_datasource", row);
@@ -364,20 +367,25 @@ public final class DataSourceHandler
         }
     }
 
-    /** The adapter group must exist and serve the same entry (an analytic group for analytic use, and so on). */
-    private static void checkAdapterGroup(Handle h, String field, Object name, String entry)
+    private static void checkAdapterGroup(Handle h, String field, String name, String entry, String engine)
     {
         if (name == null) {
             return;
         }
-        String actual = h.createQuery("SELECT entry FROM uqp_adapter_group WHERE name = :name")
-                .bind("name", name.toString())
-                .mapTo(String.class)
+        if ("TRINO".equals(engine)) {
+            throw ApiException.invalid(field, "Trino 直接转发到集群，请清空 Adapter 组");
+        }
+        Map<String, Object> group = h.createQuery("SELECT entry, kind FROM uqp_adapter_group WHERE name = :name")
+                .bind("name", name)
+                .mapToMap()
                 .findOne()
                 .orElseThrow(() -> ApiException.invalid(field, "Adapter 组 " + name + " 不存在"));
-        if (!entry.equalsIgnoreCase(actual.trim())) {
-            throw ApiException.invalid(field, "Adapter 组 " + name + " 是给" + ("serving".equalsIgnoreCase(actual.trim()) ? "网站入口" : "分析入口")
-                    + "用的，这里要选" + ("serving".equals(entry) ? "网站入口" : "分析入口") + "的 Adapter 组");
+        if (!entry.equalsIgnoreCase(Rows.text(group.get("entry")))) {
+            throw ApiException.invalid(field, "Adapter 组 " + name + " 的入口不匹配，这里要选" + ("serving".equals(entry) ? "网站入口" : "分析入口") + "的 Adapter 组");
+        }
+        String expectedKind = "SPARK".equals(engine) ? "SPARK" : "DB";
+        if (!expectedKind.equalsIgnoreCase(Rows.text(group.get("kind")))) {
+            throw ApiException.invalid(field, engine + " 数据源需要 " + expectedKind + " 类型的 Adapter 组，请更换 " + name);
         }
     }
 

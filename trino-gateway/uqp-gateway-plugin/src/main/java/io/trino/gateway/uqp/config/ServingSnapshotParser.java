@@ -168,11 +168,14 @@ public final class ServingSnapshotParser
             JsonNode portNode = group.path("port");
             int port = portNode.isMissingNode() || portNode.isNull() ? 8080 : (portNode.canConvertToInt() && portNode.isIntegralNumber() ? portNode.asInt() : -1);
             SelectionStrategy strategy = strategy(text(group, "strategy"));
+            AdapterGroupMeta meta = new AdapterGroupMeta(name, slug, text(group, "kind"), text(group, "entry"),
+                    blankToNull(text(group, "sparkPool")), statefulSet, headlessService, port, strategy);
             String problem = !group.isObject() ? "is not an object"
                     : !GROUP_SLUG.matcher(slug).matches() ? "has no valid groupSlug (lower-case letters and digits)"
                     : statefulSet.isEmpty() || headlessService.isEmpty() ? "needs statefulSet and headlessService"
                     : port < 1 || port > 65535 ? "has no valid port"
                     : strategy == null ? "has an unknown strategy " + text(group, "strategy")
+                    : !meta.servesEntry("serving") ? "needs entry serving and kind DB or SPARK"
                     : ownerBySlug.containsKey(slug) ? "uses groupSlug " + slug + " of " + ownerBySlug.get(slug)
                     : null;
             if (problem != null) {
@@ -180,8 +183,7 @@ public final class ServingSnapshotParser
                 return;
             }
             ownerBySlug.put(slug, name);
-            groups.put(name, new AdapterGroupMeta(name, slug, blankToNull(text(group, "kind")), blankToNull(text(group, "entry")),
-                    blankToNull(text(group, "sparkPool")), statefulSet, headlessService, port, strategy));
+            groups.put(name, meta);
         });
         return groups;
     }
@@ -251,6 +253,9 @@ public final class ServingSnapshotParser
             }
             else if (adapterGroup == null || !adapterGroups.containsKey(adapterGroup)) {
                 problems.add(where + " runs on adapterGroup " + adapterGroup + ", which is not in adapterGroups");
+            }
+            else if (!adapterGroups.get(adapterGroup).supports(engine)) {
+                problems.add(where + " uses adapterGroup " + adapterGroup + " with the wrong kind for " + engine);
             }
             else {
                 datasources.put(cid, new ServingDataSource(engine, adapterGroup, null));

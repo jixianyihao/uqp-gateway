@@ -57,7 +57,7 @@ final class MeterMetrics
         // Read at scrape time: the age grows while a record waits for Redis.
         GaugeWithCallback.builder()
                 .name("uqp_usage_meter_lag_seconds")
-                .help("Age of the completion record being applied; 0 when caught up.")
+                .help("Age in seconds of the last completion record observed by this consumer. Zero before the first record or after an empty poll.")
                 .callback(callback -> callback.call(lagSeconds()))
                 .register(registry);
         JvmMetrics.builder().register(registry);
@@ -84,13 +84,13 @@ final class MeterMetrics
         pendingEventMs = eventEpochMs;
     }
 
-    /** A poll returned nothing: the consumer is caught up. */
-    void caughtUp()
+    /** An empty poll does not establish the position of the consumer group relative to the broker. */
+    void emptyPoll()
     {
         pendingEventMs = -1;
     }
 
-    /** Age of the record being applied (or waiting for Redis); 0 when caught up. */
+    /** Age since Kafka produced the last record observed, also while it waits for Redis. */
     double lagSeconds()
     {
         long pending = pendingEventMs;

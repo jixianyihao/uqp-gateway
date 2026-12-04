@@ -99,7 +99,7 @@ class TestUqpProxyInterceptorServing
         HttpServletRequest r = submit("SELECT dt, gmv FROM uqp_biz.daily_sales", Map.of(
                 "X-Uqp-Data-Source", List.of("48"),
                 "X-Trino-Session", List.of("join_distribution_type=BROADCAST"),
-                "X-Trino-Client-Tags", List.of("team=web,uqp.rg=rg_vip"),
+                "X-Trino-Client-Tags", List.of("team=web,uqp.rg=rg_vip,uqp.tenant=other"),
                 "X-Forwarded-For", List.of("1.2.3.4")));
         InterceptResult result = interceptor.beforeRoute(r);
 
@@ -259,6 +259,30 @@ class TestUqpProxyInterceptorServing
         withQuota.onQuerySubmitFailed(lost, Optional.of(dest), 502, new IllegalStateException("connection refused"));
         verifyNoInteractions(quota);
         assertThat(audit.records("SUBMITTED")).hasSize(1);
+    }
+
+    @Test
+    void theSingleCoordinatorPolicyRejectsOnlyNewTrinoSubmissionsToMultipleUrls()
+            throws Exception
+    {
+        interceptor = new UqpProxyInterceptor(UqpConfig.fromProperties(Map.of(
+                "uqp.mode", "serving", "uqp.serving.trino-protocol.require-single-coordinator", "true")),
+                authService, discovery, audit, null, null, null, null, store);
+        when(store.getSnapshot()).thenReturn(snapshot(Map.of("trino-local-1", TRINO_URL, "trino-local-2", "http://other-trino:8080")));
+        assertRefused(submit("SELECT 1", Map.of("X-Uqp-Data-Source", List.of("10"))),
+                "NOT_SUPPORTED", "MULTIPLE_SERVING_TRINO_COORDINATORS", "FORWARD");
+        assertThat(audit.records("REJECTED")).hasSize(1);
+        assertThat(audit.records("SUBMITTED")).isEmpty();
+        assertThat(interceptor.beforeRoute(submit("SELECT 1", Map.of("X-Uqp-Data-Source", List.of("48")))).directDestination())
+                .hasValueSatisfying(d -> assertThat(d.clusterHost()).isEqualTo("http://10.1.1.1:8080"));
+        String page = "/v1/statement/executing/20261201_000000_00002_k3x9q/y0f3a9c/2";
+        assertThat(interceptor.beforeRoute(request("GET", page, "", Map.of())).abortNotFoundOnMissingQueryId()).isTrue();
+
+        when(store.getSnapshot()).thenReturn(snapshot(Map.of("trino-local-1", TRINO_URL, "trino-local-2", TRINO_URL, "unused", "http://unused:8080")));
+        assertThat(interceptor.beforeRoute(submit("SELECT 1", Map.of("X-Uqp-Data-Source", List.of("10")))).directDestination())
+                .hasValueSatisfying(d -> assertThat(d.clusterHost()).isEqualTo(TRINO_URL));
+        assertThat(interceptor.beforeRoute(request("GET", page, "", Map.of())).directDestination())
+                .hasValueSatisfying(d -> assertThat(d.clusterHost()).isEqualTo(TRINO_URL));
     }
 
     @Test

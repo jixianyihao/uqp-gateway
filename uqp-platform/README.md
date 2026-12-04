@@ -5,6 +5,8 @@
 - 概要设计：[docs/unified-query-gateway-hld-v2.md](../docs/unified-query-gateway-hld-v2.md)
 - 详细设计：[docs/unified-query-gateway-lld-v2.md](../docs/unified-query-gateway-lld-v2.md)
 
+使用现成 PostgreSQL、Redis、Kafka 和企业服务的环境，请从[生产部署说明](deploy/k8s-production/README.md)开始。候选版本的构建、测试、性能和待签收条件见[生产验收记录](../docs/production-readiness-2026-12-03.md)。
+
 ## 1 平台是什么
 
 - **一个入口**：客户端用标准 Trino 协议连网关（trino-cli、JDBC、BI 工具，或我们的 `bd-cli`），按数据源（编号 `cid`，或它对应的 catalog）选查哪里，不用知道底层连接和账号密码。
@@ -118,6 +120,8 @@ kubectl -n uqp port-forward svc/uqp-console 8443
 
 ## 8 日常运维
 
+bd-cli 的 JSON 输出按行生成对象。重复列名会依次选择未被原查询占用的后缀，例如两列均叫 `id` 时输出 `id`、`id_2`。Trino ARRAY 和 ROW 按位置输出 JSON 数组，普通 MAP 输出 JSON 对象，复合键 MAP 输出键值对数组。临时完整结果文件也使用这些规则。
+
 - **看状态和日志**：
   ```powershell
   kubectl -n uqp get pods
@@ -145,6 +149,7 @@ kubectl -n uqp port-forward svc/uqp-console 8443
 | deploy.ps1 在 Spark adapter 这一步等很久 | 旧实例在等正在跑的查询结束，最长 30 分钟 |
 | 只改了 `apps/` 或 `infra/` 里 ConfigMap 的内容（例如网关的 config.yaml），部署后没生效 | 镜像标签没变时 Pod 不会重启：`kubectl -n uqp rollout restart deploy/<名字>`（StatefulSet 用 `statefulset/<名字>`） |
 | 表名没写全，被网关拒绝 | 写全表名，或在客户端设默认的 catalog 和 schema：trino-cli、bd-cli 用 `--catalog`、`--schema`，直接走 Trino 协议用请求头 `X-Trino-Catalog`、`X-Trino-Schema`。Spark 和数据库数据源只需要 schema：本机 Spark 是 `default`，模拟业务库是 `uqp_biz` |
+| 非 Trino 数据源提示 `AMBIGUOUS_PERMISSION_NAME` | 同一 CID 的 catalog 别名共用一个权限名，大小写也必须一致。在管理台统一各别名的权限名后重试。需要不同物理目标和权限域时分别登记 CID。 |
 | 查询返回 429 | 并发或用量到上限了（资源组、租户或 Spark 池），返回里写了原因。到 console「用量」页看，需要时临时提额或清零 |
 | console 上改了配置，查询还按旧的走 | 还没到网关的重读周期：分析网关约 10 秒，网站网关约 30 秒 |
 | console 登录说 token 无效，或说不是管理员 | 换一个有效的测试 token；账号要在 `UQP_CONSOLE_ADMINS` 里，或是某个租户的管理员 |

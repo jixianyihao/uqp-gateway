@@ -130,7 +130,7 @@ class TestServingSnapshotParser
         groups.putObject("bad-slug").put("groupSlug", "DB_1").put("statefulSet", "s").put("headlessService", "h");
         groups.putObject("bad-port").put("groupSlug", "dbx").put("statefulSet", "s").put("headlessService", "h").put("port", 70000);
         groups.putObject("bad-strategy").put("groupSlug", "dby").put("statefulSet", "s").put("headlessService", "h").put("strategy", "FASTEST");
-        groups.putObject("same-slug").put("groupSlug", "dbsg1").put("statefulSet", "s").put("headlessService", "h");
+        groups.putObject("same-slug").put("groupSlug", "dbsg1").put("statefulSet", "s").put("headlessService", "h").put("kind", "DB").put("entry", "serving");
         root.withObjectProperty("trinoBackends").put("trino-bad", "ftp://somewhere");
         ObjectNode datasources = root.withObjectProperty("datasources");
         datasources.putObject("11").put("engine", "TRINO").put("trinoCluster", "trino-missing");
@@ -167,6 +167,27 @@ class TestServingSnapshotParser
                 .anyMatch(p -> p.startsWith("datasources.50"))
                 .anyMatch(p -> p.startsWith("guardRules.49"))
                 .anyMatch(p -> p.startsWith("guardRules.51"));
+    }
+
+    @Test
+    void servingGroupsMustMatchTheEntryAndDataSourceEngineBeforeRouting()
+            throws Exception
+    {
+        ObjectNode root = (ObjectNode) MAPPER.readTree(CONSOLE_SNAPSHOT);
+        ObjectNode groups = root.withObjectProperty("adapterGroups");
+        ObjectNode db = (ObjectNode) groups.get("db-serving-g1");
+        // These sort first and must never reserve the healthy group's slug.
+        groups.set("a-analytic", db.deepCopy().put("entry", "analytic"));
+        groups.set("a-unknown", db.deepCopy().put("kind", "OTHER"));
+        groups.set("spark", db.deepCopy().put("groupSlug", "spark").put("kind", "SPARK"));
+        ObjectNode datasources = root.withObjectProperty("datasources");
+        datasources.putObject("30").put("engine", "SPARK").put("adapterGroup", "spark");
+        datasources.putObject("31").put("engine", "SPARK").put("adapterGroup", "db-serving-g1");
+        datasources.putObject("49").put("engine", "MYSQL").put("adapterGroup", "spark");
+        Parsed parsed = ServingSnapshotParser.parse(root.toString());
+        assertThat(parsed.snapshot().adapterGroups()).containsOnlyKeys("db-serving-g1", "spark");
+        assertThat(parsed.snapshot().datasources()).containsOnlyKeys("10", "48", "30");
+        assertThat(parsed.problems()).hasSize(4);
     }
 
     @Test

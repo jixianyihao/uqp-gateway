@@ -7,6 +7,8 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
+import java.io.ByteArrayInputStream;
+import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.FileSystems;
 import java.nio.file.Files;
@@ -62,6 +64,49 @@ class TestBdCliQueries
     private static boolean posix()
     {
         return FileSystems.getDefault().supportedFileAttributeViews().contains("posix");
+    }
+
+    @Test
+    void outputFileKeepsEveryResultSetInOneInvocation()
+            throws Exception
+    {
+        Path script = temp.resolve("queries.sql");
+        Files.writeString(script, "SELECT 1; SELECT 2;");
+        Path results = temp.resolve("results.jsonl");
+        Files.writeString(results, "previous invocation\n");
+        gateway.rowsPerPage = 2;
+        assertThat(run("--file", script.toString(), "--output-format", "JSON", "--output-file", results.toString()).code).isZero();
+        List<String> lines = Files.readAllLines(results);
+        assertThat(lines).hasSize(4);
+        assertThat(lines.subList(0, 2)).isEqualTo(lines.subList(2, 4));
+        assertThat(lines.get(0)).startsWith("{");
+        assertThat(gateway.calls("POST")).hasSize(2);
+    }
+
+    @Test
+    void pipedSqlIsReadToEofAndPropagatesTheQueryExitCode()
+    {
+        InputStream previous = System.in;
+        try {
+            System.setIn(new ByteArrayInputStream("SELECT broken".getBytes(StandardCharsets.UTF_8))
+            {
+                @Override
+                public int available()
+                {
+                    return 0;
+                }
+            });
+            gateway.errorName = "SYNTAX_ERROR";
+            assertThat(run("--agent").code).isEqualTo(1);
+            assertThat(gateway.submitted().body()).isEqualTo("SELECT broken");
+
+            System.setIn(new ByteArrayInputStream(new byte[0]));
+            assertThat(run("--agent").code).isZero();
+            assertThat(gateway.calls("POST")).hasSize(1);
+        }
+        finally {
+            System.setIn(previous);
+        }
     }
 
     private static String mode(Path path)
@@ -210,6 +255,50 @@ class TestBdCliQueries
         try (Stream<Path> files = Files.list(temp.resolve("home").resolve("tmp"))) {
             assertThat(files).isEmpty();
         }
+    }
+
+    @Test
+    void unavailableSpillOnlyFailsWhenAgentLosesData()
+            throws Exception
+    {
+        Files.createFile(Files.createDirectories(temp.resolve("home")).resolve("tmp"));
+        CliRun complete = run("--agent", "--execute", "SELECT * FROM t");
+        assertThat(complete.code).as(complete.toString()).isZero();
+        JsonNode summary = MAPPER.readTree(complete.lines().get(10));
+        assertThat(summary.has("error")).isFalse();
+        assertThat(summary.get("rowCount").asLong()).isEqualTo(10);
+        assertThat(summary.get("warning").isNull()).isTrue();
+        assertThat(summary.get("outputFile").isNull()).isTrue();
+
+        // All rows arrived, but stdout contains only the beginning of each text cell.
+        CliRun clipped = run("--agent", "--max-cell-chars", "1", "--execute", "SELECT * FROM t");
+        assertThat(clipped.code).as(clipped.toString()).isEqualTo(1);
+        summary = MAPPER.readTree(clipped.lines().get(10));
+        assertThat(summary.at("/error/code").asText()).isEqualTo("RESULT_SPILL_FAILED");
+        assertThat(summary.get("rowCount").asLong()).isEqualTo(10);
+        assertThat(summary.get("outputFile").isNull()).isTrue();
+        assertThat(summary.get("truncated").asBoolean()).isTrue();
+    }
+
+    @Test
+    void unavailableSpillAndEarlyCancelLeaveTotalUnknown()
+            throws Exception
+    {
+        Files.createFile(Files.createDirectories(temp.resolve("home")).resolve("tmp"));
+        gateway.pages = 5;
+        gateway.slowFromPage = 3;
+        CliRun result = run("--agent", "--max-rows", "15", "--execute", "SELECT * FROM t");
+        assertThat(result.code).as(result.toString()).isEqualTo(1);
+        JsonNode summary = MAPPER.readTree(result.lines().get(15));
+        assertThat(summary.at("/error/code").asText()).isEqualTo("RESULT_SPILL_FAILED");
+        assertThat(summary.get("rowCount").isNull()).isTrue();
+        assertThat(summary.get("outputFile").isNull()).isTrue();
+        assertThat(summary.get("warning").asText()).contains("其余数据没有读取", "完整结果没能保存");
+        assertThat(gateway.calls("DELETE")).hasSize(1);
+        BdHistoryStore.Entry entry = history().get(0);
+        assertThat(entry.status).isEqualTo(BdHistoryStore.FAILED);
+        assertThat(entry.errorCode).isEqualTo("RESULT_SPILL_FAILED");
+        assertThat(entry.rowCount).isNull();
     }
 
     @Test

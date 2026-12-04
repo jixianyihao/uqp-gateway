@@ -158,6 +158,9 @@ async function request(method, path, body, { auth = true, timeout = 30000 } = {}
     text = await res.text();
   } catch (e) {
     const code = e && e.name === 'AbortError' ? 'TIMEOUT' : 'NETWORK';
+    if (method === 'POST' && (path === '/api/v1/usage/reset' || path === '/api/v1/slots/release')) {
+      throw new ApiError(0, code, '操作结果未确认，请查看清零记录并核对当前用量或占位，再决定是否重新提交。');
+    }
     throw new ApiError(0, code, CODE_MESSAGES[code]);
   } finally {
     clearTimeout(timer);

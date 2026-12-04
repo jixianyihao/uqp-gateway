@@ -212,8 +212,8 @@ public final class ServingAdmission
             return new Target("uqp-serving-trino:" + datasource.trinoCluster(), url, null, datasource.trinoCluster());
         }
         AdapterGroupMeta group = snapshot.adapterGroups().get(datasource.adapterGroup());
-        if (group == null) {
-            throw new Refusal("FORWARD", "TARGET_NOT_CONFIGURED", 503, null, 0, "数据源 cid=" + cid + " 的 Adapter 组没有登记");
+        if (group == null || !group.servesEntry("serving") || !group.supports(datasource.engine())) {
+            throw new Refusal("FORWARD", "TARGET_NOT_CONFIGURED", 503, null, 0, "数据源 cid=" + cid + " 没有匹配引擎和网站入口的 Adapter 组");
         }
         // Never blocks: a group without a healthy instance answers at once and is looked up again in the background
         Optional<AdapterInstance> instance = discovery.selectHealthyInstance(group);

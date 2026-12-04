@@ -2,6 +2,7 @@ package io.uqp.console.tenant;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import io.uqp.console.db.Rows;
+import io.uqp.console.db.Sql;
 import io.uqp.console.http.ApiException;
 import io.uqp.console.http.Json;
 import io.uqp.console.tenant.TrinoBackstop.Cluster;
@@ -17,6 +18,7 @@ import org.jdbi.v3.core.statement.Update;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.io.IOException;
 import java.sql.Types;
 import java.util.ArrayList;
 import java.util.Comparator;
@@ -96,13 +98,14 @@ public final class TrinoBackstopWriter
     private final Jdbi rg;
     private final String schema;
     private final int lockWaitSeconds;
+    private final TrinoInfoClient info;
 
     /**
      * @param config the console's database (uqp_trino_backstop)
      * @param rg a connection that can write Trino's resource-group tables (may be the same as config)
      * @param schema the database holding Trino's tables (for example {@code trino_rg}); null for rg's own database
      */
-    public TrinoBackstopWriter(Jdbi config, Jdbi rg, String schema, int lockWaitSeconds)
+    public TrinoBackstopWriter(Jdbi config, Jdbi rg, String schema, int lockWaitSeconds, TrinoInfoClient info)
     {
         if (schema != null && !SCHEMA.matcher(schema).matches()) {
             throw new IllegalArgumentException("Invalid schema name for Trino's resource groups: " + schema);
@@ -111,6 +114,7 @@ public final class TrinoBackstopWriter
         this.rg = rg;
         this.schema = schema;
         this.lockWaitSeconds = lockWaitSeconds;
+        this.info = info;
     }
 
     // ---------------------------------------------------------------- stored numbers
@@ -118,7 +122,13 @@ public final class TrinoBackstopWriter
     /** The stored numbers of one cluster; empty when it has none. */
     public static Optional<Cluster> stored(Handle h, String cluster)
     {
-        List<Map<String, Object>> rows = h.createQuery("SELECT * FROM uqp_trino_backstop WHERE cluster = :c").bind("c", cluster).mapToMap().list();
+        return stored(h, cluster, false);
+    }
+
+    private static Optional<Cluster> stored(Handle h, String cluster, boolean lockRows)
+    {
+        List<Map<String, Object>> rows = h.createQuery("SELECT * FROM uqp_trino_backstop WHERE cluster = :c ORDER BY part" + (lockRows ? " FOR SHARE" : ""))
+                .bind("c", cluster).mapToMap().list();
         return rows.isEmpty() ? Optional.empty() : Optional.of(cluster(cluster, rows));
     }
 
@@ -136,14 +146,14 @@ public final class TrinoBackstopWriter
     private static Cluster cluster(String name, List<Map<String, Object>> rows)
     {
         Map<Part, Numbers> parts = new EnumMap<>(Part.class);
-        String environment = null;
+        String environment = Rows.text(rows.getFirst().get("environment"));
         for (Map<String, Object> row : rows) {
+            if (!Objects.equals(environment, Rows.text(row.get("environment")))) {
+                environment = null;
+            }
             Part part = Part.of(String.valueOf(row.get("part")));
             if (part == null) {
                 continue;
-            }
-            if (environment == null || part.isRoot()) {
-                environment = Rows.text(row.get("environment"));
             }
             parts.put(part, new Numbers(Rows.intOr(row.get("max_concurrency"), 0), Rows.intOr(row.get("max_queued"), 0),
                     Rows.intOr(row.get("memory_mb"), 0), part.isRoot() ? null : Rows.intOrNull(row.get("weight"))));
@@ -153,20 +163,83 @@ public final class TrinoBackstopWriter
 
     // ---------------------------------------------------------------- write
 
+    /** The coordinator identity obtained before taking the resource-group database lock. */
+    public record Target(String cluster, String url, String environment)
+    {
+        public void requireEnvironment(String storedEnvironment)
+        {
+            if (!environment.equals(storedEnvironment)) {
+                throw new ApiException(409, "ENVIRONMENT_CHANGED", "集群 " + cluster + " 报告的 environment 为 " + environment
+                        + "，请按实际环境重新保存兜底配置", "environment", Map.of());
+            }
+        }
+    }
+
+    public Target probe(String cluster, String url)
+    {
+        try {
+            return new Target(cluster, url, TrinoBackstop.parseEnvironment(info.environment(url)));
+        }
+        catch (IOException | IllegalArgumentException | ApiException e) {
+            throw new ApiException(502, "TRINO_UNREACHABLE", "读不到 Trino 集群 " + cluster + " 的 environment：" + e.getMessage());
+        }
+    }
+
+    public Target registeredTarget(Handle h, String cluster)
+    {
+        String url = registeredUrl(h, cluster, false)
+                .orElseThrow(() -> ApiException.notFound("没有名为 " + cluster + " 的 Trino 集群，请先登记后端"));
+        return probe(cluster, url);
+    }
+
+    private static Optional<String> registeredUrl(Handle h, String cluster, boolean lockRow)
+    {
+        if (!Sql.tableExists(h, "gateway_backend")) {
+            return Optional.empty();
+        }
+        return h.createQuery("SELECT backend_url FROM gateway_backend WHERE name = :cluster" + (lockRow ? " FOR SHARE" : ""))
+                .bind("cluster", cluster).mapTo(String.class).findOne();
+    }
+
+    public static void checkBinding(Handle h, Target target, boolean registering)
+    {
+        // Only registration has no backend row yet. Prevent a conflicting insert during this short local write.
+        if (registering) {
+            h.execute("LOCK TABLE gateway_backend IN SHARE MODE");
+        }
+        Optional<String> url = registeredUrl(h, target.cluster(), true);
+        if (url.isEmpty() ? !registering : !target.url().equals(url.get())) {
+            throw ApiException.conflict("ENVIRONMENT_CHANGED", "集群 " + target.cluster() + " 的登记地址已变更，请重新读取后重试");
+        }
+    }
+
     /**
      * Writes the stored numbers of one cluster as its tree. The numbers are read after the lock is taken, so of two
      * saves racing, the tree ends up with the numbers saved last.
      */
     public Outcome apply(String cluster)
     {
-        return rg.withHandle(h -> {
+        Target target = config.withHandle(h -> registeredTarget(h, cluster));
+        return apply(target, false);
+    }
+
+    public Outcome applyBeforeRegistration(String cluster, String candidateUrl)
+    {
+        return apply(probe(cluster, candidateUrl), true);
+    }
+
+    private Outcome apply(Target target, boolean registering)
+    {
+        String cluster = target.cluster();
+        return config.inTransaction(ch -> rg.withHandle(h -> {
             lock(h);
             try {
-                Cluster c = config.withHandle(ch -> stored(ch, cluster))
-                        .orElseThrow(() -> ApiException.notFound("Trino 集群 " + cluster + " 还没有兜底数值"));
+                checkBinding(ch, target, registering);
+                Cluster c = stored(ch, cluster, true).orElseThrow(() -> ApiException.notFound("Trino 集群 " + cluster + " 还没有兜底数值"));
                 if (c.parts().size() != Part.values().length || c.environment() == null) {
-                    throw ApiException.conflict("BACKSTOP_INCOMPLETE", "Trino 集群 " + cluster + " 的兜底数值不全，请在页面上把每一层填好再保存一次");
+                    throw ApiException.conflict("BACKSTOP_INCOMPLETE", "集群 " + cluster + " 的兜底配置不全或各层环境不一致，请重新保存");
                 }
+                target.requireEnvironment(c.environment());
                 Tree tree = TrinoBackstop.tree(c);
                 List<String> problems = TrinoBackstop.problems(tree);
                 if (!problems.isEmpty()) {
@@ -181,7 +254,7 @@ public final class TrinoBackstopWriter
             finally {
                 unlock(h);
             }
-        });
+        }));
     }
 
     /**
@@ -222,16 +295,26 @@ public final class TrinoBackstopWriter
             return Sync.OUT_OF_SYNC;
         }
         try {
-            return rg.withHandle(h -> {
-                if (!tablesExist(h)) {
+            Target target = config.withHandle(h -> registeredTarget(h, c.cluster()));
+            if (!target.environment().equals(c.environment())) {
+                return Sync.OUT_OF_SYNC;
+            }
+            return config.inTransaction(ch -> {
+                checkBinding(ch, target, false);
+                if (stored(ch, c.cluster(), true).filter(c::equals).isEmpty()) {
                     return Sync.UNKNOWN;
                 }
-                List<CurrentGroup> groups = loadGroups(h, c.environment(), false);
-                if (groups.isEmpty()) {
-                    return Sync.NOT_WRITTEN;
-                }
-                Plan plan = plan(groups, loadSelectors(h, c.environment(), false), TrinoBackstop.tree(c));
-                return plan.isEmpty() ? Sync.IN_SYNC : Sync.OUT_OF_SYNC;
+                return rg.withHandle(h -> {
+                    if (!tablesExist(h)) {
+                        return Sync.UNKNOWN;
+                    }
+                    List<CurrentGroup> groups = loadGroups(h, c.environment(), false);
+                    if (groups.isEmpty()) {
+                        return Sync.NOT_WRITTEN;
+                    }
+                    Plan plan = plan(groups, loadSelectors(h, c.environment(), false), TrinoBackstop.tree(c));
+                    return plan.isEmpty() ? Sync.IN_SYNC : Sync.OUT_OF_SYNC;
+                });
             });
         }
         catch (RuntimeException e) {

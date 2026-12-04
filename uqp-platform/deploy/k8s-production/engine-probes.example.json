@@ -1,0 +1,27 @@
+{
+  "TRINO": {
+    "catalog": "tpch",
+    "sql": "SELECT regionkey, name FROM tpch.tiny.region WHERE regionkey = 1 LIMIT 1",
+    "expect": {"regionkey": 1, "name": "AMERICA"}
+  },
+  "SPARK": {
+    "catalog": "c9483",
+    "sql": "SELECT COUNT(*) AS row_count, SUM(id) AS id_sum, SUM(v) AS value_sum FROM acceptance.events",
+    "expect": {"row_count": 16, "id_sum": 136, "value_sum": 952}
+  },
+  "MYSQL": {
+    "catalog": "c9484",
+    "sql": "SELECT order_id, status FROM uqp_biz.orders WHERE order_id = 10002 LIMIT 1",
+    "expect": {"order_id": 10002, "status": "PAID"}
+  },
+  "DORIS": {
+    "catalog": "c9481",
+    "sql": "SELECT marker, n FROM uqp_probe.engine_probe WHERE n = 427 LIMIT 1",
+    "expect": {"marker": "doris427", "n": 427}
+  },
+  "CLICKHOUSE": {
+    "catalog": "c9482",
+    "sql": "SELECT marker, n FROM uqp_probe.engine_probe WHERE n = 826 LIMIT 1",
+    "expect": {"marker": "clickhouse826", "n": 826}
+  }
+}

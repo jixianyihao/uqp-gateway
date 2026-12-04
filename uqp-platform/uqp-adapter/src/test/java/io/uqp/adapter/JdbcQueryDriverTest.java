@@ -6,6 +6,9 @@ import io.uqp.adapter.QueryEngineDriver.ExecutionRequest;
 import io.uqp.adapter.QueryEngineDriver.ResultSink;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.lang.reflect.Proxy;
 import java.sql.Connection;
@@ -26,7 +29,7 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
-/** JDBC driver against an in-memory H2 database (non-MySQL URL, so the schema is set with setSchema). */
+/** JDBC driver against H2, with optional Connector/J integration tests when UQP_TEST_MYSQL_URL is supplied. */
 class JdbcQueryDriverTest
 {
     private static final String URL = "jdbc:h2:mem:uqp_driver;DB_CLOSE_DELAY=-1";
@@ -54,7 +57,12 @@ class JdbcQueryDriverTest
 
     private static ExecutionRequest request(String queryId, String sql, String schema)
     {
-        return new ExecutionRequest(queryId, "48", "c48", schema, sql, List.of(), "alice", "ADHOC", false, 30, 10_000);
+        return request(queryId, sql, schema, List.of());
+    }
+
+    private static ExecutionRequest request(String queryId, String sql, String schema, List<Object> params)
+    {
+        return new ExecutionRequest(queryId, "48", "c48", schema, sql, params, "alice", "ADHOC", false, 30, 10_000);
     }
 
     /** Collects rows; can stop after N rows or block on the first row until released. */
@@ -69,6 +77,7 @@ class JdbcQueryDriverTest
         volatile boolean cancelled;
         volatile boolean completed;
         volatile String error;
+        int terminalCalls;
 
         @Override
         public void onColumns(List<ColumnDef> columns)
@@ -97,12 +106,14 @@ class JdbcQueryDriverTest
         @Override
         public void onCompleted(long cpuTimeMs)
         {
+            terminalCalls++;
             completed = true;
         }
 
         @Override
         public void onFailed(String errorName, String message)
         {
+            terminalCalls++;
             error = errorName + ": " + message;
         }
 
@@ -154,6 +165,62 @@ class JdbcQueryDriverTest
         finally {
             driver.close();
         }
+    }
+
+    @Test
+    void otherJdbcDriversKeepTheirTimeWithTimezoneConversion()
+    {
+        try (JdbcQueryDriver driver = new JdbcQueryDriver(false, 1)) {
+            Sink sink = new Sink();
+            driver.execute(request("other-time", "SELECT CAST('12:34:56.123456+02:00' AS TIME(6) WITH TIME ZONE)", null), spec(1), sink);
+            assertTrue(sink.completed, sink.error);
+            assertEquals("time(6)", sink.columns.getFirst().type().displayName());
+            assertEquals(List.of(List.of("12:34:56.123456")), sink.rows);
+        }
+    }
+
+    @ParameterizedTest(name = "Connector/J TIME with serverPrepared={0}")
+    @ValueSource(booleans = {false, true})
+    @EnabledIfEnvironmentVariable(named = "UQP_TEST_MYSQL_URL", matches = ".+")
+    void mysqlTimePreservesPrecisionAndRejectsDurations(boolean serverPrepared)
+    {
+        String base = System.getenv("UQP_TEST_MYSQL_URL");
+        String url = base + (base.contains("?") ? "&" : "?") + "useServerPrepStmts=" + serverPrepared;
+        var mysql = new ConnectionCache.ConnectionSpec("48", "analytic", "MYSQL", url, "",
+                System.getenv("UQP_TEST_MYSQL_USER"), System.getenv("UQP_TEST_MYSQL_PASSWORD"), 1);
+        String filter = serverPrepared ? " WHERE ? = 1" : "";
+        List<Object> params = serverPrepared ? List.of(1) : List.of();
+        String sql = """
+                SELECT CAST('12:34:56' AS TIME(0)), CAST('01:02:03.780' AS TIME(3)), CAST('23:59:59.123456' AS TIME(6)),
+                       CAST('00:00:00' AS TIME(6)), CAST(NULL AS TIME(6)), CAST(CAST('-00:00:00.000001' AS TIME(6)) AS CHAR)
+                """;
+        try (JdbcQueryDriver driver = new JdbcQueryDriver(false, 1)) {
+            long before = serverPreparedExecutions(driver, mysql);
+            Sink valid = new Sink();
+            driver.execute(request("mysql-times", sql + filter, null, params), mysql, valid);
+            assertTrue(valid.completed, valid.error);
+            assertEquals(List.of("time(0)", "time(3)", "time(6)", "time(6)", "time(6)", "varchar"),
+                    valid.columns.stream().map(c -> c.type().displayName()).toList());
+            assertEquals(List.of(Arrays.asList("12:34:56", "01:02:03.780", "23:59:59.123456", "00:00:00.000000", null, "-00:00:00.000001")), valid.rows);
+            assertEquals(serverPrepared, serverPreparedExecutions(driver, mysql) > before, "check which protocol executed the SELECT");
+
+            for (String duration : List.of("-00:00:00.000001", "24:00:00.000000")) {
+                Sink invalid = new Sink();
+                driver.execute(request("mysql-duration", "SELECT CAST('" + duration + "' AS TIME(6))" + filter, null, params), mysql, invalid);
+                assertFalse(invalid.completed, duration);
+                assertTrue(invalid.rows.isEmpty(), duration);
+                assertNotNull(invalid.error, duration);
+                assertTrue(invalid.error.startsWith("JDBC_EXECUTION_ERROR") && invalid.error.contains("CAST"), invalid.error);
+            }
+        }
+    }
+
+    private static long serverPreparedExecutions(JdbcQueryDriver driver, ConnectionCache.ConnectionSpec mysql)
+    {
+        Sink status = new Sink();
+        driver.execute(request("mysql-status", "SHOW SESSION STATUS LIKE 'Com_stmt_execute'", null), mysql, status);
+        assertTrue(status.completed, status.error);
+        return Long.parseLong(status.rows.getFirst().get(1).toString());
     }
 
     @Test
@@ -240,11 +307,14 @@ class JdbcQueryDriverTest
     {
         JdbcQueryDriver driver = new JdbcQueryDriver(false, 1);
         try {
+            Object original = sessionId(driver);
             Sink sink = new Sink();
             sink.cancelled = true;
             driver.execute(request("q1", "SELECT 1", null), spec(1), sink);
             assertTrue(sink.rows.isEmpty());
             assertFalse(sink.completed);
+            assertEquals(0, sink.terminalCalls);
+            assertEquals(original, sessionId(driver), "an untouched connection returns to the pool");
         }
         finally {
             driver.close();
@@ -255,7 +325,8 @@ class JdbcQueryDriverTest
     void connectionIsDiscardedAfterAnythingButAPlainRead()
     {
         // parser-cli o5: a SET, write or transaction statement must not leave its state on a pooled connection
-        JdbcQueryDriver driver = new JdbcQueryDriver(false, 1);
+        // A read-only flag different from the pool default exercises Hikari's state reset on ordinary returns.
+        JdbcQueryDriver driver = new JdbcQueryDriver(true, 1);
         try {
             Object session = sessionId(driver);
             assertEquals(session, sessionId(driver), "a plain read keeps its pooled connection");
@@ -263,6 +334,7 @@ class JdbcQueryDriverTest
             Sink set = new Sink();
             driver.execute(request("q-set", "SET @UQP_LEAK = 42", null), spec(1), set);
             assertTrue(set.completed, set.error);
+            assertEquals(1, set.terminalCalls, set.error);
             Sink read = new Sink();
             driver.execute(request("q-read", "SELECT @UQP_LEAK, SESSION_ID()", null), spec(1), read);
             assertNull(read.rows.getFirst().get(0), "the variable died with the discarded connection");
@@ -272,6 +344,7 @@ class JdbcQueryDriverTest
             Sink write = new Sink();
             driver.execute(request("q-write", "INSERT INTO PUBLIC.WRITES VALUES (9)", null), spec(1), write);
             assertTrue(write.completed, write.error);
+            assertEquals(1, write.terminalCalls, write.error);
             assertEquals(List.of(List.of(1L)), write.rows);
             assertNotEquals(before, sessionId(driver), "a write is not followed by reuse either");
 
@@ -279,6 +352,8 @@ class JdbcQueryDriverTest
             Sink failed = new Sink();
             driver.execute(request("q-bad", "SELECT * FROM NO_SUCH_TABLE", null), spec(1), failed);
             assertNotNull(failed.error);
+            assertEquals(1, failed.terminalCalls);
+            assertFalse(failed.completed);
             assertNotEquals(beforeError, sessionId(driver), "a failed statement may have left the connection half way");
 
             Object beforeStop = sessionId(driver);
@@ -286,7 +361,17 @@ class JdbcQueryDriverTest
             stopped.stopAfter = 1;
             driver.execute(request("q-stop", "SELECT X FROM SYSTEM_RANGE(1, 1000)", null), spec(1), stopped);
             assertFalse(stopped.completed);
+            assertEquals(0, stopped.terminalCalls);
             assertNotEquals(beforeStop, sessionId(driver), "a cut-off read may leave its cancel in flight, so its connection is not reused");
+
+            Sink transaction = new Sink();
+            driver.execute(request("q-tx", "SET AUTOCOMMIT FALSE; INSERT INTO PUBLIC.WRITES VALUES (17)", null), spec(1), transaction);
+            assertTrue(transaction.completed, transaction.error);
+            assertEquals(1, transaction.terminalCalls, transaction.error);
+
+            Sink visible = new Sink();
+            driver.execute(request("q-visible", "SELECT ID FROM PUBLIC.WRITES ORDER BY ID", null), spec(1), visible);
+            assertEquals(List.of(List.of(9L)), visible.rows, "the committed write survives and the open transaction rolls back");
         }
         finally {
             driver.close();

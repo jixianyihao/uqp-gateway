@@ -34,6 +34,7 @@ import io.trino.gateway.proxyserver.extension.NoopDataStoreComponents.NoopQueryH
 import io.trino.gateway.proxyserver.extension.ProxyRequestInterceptor;
 import io.trino.gateway.uqp.api.UqpProxyInterceptor;
 import io.trino.gateway.uqp.auth.UqpForwardJwtSigner;
+import io.trino.gateway.uqp.config.UqpServingSnapshotStore;
 import io.trino.gateway.uqp.quota.RedisQuotaManager;
 import org.jdbi.v3.core.Jdbi;
 import org.junit.jupiter.api.Test;
@@ -80,38 +81,8 @@ class TestServingGatewayBoot
         UqpTestSupport.TestingKeys keys = createKeys(dir);
         List<Received> received = new CopyOnWriteArrayList<>();
         com.sun.net.httpserver.HttpServer trino = fakeTrino(received);
-        Path seed = Files.writeString(dir.resolve("seed.json"), """
-                {"version": "seed-test", "allowedNetworks": ["0.0.0.0/0"],
-                 "serviceAccounts": {"svc_web": {"status": "ACTIVE", "workload": "SERVING"},
-                                     "svc_off": {"status": "DISABLED", "workload": "SERVING"}},
-                 "revokedJtis": [], "adapterGroups": {},
-                 "trinoBackends": {"trino-test": "http://127.0.0.1:%s", "trino-other": "http://127.0.0.1:%s"},
-                 "datasources": {"10": {"engine": "TRINO", "adapterGroup": null, "trinoCluster": "trino-test"},
-                                 "11": {"engine": "TRINO", "adapterGroup": null, "trinoCluster": "trino-other"}},
-                 "servingGrants": {"svc_web": ["10"], "svc_off": ["10"]},
-                 "guardRules": {"*": {"maxRunTimeSec": 7, "maxRows": null, "maxBytes": null, "maxConcurrencyPerInstance": 4}}}
-                """.formatted(trino.getAddress().getPort(), closedPort()), StandardCharsets.UTF_8);
-        Path hmacKey = Files.writeString(dir.resolve("hmac.key"), "test-hmac-key-0123456789abcdef", StandardCharsets.UTF_8);
-        HaGatewayConfiguration config = new ObjectMapper(new YAMLFactory()).readValue("""
-                serverConfig:
-                  node.environment: test
-                  http-server.http.port: 0
-                  http-server.log.enabled: false
-                  uqp.mode: serving
-                  uqp.auth.service-token.key-dir: %s
-                  uqp.forward-sign.key-dir: %s
-                  uqp.serving.snapshot-source: file
-                  uqp.serving.snapshot-fallback-file: %s
-                  uqp.serving.snapshot-cache-file: %s
-                  uqp.serving.query-id-hmac-key-file: %s
-                clusterStatsConfiguration:
-                  monitorType: NOOP
-                modules:
-                  - io.trino.gateway.uqp.UqpGatewayModule
-                """.formatted(keys.consoleKeyDir(), keys.signKeyDir(), seed, dir.resolve("cache.json"), hmacKey), HaGatewayConfiguration.class);
-        config.validate();
-
-        Injector injector = HaGatewayLauncher.bootstrap(BaseApp.addModules(config), config).doNotInitializeLogging().initialize();
+        Path seed = writeSeed(trino.getAddress().getPort(), closedPort());
+        Injector injector = startGateway(config(keys, seed));
         try {
             // F1: no Flyway, no JDBC
             assertThat(injector.getInstance(QueryHistoryManager.class)).isInstanceOf(NoopQueryHistoryManager.class);
@@ -212,6 +183,111 @@ class TestServingGatewayBoot
             injector.getInstance(LifeCycleManager.class).stop();
             trino.stop(0);
         }
+    }
+
+    @Test
+    void guardedSubmissionsReachOneCoordinatorAndCanBePagedByAFreshGateway()
+            throws Exception
+    {
+        UqpTestSupport.TestingKeys keys = createKeys(dir);
+        List<Received> received = new CopyOnWriteArrayList<>();
+        com.sun.net.httpserver.HttpServer trino = fakeTrino(received);
+        try {
+            int port = trino.getAddress().getPort();
+            Path seed = writeSeed(port, closedPort());
+            HaGatewayConfiguration config = config(keys, seed);
+            config.getServerConfig().put("uqp.serving.trino-protocol.require-single-coordinator", "true");
+            HttpClient client = HttpClient.newHttpClient();
+            String token = keys.sign(keys.consoleToken("svc_web").withClaim("workload", "SERVING").withClaim("wl", "SERVING"));
+
+            String nextPath;
+            Injector first = startGateway(config);
+            try {
+                URI base = first.getInstance(HttpServerInfo.class).getHttpUri();
+                HttpRequest.Builder submit = HttpRequest.newBuilder(base.resolve("/v1/statement"))
+                        .header("Authorization", "Bearer " + token).header("X-Uqp-Data-Source", "10")
+                        .POST(HttpRequest.BodyPublishers.ofString("SELECT 1"));
+                HttpResponse<String> refused = send(client, submit);
+                assertThat(refused.statusCode()).isEqualTo(200);
+                JsonNode error = MAPPER.readTree(refused.body());
+                assertThat(error.path("stats").path("state").asText()).isEqualTo("FAILED");
+                assertThat(error.path("error").path("errorName").asText()).isEqualTo("NOT_SUPPORTED");
+                assertThat(error.path("error").path("message").asText()).contains("MULTIPLE_SERVING_TRINO_COORDINATORS");
+                assertThat(error.has("nextUri")).isFalse();
+                assertThat(received).isEmpty();
+
+                writeSeed(port, port);
+                first.getInstance(UqpServingSnapshotStore.class).refreshQuietly();
+                HttpResponse<String> accepted = send(client, submit);
+                assertThat(accepted.statusCode()).as(accepted.body()).isEqualTo(200);
+                nextPath = URI.create(MAPPER.readTree(accepted.body()).get("nextUri").asText()).getRawPath();
+                assertThat(received).extracting(Received::method).containsExactly("POST");
+            }
+            finally {
+                first.getInstance(LifeCycleManager.class).stop();
+            }
+
+            Injector second = startGateway(config);
+            try {
+                URI freshGateway = second.getInstance(HttpServerInfo.class).getHttpUri();
+                HttpResponse<String> page = send(client, HttpRequest.newBuilder(freshGateway.resolve(nextPath)).GET());
+                assertThat(page.statusCode()).as(page.body()).isEqualTo(200);
+                assertThat(MAPPER.readTree(page.body()).path("data").get(0).get(0).asInt()).isEqualTo(25);
+                assertThat(received).extracting(Received::method).containsExactly("POST", "GET");
+            }
+            finally {
+                second.getInstance(LifeCycleManager.class).stop();
+            }
+        }
+        finally {
+            trino.stop(0);
+        }
+    }
+
+    private Path writeSeed(int primaryPort, int otherPort)
+            throws Exception
+    {
+        return Files.writeString(dir.resolve("seed.json"), """
+                {"version": "seed-test", "allowedNetworks": ["0.0.0.0/0"],
+                 "serviceAccounts": {"svc_web": {"status": "ACTIVE", "workload": "SERVING"},
+                                     "svc_off": {"status": "DISABLED", "workload": "SERVING"}},
+                 "revokedJtis": [], "adapterGroups": {},
+                 "trinoBackends": {"trino-test": "http://127.0.0.1:%s", "trino-other": "http://127.0.0.1:%s"},
+                 "datasources": {"10": {"engine": "TRINO", "adapterGroup": null, "trinoCluster": "trino-test"},
+                                 "11": {"engine": "TRINO", "adapterGroup": null, "trinoCluster": "trino-other"}},
+                 "servingGrants": {"svc_web": ["10"], "svc_off": ["10"]},
+                 "guardRules": {"*": {"maxRunTimeSec": 7, "maxRows": null, "maxBytes": null, "maxConcurrencyPerInstance": 4}}}
+                """.formatted(primaryPort, otherPort), StandardCharsets.UTF_8);
+    }
+
+    private HaGatewayConfiguration config(UqpTestSupport.TestingKeys keys, Path seed)
+            throws Exception
+    {
+        Path hmacKey = Files.writeString(dir.resolve("hmac.key"), "test-hmac-key-0123456789abcdef", StandardCharsets.UTF_8);
+        return new ObjectMapper(new YAMLFactory()).readValue("""
+                serverConfig:
+                  node.environment: test
+                  http-server.http.port: 0
+                  http-server.log.enabled: false
+                  uqp.mode: serving
+                  uqp.auth.service-token.key-dir: %s
+                  uqp.forward-sign.key-dir: %s
+                  uqp.serving.snapshot-source: file
+                  uqp.serving.snapshot-fallback-file: %s
+                  uqp.serving.snapshot-cache-file: %s
+                  uqp.serving.query-id-hmac-key-file: %s
+                clusterStatsConfiguration:
+                  monitorType: NOOP
+                modules:
+                  - io.trino.gateway.uqp.UqpGatewayModule
+                """.formatted(keys.consoleKeyDir(), keys.signKeyDir(), seed, dir.resolve("cache.json"), hmacKey), HaGatewayConfiguration.class);
+    }
+
+    private static Injector startGateway(HaGatewayConfiguration config)
+            throws Exception
+    {
+        config.validate();
+        return HaGatewayLauncher.bootstrap(BaseApp.addModules(config), config).doNotInitializeLogging().initialize();
     }
 
     // A Trino coordinator that answers one query in two pages, building its nextUri like Trino from X-Forwarded-*

@@ -333,12 +333,18 @@ public class UqpAnalyticConfigStore
             for (Map<String, Object> row : rows) {
                 b.row("uqp_adapter_group", row.get("name"), () -> {
                     AdapterGroupMeta group = adapterGroup(row);
+                    if ("serving".equalsIgnoreCase(group.entry())) {
+                        return;
+                    }
+                    if (!group.servesEntry("analytic")) {
+                        throw new IllegalArgumentException("invalid adapter entry or kind");
+                    }
                     if (bySlug.containsKey(group.groupSlug())) {
                         throw new IllegalArgumentException("duplicate group_slug " + group.groupSlug());
                     }
                     byName.put(group.name(), group);
                     bySlug.put(group.groupSlug(), group);
-                    if (group.sparkPool() != null && "analytic".equalsIgnoreCase(group.entry())) {
+                    if (group.sparkPool() != null && group.supports(EngineType.SPARK)) {
                         byPool.putIfAbsent(group.sparkPool(), group);
                     }
                 });

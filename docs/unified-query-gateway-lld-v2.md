@@ -202,7 +202,7 @@ modules:
 数据源快照由 `UqpAnalyticConfigStore` 从配置库 `uqp_datasource` 加载（**只读元数据，绝不读 `uqp_datasource_secret` 密码表**）：
 - **直接应答（不进后端、不占并发、不写审计）**：
   - `USE [catalog.]schema`：校验目标 catalog 已登记且 `status=ACTIVE`、对分析入口开放，直接回 Trino `FINISHED` 并带 `X-Trino-Set-Catalog` / `X-Trino-Set-Schema`；
-  - `SHOW CATALOGS [LIKE ...]`：返回分析入口开放的全部 catalog 列表；
+  - `SHOW CATALOGS [LIKE ...]` 返回 `Catalog` 和 `Engine` 两列。Agent 可在选择目录前识别执行引擎（`TRINO`、`SPARK`、`MYSQL`、`DORIS`、`CLICKHOUSE`）。`LIKE` 按目录名过滤。
   - `GET /uqp/v1/catalogs`：返回 `[{"cid":"30","catalog":"c30","name":"...","engine":"SPARK","dialect":"spark"}, ...]`，供 `bd-cli` 与 AI Agent 发现方言。
 - **定数据源**：
   - 取 `X-Trino-Catalog` 查所属 `cid`（未设则取 `uqp.default-trino-datasource`；未登记回 `CATALOG_NOT_FOUND`）；
@@ -843,6 +843,7 @@ CREATE TABLE IF NOT EXISTS saved_query (
 - **体积裁剪**：`trino-cli` 484（JDK 25 编译、bytecode release 11，运行时需 Java 11+）；Maven Shade 打包过滤裁剪 `sqlite-jdbc` 非目标架构原生库，仅留 `Linux/x86_64` 与 `Linux/aarch64`（整包约 18MB），CI 针对目标镜像校验 `glibc` 兼容性。
 - **AppCDS 加速**：镜像构建阶段生成 `/usr/lib/bd-cli/bd-cli.jsa`，启动脚本默认启用 `-XX:TieredStopAtLevel=1 -XX:SharedArchiveFile=/usr/lib/bd-cli/bd-cli.jsa`，简单命令（如 `--version`、`history`）启动约 0.5 秒；首个查询还要拉数据源目录、建 TLS 连接、打开 SQLite，约 1～1.5 秒（JDK 25 镜像可用 AOT Cache 进一步压缩）。
 - **无状态容器持久化**：云端开发机默认写持久化 `~/.bd-cli/history.db`；无状态 Agent 容器通过挂载 PVC 至 `$BD_CLI_HOME` 或任务起止 `import/export` 留存个人历史。
+- 切换 bd-cli 版本前，退出客户端并备份整个 `$BD_CLI_HOME`。需要交替使用新旧版本时，为每个版本指定独立的 `BD_CLI_HOME`，避免旧版保存书签时留下过期的 catalog。
 
 ---
 

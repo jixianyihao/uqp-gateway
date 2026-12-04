@@ -79,6 +79,7 @@ public class UqpAirConfig
     private String servingInternalTokenFile = "/etc/uqp/internal-api/token";
     private String servingHmacKeyFile = "/etc/uqp/serving-hmac/key";
     private boolean servingHttpApiEnabled;
+    private boolean servingTrinoSingleCoordinatorRequired;
 
     @NotNull
     public Mode getMode()
@@ -575,6 +576,18 @@ public class UqpAirConfig
     public UqpAirConfig setServingHttpApiEnabled(boolean servingHttpApiEnabled)
     {
         this.servingHttpApiEnabled = servingHttpApiEnabled;
+        return this;
+    }
+
+    public boolean isServingTrinoSingleCoordinatorRequired()
+    {
+        return servingTrinoSingleCoordinatorRequired;
+    }
+
+    @Config("uqp.serving.trino-protocol.require-single-coordinator")
+    public UqpAirConfig setServingTrinoSingleCoordinatorRequired(boolean required)
+    {
+        this.servingTrinoSingleCoordinatorRequired = required;
         return this;
     }
 }

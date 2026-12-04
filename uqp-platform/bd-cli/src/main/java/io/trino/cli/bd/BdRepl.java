@@ -21,8 +21,8 @@ public final class BdRepl
             + "CID <cid>                 切换到这个数据源（schema 清空）\n"
             + "HISTORY                   最近 20 条历史；HISTORY TOP 常用 SQL 和表；HISTORY <关键词> 全文搜索\n"
             + "SAVE <name> [<id>]        把一条历史（默认最近一条）存成书签\n"
-            + "RUN <name> [k=v ...]      运行书签\n"
-            + "RERUN <id>                在原来的数据源和 schema 上重跑一条历史\n";
+            + "RUN <name> [k=v ...] [--catalog 名称]   运行书签\n"
+            + "RERUN <id> [--catalog 名称]             在原来的数据源和 schema 上重跑一条历史\n";
 
     /** What the console does with a line. */
     public static final class Action
@@ -121,7 +121,7 @@ public final class BdRepl
             System.out.println("用法：CID <cid>;");
             return Action.DONE;
         }
-        switchTo(runner, words[1], Optional.empty(), schemaChanged);
+        switchTo(runner, BdCatalogClient.catalogFor(words[1], () -> BdCli.uri().orElseThrow()), null, schemaChanged);
         return Action.DONE;
     }
 
@@ -168,6 +168,7 @@ public final class BdRepl
             BdHistoryStore.SavedQuery query = new BdHistoryStore.SavedQuery();
             query.name = words[1];
             query.cid = entry.get().cid;
+            query.catalog = entry.get().catalog;
             query.schema = entry.get().schema;
             query.engine = entry.get().engine;
             query.sql = entry.get().sql;
@@ -184,14 +185,16 @@ public final class BdRepl
             System.out.println("用法：RUN <name> [k=v ...];");
             return Action.DONE;
         }
+        List<String> args = new ArrayList<>(Arrays.asList(words).subList(2, words.length));
+        String override = takeCatalogOption(args);
         Map<String, String> variables = new LinkedHashMap<>();
-        for (int i = 2; i < words.length; i++) {
-            int equals = words[i].indexOf('=');
+        for (String arg : args) {
+            int equals = arg.indexOf('=');
             if (equals <= 0) {
-                System.out.println("变量要写成 名称=值：" + words[i]);
+                System.out.println("变量要写成 名称=值：" + arg);
                 return Action.DONE;
             }
-            variables.put(words[i].substring(0, equals), words[i].substring(equals + 1));
+            variables.put(arg.substring(0, equals), arg.substring(equals + 1));
         }
         BdHistoryStore.SavedQuery query;
         String sql;
@@ -203,10 +206,8 @@ public final class BdRepl
             }
             query = saved.get();
             sql = BdSqlText.substitute(query.sql, variables);
+            restoreTarget(runner, query.cid, query.catalog, query.schema, override, schemaChanged);
             store.markUsed(query.name, System.currentTimeMillis() / 1000);
-        }
-        if (!query.cid.isEmpty()) {
-            switchTo(runner, query.cid, Optional.ofNullable(query.schema), schemaChanged);
         }
         return new Action(false, Optional.of(sql + ";"));
     }
@@ -214,34 +215,69 @@ public final class BdRepl
     private static Action rerun(String[] words, QueryRunner runner, Runnable schemaChanged)
             throws Exception
     {
-        if (words.length != 2) {
-            System.out.println("用法：RERUN <历史 id>;");
+        List<String> args = new ArrayList<>(Arrays.asList(words).subList(1, words.length));
+        String override = takeCatalogOption(args);
+        if (args.size() != 1) {
+            System.out.println("用法：RERUN <历史 id> [--catalog 名称];");
             return Action.DONE;
         }
         BdHistoryStore.Entry entry;
         try (BdHistoryStore store = BdHistoryCommand.openStore()) {
-            Optional<BdHistoryStore.Entry> found = store.get(Long.parseLong(words[1]));
+            Optional<BdHistoryStore.Entry> found = store.get(Long.parseLong(args.get(0)));
             if (found.isEmpty() || found.get().sqlTruncated) {
                 System.out.println(found.isEmpty() ? "找不到这条历史" : "这条历史的 SQL 超过 64KB，只保存了开头，不能重跑");
                 return Action.DONE;
             }
             entry = found.get();
         }
-        if (!entry.cid.isEmpty()) {
-            switchTo(runner, entry.cid, Optional.ofNullable(entry.schema), schemaChanged);
-        }
+        restoreTarget(runner, entry.cid, entry.catalog, entry.schema, override, schemaChanged);
         return new Action(false, Optional.of(entry.sql + ";"));
     }
 
-    private static void switchTo(QueryRunner runner, String cid, Optional<String> schema, Runnable schemaChanged)
+    private static String takeCatalogOption(List<String> args)
     {
-        String catalog = BdCatalogClient.catalogFor(cid, () -> BdCli.uri().orElseThrow());
+        String value = null;
+        for (var it = args.listIterator(); it.hasNext(); ) {
+            String arg = it.next();
+            if (arg.equals("--catalog") || arg.startsWith("--catalog=")) {
+                if (value != null) {
+                    throw new IllegalArgumentException("--catalog 只能指定一次");
+                }
+                it.remove();
+                if (arg.equals("--catalog")) {
+                    if (!it.hasNext()) {
+                        throw new IllegalArgumentException("--catalog 需要 catalog 名称");
+                    }
+                    value = it.next();
+                    it.remove();
+                }
+                else {
+                    value = arg.substring("--catalog=".length());
+                }
+                if (value.isBlank() || value.startsWith("--")) {
+                    throw new IllegalArgumentException("--catalog 需要 catalog 名称");
+                }
+            }
+        }
+        return value;
+    }
+
+    private static void restoreTarget(QueryRunner runner, String cid, String catalog, String schema, String override, Runnable schemaChanged)
+    {
+        if (override != null || catalog != null || !cid.isEmpty()) {
+            String resolved = override == null ? BdCatalogClient.replayCatalog(cid, catalog, () -> BdCli.uri().orElseThrow()) : override;
+            switchTo(runner, resolved, schema, schemaChanged);
+        }
+    }
+
+    private static void switchTo(QueryRunner runner, String catalog, String schema, Runnable schemaChanged)
+    {
         runner.setSession(ClientSession.builder(runner.getSession())
-                .catalog(catalog)
-                .schema(schema.orElse(null))
+                .catalog(catalog.isEmpty() ? null : catalog)
+                .schema(schema)
                 .build());
         schemaChanged.run();
-        System.out.println("已切换到 " + catalog + schema.map(value -> "." + value).orElse(""));
+        System.out.println("已切换到 " + (catalog.isEmpty() ? "默认" : catalog) + (schema == null ? "" : "." + schema));
     }
 
     private static String oneLine(String sql)

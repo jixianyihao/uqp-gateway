@@ -58,11 +58,14 @@ import org.apache.spark.connect.proto.SparkConnectServiceGrpc;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 
 import java.io.ByteArrayOutputStream;
+import java.io.UncheckedIOException;
 import java.math.BigDecimal;
 import java.nio.channels.Channels;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
@@ -140,6 +143,17 @@ class SparkConnectDriverTest
     private static ExecutionRequest request(String queryId, String sql, String schema, List<Object> params)
     {
         return new ExecutionRequest(queryId, "30", "c30", schema, sql, params, "alice", "ADHOC", false, 60, 0);
+    }
+
+    @Test
+    void explicitCaIsReadOnlyForTls(@TempDir Path dir)
+    {
+        Path missingCa = dir.resolve("missing.pem");
+        assertThrows(UncheckedIOException.class,
+                () -> new SparkConnectDriver("sc://localhost:15002/;use_ssl=true", () -> "", 1L << 20, missingCa));
+        try (SparkConnectDriver ignored = new SparkConnectDriver("sc://localhost:15002", () -> "", 1L << 20, missingCa)) {
+            // A plaintext endpoint opens without a CA file.
+        }
     }
 
     /** Spark Connect as the driver sees it: Arrow batches for queries, Interrupt and ReleaseSession. */

@@ -40,8 +40,8 @@ CLASSIFICATION = [
     ("mysql", "SELECT 1", "SELECT", True, {}),
     ("mysql", "SELECT 1 FROM DUAL", "SELECT", True, {}),
     ("doris", "SELECT 1 FROM dual", "SELECT", True, {}),
-    ("mysql", "SELECT 1 FROM `DUAL`", "SELECT", True, {("", "dual"): R}),
-    ("mysql", "SELECT * FROM `Sales`.`Orders`", "SELECT", True, {("sales", "orders"): R}),
+    ("mysql", "SELECT 1 FROM `DUAL`", "SELECT", True, {("", "DUAL"): R}),
+    ("mysql", "SELECT * FROM `Sales`.`Orders`", "SELECT", True, {("Sales", "Orders"): R}),
     ("spark", "SELECT * FROM t LATERAL VIEW explode(arr) e AS x", "SELECT", True, {("", "t"): R}),
     ("spark", "SELECT * FROM explode(array(1, 2))", "SELECT", True, {}),
     ("mysql", "SELECT * FROM JSON_TABLE('[1]', '$[*]' COLUMNS (x INT PATH '$')) j", "SELECT", True, {}),
@@ -164,6 +164,12 @@ def test_default_schema_fills_unqualified_tables():
 def test_write_dominates_when_a_table_is_also_read():
     result = accepted("mysql", "INSERT INTO t SELECT * FROM t")
     assert tables(result) == {("", "t"): W}
+
+
+@pytest.mark.parametrize("dialect", ["mysql", "doris", "clickhouse", "spark"])
+def test_table_identity_keeps_case_and_identifier_boundaries(dialect):
+    result = accepted(dialect, "SELECT * FROM Orders UNION ALL SELECT * FROM orders UNION ALL SELECT * FROM `a.b`.`T`", "Sales")
+    assert tables(result) == {("Sales", "Orders"): R, ("Sales", "orders"): R, ("a.b", "T"): R}
 
 
 # (dialect, sql, errorCode)
@@ -329,9 +335,11 @@ def in_list(n):
     return "SELECT * FROM t WHERE id IN (" + ",".join(str(100000 + i) for i in range(n)) + ")"
 
 
-def test_ast_node_cap():
-    assert accepted("mysql", in_list(9_000))["tables"] == [{"schema": "", "table": "t", "access": R}]
-    assert analyze("mysql", in_list(10_500))["errorCode"] == "SQL_TOO_COMPLEX"
+def test_ast_node_cap(monkeypatch):
+    # This statement has nine nodes before the literals in the IN list.
+    monkeypatch.setattr(app, "MAX_AST_NODES", 10)
+    assert accepted("mysql", in_list(1))["tables"] == [{"schema": "", "table": "t", "access": R}]
+    assert analyze("mysql", in_list(2))["errorCode"] == "SQL_TOO_COMPLEX"
 
 
 def test_token_cap_rejects_before_parsing():

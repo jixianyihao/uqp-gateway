@@ -72,7 +72,7 @@ class UiApiContractTest
         AccessGuard guard = new AccessGuard(sessions, new InternalTokens(noTokens, Clock.systemUTC()), a -> new ConsoleUser(a, false, Set.of()));
         return WebServer.create(guard::check, router -> ConsoleApp.routes(router, config, null, new SecretCrypto(Path.of("mk")), null,
                 new GatewayClient(config.gatewayAnalyticUrl(), http, null), sessions, new SsoClient(config.ssoIntrospectUrl(), config.ssoAudience(), http),
-                new EnterpriseDirectory("", "", http), new TrinoBackstopWriter(null, null, null, 1), new TrinoInfoClient(http)), _ -> {});
+                new EnterpriseDirectory("", "", http), new TrinoBackstopWriter(null, null, null, 1, new TrinoInfoClient(http))), _ -> {});
     }
 
     private static HttpResponse<String> send(String origin, String method, String path)

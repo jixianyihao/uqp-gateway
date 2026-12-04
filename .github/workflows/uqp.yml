@@ -1,0 +1,93 @@
+name: UQP verification
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  java:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    services:
+      postgres:
+        image: postgres:15
+        env:
+          POSTGRES_PASSWORD: uqp_ci
+          POSTGRES_DB: gateway_test
+        ports: ["127.0.0.1:5432:5432"]
+        options: --health-cmd pg_isready --health-interval 5s --health-timeout 5s --health-retries 15
+      redis:
+        image: redis:7-alpine
+        ports: ["127.0.0.1:6379:6379"]
+        options: --health-cmd "redis-cli ping" --health-interval 5s --health-timeout 5s --health-retries 15
+      mysql:
+        image: mysql:8.4
+        env:
+          MYSQL_ROOT_PASSWORD: uqp_ci_root
+          MYSQL_DATABASE: uqp_ci
+          MYSQL_USER: uqp_ci
+          MYSQL_PASSWORD: uqp_ci
+        ports: ["127.0.0.1:3306:3306"]
+        options: --health-cmd "mysqladmin ping -h 127.0.0.1 --silent" --health-interval 5s --health-timeout 5s --health-retries 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: corretto
+          java-version: '25'
+          cache: maven
+      - name: Build platform and test against PostgreSQL and MySQL
+        working-directory: uqp-platform
+        env:
+          UQP_TEST_PG_URL: jdbc:postgresql://127.0.0.1:5432/
+          UQP_TEST_PG_USER: postgres
+          UQP_TEST_PG_PASSWORD: uqp_ci
+          UQP_TEST_MYSQL_URL: "jdbc:mysql://127.0.0.1:3306/uqp_ci?sslMode=DISABLED&allowPublicKeyRetrieval=true"
+          UQP_TEST_MYSQL_USER: uqp_ci
+          UQP_TEST_MYSQL_PASSWORD: uqp_ci
+        run: |
+          PGHOST=127.0.0.1 PGUSER="$UQP_TEST_PG_USER" PGPASSWORD="$UQP_TEST_PG_PASSWORD" \
+            UQP_TEST_PG_DATABASE=gateway_test bash deploy/k8s-production/test_bootstrap_topology.sh
+          mvn -B -ntp package
+      - name: Build gateway and test plugin and extension contracts
+        working-directory: trino-gateway
+        env:
+          UQP_TEST_PG_URL: jdbc:postgresql://127.0.0.1:5432/gateway_test?user=postgres&password=uqp_ci
+          UQP_TEST_REDIS: 127.0.0.1:6379
+        run: >-
+          mvn -B -ntp -pl uqp-gateway-plugin -am package
+          -Dmaven.gitcommitid.skip=true -Dskip.installnodepnpm -Dskip.pnpm
+          -Dair.check.skip-all=true -Dair.check.skip-dependency=false -Dair.check.fail-dependency=false
+          '-Dtest=io/trino/gateway/uqp/**,io/trino/gateway/proxyserver/extension/**'
+          -Dsurefire.failIfNoSpecifiedTests=false
+
+  python:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Test SQL parser
+        working-directory: uqp-platform/uqp-sql-parser
+        run: |
+          python -m pip install --require-hashes -r requirements-test.txt
+          python -m pytest -q
+      - name: Validate production manifests and release tooling
+        working-directory: uqp-platform/deploy/k8s-production
+        run: |
+          python -m pip install 'PyYAML>=6,<7'
+          python -m unittest discover -p 'test_*.py'
+      - name: Verify local deployment and initialization
+        working-directory: uqp-platform/deploy/k8s-local
+        run: python -m pytest -q scripts/tests

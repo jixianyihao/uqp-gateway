@@ -113,6 +113,18 @@ class TestUqpPlatformResource
     }
 
     @Test
+    void resetDistinguishesFailedPreflightFromAnUnknownOutcome()
+    {
+        HttpServletRequest console = console("/uqp/v1/usage/reset");
+        when(quota.resetUsage("rg_default", "", "cpu", 1)).thenThrow(new RedisQuotaManager.ResetDataException())
+                .thenThrow(new RedisQuotaManager.ResetUnconfirmedException(new RuntimeException("private test connection detail")));
+        assertError(resource.resetUsage(console, Map.of("rg", "rg_default")), 503, "RESET_INVALID_DATA");
+        Response unknown = resource.resetUsage(console, Map.of("rg", "rg_default"));
+        assertError(unknown, 503, "RESET_UNCONFIRMED");
+        assertThat(entity(unknown).toString()).doesNotContain("private test connection detail");
+    }
+
+    @Test
     void redisFailuresAnswer503WithAMessage()
     {
         when(quota.resetUsage(anyString(), anyString(), anyString(), anyInt())).thenThrow(new IllegalStateException());

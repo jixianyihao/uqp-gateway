@@ -1,0 +1,85 @@
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: uqp-usage-archive
+spec:
+  schedule: "*/5 * * * *"
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 2
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 2
+      template:
+        metadata:
+          labels:
+            app: uqp-usage-archive
+        spec:
+          restartPolicy: Never
+          automountServiceAccountToken: false
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 185
+            runAsGroup: 185
+            fsGroup: 185
+            seccompProfile:
+              type: RuntimeDefault
+          containers:
+            - name: archive
+              # Replace with the verified digest in the deployment registry.
+              image: uqp-usage-archive:site
+              command: ["/opt/spark/bin/spark-submit"]
+              args:
+                - --master
+                - local[2]
+                - --driver-memory
+                - 1536m
+                - --properties-file
+                - /etc/uqp/archive/spark-defaults.conf
+                - --conf
+                - spark.sql.streaming.checkpointFileManagerClass=org.apache.spark.internal.io.cloud.AbortableStreamBasedCheckpointFileManager
+                - --py-files
+                - /opt/uqp/usage-archive/usage_events.py
+                - /opt/uqp/usage-archive/usage_archive.py
+                - kafka
+                - --source-id
+                - $(ARCHIVE_SOURCE_ID)
+                - --table
+                - $(ARCHIVE_TABLE)
+                - --bootstrap-servers
+                - $(ARCHIVE_BROKERS)
+                - --kafka-options
+                - /etc/uqp/archive/kafka-security.json
+                - --checkpoint
+                - $(ARCHIVE_CHECKPOINT)
+                - --reconcile-dir
+                - $(ARCHIVE_RECONCILE_DIR)
+              envFrom:
+                - configMapRef:
+                    name: uqp-usage-archive-settings
+              env:
+                - name: HOME
+                  value: /tmp
+                - name: AWS_ACCESS_KEY_ID
+                  valueFrom:
+                    secretKeyRef: {name: uqp-usage-archive-s3, key: access-key}
+                - name: AWS_SECRET_ACCESS_KEY
+                  valueFrom:
+                    secretKeyRef: {name: uqp-usage-archive-s3, key: secret-key}
+              workingDir: /tmp
+              resources:
+                requests: {cpu: "1", memory: 2Gi}
+                limits: {cpu: "2", memory: 3Gi}
+              securityContext:
+                readOnlyRootFilesystem: true
+                allowPrivilegeEscalation: false
+                capabilities: {drop: [ALL]}
+              volumeMounts:
+                - {name: settings, mountPath: /etc/uqp/archive, readOnly: true}
+                - {name: scratch, mountPath: /tmp}
+          volumes:
+            - name: settings
+              secret:
+                secretName: uqp-usage-archive-config
+            - name: scratch
+              emptyDir: {}

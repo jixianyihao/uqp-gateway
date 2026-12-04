@@ -19,7 +19,9 @@ param(
     [ValidateSet('gateway', 'adapter', 'console', 'meter', 'client', 'parser')]
     [string[]]$Only = @('gateway', 'adapter', 'console', 'meter', 'client', 'parser'),
     [switch]$SkipTests,
-    [string]$Tag = (Get-Date -Format 'yyyyMMdd-HHmmss')
+    [string]$Tag = (Get-Date -Format 'yyyyMMdd-HHmmss'),
+    [string]$Builder = 'uqp-maven-builder:25',
+    [string]$M2Volume = 'uqp-m2-cache'
 )
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
@@ -31,8 +33,6 @@ $DockerDir = Join-Path $K8s 'docker'
 $ImageContext = Join-Path $Platform 'target\image-context'
 $TagFile = Join-Path $K8s '.generated\image-tags.json'
 $CaFile = Join-Path $K8s '.generated\ca.crt'
-$Builder = 'uqp-maven-builder:25'
-$M2Volume = 'uqp-m2-cache'
 $SourceCopy = 'set -e; mkdir -p /b; tar -C /src --exclude=target --exclude=.generated --exclude=node_modules --exclude=__pycache__ -cf - . | tar -C /b -xf -; cd /b'
 
 # component -> image name, Dockerfile and the uqp-platform Maven module it packages
@@ -94,7 +94,8 @@ if ($Only -contains 'gateway') {
     # Windows (CRLF) checkout and uqp-gateway-plugin does not follow them (pom order, JUnit extensions).
     # The dependency plugin stays on (warnings only): the plugin's plugin-libs copy runs through it.
     $airbase = '-Dair.check.skip-all=true -Dair.check.skip-dependency=false -Dair.check.fail-dependency=false'
-    $script = "$SourceCopy; mvn -B -T 1 -pl uqp-gateway-plugin -am package -Dskip.installnodepnpm -Dskip.pnpm $airbase $tests; $copy"
+    # The source export has no .git directory after the move to the monorepo.
+    $script = "$SourceCopy; mvn -B -T 1 -pl uqp-gateway-plugin -am package -Dmaven.gitcommitid.skip=true -Dskip.installnodepnpm -Dskip.pnpm $airbase $tests; $copy"
     Invoke-Native docker @('run', '--rm', '-v', "${M2Volume}:/root/.m2", '-v', "${GatewayRepo}:/src:ro", '-v', "${ImageContext}:/out", $Builder, 'sh', '-c', $script)
     Copy-Item (Join-Path $DockerDir 'gateway-jmx-exporter.yaml') $ImageContext
 }

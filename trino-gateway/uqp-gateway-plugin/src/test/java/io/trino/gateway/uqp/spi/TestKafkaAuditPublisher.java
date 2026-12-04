@@ -22,10 +22,14 @@ import org.apache.kafka.common.errors.TimeoutException;
 import org.apache.kafka.common.serialization.ByteArraySerializer;
 import org.apache.kafka.common.serialization.StringSerializer;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 
+import java.io.UncheckedIOException;
+import java.nio.file.Path;
 import java.util.Map;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.assertj.core.api.Assertions.tuple;
 
 class TestKafkaAuditPublisher
@@ -74,6 +78,16 @@ class TestKafkaAuditPublisher
         publisher.publish("t", null, Map.of("recordType", "SUBMITTED"));
         assertThat(publisher.getDroppedCount()).isEqualTo(3);
         assertThat(kafka.history()).hasSize(2);
+    }
+
+    @Test
+    void explicitlyConfiguredFileMustBeReadable(@TempDir Path directory)
+    {
+        KafkaAuditPublisher publisher = new KafkaAuditPublisher(UqpConfig.fromProperties(Map.of(
+                "uqp.kafka.client-config-file", directory.resolve("missing").toString())));
+        assertThatThrownBy(publisher::start)
+                .isInstanceOf(UncheckedIOException.class)
+                .hasMessageContaining("uqp.kafka.client-config-file");
     }
 
     @Test

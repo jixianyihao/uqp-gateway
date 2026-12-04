@@ -7,17 +7,21 @@ import com.github.fppt.jedismock.server.ServiceOptions;
 import com.sun.net.httpserver.HttpServer;
 import org.apache.kafka.clients.consumer.CommitFailedException;
 import org.apache.kafka.clients.consumer.ConsumerConfig;
+import org.apache.kafka.clients.consumer.ConsumerGroupMetadata;
 import org.apache.kafka.clients.consumer.ConsumerRecord;
 import org.apache.kafka.clients.consumer.MockConsumer;
 import org.apache.kafka.clients.consumer.OffsetAndMetadata;
 import org.apache.kafka.clients.consumer.OffsetResetStrategy;
 import org.apache.kafka.common.KafkaException;
 import org.apache.kafka.common.TopicPartition;
+import org.apache.kafka.common.errors.TimeoutException;
+import org.apache.kafka.common.errors.WakeupException;
 import org.apache.kafka.common.header.internals.RecordHeaders;
 import org.apache.kafka.common.record.TimestampType;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 import redis.clients.jedis.JedisPooled;
 
 import java.io.IOException;
@@ -25,6 +29,8 @@ import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.LocalDate;
@@ -176,10 +182,9 @@ class TestMeterLoop
         assertEquals(0.0, metrics.lagSeconds());
     }
 
-    // A failure after the slot record was taken: the tenant's set it named is already free, and the
-    // retry, which finds no record, still charges the query once.
+    // The record keeps its identity until both the cross-slot cleanup and the usage script succeed.
     @Test
-    void theTenantQuotaIsFreedBeforeAFailureLosesTheSlotRecord()
+    void aMeteringFailureRetainsTheSlotUntilKafkaRetries()
     {
         MockConsumer<String, String> consumer = new MockConsumer<>(OffsetResetStrategy.EARLIEST);
         MeterLoop loop = loop(consumer);
@@ -197,7 +202,7 @@ class TestMeterLoop
         assertFalse(loop.pollOnce());
 
         assertEquals(-1, committed(consumer));
-        assertFalse(redis.exists(slotKey("q2")));
+        assertEquals("1", redis.hget(slotKey("q2"), "releasing"));
         assertNull(redis.zscore(tenantSetKey("bi", "spark"), "q2"));
         assertNull(redis.zscore(poolSetKey("pool-a"), "q2"));
         assertFalse(redis.exists(rgUsageKey("rg_default", "spark", TODAY)));
@@ -207,6 +212,7 @@ class TestMeterLoop
         assertTrue(loop.pollOnce());
 
         assertEquals(1, committed(consumer));
+        assertFalse(redis.exists(slotKey("q2")));
         assertEquals("2000", redis.get(rgUsageKey("rg_default", "spark", TODAY)));
         assertEquals(1, processed(MeterEvent.SPARK, MeterMetrics.OK));
     }
@@ -261,6 +267,80 @@ class TestMeterLoop
         assertTrue(redis.keys("*").isEmpty());
     }
 
+    @Test
+    void readinessNeedsAFreshCoordinatorReplyAndRedisEvenOnStandby()
+            throws Exception
+    {
+        AtomicBoolean joined = new AtomicBoolean();
+        AtomicReference<KafkaException> offsetFailure = new AtomicReference<>();
+        var consumer = new MockConsumer<String, String>(OffsetResetStrategy.EARLIEST)
+        {
+            @Override
+            public ConsumerGroupMetadata groupMetadata()
+            {
+                return joined.get() ? new ConsumerGroupMetadata("group", 1, "member", Optional.empty()) : new ConsumerGroupMetadata("group");
+            }
+
+            @Override
+            public Map<TopicPartition, OffsetAndMetadata> committed(Set<TopicPartition> partitions, Duration timeout)
+            {
+                assertEquals(Set.of(TP), partitions);
+                assertEquals(Duration.ofSeconds(2), timeout);
+                if (offsetFailure.get() != null) {
+                    throw offsetFailure.get();
+                }
+                return java.util.Collections.singletonMap(TP, null);
+            }
+        };
+        consumer.subscribe(List.of(TOPIC));
+        MeterLoop loop = new MeterLoop(consumer, new UsageStore(redis), metrics, ZoneOffset.UTC, clock);
+        HttpServer http = UsageMeterApp.startHttp(0, loop, metrics);
+        try {
+            assertEquals(503, get(http, "/readyz").statusCode());
+            loop.checkReadiness(Set.of(TP));
+            assertFalse(loop.readiness().kafkaReady());
+            assertTrue(loop.readiness().redisReady());
+            assertTrue(consumer.assignment().isEmpty());
+            joined.set(true);
+            loop.checkReadiness(Set.of(TP));
+            assertFalse(loop.readiness().ready(), "rate-limited until the next check");
+            clock.advance(Duration.ofMillis(MeterLoop.READINESS_INTERVAL_MS));
+            loop.checkReadiness(Set.of(TP));
+            assertEquals(200, get(http, "/readyz").statusCode());
+
+            clock.advance(Duration.ofMillis(MeterLoop.READINESS_INTERVAL_MS));
+            offsetFailure.set(new TimeoutException("probe details must stay private"));
+            loop.checkReadiness(Set.of(TP));
+            HttpResponse<String> failure = get(http, "/readyz");
+            assertEquals(503, failure.statusCode());
+            assertEquals("{\"ready\":false,\"kafkaReady\":false,\"redisReady\":true}", failure.body());
+            assertEquals(200, get(http, "/livez").statusCode());
+
+            clock.advance(Duration.ofMillis(MeterLoop.READINESS_INTERVAL_MS));
+            offsetFailure.set(null);
+            outage.set(command -> command.startsWith("ping"));
+            loop.checkReadiness(Set.of(TP));
+            assertTrue(loop.readiness().kafkaReady());
+            assertFalse(loop.readiness().redisReady());
+            outage.set(command -> false);
+            clock.advance(Duration.ofMillis(MeterLoop.READINESS_INTERVAL_MS));
+            loop.checkReadiness(Set.of(TP));
+            assertTrue(loop.readiness().ready());
+
+            clock.advance(Duration.ofMillis(MeterLoop.READINESS_MAX_AGE_MS + 1));
+            assertTrue(loop.pollOnce());
+            assertTrue(loop.live());
+            assertFalse(loop.readiness().ready(), "HTTP cannot serve an expired positive result");
+            offsetFailure.set(new WakeupException());
+            assertThrows(WakeupException.class, () -> loop.checkReadiness(Set.of(TP)));
+        }
+        finally {
+            loop.stop();
+            http.stop(0);
+            consumer.close();
+        }
+    }
+
     // F06: /livez turns red when polling stops or the loop has died.
     @Test
     void livenessFollowsPolling()
@@ -309,7 +389,7 @@ class TestMeterLoop
                     "# TYPE uqp_usage_meter_processed_total counter",
                     "# HELP uqp_usage_meter_redis_retries_total Times a batch was rewound because Redis was unavailable.",
                     "# TYPE uqp_usage_meter_redis_retries_total counter",
-                    "# HELP uqp_usage_meter_lag_seconds Age of the completion record being applied; 0 when caught up.",
+                    "# HELP uqp_usage_meter_lag_seconds Age in seconds of the last completion record observed by this consumer. Zero before the first record or after an empty poll.",
                     "# TYPE uqp_usage_meter_lag_seconds gauge",
                     "# HELP uqp_slot_released_total Concurrency slots released, by trigger.",
                     "# TYPE uqp_slot_released_total counter")) {
@@ -386,11 +466,32 @@ class TestMeterLoop
     // F05: offsets move only through the loop's commit of applied records, never by auto-commit.
     @Test
     void offsetsAreNeverAutoCommitted()
+            throws IOException
     {
-        Properties p = UsageMeterApp.consumerProperties("uqp-kafka:9092", "uqp-usage-meter");
+        Properties p = UsageMeterApp.consumerProperties("uqp-kafka:9092", "uqp-usage-meter", "");
         assertEquals("false", p.get(ConsumerConfig.ENABLE_AUTO_COMMIT_CONFIG));
         assertEquals("earliest", p.get(ConsumerConfig.AUTO_OFFSET_RESET_CONFIG));
         assertEquals("uqp-usage-meter", p.get(ConsumerConfig.GROUP_ID_CONFIG));
+    }
+
+    @Test
+    void loadsAuthenticationAndKeepsTheMeterGroupAndOffsets(@TempDir Path directory)
+            throws IOException
+    {
+        Path file = Files.writeString(directory.resolve("kafka.properties"), """
+                security.protocol=SASL_PLAINTEXT
+                sasl.mechanism=SCRAM-SHA-512
+                group.id=other
+                enable.auto.commit=true
+                value.deserializer=unused
+                """);
+        Properties config = UsageMeterApp.consumerProperties("broker:9092", "meter", file.toString());
+        assertEquals("SASL_PLAINTEXT", config.getProperty("security.protocol"));
+        assertEquals("SCRAM-SHA-512", config.getProperty("sasl.mechanism"));
+        assertEquals("meter", config.getProperty("group.id"));
+        assertEquals("false", config.getProperty("enable.auto.commit"));
+        assertEquals("org.apache.kafka.common.serialization.StringDeserializer", config.getProperty("value.deserializer"));
+        assertThrows(IOException.class, () -> UsageMeterApp.consumerProperties("broker:9092", "meter", directory.resolve("missing").toString()));
     }
 
     @Test

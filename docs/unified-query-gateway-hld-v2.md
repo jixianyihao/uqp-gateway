@@ -35,76 +35,84 @@
 **不做**：防恶意攻击（盗用他人 token、伪造内网 IP、刻意绕过权限等）；列级、行级权限；跨引擎 JOIN；在线无感跨引擎自动 SQL 改写（优化只出离线建议，由人/Agent 确认上线）；catalog 别名；在 DBeaver 等工具里浏览 Spark、MySQL 的表结构（只支持 Trino）；经网关打开 Trino 网页界面；经网关查 Iceberg 元数据表（§5.4）；非 Trino 引擎的会话设置语句（§6.2）；代他人执行；token 以外的登录方式；大结果绕开网关直接取；网关排队、强杀、削峰、自动降级；结果缓存；C 端 `< 10ms` 核心 OLTP 交易点查；经网关提交 PySpark 或超长（默认 > 3 小时）Spark 作业；`console` 编排容器副本；计费级账单。
 
 ## 2 总体架构
-### 2.1 架构图
+### 2.1 架构图（数据面与控制面分离）
+
+**数据面（在线查询分层架构）**
+
 ```mermaid
-flowchart TB
-  subgraph L1["L1 · 客户端与接入层"]
-    U["分析与智能体客户端\n(人 / bd-cli / JDBC / BI / 调度 / AI Agent)"]
-    W["网站 / 看板 / 数据产品\n(标准 Trino 协议)"]
+flowchart LR
+  subgraph L1["L1 · 客户端接入"]
+    U["分析与智能体客户端\nbd-cli / JDBC / BI / 调度 / Agent"]
+    W["网站与数据产品\n标准 Trino 协议"]
   end
 
-  subgraph L2["L2 · 统一网关层（同镜像双态物理隔离）"]
-    GW["分析网关组 uqp-gateway\n(Trino 协议 · 流式零拷贝 · 8443)"]
-    GWS["网站服务组 uqp-gateway-serving\n(零 Redis · 零配置库 · 不调解析服务 · 8443)"]
+  subgraph L2["L2 · 统一网关"]
+    GW["分析网关组\nuqp-gateway"]
+    GWS["网站服务组\nuqp-gateway-serving"]
   end
 
-  subgraph L3["L3 · 控制面、SQL 解析与异步计量层"]
-    CON["console（uqp-console · 8443）\n数据源凭据 · 租户/资源组/规则 · Token · 快照导出"]
-    SP["SQL 解析服务（uqp-sql-parser · 8090）\n仅服务分析侧非 Trino SQL"]
-    UM["异步用量计量（uqp-usage-meter · 8081）\n兜底释放占位 · INCRBY 1d/7d 用量"]
+  subgraph L3["L3 · 引擎执行代理"]
+    SPA["Spark 执行代理\nuqp-spark-adapter"]
+    DBA["数据库代理 · 分析池\nuqp-db-adapter"]
+    DBAS["数据库代理 · 网站池\nuqp-db-adapter"]
   end
 
-  subgraph L4["L4 · 引擎执行代理层（StatefulSet + Headless Service）"]
-    SPA["spark-adapter\n(uqp-spark-adapter-* · 8080)"]
-    DBA["db-adapter 分析池\n(uqp-db-adapter-* · 8080)"]
-    DBAS["db-adapter 网站池\n(固定副本控连接 · 8080)"]
-  end
-
-  subgraph L5["L5 · 计算引擎、基础设施与企业外部系统"]
+  subgraph L4["L4 · 计算引擎与存储"]
     TR["Trino 集群"]
-    SCS["SCS（Spark 平台）"]
-    LAKE[("湖表（统一元数据）")]
-    DB[("MySQL / CK / Doris")]
-    PG[("PostgreSQL 15\n配置库 / Trino 资源组库")]
-    RD[("Redis 主备\n并发占位 + 1d/7d 用量")]
-    K[["Kafka（审计与完成记录）"]]
-    DP[("审计湖表（数据平台）")]
-    ENT["企业外部系统（SPI）\n统一登录 · HR · 权限中心"]
+    SCS["Spark Connect"]
+    DB1[("业务库 · 分析\nMySQL / CK / Doris")]
+    DB2[("业务库 · 网站\nMySQL / CK / Doris")]
   end
 
   U --> GW
-  W --> GWS
-  GW --> TR & SPA & DBA
-  GWS --> DBAS
-  GWS -.->|湖查询按需| TR & SPA
-  SPA --> SCS
-  TR & SCS --> LAKE
-  DBA & DBAS --> DB
+  GW --> TR
+  GW --> SPA --> SCS
+  GW --> DBA --> DB1
 
-  GW --- SP & PG & RD
-  GW -.-> ENT
-  CON --- PG
-  CON -.->|30s 只读快照 + 本地兜底| GWS
-  CON -.->|凭据拉取| DBA & DBAS
-  GW & GWS & TR & SPA & DBA & DBAS -.->|审计/完成记录| K
-  K -.-> UM -.-> RD
-  K -.->|消费落表| DP
+  W --> GWS --> DBAS --> DB2
 ```
-实线：在线查询请求与执行；虚线：配置同步、外部鉴权、审计投递与异步计量。分析网关组与网站服务组**同代码、物理彻底隔离**：哪怕配置库、Redis、SQL 解析服务、HR 与权限中心全部故障，网站服务组依然正常提供查询。
+
+**控制面与旁路支撑架构**
+
+```mermaid
+flowchart LR
+  subgraph CP["控制面（配置与治理）"]
+    ADM["平台 / 租户管理员"] --> CON["管理控制台\nuqp-console"]
+    CON --> PG[("配置与规则库\nPostgreSQL")]
+    PG -.->|配置热同步| GWA["分析网关 / Trino"]
+    CON -.->|只读快照 / 凭据| GWS2["网站网关 / 数据库代理"]
+  end
+
+  subgraph GOV["分析网关在线依赖（网站网关不依赖）"]
+    GW2["分析网关组\nuqp-gateway"] --> ENT["企业身份与权限\n统一登录 · HR · 权限中心"]
+    GW2 --> SP["SQL 解析服务\nuqp-sql-parser"]
+    GW2 --> RD1[("并发与用量\nRedis")]
+  end
+
+  subgraph AP["异步计量与审计面（旁路解耦）"]
+    SRC["网关 / 引擎 / 代理"] -.-> K[["消息总线\nKafka"]]
+    K --> UM["异步计量服务\nuqp-usage-meter"] --> RD2[("用量写回\nRedis")]
+    K --> DP_AUDIT[("审计湖表\n数据平台")]
+  end
+```
+
+- **控制面 → 数据面**：配置库供 `uqp-gateway` 10s 热重载、Trino 资源组库供 Trino 1s 重读；`console` 向网站服务组提供 30s 只读快照（本地缓存兜底）并向 `db-adapter` 提供加密凭据；仅分析网关组调用企业外部系统（SPI）验签与查表权限。
+- **数据面内部**：实线为在线查询请求与执行，分析网关组与网站服务组**同代码、物理彻底隔离**（网站查询湖表时按需直连 Trino / `spark-adapter`）：哪怕配置库、Redis、SQL 解析服务、HR 与权限中心全部故障，网站服务组依然正常提供查询。
+- **数据面 → 异步面**：网关、Trino 与 Adapter 异步发审计与完成记录至 Kafka；仅分析网关组与 `uqp-usage-meter` 使用 Redis。
 
 ### 2.2 微服务分层与职责
-平台自研组件（部署名统一以 `uqp-` 开头，命令行工具为 `bd-cli`）按 4 个运行层划分：
+平台自研组件（部署名统一以 `uqp-` 开头，命令行工具为 `bd-cli`）按「三面 + 层级」划分：
 
-|层级|组件|部署名|形态|职责|
-|---|---|---|---|---|
-|L1 客户端接入|`bd-cli`|`bd-cli`|客户端二进制|基于官方 `trino-cli` 484 二次开发，内置网关 HTTPS 地址与内部 CA，支持 `--cid` 切换数据源（调用方不感知连接与账号密码）、AI Agent 只读与三道截断、本地 SQLite 个人查询历史与常用书签|
-|L2 统一网关|网关（分析模式）|`uqp-gateway`|常驻 Deployment|分析/调度/Agent 的唯一入口：认证、表权限、租户与资源组、并发占位、流式零拷贝转发与 4KB 流头窥探释放占位、转发签名、审计提交|
-|L2 统一网关|网关（网站模式）|`uqp-gateway-serving`|独立 Deployment（同镜像）|网站/看板/运营后台统一查询入口：走标准 Trino 协议（同步/异步 JSON 接口默认关闭），零 Redis、零配置库、不调 SQL 解析服务，做服务账号认证、数据源白名单、只读检查后直接无状态中转|
-|L3 控制与解析计量|`console`|`uqp-console`|Deployment|轻量配置、数据源与 Token 后台：统一管理全部数据源（`cid` 目录、引擎、权限名、Adapter 组映射与 AES-GCM 加密凭据）；服务账号登记与 Token 签发/吊销；租户（配额与允许清单）、资源组/规则/限额/网段/Trino 转发组与兜底资源组管理；用量查看与清零（平台管理员管全部，租户管理员只管本租户，§5.5）；向网站服务组与 `db-adapter` 提供只读快照/凭据接口（HTTPS，每个调用方一个内部令牌）；**不编排容器副本**|
-|L3 控制与解析计量|SQL 解析服务|`uqp-sql-parser`|轻量 Deployment|基于锁定版本 `sqlglot`，**仅服务分析网关组的非 Trino SQL**，只做“提表名 + 判读写 + 拒多语句/catalog 前缀”（Trino SQL 网关内直接解析，网站查询不调本服务）|
-|L3 控制与解析计量|异步用量计量|`uqp-usage-meter`|极轻 Deployment（2 副本）|消费 Kafka 后端完成记录：兜底释放还没释放的占位，再把 Trino CPU / Spark 占用时长按 `queryId` 只累加一次回 Redis|
-|L4 引擎执行代理|`spark-adapter`|`uqp-spark-adapter-*`|StatefulSet + Headless Service|把 Trino 协议转成 Spark Connect 调用在 SCS 执行，按池部署、排空平滑退出、发完成审计|
-|L4 引擎执行代理|`db-adapter`|`uqp-db-adapter-*`|StatefulSet + Headless Service|执行 MySQL/CK/Doris 查询并护库（超时/行数/字节/每库并发）；按分析池与网站池分开固定副本部署，严格收敛数据库连接数|
+|平面|层级|组件|部署名|形态|职责|
+|---|---|---|---|---|---|
+|数据面|L1 客户端接入|`bd-cli`|`bd-cli`|客户端二进制|基于官方 `trino-cli` 484 二次开发，内置网关 HTTPS 地址与内部 CA，支持 `--cid` 切换数据源（调用方不感知连接与账号密码）、AI Agent 只读与三道截断、本地 SQLite 个人查询历史与常用书签|
+|数据面|L2 统一网关（分析）|网关（分析模式）|`uqp-gateway`|常驻 Deployment|分析/调度/Agent 的唯一入口：认证、表权限、租户与资源组、并发占位、流式零拷贝转发与 4KB 流头窥探释放占位、转发签名、审计提交|
+|数据面|L2 统一网关（解析）|SQL 解析服务|`uqp-sql-parser`|轻量 Deployment|基于锁定版本 `sqlglot`，**仅服务分析网关组的非 Trino SQL**，只做“提表名 + 判读写 + 拒多语句/catalog 前缀”（Trino SQL 网关内直接解析，网站查询不调本服务）|
+|数据面|L2 统一网关（网站）|网关（网站模式）|`uqp-gateway-serving`|独立 Deployment（同镜像）|网站/看板/运营后台统一查询入口：走标准 Trino 协议（同步/异步 JSON 接口默认关闭），零 Redis、零配置库、不调 SQL 解析服务，做服务账号认证、数据源白名单、只读检查后直接无状态中转|
+|数据面|L3 引擎执行代理|`spark-adapter`|`uqp-spark-adapter-*`|StatefulSet + Headless Service|把 Trino 协议转成 Spark Connect 调用在 SCS 执行，按池部署、排空平滑退出、发完成审计|
+|数据面|L3 引擎执行代理|`db-adapter`|`uqp-db-adapter-*`|StatefulSet + Headless Service|执行 MySQL/CK/Doris 查询并护库（超时/行数/字节/每库并发）；按分析池与网站池分开固定副本部署，严格收敛数据库连接数|
+|控制面|旁路配置与治理|`console`|`uqp-console`|Deployment|轻量配置、数据源与 Token 后台：统一管理全部数据源（`cid` 目录、引擎、权限名、Adapter 组映射与 AES-GCM 加密凭据）；服务账号登记与 Token 签发/吊销；租户（配额与允许清单）、资源组/规则/限额/网段/Trino 转发组与兜底资源组管理；用量查看与清零（平台管理员管全部，租户管理员只管本租户，§5.5）；向网站服务组与 `db-adapter` 提供只读快照/凭据接口（HTTPS，每个调用方一个内部令牌）；**不编排容器副本**|
+|异步计量面|旁路计账与兜底|异步用量计量|`uqp-usage-meter`|极轻 Deployment（2 副本）|消费 Kafka 后端完成记录：兜底释放还没释放的占位，再把 Trino CPU / Spark 占用时长按 `queryId` 只累加一次回 Redis|
 
 企业已有系统沿用原名：统一登录（SSO）、HR 系统、权限中心、Spark 平台（SCS）、数据平台（审计湖表落表与保管），经 4 个对外企业边界 SPI 对接（§11）。
 
@@ -121,6 +129,7 @@ flowchart TB
 |Trino 查询去向记录、人的 token 对应记录|分析网关配置库（网站服务组不读写配置库）|
 |并发占位与 1 天/7 天用量计数|Redis（仅分析网关组与 `uqp-usage-meter` 使用；网站服务组不用 Redis）|
 |审计原始记录|Kafka → 数据平台审计湖表（§8）|
+|长期查询用量明细|独立归档作业将 Kafka 完成记录和 S3 收据按查询 ID 合并到 Iceberg（§8.2）|
 
 ### 2.4 设计原则
 1. **数据面零拷贝，计量全异步**：分析网关翻页流式透传绝不缓存 16MB 大包，仅窥探流头 4KB 当场释放占位；1 天/7 天精准用量经 Kafka 异步累加。
@@ -154,6 +163,59 @@ flowchart TB
 - 网关关闭 `process-forwarded`：带 `X-Forwarded-*` 等转发头的请求直接回 406；同集群直连取 TCP 对端 IP，仅对可信跨集群 mTLS 中转 Pod 网段读取中转层写入的 `X-Real-IP`。普通 token 须命中入口允许网段（否则 403）；少数管理员签发的受信 token（最长 7 天）不查网段但每次审计。
 
 ## 4 一次查询怎么走
+
+```mermaid
+sequenceDiagram
+  autonumber
+  actor C as 客户端
+  participant GW as 分析网关组
+  participant EXT as 解析 / 权限 / Redis
+  participant BE as 后端引擎 (Trino / Adapter)
+  participant KF as Kafka → 计量服务
+
+  rect rgb(245, 248, 255)
+    note over C,EXT: 阶段 1 · 提交准入与治理（§4.1–4.2、§5）
+    C->>GW: 提交 SQL（Token + 数据源 cid / catalog）
+    GW->>GW: 路径白名单 + Token 认证 + 网段校验
+    GW->>EXT: 解析 SQL 抽表（Trino 内置 / 非 Trino 调解析服务）
+    GW->>EXT: 表级读写权限校验（组织与表权限 SPI）
+    GW->>GW: 定租户 → 匹配分组规则 → 得资源组与临时提额
+    GW->>EXT: Redis 占并发槽（资源组 → 租户 → Spark 池）+ 查 1d/7d 用量
+  end
+
+  rect rgb(245, 255, 248)
+    note over GW,BE: 阶段 2 · 签名转发与绑定查询号（§3.2、§4.3）
+    GW->>BE: 清洗请求头 + 注入平台标签与单查询上限 + 网关 JWT 签名转发
+    BE-->>GW: 校验网关公钥，启动执行并返回 queryId 与下一页地址
+    GW->>EXT: 将临时占位绑定为正式 queryId（单页直返则当场释放）
+    GW--)KF: 异步投递提交审计记录
+    GW-->>C: 返回初始响应
+  end
+
+  rect rgb(255, 250, 240)
+    note over C,BE: 阶段 3 · 流式拉取结果与占位释放（§4.4–4.5）
+    loop 持续拉取直到终态或客户端取消
+      C->>GW: 拉取结果页 / 取消查询
+      GW->>BE: 按 queryId 找回原 Trino 集群或原 Adapter 实例
+      BE-->>GW: 流式返回结果页
+      GW-->>C: 零拷贝流式透传（仅窥探流头 4KB 判断终态）
+      alt 仍有后续结果页
+        GW--)EXT: 去抖续期占位（每查询最多每分钟一次）
+      else 已到终态或已取消
+        GW--)EXT: 当场释放 Redis 并发占位（不依赖 Kafka 延迟）
+      end
+    end
+  end
+
+  rect rgb(250, 245, 255)
+    note over BE,KF: 阶段 4 · 异步完成审计与用量入账（§5.3、§8）
+    BE--)KF: 查询结束，发送完成记录（含 CPU / 耗时）
+    KF->>EXT: 异步计量服务兜底释放残留占位 + 按 queryId 幂等累加 1d/7d 用量
+  end
+```
+
+网站服务组（`uqp-gateway-serving`）跳过 SQL 解析服务、企业目录/表权限、租户与 Redis 占位，仅凭 30 秒只读快照完成白名单、只读检查与签名透传（见 §7）。
+
 ### 4.1 提交查询（分析网关组）
 1. 验 token（无效 401）→ 查来源网段（不符 403，§3.4）→ 经组织与表权限 SPI 拿企业身份（§5.1）。
 2. `USE` 与 `SHOW CATALOGS` 由网关直接应答。其余语句：定数据源（§4.2）→ 解析 SQL 并校表权限（§5.4，不完整即拒）→ 定租户和资源组，得到要发往的 Trino 转发组或 Spark 池（§5.1、§5.5）→ 在 Redis 占位：查资源组并发、租户配额、Spark 池总并发和 1 天/7 天用量（§5.3）。
@@ -302,13 +364,14 @@ flowchart TB
 
 ## 8 审计
 ### 8.1 审计记录
-Kafka 是唯一审计通道，谁掌握事实谁发，按 `queryId` 关联，异步尽力发送（失败丢弃并计数，绝不阻塞查询）：
+完整审计事件由产生事实的组件异步写入 Kafka，按 `queryId` 关联。分析用量另支持独立持久收据，见 §8.2。
 - **网关（分析与网站）**：后端接下查询时发提交记录（含 `queryId`、账号、企业身份/白名单凭据、租户、资源组、负载类型、数据源、引擎、原 SQL）；被拒时发拒绝记录；受信 token 每次使用均记录。
 - **Trino / Adapter**：查询结束时发完成记录（实际执行 SQL、起止时间、状态与错误、CPU/占用时长、扫描量与行数）。
 
 ### 8.2 入库、异步计量与后续扩展
 - 数据平台消费 Kafka 按天落成审计湖表（完整 SQL 进受限表，权限与保留期由数据平台管控）；配置库里 Trino 的 `query_history` 只保留路由排障所需的截断 SQL 摘要（8 小时过期）。
 - `uqp-usage-meter` 独立消费 `uqp-audit-trino` 与 `uqp-audit-adapter` 完成记录，完成分析侧 1 天/7 天用量精准累加（§5.3）。
+- `uqp-usage-archive` 在独立 checkpoint 下消费五种引擎的完成事件，将输入、输出、计算与配额口径分列保存到 Iceberg。Trino HTTP listener 和各 Adapter 可向独立接收器发送终态，将最小资源指标留存在 S3。归档可以从收据补回未进入 Kafka 的查询。两路均缺失时需要引擎留存的终态证据。[部署、口径和故障恢复](../uqp-platform/deploy/usage-archive/README.md)
 - 后续扩展：基于数据平台审计湖表的离线 SQL 模板沉淀、慢查询分析与优化建议等衍生能力不影响在线查询链路，留作后续独立补充（绝不在网关运行时无感篡改 SQL）。
 
 ## 9 部署与扩缩

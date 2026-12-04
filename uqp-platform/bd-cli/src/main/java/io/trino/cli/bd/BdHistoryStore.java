@@ -23,6 +23,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.function.ToDoubleFunction;
 import java.util.stream.Collectors;
@@ -68,7 +69,8 @@ public final class BdHistoryStore
                     + " row_count INTEGER,"
                     + " truncated INTEGER NOT NULL DEFAULT 0,"
                     + " caller TEXT NOT NULL DEFAULT 'human',"
-                    + " session_id TEXT)",
+                    + " session_id TEXT,"
+                    + " catalog_name TEXT)",
             "CREATE INDEX IF NOT EXISTS idx_hist_time ON query_history(executed_at DESC)",
             "CREATE INDEX IF NOT EXISTS idx_hist_cid_time ON query_history(cid, executed_at DESC)",
             "CREATE INDEX IF NOT EXISTS idx_hist_hash ON query_history(sql_hash, status)",
@@ -91,11 +93,12 @@ public final class BdHistoryStore
                     + " use_count INTEGER NOT NULL DEFAULT 0,"
                     + " last_used_at INTEGER,"
                     + " created_at INTEGER NOT NULL,"
-                    + " updated_at INTEGER NOT NULL)",
+                    + " updated_at INTEGER NOT NULL,"
+                    + " catalog_name TEXT)",
     };
 
     private static final String ENTRY_COLUMNS = "h.id, h.executed_at, h.query_id, h.cid, h.schema_name, h.engine, h.tables_hint, h.sql_text,"
-            + " h.sql_truncated, h.status, h.error_code, h.error_msg, h.elapsed_ms, h.row_count, h.truncated, h.caller, h.session_id";
+            + " h.sql_truncated, h.status, h.error_code, h.error_msg, h.elapsed_ms, h.row_count, h.truncated, h.caller, h.session_id, h.catalog_name";
 
     /** One query_history row; executedAt is epoch seconds. */
     public static final class Entry
@@ -104,6 +107,8 @@ public final class BdHistoryStore
         public long executedAt;
         public String queryId;
         public String cid = "";
+        /** A null catalog marks legacy rows. An empty catalog records a session without one. */
+        public String catalog;
         public String schema;
         public String engine;
         public String tables;
@@ -123,6 +128,7 @@ public final class BdHistoryStore
     {
         public String name;
         public String cid = "";
+        public String catalog;
         public String schema;
         public String engine;
         public String sql;
@@ -137,6 +143,7 @@ public final class BdHistoryStore
     public static final class TopQuery
     {
         public String cid;
+        public String catalog;
         public String schema;
         public String sql;
         public int runs;
@@ -167,8 +174,9 @@ public final class BdHistoryStore
         BdFiles.ensureFile(db);
         Connection connection = DriverManager.getConnection("jdbc:sqlite:" + db);
         try {
-            initialize(connection, onNetworkFileSystem(db));
-            return new BdHistoryStore(connection);
+            BdHistoryStore store = new BdHistoryStore(connection);
+            store.initialize(onNetworkFileSystem(db));
+            return store;
         }
         catch (SQLException | RuntimeException e) {
             connection.close();
@@ -176,7 +184,7 @@ public final class BdHistoryStore
         }
     }
 
-    private static void initialize(Connection connection, boolean networkFileSystem)
+    private void initialize(boolean networkFileSystem)
             throws SQLException
     {
         try (Statement st = connection.createStatement()) {
@@ -188,8 +196,14 @@ public final class BdHistoryStore
                 for (String ddl : SCHEMA) {
                     st.execute(ddl);
                 }
-                migrateRoundOneTables(connection);
+                for (String table : List.of("query_history", "saved_query")) {
+                    if (!hasColumn(connection, table, "catalog_name")) {
+                        st.execute("ALTER TABLE " + table + " ADD COLUMN catalog_name TEXT");
+                    }
+                }
+                List<String> notices = migrateRoundOneTables();
                 st.execute("COMMIT");
+                notices.forEach(System.err::println);
             }
             catch (SQLException | RuntimeException e) {
                 try {
@@ -204,7 +218,7 @@ public final class BdHistoryStore
     }
 
     /** The earlier bd-cli kept history/bookmarks tables; move their rows once and drop them. */
-    private static void migrateRoundOneTables(Connection connection)
+    private List<String> migrateRoundOneTables()
             throws SQLException
     {
         if (tableExists(connection, "history")) {
@@ -232,13 +246,52 @@ public final class BdHistoryStore
                 st.execute("DROP TABLE history");
             }
         }
-        if (tableExists(connection, "bookmarks")) {
-            try (Statement st = connection.createStatement()) {
-                st.execute("INSERT OR IGNORE INTO saved_query (name, cid, sql_text, description, created_at, updated_at)"
-                        + " SELECT name, cid, sql_text, NULLIF(description, ''), updated_at, updated_at FROM bookmarks");
-                st.execute("DROP TABLE bookmarks");
-            }
+        if (!tableExists(connection, "bookmarks")) {
+            return List.of();
         }
+        List<String> notices = new ArrayList<>();
+        try (Statement st = connection.createStatement()) {
+            // First reserve every original name. A newer legacy edit owns its SQL and routing together.
+            st.execute("INSERT INTO saved_query (name, cid, sql_text, description, created_at, updated_at)"
+                    + " SELECT name, cid, sql_text, NULLIF(description, ''), updated_at, updated_at FROM bookmarks WHERE true"
+                    + " ON CONFLICT(name) DO UPDATE SET cid = excluded.cid, sql_text = excluded.sql_text, description = excluded.description,"
+                    + " catalog_name = NULL, schema_name = NULL, engine = NULL, updated_at = excluded.updated_at"
+                    + " WHERE excluded.updated_at > saved_query.updated_at");
+
+            // Old clients timestamped changes in whole seconds, so tied writes have no reliable ordering.
+            try (ResultSet rs = st.executeQuery("SELECT b.name, b.cid, b.sql_text, NULLIF(b.description, ''), b.updated_at"
+                    + " FROM bookmarks b JOIN saved_query s ON s.name = b.name AND s.updated_at = b.updated_at"
+                    + " WHERE b.cid IS NOT s.cid OR b.sql_text IS NOT s.sql_text OR NULLIF(b.description, '') IS NOT s.description"
+                    + " OR s.catalog_name IS NOT NULL OR s.schema_name IS NOT NULL ORDER BY b.name");
+                    PreparedStatement copy = connection.prepareStatement("INSERT INTO saved_query (name, cid, sql_text, description, created_at, updated_at)"
+                            + " SELECT ?, cid, sql_text, NULLIF(description, ''), updated_at, updated_at FROM bookmarks WHERE name = ?")) {
+                while (rs.next()) {
+                    String original = rs.getString(1);
+                    long updated = rs.getLong(5);
+                    String base = original + "-legacy-" + updated;
+                    String candidate;
+                    for (int suffix = 1; ; suffix++) {
+                        candidate = suffix == 1 ? base : base + "-" + suffix;
+                        Optional<SavedQuery> existing = saved(candidate);
+                        if (existing.isEmpty()) {
+                            copy.setString(1, candidate);
+                            copy.setString(2, original);
+                            copy.executeUpdate();
+                            break;
+                        }
+                        SavedQuery previous = existing.get();
+                        if (previous.updatedAt == updated && previous.catalog == null && previous.schema == null
+                                && previous.cid.equals(rs.getString(2)) && previous.sql.equals(rs.getString(3))
+                                && Objects.equals(previous.description, rs.getString(4))) {
+                            break;
+                        }
+                    }
+                    notices.add("同秒保存的书签「" + original + "」有两个版本，旧版副本名为「" + candidate + "」。");
+                }
+            }
+            st.execute("DROP TABLE bookmarks");
+        }
+        return notices;
     }
 
     private static boolean tableExists(Connection connection, String table)
@@ -294,7 +347,7 @@ public final class BdHistoryStore
         String stored = BdSqlText.truncateUtf8(text, MAX_SQL_BYTES);
         try (PreparedStatement ps = connection.prepareStatement("INSERT INTO query_history (executed_at, query_id, cid, schema_name, engine,"
                 + " tables_hint, sql_text, sql_hash, sql_truncated, status, error_code, error_msg, elapsed_ms, row_count, truncated, caller,"
-                + " session_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")) {
+                + " session_id, catalog_name) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")) {
             ps.setLong(1, entry.executedAt);
             setNullable(ps, 2, blankToNull(entry.queryId));
             ps.setString(3, nullToEmpty(entry.cid));
@@ -312,6 +365,7 @@ public final class BdHistoryStore
             ps.setInt(15, entry.truncated ? 1 : 0);
             ps.setString(16, entry.caller == null ? "human" : entry.caller);
             setNullable(ps, 17, blankToNull(entry.sessionId));
+            setNullable(ps, 18, entry.catalog);
             ps.executeUpdate();
         }
         try (Statement st = connection.createStatement(); ResultSet rs = st.executeQuery("SELECT last_insert_rowid()")) {
@@ -404,17 +458,18 @@ public final class BdHistoryStore
     public List<TopQuery> topQueries(Optional<String> cid, Optional<String> table, int days, int limit, long nowEpochSeconds)
             throws SQLException
     {
-        Map<String, TopQuery> groups = new LinkedHashMap<>();
+        Map<List<String>, TopQuery> groups = new LinkedHashMap<>();
         for (Entry entry : rankingWindow(cid, days, nowEpochSeconds)) {
             if (table.isPresent() && !mentionsTable(entry.tables, table.get())) {
                 continue;
             }
-            String key = entry.cid + "\u0000" + nullToEmpty(entry.schema) + "\u0000" + BdSqlText.hash(entry.sql);
+            List<String> key = Arrays.asList(entry.cid, entry.catalog, nullToEmpty(entry.schema), BdSqlText.hash(entry.sql));
             TopQuery top = groups.get(key);
             if (top == null) {
                 // rows arrive newest first: the first one is the latest run
                 top = new TopQuery();
                 top.cid = entry.cid;
+                top.catalog = entry.catalog;
                 top.schema = entry.schema;
                 top.sql = entry.sql;
                 top.lastRunAt = entry.executedAt;
@@ -495,9 +550,10 @@ public final class BdHistoryStore
             throws SQLException
     {
         try (PreparedStatement ps = connection.prepareStatement("INSERT INTO saved_query (name, cid, schema_name, engine, sql_text, description,"
-                + " tags, use_count, last_used_at, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, 0, NULL, ?, ?)"
+                + " tags, use_count, last_used_at, created_at, updated_at, catalog_name) VALUES (?, ?, ?, ?, ?, ?, ?, 0, NULL, ?, ?, ?)"
                 + " ON CONFLICT(name) DO UPDATE SET cid = excluded.cid, schema_name = excluded.schema_name, engine = excluded.engine,"
-                + " sql_text = excluded.sql_text, description = excluded.description, tags = excluded.tags, updated_at = excluded.updated_at")) {
+                + " sql_text = excluded.sql_text, description = excluded.description, tags = excluded.tags, updated_at = excluded.updated_at,"
+                + " catalog_name = excluded.catalog_name")) {
             ps.setString(1, query.name);
             ps.setString(2, nullToEmpty(query.cid));
             setNullable(ps, 3, blankToNull(query.schema));
@@ -507,6 +563,7 @@ public final class BdHistoryStore
             setNullable(ps, 7, blankToNull(query.tags));
             ps.setLong(8, nowEpochSeconds);
             ps.setLong(9, nowEpochSeconds);
+            setNullable(ps, 10, query.catalog);
             ps.executeUpdate();
         }
     }
@@ -526,7 +583,7 @@ public final class BdHistoryStore
     private List<SavedQuery> savedQueries(Optional<String> name)
             throws SQLException
     {
-        String sql = "SELECT name, cid, schema_name, engine, sql_text, description, tags, use_count, last_used_at, created_at, updated_at"
+        String sql = "SELECT name, cid, schema_name, engine, sql_text, description, tags, use_count, last_used_at, created_at, updated_at, catalog_name"
                 + " FROM saved_query" + (name.isPresent() ? " WHERE name = ?" : "") + " ORDER BY use_count DESC, name";
         try (PreparedStatement ps = connection.prepareStatement(sql)) {
             if (name.isPresent()) {
@@ -547,6 +604,7 @@ public final class BdHistoryStore
                     q.lastUsedAt = nullableLong(rs, 9);
                     q.createdAt = rs.getLong(10);
                     q.updatedAt = rs.getLong(11);
+                    q.catalog = rs.getString(12);
                     out.add(q);
                 }
             }
@@ -632,7 +690,7 @@ public final class BdHistoryStore
             return false;
         }
         try (PreparedStatement ps = connection.prepareStatement("INSERT OR REPLACE INTO saved_query (name, cid, schema_name, engine, sql_text,"
-                + " description, tags, use_count, last_used_at, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")) {
+                + " description, tags, use_count, last_used_at, created_at, updated_at, catalog_name) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")) {
             ps.setString(1, name);
             ps.setString(2, nullToEmpty(text(node, "cid")));
             setNullable(ps, 3, text(node, "schema"));
@@ -644,6 +702,7 @@ public final class BdHistoryStore
             setNullable(ps, 9, node.hasNonNull("lastUsedAt") ? node.get("lastUsedAt").asLong() : null);
             ps.setLong(10, existing.map(q -> q.createdAt).orElse(node.path("createdAt").asLong(updatedAt)));
             ps.setLong(11, updatedAt);
+            setNullable(ps, 12, text(node, "catalog"));
             ps.executeUpdate();
         }
         return true;
@@ -661,6 +720,7 @@ public final class BdHistoryStore
         entry.executedAt = node.get("executedAt").asLong();
         entry.queryId = text(node, "queryId");
         entry.cid = nullToEmpty(text(node, "cid"));
+        entry.catalog = text(node, "catalog");
         entry.schema = text(node, "schema");
         entry.engine = text(node, "engine");
         entry.tables = text(node, "tables");
@@ -675,11 +735,12 @@ public final class BdHistoryStore
         entry.caller = Optional.ofNullable(text(node, "caller")).orElse("human");
         entry.sessionId = text(node, "sessionId");
         try (PreparedStatement ps = connection.prepareStatement("SELECT 1 FROM query_history WHERE executed_at = ? AND sql_hash = ? AND cid = ?"
-                + " AND IFNULL(query_id, '') = ?")) {
+                + " AND IFNULL(query_id, '') = ? AND catalog_name IS ?")) {
             ps.setLong(1, entry.executedAt);
             ps.setString(2, BdSqlText.hash(entry.sql.strip()));
             ps.setString(3, entry.cid);
             ps.setString(4, nullToEmpty(entry.queryId));
+            setNullable(ps, 5, entry.catalog);
             try (ResultSet rs = ps.executeQuery()) {
                 if (rs.next()) {
                     return false;
@@ -733,6 +794,7 @@ public final class BdHistoryStore
                     entry.truncated = rs.getInt(15) != 0;
                     entry.caller = rs.getString(16);
                     entry.sessionId = rs.getString(17);
+                    entry.catalog = rs.getString(18);
                     out.add(entry);
                 }
             }

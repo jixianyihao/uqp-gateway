@@ -6,9 +6,16 @@ import io.trino.client.QueryResults;
 import io.trino.client.TrinoJsonCodec;
 import io.uqp.adapter.QueryEngineDriver.ColumnDef;
 import io.uqp.adapter.QueryEngineDriver.ExecutionRequest;
+import org.apache.kafka.clients.producer.Callback;
+import org.apache.kafka.clients.producer.MockProducer;
+import org.apache.kafka.clients.producer.ProducerRecord;
+import org.apache.kafka.clients.producer.RecordMetadata;
+import org.apache.kafka.common.serialization.StringSerializer;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.net.URI;
 import java.net.http.HttpClient;
@@ -23,7 +30,11 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.LongStream;
 
 import static io.uqp.adapter.TestAdapter.await;
@@ -231,17 +242,6 @@ class AdapterServerTest
     }
 
     @Test
-    void queryErrorsUseTrinoStandardCodes()
-    {
-        assertEquals(131075, AdapterServer.queryError("EXCEEDED_TIME_LIMIT", "x").getErrorCode());
-        assertEquals("INSUFFICIENT_RESOURCES", AdapterServer.queryError("EXCEEDED_RESULT_LIMIT", "x").getErrorType());
-        assertEquals(65536, AdapterServer.queryError("INSTANCE_STOPPING", "x").getErrorCode());
-        assertEquals("GENERIC_INTERNAL_ERROR", AdapterServer.queryError(null, null).getErrorName());
-        assertEquals("查询失败", AdapterServer.queryError(null, null).getMessage());
-        assertEquals("USER_ERROR", AdapterServer.queryError("JDBC_EXECUTION_ERROR", "x").getErrorType());
-    }
-
-    @Test
     void nextUriKeepsTheGatewayHostAndPort()
             throws Exception
     {
@@ -366,6 +366,113 @@ class AdapterServerTest
         assertEquals("5", full.headers().firstValue("Retry-After").orElse(null));
         assertTrue(System.nanoTime() - start >= 140_000_000L, "should wait for a free slot first");
         assertEquals(200, t.submit("hold", cid49).statusCode());
+    }
+
+    @Test
+    void cacheAtTheInstanceLimitRefusesNewQueriesAndKeepsExistingOnesAccessible()
+            throws Exception
+    {
+        long rowBytes = TrinoType.jsonBytes(List.of(0L, "row-0")) + 1;
+        long limit = 2 * rowBytes;
+        start(TestAdapter.settings("analytic", "DB", 4, 100, 60_000, 2_000, limit));
+        t.driver.on("hold", FakeDriver.untilCancelled(0));
+        Map<String, Object> first = json(t.submit("hold").body());
+        Map<String, Object> second = json(t.submit("hold", Map.of("X-Uqp-Data-Source", "49")).body());
+        await(() -> t.adapter.session((String) first.get("id")).rowCount() == 1 &&
+                t.adapter.session((String) second.get("id")).rowCount() == 1, "both queries produced a row");
+
+        assertCacheBytes(limit, limit);
+        assertCacheFull(t.submit("select 1", Map.of("X-Uqp-Data-Source", "50")), "5");
+        assertEquals(2, t.driver.requests.size());
+        String next = path(first);
+        assertEquals(200, t.call("HEAD", next).statusCode());
+        assertEquals(200, t.call("GET", withToken(next, 0)).statusCode());
+        assertEquals(204, t.call("DELETE", next).statusCode());
+        assertEquals("USER_CANCELED", error(json(t.call("GET", next).body())).get("errorName"));
+        assertCacheBytes(rowBytes, limit);
+        assertEquals(200, t.submit("select 1").statusCode());
+        assertEquals(204, t.call("DELETE", path(second)).statusCode());
+    }
+
+    @Test
+    void finalPageOccupiesTheCacheUntilItsRetryWindowExpires()
+            throws Exception
+    {
+        AdapterServer.Settings settings = TestAdapter.settings("serving", "DB", 2, 100, 60_000, 2_000, 1);
+        start(settings);
+        CompletableFuture<Void> finish = new CompletableFuture<>();
+        t.driver.on("delayed", (request, sink) -> {
+            finish.get(10, TimeUnit.SECONDS);
+            FakeDriver.rows(1).run(request, sink);
+        });
+        Map<String, Object> first = json(t.submit("delayed", Map.of("X-Trino-Session", "uqp_sync_wait_ms=0")).body());
+        String next = path(first);
+        finish.complete(null);
+        await(() -> t.adapter.inFlight() == 0, "the engine has finished");
+        assertCacheFull(t.submit("select 1"), "1");
+
+        Map<String, Object> last = json(t.call("GET", next).body());
+        assertNull(last.get("nextUri"));
+        assertEquals(List.of(List.of(0, "row-0")), rows(last));
+        long expiry = t.adapter.session((String) first.get("id")).closedAtMs() + settings.retentionMs();
+        t.adapter.reap(expiry - 1);
+        assertCacheFull(t.submit("select 1"), "1");
+        assertEquals(rows(last), rows(json(t.call("GET", next).body())));
+        assertCacheBytes(TrinoType.jsonBytes(List.of(0L, "row-0")) + 1, 1);
+
+        t.adapter.reap(expiry + 1);
+        assertEquals(404, t.call("GET", next).statusCode());
+        assertCacheBytes(0, 1);
+        HttpResponse<String> immediate = t.submit("select 1");
+        assertEquals(200, immediate.statusCode());
+        assertNull(json(immediate.body()).get("nextUri"));
+        assertCacheBytes(0, 1);
+    }
+
+    @Test
+    void waitingSubmitRechecksTheCacheBeforeStartingTheDriver()
+            throws Exception
+    {
+        start(TestAdapter.settings("analytic", "DB", 1, 10_000, 60_000, 2_000, 1));
+        CompletableFuture<Void> finish = new CompletableFuture<>();
+        t.driver.on("delayed", (request, sink) -> {
+            finish.get(10, TimeUnit.SECONDS);
+            FakeDriver.rows(1).run(request, sink);
+        });
+        Map<String, Object> first = json(t.submit("delayed", Map.of("X-Trino-Session", "uqp_sync_wait_ms=0")).body());
+        int lookups = t.specLookups.get();
+        CompletableFuture<HttpResponse<String>> waiting = CompletableFuture.supplyAsync(() -> {
+            try {
+                return t.submit("select 1");
+            }
+            catch (Exception e) {
+                throw new CompletionException(e);
+            }
+        });
+        await(() -> t.specLookups.get() > lookups, "the second submit passed its initial cache check");
+        finish.complete(null);
+        assertCacheFull(waiting.get(10, TimeUnit.SECONDS), "5");
+        assertEquals(1, t.driver.requests.size());
+        assertEquals(0, t.adapter.inFlight(), "the refused submit returned its slot");
+        assertEquals(200, t.call("GET", path(first)).statusCode());
+    }
+
+    private void assertCacheBytes(long used, long limit)
+            throws Exception
+    {
+        HttpResponse<String> response = t.call("GET", "/readyz");
+        assertEquals(200, response.statusCode());
+        Map<String, Object> ready = json(response.body());
+        assertEquals(used, ((Number) ready.get("cachedResultBytes")).longValue());
+        assertEquals(limit, ((Number) ready.get("resultCacheMaxBytes")).longValue());
+    }
+
+    private static void assertCacheFull(HttpResponse<String> response, String retryAfter)
+    {
+        assertEquals(429, response.statusCode(), response.body());
+        assertEquals("ADAPTER_FULL", json(response.body()).get("code"));
+        assertEquals(retryAfter, response.headers().firstValue("Retry-After").orElse(null));
+        assertTrue(((String) json(response.body()).get("message")).contains("结果缓存"), response.body());
     }
 
     @Test
@@ -692,7 +799,7 @@ class AdapterServerTest
         t.driver.on("bad", (request, sink) -> sink.onFailed("SPARK_EXECUTION_ERROR", "Table not found: nope"));
         Map<String, String> headers = new HashMap<>();
         headers.put("X-Uqp-Data-Source", "30");
-        headers.put("X-Trino-Client-Tags", "uqp.rg=rg_etl,uqp.wl=ETL,uqp.ds=30,uqp.pool=pool-b");
+        headers.put("X-Trino-Client-Tags", "uqp.rg=rg_etl,uqp.tenant=finance,uqp.wl=ETL,uqp.ds=30,uqp.pool=pool-b");
         headers.put("X-Trino-Schema", "sales");
         String qid = (String) json(t.submit("select region", headers).body()).get("id");
         String badQid = (String) json(t.submit("bad", headers).body()).get("id");
@@ -706,6 +813,7 @@ class AdapterServerTest
         assertEquals("uqp-db-adapter-analytic-0", ok.get("adapterInstance"));
         assertEquals("analytic", ok.get("usage"));
         assertEquals("alice", ok.get("account"));
+        assertEquals("finance", ok.get("tenant"));
         assertEquals("rg_etl", ok.get("resourceGroup"));
         assertEquals("pool-b", ok.get("sparkPool"));
         assertEquals("ETL", ok.get("workload"));
@@ -730,6 +838,7 @@ class AdapterServerTest
 
         Map<String, Object> failed = t.audits().stream().filter(a -> badQid.equals(a.get("queryId"))).findFirst().orElseThrow();
         assertEquals("FAILED", failed.get("state"));
+        assertEquals("finance", failed.get("tenant"));
         assertEquals("SPARK_EXECUTION_ERROR", failed.get("errorName"));
         assertEquals("Table not found: nope", failed.get("errorMessage"));
     }
@@ -744,6 +853,7 @@ class AdapterServerTest
         String untagged = (String) json(t.submit("select 1").body()).get("id");
         await(() -> t.audits().size() == 2, "two COMPLETED records");
         assertEquals("rg_vip", record(tagged).get("resourceGroup"));
+        assertNull(record(tagged).get("tenant"));
         assertNull(record(untagged).get("resourceGroup"));
         // database queries are not metered by time
         assertNull(record(untagged).get("usageMs"));
@@ -913,19 +1023,88 @@ class AdapterServerTest
     }
 
     @Test
-    void cancelWaitsForKafkaAtMostMaxBlockMs()
+    void unreachableKafkaCountsTheCanceledQueryAsDropped()
             throws Exception
     {
-        // R21 with Kafka's own buffer: while Kafka cannot be reached, a cancel waits at most max.block.ms for the record
         t = new TestAdapter(keyDir, TestAdapter.defaults(), TestAdapter.unreachableKafka(500), null);
+        assertEquals(0, json(t.call("GET", "/readyz").body()).get("droppedAuditRecords"));
         t.driver.on("hold", FakeDriver.untilCancelled(0));
         Map<String, Object> first = json(t.submit("hold").body());
-        long start = System.nanoTime();
         assertEquals(204, t.call("DELETE", path(first)).statusCode());
-        long tookMs = (System.nanoTime() - start) / 1_000_000;
-        assertTrue(tookMs < 5_000, "the cancel took " + tookMs + " ms");
-        assertEquals(1, t.audit.dropped(), "the record Kafka did not take is counted");
+        await(() -> t.audit.dropped() == 1, "the producer reports the failed handoff");
+        assertEquals(1, json(t.call("GET", "/readyz").body()).get("droppedAuditRecords"));
         await(() -> t.driver.cancels.contains((String) first.get("id")), "the engine work is canceled");
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"USER_CANCELED", "ABANDONED_QUERY", "INSTANCE_STOPPING"})
+    void stoppedQueriesReachTheEngineWhileKafkaIsBlocked(String reason)
+            throws Exception
+    {
+        CountDownLatch sending = new CountDownLatch(2);
+        CountDownLatch resume = new CountDownLatch(1);
+        AtomicInteger attempts = new AtomicInteger();
+        MockProducer<String, String> kafka = new MockProducer<>(true, new StringSerializer(), new StringSerializer()) {
+            @Override
+            public Future<RecordMetadata> send(ProducerRecord<String, String> record, Callback callback)
+            {
+                int attempt = attempts.incrementAndGet();
+                sending.countDown();
+                try {
+                    resume.await();
+                }
+                catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    throw new IllegalStateException(e);
+                }
+                if (attempt == 1) {
+                    throw new org.apache.kafka.common.errors.TimeoutException("Kafka buffer unavailable");
+                }
+                return super.send(record, callback);
+            }
+        };
+        t = new TestAdapter(keyDir, TestAdapter.settings("analytic", "DB", 2, 0, 60_000, 0), kafka, null);
+        t.driver.on("hold", t.driver.untilCancelledTimes(1));
+        Map<String, String> headers = Map.of("X-Trino-Session", "query_max_run_time=600s,uqp_sync_wait_ms=0");
+        Map<String, Object> first = json(t.submit("hold", headers).body());
+        Map<String, Object> second = json(t.submit("hold", headers).body());
+        List<String> ids = List.of((String) first.get("id"), (String) second.get("id"));
+        await(() -> t.driver.active.get() == 2, "both engine queries started");
+        try (var controls = Executors.newVirtualThreadPerTaskExecutor()) {
+            try {
+                if ("USER_CANCELED".equals(reason)) {
+                    var a = controls.submit(() -> t.call("DELETE", path(first)));
+                    var b = controls.submit(() -> t.call("DELETE", path(second)));
+                    assertEquals(204, a.get(5, TimeUnit.SECONDS).statusCode());
+                    assertEquals(204, b.get(5, TimeUnit.SECONDS).statusCode());
+                }
+                else {
+                    Runnable stop = "ABANDONED_QUERY".equals(reason)
+                            ? () -> t.adapter.reap(System.currentTimeMillis() + 120_000)
+                            : t.adapter::drain;
+                    controls.submit(stop).get(5, TimeUnit.SECONDS);
+                }
+                assertTrue(sending.await(5, TimeUnit.SECONDS), "both sends may block concurrently");
+                await(() -> t.driver.cancels.containsAll(ids) && t.driver.active.get() == 0, "both engine cancels finished");
+                assertEquals(2, t.adapter.inFlight(), "blocked sends still own their original permits");
+                if (!"INSTANCE_STOPPING".equals(reason)) {
+                    assertEquals(429, t.submit("select 1").statusCode());
+                }
+            }
+            finally {
+                resume.countDown();
+            }
+        }
+        await(() -> t.adapter.inFlight() == 0, "permits released after both send attempts returned");
+        assertEquals(2, attempts.get());
+        assertEquals(1, t.audit.dropped());
+        assertEquals(1, kafka.history().size());
+        var sent = kafka.history().getFirst();
+        assertTrue(ids.contains(sent.key()));
+        assertEquals(reason, json(sent.value()).get("errorName"));
+        if (!"INSTANCE_STOPPING".equals(reason)) {
+            assertEquals(200, t.submit("select 1").statusCode());
+        }
     }
 
     @Test

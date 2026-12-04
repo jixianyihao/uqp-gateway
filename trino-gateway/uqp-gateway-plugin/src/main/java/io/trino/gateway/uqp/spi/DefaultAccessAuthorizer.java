@@ -28,6 +28,7 @@ import io.trino.gateway.uqp.config.UqpModels.EnterpriseIdentity;
 import io.trino.gateway.uqp.config.UqpModels.ServiceAccountMeta;
 import io.trino.gateway.uqp.config.UqpModels.TableAccess;
 import io.trino.gateway.uqp.config.UqpModels.TableGrantResult;
+import io.trino.gateway.uqp.config.UqpModels.TableId;
 import io.trino.gateway.uqp.spi.UqpSpis.AccessAuthorizer;
 
 import java.io.IOException;
@@ -42,7 +43,6 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
-import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 
@@ -66,9 +66,11 @@ public class DefaultAccessAuthorizer
     private final Cache<String, CachedIdentity> identityCache;
     private final Cache<String, EnterpriseIdentity> lastGoodIdentity;
     private final Cache<String, Set<String>> rolesCache;
-    private final Cache<String, TableGrantEntry> tableGrantCache;
+    private final Cache<TableId, TableGrantEntry> tableGrantCache;
 
     private record TableGrantEntry(Set<String> readRoles, Set<String> writeRoles) {}
+
+    private static final TableGrantEntry NO_GRANT = new TableGrantEntry(Set.of(), Set.of());
 
     private record CachedIdentity(EnterpriseIdentity identity, boolean complete) {}
 
@@ -199,10 +201,10 @@ public class DefaultAccessAuthorizer
         }
         Set<String> userRoles = fetchDataRoles(identity.account());
         List<TableAccess> missing = new ArrayList<>();
-        Map<String, TableGrantEntry> grantMap = new HashMap<>();
+        Map<TableId, TableGrantEntry> grantMap = new HashMap<>();
 
         for (TableAccess ta : tables) {
-            String key = tableKey(ta);
+            TableId key = ta.tableId();
             TableGrantEntry entry = tableGrantCache.getIfPresent(key);
             if (entry != null) {
                 grantMap.put(key, entry);
@@ -212,24 +214,28 @@ public class DefaultAccessAuthorizer
             }
         }
         if (!missing.isEmpty()) {
-            Map<String, TableGrantEntry> fetched = fetchTableGrants(missing);
-            fetched.forEach((k, v) -> {
-                tableGrantCache.put(k, v);
-                grantMap.put(k, v);
-            });
+            Map<TableId, TableGrantEntry> fetched = fetchTableGrants(missing);
+            for (TableAccess access : missing) {
+                TableId key = access.tableId();
+                TableGrantEntry entry = fetched.get(key);
+                if (entry != null) {
+                    tableGrantCache.put(key, entry);
+                    grantMap.put(key, entry);
+                }
+            }
         }
 
         List<TableGrantResult> results = new ArrayList<>();
         List<String> denied = new ArrayList<>();
         for (TableAccess ta : tables) {
-            String key = tableKey(ta);
-            TableGrantEntry entry = grantMap.getOrDefault(key, new TableGrantEntry(Set.of(), Set.of()));
+            TableId key = ta.tableId();
+            TableGrantEntry entry = grantMap.getOrDefault(key, NO_GRANT);
             Set<String> requiredRoles = ta.write() ? entry.writeRoles() : entry.readRoles();
             List<String> matched = userRoles.stream().filter(requiredRoles::contains).sorted().toList();
             boolean ok = !matched.isEmpty();
-            results.add(new TableGrantResult(key, ta.write(), ok, matched));
+            results.add(new TableGrantResult(key.fullName(), ta.write(), ok, matched));
             if (!ok) {
-                denied.add(key + "(" + (ta.write() ? "WRITE" : "READ") + ")");
+                denied.add(key.fullName() + "(" + (ta.write() ? "WRITE" : "READ") + ")");
             }
         }
         return new AuthzDecision(denied.isEmpty(), results, denied);
@@ -265,7 +271,7 @@ public class DefaultAccessAuthorizer
         }
     }
 
-    private Map<String, TableGrantEntry> fetchTableGrants(List<TableAccess> tables)
+    private Map<TableId, TableGrantEntry> fetchTableGrants(List<TableAccess> tables)
             throws IOException
     {
         if (config.authzUrl().isBlank()) {
@@ -287,14 +293,18 @@ public class DefaultAccessAuthorizer
                 throw new IOException("Authz table-grants returned HTTP " + resp.statusCode());
             }
             JsonNode root = MAPPER.readTree(resp.body());
-            Map<String, TableGrantEntry> out = new HashMap<>();
+            Map<TableId, TableGrantEntry> out = new HashMap<>();
             for (JsonNode g : root.path("grants")) {
-                String key = (g.path("permissionName").asText() + "." + g.path("schema").asText() + "." + g.path("table").asText()).toLowerCase(Locale.ENGLISH);
+                if (!g.path("permissionName").isTextual() || !g.path("schema").isTextual() || !g.path("table").isTextual()) {
+                    continue;
+                }
+                TableId key = new TableId(g.get("permissionName").textValue(), g.get("schema").textValue(), g.get("table").textValue());
                 Set<String> read = new HashSet<>();
                 g.path("read").forEach(n -> read.add(n.asText()));
                 Set<String> write = new HashSet<>();
                 g.path("write").forEach(n -> write.add(n.asText()));
-                out.put(key, new TableGrantEntry(Set.copyOf(read), Set.copyOf(write)));
+                out.merge(key, new TableGrantEntry(Set.copyOf(read), Set.copyOf(write)),
+                        (first, duplicate) -> first.equals(duplicate) ? first : NO_GRANT);
             }
             return out;
         }
@@ -304,8 +314,4 @@ public class DefaultAccessAuthorizer
         }
     }
 
-    private static String tableKey(TableAccess ta)
-    {
-        return (ta.permissionName() + "." + ta.schema() + "." + ta.table()).toLowerCase(Locale.ENGLISH);
-    }
 }

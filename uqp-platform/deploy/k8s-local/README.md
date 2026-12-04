@@ -109,7 +109,7 @@ kubectl --context docker-desktop -n uqp rollout restart <上一步脚本打印�
 | `uqp_serving_snapshot_age_seconds > 300` | 工单 | 网站网关拿不到 console 快照，正用 PVC 上的缓存 |
 | `increase(uqp_audit_dropped_total[5m]) > 0`，持续 5 分钟 | 工单 | 审计记录在丢，查 Kafka |
 | `increase(uqp_slot_bypassed_total[5m]) > 0` | 工单 | Redis 不可用，查询未经并发和用量检查直接放行 |
-| `uqp_usage_meter_lag_seconds > 300`，持续 10 分钟 | 工单 | 用量入账积压，查 usage meter 和 Redis（并发释放不受影响） |
+| `uqp_usage_meter_lag_seconds > 300`，持续 10 分钟 | 工单 | 本实例上次取到的完成事件已超过五分钟，检查 Redis 入账重试，并核对 Kafka 消费组各分区的积压 |
 | `up{job=~".*uqp.*"} == 0`，持续 2 分钟 | 紧急 | 网关或 usage meter 没有指标，可能已停 |
 | 证书剩余不足 30 天（如 blackbox 探测的 `probe_ssl_earliest_cert_expiry - time() < 30*86400`） | 工单 | 按上面的轮换表重签 |
 

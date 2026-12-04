@@ -188,10 +188,12 @@ def test_parser_requests_equal_limits_and_one_worker_per_cpu():
     assert str(cpu).isdigit() and env(c)["WEB_CONCURRENCY"]["value"] == str(cpu)
 
 
-def test_meter_liveness_probe():
-    probe = container(one("apps/07-usage-meter.yaml", "Deployment", "uqp-usage-meter"))["livenessProbe"]
+def test_meter_health_probes():
+    meter = container(one("apps/07-usage-meter.yaml", "Deployment", "uqp-usage-meter"))
+    probe = meter["livenessProbe"]
     assert probe["httpGet"] == {"path": "/livez", "port": 8081}
     assert probe["timeoutSeconds"] == 3 and probe["failureThreshold"] == 3
+    assert meter["readinessProbe"]["httpGet"] == {"path": "/readyz", "port": 8081}
 
 
 def test_kafka_audit_topics_are_explicit():

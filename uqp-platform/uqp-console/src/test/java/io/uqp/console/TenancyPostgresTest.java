@@ -46,7 +46,12 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
 import java.util.concurrent.ThreadLocalRandom;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -85,7 +90,7 @@ class TenancyPostgresTest
     /** Running counts the stand-in gateway reports per tenant. */
     private static final Map<String, int[]> TENANT_COUNTS = new LinkedHashMap<>();
 
-    private record Answer(int status, JsonNode json)
+    private record Answer(int status, JsonNode json, String raw)
     {
         String code()
         {
@@ -162,12 +167,12 @@ class TenancyPostgresTest
                 fakeBase, fakeBase, Set.of(ROOT), ZoneOffset.ofHours(8), 30, true);
         sessions = new SessionService(() -> master, config.admins(), Clock.systemUTC());
         ConsoleUsers users = new ConsoleUsers(jdbi, sessions::isPlatformAdmin);
-        writer = new TrinoBackstopWriter(jdbi, rg, null, 2);
+        writer = new TrinoBackstopWriter(jdbi, rg, null, 2, new TrinoInfoClient(CLIENT));
         // Callers sign in with a real session cookie; there are no internal tokens here.
         AccessGuard guard = new AccessGuard(sessions, new InternalTokens(keys.resolve("no-internal-tokens"), Clock.systemUTC()), users::of);
         console = WebServer.create(guard::check,
                 router -> ConsoleApp.routes(router, config, jdbi, crypto, tokens, new GatewayClient(fakeBase, CLIENT, tokens), sessions,
-                        new SsoClient(fakeBase, "uqp-gateway", CLIENT), new EnterpriseDirectory(fakeBase, fakeBase, CLIENT), writer, new TrinoInfoClient(CLIENT)),
+                        new SsoClient(fakeBase, "uqp-gateway", CLIENT), new EnterpriseDirectory(fakeBase, fakeBase, CLIENT), writer),
                 _ -> {}).start("127.0.0.1", 0);
         base = "http://127.0.0.1:" + console.port();
     }
@@ -315,7 +320,7 @@ class TenancyPostgresTest
             b.header("Cookie", SessionService.COOKIE_NAME + "=" + sessions.encode(sessions.start(user)));
         }
         HttpResponse<String> r = CLIENT.send(b.build(), HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
-        return new Answer(r.statusCode(), Json.tryParse(r.body()));
+        return new Answer(r.statusCode(), Json.tryParse(r.body()), r.body());
     }
 
     private static Answer root(String method, String path, Object body)
@@ -377,6 +382,25 @@ class TenancyPostgresTest
     }
 
     // ------------------------------------------------------------------ start
+
+    @Test
+    @Order(0)
+    void readinessTracksTheConfigDatabaseWhileLivenessStaysUp()
+            throws Exception
+    {
+        ok(call(null, "GET", "/readyz", null));
+        server.useHandle(h -> h.execute("ALTER DATABASE " + configDb + " ALLOW_CONNECTIONS false"));
+        try {
+            Answer unavailable = call(null, "GET", "/readyz", null);
+            assertEquals(503, unavailable.status());
+            assertEquals("unavailable", unavailable.json().path("status").asText());
+            ok(call(null, "GET", "/healthz", null));
+        }
+        finally {
+            server.useHandle(h -> h.execute("ALTER DATABASE " + configDb + " ALLOW_CONNECTIONS true"));
+        }
+        ok(call(null, "GET", "/readyz", null));
+    }
 
     @Test
     @Order(1)
@@ -637,6 +661,122 @@ class TenancyPostgresTest
     }
 
     @Test
+    void gatewayMutationsCommitBothIntentsBeforeSendingAndKeepAnUncertainOutcome()
+            throws Exception
+    {
+        String gatewayRelease = "/uqp/v1/slots/release";
+        String gatewayReset = "/uqp/v1/usage/reset";
+        String release = "/api/v1/slots/release";
+        String failureBody = "{ \"code\": \"TEST_BUSY\", \"retry\": false }";
+        String successBody = "{ \"released\": true }";
+        List<String> received = new CopyOnWriteArrayList<>();
+        List<List<String>> statesAtGateway = new CopyOnWriteArrayList<>();
+        com.sun.net.httpserver.HttpHandler gateway = ex -> {
+            JsonNode request = Json.tryParse(new String(ex.getRequestBody().readAllBytes(), StandardCharsets.UTF_8));
+            String marker = request.path("reason").asText();
+            received.add(marker);
+            statesAtGateway.add(auditOutcomes(marker).stream().map(result -> result.path("state").asText()).toList());
+            if (marker.equals("audit-disconnect")) {
+                ex.close();
+            }
+            else if (marker.equals("audit-update")) {
+                reply(ex, 200, successBody);
+            }
+            else {
+                reply(ex, 429, failureBody);
+            }
+        };
+        fakes.createContext(gatewayRelease, gateway);
+        fakes.createContext(gatewayReset, gateway);
+        try {
+            // Fail only the second audit table, for one insertion and one completion.
+            jdbi.useHandle(h -> h.execute("""
+                    ALTER TABLE uqp_console_audit ADD CONSTRAINT test_audit_intent CHECK (
+                      (detail_json::jsonb #>> '{request,reason}') IS DISTINCT FROM 'audit-insert' AND
+                      ((detail_json::jsonb #>> '{request,reason}') IS DISTINCT FROM 'audit-update'
+                        OR (detail_json::jsonb #>> '{result,status}') IS NULL))
+                    """));
+            refused(root("POST", release, bi("queryId", "audit-query-1", "reason", "audit-insert")), 503, "AUDIT_UNAVAILABLE");
+            assertTrue(received.isEmpty());
+            assertTrue(auditOutcomes("audit-insert").isEmpty(), "the first insert rolls back");
+
+            refused(root("POST", release, bi("queryId", "audit-query-2", "reason", "audit-disconnect")), 502, "GATEWAY_ERROR");
+            List<String> pending = List.of("UNCONFIRMED", "UNCONFIRMED");
+            assertEquals(pending, auditOutcomes("audit-disconnect").stream().map(result -> result.path("state").asText()).toList());
+
+            Answer lostUpdate = root("POST", release, bi("queryId", "audit-query-3", "reason", "audit-update"));
+            assertEquals(200, lostUpdate.status());
+            assertEquals(successBody, lostUpdate.raw());
+            assertEquals(pending, auditOutcomes("audit-update").stream().map(result -> result.path("state").asText()).toList(),
+                    "the first completion rolls back together with the second");
+
+            Answer confirmed = root("POST", "/api/v1/usage/reset", bi("rg", "rg_default", "reason", "audit-confirmed", "password", "fixture"));
+            assertEquals(429, confirmed.status());
+            assertEquals(failureBody, confirmed.raw());
+            JsonNode result = Json.MAPPER.valueToTree(Map.of("status", 429, "body", Json.tryParse(failureBody)));
+            assertEquals(List.of(result, result), auditOutcomes("audit-confirmed"));
+            assertEquals("***", text("SELECT detail_json::jsonb #>> '{request,password}' FROM uqp_console_audit WHERE detail_json::jsonb #>> '{request,reason}' = 'audit-confirmed'"));
+            assertEquals(List.of("audit-disconnect", "audit-update", "audit-confirmed"), received);
+            assertEquals(List.of(pending, pending, pending), statesAtGateway);
+        }
+        finally {
+            fakes.removeContext(gatewayRelease);
+            fakes.removeContext(gatewayReset);
+            jdbi.useHandle(h -> h.execute("ALTER TABLE uqp_console_audit DROP CONSTRAINT IF EXISTS test_audit_intent"));
+        }
+    }
+
+    private static List<JsonNode> auditOutcomes(String marker)
+    {
+        return jdbi.withHandle(h -> h.createQuery("""
+                        SELECT result_json FROM uqp_usage_reset_log WHERE reason = :marker
+                        UNION ALL
+                        SELECT detail_json::jsonb ->> 'result' FROM uqp_console_audit WHERE detail_json::jsonb #>> '{request,reason}' = :marker
+                        """)
+                .bind("marker", marker).mapTo(String.class).map(Json::tryParse).list());
+    }
+
+    @Test
+    void onlyAnUnconfirmedGatewayResetKeepsBothAuditResultsUnconfirmed()
+            throws Exception
+    {
+        String unknown = "{ \"code\": \"RESET_UNCONFIRMED\", \"message\": \"check usage before resubmitting\" }";
+        record Scenario(String marker, String path, int status, String body, boolean unconfirmed) {}
+        for (Scenario scenario : List.of(
+                new Scenario("reset-audit-unknown", "usage/reset", 503, unknown, true),
+                new Scenario("reset-audit-success", "usage/reset", 200, "{ \"clearedMs\": 9007199254740993 }", false),
+                new Scenario("reset-audit-rejected", "usage/reset", 503, "{ \"code\": \"RESET_INVALID_DATA\" }", false),
+                new Scenario("reset-audit-other-status", "usage/reset", 400, unknown, false),
+                new Scenario("release-audit-other-action", "slots/release", 503, unknown, false))) {
+            String gatewayPath = "/uqp/v1/" + scenario.path();
+            List<String> received = new CopyOnWriteArrayList<>();
+            fakes.createContext(gatewayPath, ex -> {
+                received.add(ex.getRequestMethod());
+                reply(ex, scenario.status(), scenario.body());
+            });
+            try {
+                Map<String, Object> request = scenario.path().equals("usage/reset")
+                        ? bi("rg", "rg_default", "reason", scenario.marker())
+                        : bi("queryId", "q-reset-audit", "reason", scenario.marker());
+                Answer response = root("POST", "/api/v1/" + scenario.path(), request);
+                assertEquals(scenario.status(), response.status());
+                assertEquals(scenario.body(), response.raw());
+                assertEquals(List.of("POST"), received);
+
+                var outcome = Json.MAPPER.createObjectNode().put("status", scenario.status());
+                outcome.set("body", Json.tryParse(scenario.body()));
+                if (scenario.unconfirmed()) {
+                    outcome.put("state", "UNCONFIRMED");
+                }
+                assertEquals(List.of(outcome, outcome), auditOutcomes(scenario.marker()));
+            }
+            finally {
+                fakes.removeContext(gatewayPath);
+            }
+        }
+    }
+
+    @Test
     @Order(11)
     void tenantAdminsReadDataSourcesAndNeverSeeThePlatformsPages()
             throws Exception
@@ -651,6 +791,46 @@ class TenancyPostgresTest
                 "/api/v1/trino-backends", "/api/v1/trino-backstop", "/api/v1/person-revocations", "/api/v1/adapter-caps", "/api/v1/adapter-groups")) {
             refused(li("GET", path, null), 403, "PLATFORM_ADMIN_ONLY");
         }
+    }
+
+    @Test
+    void changingEngineChecksStoredCatalogsAndAllowsRepairingLegacyData()
+            throws Exception
+    {
+        String path = "/api/v1/datasources";
+        var different = List.of(Map.of("name", "archive_one"), Map.of("name", "archive_two"));
+        ok(root("PUT", path, Map.of("cid", "77", "name", "archive", "engine", "trino", "catalogs", different)));
+        assertEquals("catalogs", root("PUT", path, Map.of("cid", "77", "engine", "mysql")).field());
+        // This row models a MySQL source saved before the one-permission-name rule existed.
+        jdbi.useHandle(h -> h.execute("UPDATE uqp_datasource SET engine = 'MYSQL' WHERE cid = '77'"));
+        assertEquals("catalogs", root("PUT", path, Map.of("cid", "77", "name", "archives")).field());
+        var shared = List.of(Map.of("name", "archive_one"), Map.of("name", "archive_two", "permissionName", "archive_one"));
+        ok(root("PUT", path, Map.of("cid", "77", "catalogs", shared)));
+    }
+
+    @Test
+    void adapterRoutesMustMatchTheMergedEngineAndEntry()
+            throws Exception
+    {
+        String path = "/api/v1/datasources";
+        String cid = "78";
+        jdbi.useHandle(h -> h.execute("""
+                INSERT INTO uqp_adapter_group (name, group_slug, kind, entry, stateful_set, headless_service)
+                VALUES ('spark-web', 'sparkweb', 'SPARK', 'serving', 'spark-web', 'spark-web')
+                """));
+        assertEquals("adapterGroupAnalytic", root("POST", path, bi("cid", cid, "name", "routing", "engine", "MYSQL", "adapterGroupAnalytic", "spark-pool-a")).field());
+        assertEquals("adapterGroupAnalytic", root("POST", path, bi("cid", cid, "name", "routing", "engine", "MYSQL", "adapterGroupAnalytic", "db-serving-g1")).field());
+        ok(root("POST", path, bi("cid", cid, "name", "routing", "engine", "MYSQL", "adapterGroupAnalytic", "db-analytic-g1", "adapterGroupServing", "db-serving-g1")));
+        assertEquals("adapterGroupAnalytic", root("PUT", path, bi("cid", cid, "engine", "SPARK")).field());
+
+        // This matches a Spark row saved before kind was checked. Existing pool-based analytic bindings remain valid.
+        jdbi.useHandle(h -> h.execute("UPDATE uqp_datasource SET engine = 'SPARK', adapter_group_analytic = 'spark-pool-a' WHERE cid = ?", cid));
+        assertEquals("adapterGroupServing", root("PUT", path, bi("cid", cid, "name", "spark")).field());
+        ok(root("PUT", path, bi("cid", cid, "adapterGroupServing", "spark-web")));
+        assertEquals("adapterGroupServing", root("PUT", path, bi("cid", cid, "engine", "TRINO", "adapterGroupAnalytic", null)).field());
+        ok(root("PUT", path, bi("cid", cid, "engine", "TRINO", "adapterGroupAnalytic", null, "adapterGroupServing", null, "trinoClusterServing", "trino-local-1")));
+        assertEquals("trinoClusterServing", root("PUT", path, bi("cid", cid, "engine", "DORIS")).field());
+        ok(root("PUT", path, bi("cid", cid, "engine", "DORIS", "trinoClusterServing", null, "adapterGroupServing", "db-serving-g1")));
     }
 
     @Test
@@ -853,6 +1033,146 @@ class TenancyPostgresTest
         ok(root("PUT", "/api/v1/trino-backends", bi("name", "trino-bi-2", "proxyTo", url, "routingGroup", "bi")));
         assertEquals(1, count("SELECT COUNT(*) FROM uqp_trino_backstop WHERE cluster = 'trino-bi-2' AND part = 'analytic'"),
                 "registered again: the tree already in Trino is taken over");
+    }
+
+    @Test
+    @Order(20)
+    void theCoordinatorOwnsTheBackstopEnvironmentOnSaveApplyAndStartup()
+            throws Exception
+    {
+        HttpServer coordinator = fakeTrino("guard_live");
+        try {
+            String cluster = "guard-trino";
+            String path = "/api/v1/trino-backstop/" + cluster;
+            String url = "http://127.0.0.1:" + coordinator.getAddress().getPort();
+            var parts = TrinoBackstop.partsJson(TrinoBackstop.suggested(1024));
+            var valid = Map.of("environment", "guard_live", "parts", parts);
+            ok(root("PUT", "/api/v1/trino-backends", bi("name", cluster, "proxyTo", url, "routingGroup", "bi", "backstop", parts)));
+            var saved = jdbi.withHandle(h -> TrinoBackstopWriter.stored(h, cluster).orElseThrow());
+            var tree = writer.existing("guard_live");
+            assertTrue(tree.isPresent());
+            refused(root("PUT", path, bi("environment", "guard_foreign", "parts", TrinoBackstop.partsJson(TrinoBackstop.suggested(2048)))), 409, "ENVIRONMENT_CHANGED");
+            assertEquals(saved, jdbi.withHandle(h -> TrinoBackstopWriter.stored(h, cluster).orElseThrow()));
+            assertEquals(tree, writer.existing("guard_live"));
+            assertEquals(0, rg.withHandle(h -> h.createQuery("SELECT COUNT(*) FROM resource_groups WHERE environment = 'guard_foreign'").mapTo(Integer.class).one()).intValue());
+
+            // Stage a previous release's four wrong rows and a matching foreign tree. Its numbers alone look in sync.
+            jdbi.useHandle(h -> h.execute("UPDATE uqp_trino_backstop SET environment = 'guard_foreign' WHERE cluster = ?", cluster));
+            rg.useHandle(h -> h.execute("UPDATE resource_groups SET environment = 'guard_foreign' WHERE environment = 'guard_live'"));
+            assertBackstopWritesRefused(cluster, "guard_foreign");
+            ok(root("PUT", path, valid));
+            assertEquals(4, count("SELECT COUNT(*) FROM uqp_trino_backstop WHERE cluster = 'guard-trino' AND environment = 'guard_live'"));
+            assertEquals(tree, writer.existing("guard_live"));
+
+            // The root still points at a matching live tree, but one child claims a different environment.
+            jdbi.useHandle(h -> h.execute("UPDATE uqp_trino_backstop SET environment = 'guard_foreign' WHERE cluster = ? AND part = 'analytic'", cluster));
+            String otherUrl = "http://127.0.0.1:" + trinoLocal.getAddress().getPort();
+            refused(root("PUT", "/api/v1/trino-backends", bi("name", cluster, "proxyTo", otherUrl)), 409, "BACKSTOP_INCOMPLETE");
+            assertEquals(url, text("SELECT backend_url FROM gateway_backend WHERE name = 'guard-trino'"));
+            assertBackstopWritesRefused(cluster, "guard_live");
+            ok(root("PUT", path, valid));
+            assertEquals(4, count("SELECT COUNT(*) FROM uqp_trino_backstop WHERE cluster = 'guard-trino' AND environment = 'guard_live'"));
+            assertEquals(tree, writer.existing("guard_live"));
+
+            // A failed or removed gateway registration may leave four intact configuration rows.
+            jdbi.useHandle(h -> h.execute("DELETE FROM gateway_backend WHERE name = ?", cluster));
+            assertBackstopWritesRefused(cluster, "guard_live");
+            ok(root("PUT", "/api/v1/trino-backends", bi("name", cluster, "proxyTo", url, "routingGroup", "bi", "backstop", parts)));
+            assertEquals(tree, writer.existing("guard_live"), "registration may retry against the verified coordinator");
+            ok(root("DELETE", "/api/v1/trino-backends/" + cluster, null));
+        }
+        finally {
+            coordinator.stop(0);
+        }
+    }
+
+    private static void assertBackstopWritesRefused(String cluster, String environment)
+            throws Exception
+    {
+        Answer listing = root("GET", "/api/v1/trino-backstop", null);
+        ok(listing);
+        List<String> statuses = new ArrayList<>();
+        listing.json().path("clusters").forEach(row -> {
+            if (cluster.equals(row.path("cluster").asText())) {
+                statuses.add(row.path("sync").asText());
+            }
+        });
+        assertEquals(1, statuses.size());
+        assertFalse(statuses.contains("IN_SYNC"), "the rows and the tree agree, but this cluster does not own that binding");
+        String changed = "SELECT hard_concurrency_limit FROM resource_groups WHERE name = 'global' AND environment = ?";
+        rg.useHandle(h -> h.execute("UPDATE resource_groups SET hard_concurrency_limit = 12345 WHERE name = 'global' AND environment = ?", environment));
+        Answer manual = root("POST", "/api/v1/trino-backstop/" + cluster + "/apply", null);
+        assertTrue(manual.status() == 409 || manual.status() == 404, String.valueOf(manual.json()));
+        assertEquals(12345, rg.withHandle(h -> h.select(changed, environment).mapTo(Integer.class).one()).intValue());
+        writer.reconcileAll();
+        assertEquals(12345, rg.withHandle(h -> h.select(changed, environment).mapTo(Integer.class).one()).intValue());
+    }
+
+    @Test
+    @Order(21)
+    void manualApplyChecksTheAddressAgainAfterAnUnlockedNetworkProbe()
+            throws Exception
+    {
+        String cluster = "probe-race";
+        AtomicBoolean pause = new AtomicBoolean();
+        CountDownLatch requested = new CountDownLatch(1);
+        CountDownLatch resume = new CountDownLatch(1);
+        HttpServer coordinator = HttpServer.create(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0), 0);
+        coordinator.createContext("/v1/info", ex -> {
+            if (pause.get()) {
+                requested.countDown();
+                try {
+                    if (!resume.await(8, TimeUnit.SECONDS)) {
+                        reply(ex, 503, "{}");
+                        return;
+                    }
+                }
+                catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    ex.close();
+                    return;
+                }
+            }
+            reply(ex, 200, "{\"environment\":\"probe_race\"}");
+        });
+        coordinator.start();
+        try (var worker = Executors.newVirtualThreadPerTaskExecutor()) {
+            String url = "http://127.0.0.1:" + coordinator.getAddress().getPort();
+            ok(root("PUT", "/api/v1/trino-backends", bi("name", cluster, "proxyTo", url, "routingGroup", "bi", "memoryMb", 1024)));
+            rg.useHandle(h -> h.execute("UPDATE resource_groups SET hard_concurrency_limit = 12345 WHERE name = 'global' AND environment = 'probe_race'"));
+            pause.set(true);
+            var apply = worker.submit(() -> root("POST", "/api/v1/trino-backstop/" + cluster + "/apply", null));
+            try {
+                assertTrue(requested.await(5, TimeUnit.SECONDS), "the old coordinator received the request");
+                rg.useHandle(h -> {
+                    assertTrue(h.select("SELECT pg_try_advisory_lock(hashtext(?))", TrinoBackstopWriter.LOCK_NAME).mapTo(Boolean.class).one(),
+                            "another connection can take the global RG lock while /v1/info is pending");
+                    h.select("SELECT pg_advisory_unlock(hashtext(?))", TrinoBackstopWriter.LOCK_NAME).mapTo(Boolean.class).one();
+                });
+                jdbi.useHandle(h -> {
+                    h.execute("SET lock_timeout = '2s'");
+                    assertEquals(1, h.execute("UPDATE gateway_backend SET backend_url = ? WHERE name = ?",
+                            "http://127.0.0.1:" + trinoLocal.getAddress().getPort(), cluster));
+                });
+            }
+            finally {
+                resume.countDown();
+            }
+            Answer result = apply.get(10, TimeUnit.SECONDS);
+            refused(result, 409, "BACKSTOP_NOT_APPLIED");
+            assertEquals("ENVIRONMENT_CHANGED", result.json().path("cause").asText());
+            assertEquals(12345, rg.withHandle(h -> h.select("SELECT hard_concurrency_limit FROM resource_groups WHERE name = 'global' AND environment = 'probe_race'")
+                    .mapTo(Integer.class).one()).intValue());
+        }
+        finally {
+            resume.countDown();
+            coordinator.stop(0);
+            jdbi.useTransaction(h -> {
+                h.execute("DELETE FROM uqp_trino_backstop WHERE cluster = ?", cluster);
+                h.execute("DELETE FROM gateway_backend WHERE name = ?", cluster);
+            });
+            rg.useHandle(h -> h.execute("DELETE FROM resource_groups WHERE environment = 'probe_race'"));
+        }
     }
 
     // ------------------------------------------------------------------ allowed networks

@@ -400,11 +400,11 @@ function describeAction(e) {
   return `清零 ${rg} ${who}${when}的 ${meter} 用量`;
 }
 
-/** 记录里的结果是 {status, body}（网关的回答），或 {status: null, error}（没连上网关）。 */
+/** 旧的 I/O 错误和新记录的 UNCONFIRMED 均没有可核实的网关响应。 */
 function describeResult(e) {
   let r = asObject(e.result);
   if (!r) return isNil(e.result) || e.result === '' ? '—' : String(e.result);
-  if (isNil(r.status) && r.error) return status('error', '没连上网关');
+  if (r.state === 'UNCONFIRMED' || (isNil(r.status) && r.error)) return status('warn', '结果未确认');
   const inner = asObject(r.body);
   if (inner) r = { ...inner, status: r.status };
   if (!isNil(r.clearedMs)) return `清掉 ${fmtMs(r.clearedMs)}`;
@@ -422,6 +422,7 @@ function logTable(entries) {
     empty: emptyContent('还没有清零或释放占位的记录。'),
     footer: entries.length >= 100 ? '只列最近 100 条' : null,
     columns: [
+      { label: '记录号', priority: 3, render: (e) => e.id },
       { label: '时间', render: (e) => h('span', { class: 'nowrap', title: fmtFull(e.createdAt) }, fmtDateTime(e.createdAt)) },
       { label: '操作人', render: (e) => fmtOperator(e.operator) },
       showTenantColumn() ? { label: '租户', priority: 3, render: (e) => (e.tenant ? tenantName(e.tenant) : '—') } : null,

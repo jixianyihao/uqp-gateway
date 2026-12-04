@@ -69,7 +69,22 @@ public final class UqpModels
             String statefulSet,
             String headlessService,
             int port,
-            SelectionStrategy strategy) {}
+            SelectionStrategy strategy)
+    {
+        public boolean servesEntry(String expectedEntry)
+        {
+            return expectedEntry.equalsIgnoreCase(entry) && ("DB".equalsIgnoreCase(kind) || "SPARK".equalsIgnoreCase(kind));
+        }
+
+        public boolean supports(EngineType engine)
+        {
+            return switch (engine) {
+                case SPARK -> "SPARK".equalsIgnoreCase(kind);
+                case MYSQL, CLICKHOUSE, DORIS -> "DB".equalsIgnoreCase(kind);
+                case TRINO -> false;
+            };
+        }
+    }
 
     public record ServiceAccountMeta(
             String account,
@@ -269,7 +284,26 @@ public final class UqpModels
             Set<String> dataRoles,
             Map<String, String> attributes) {}
 
-    public record TableAccess(String permissionName, String schema, String table, boolean write) {}
+    public record TableId(String permissionName, String schema, String table)
+    {
+        public String fullName()
+        {
+            return displayPart(permissionName) + "." + displayPart(schema) + "." + displayPart(table);
+        }
+
+        private static String displayPart(String part)
+        {
+            return part.contains(".") || part.contains("\"") ? "\"" + part.replace("\"", "\"\"") + "\"" : part;
+        }
+    }
+
+    public record TableAccess(String permissionName, String schema, String table, boolean write)
+    {
+        public TableId tableId()
+        {
+            return new TableId(permissionName, schema, table);
+        }
+    }
 
     public record TableGrantResult(String fullName, boolean write, boolean allowed, List<String> grantedBy) {}
 

@@ -168,14 +168,97 @@ class TestUqpServingSnapshotStore
         // The broken answers' ETag was not remembered: the first good pull was unconditional
         assertThat(requests.getLast()).containsEntry("If-None-Match", "null");
 
-        // An unchanged snapshot (304) confirms it: the age restarts and the cache's time moves on for the next restart
-        Files.setLastModifiedTime(cacheFile(), FileTime.from(Instant.now().minusSeconds(3600)));
+        // A 304 confirms the running instance only. A restart reports the last complete write.
+        FileTime lastWrite = FileTime.fromMillis(System.currentTimeMillis() - 3_600_000);
+        Files.setLastModifiedTime(cacheFile(), lastWrite);
         answer.set(new Answer(304, "", "\"e1\""));
         store.refreshQuietly();
         assertThat(requests.getLast()).containsEntry("If-None-Match", "\"e1\"");
         assertThat(store.getSnapshot().version()).isEqualTo("live-0123456789abcdef");
         assertThat(store.getSnapshotAgeSeconds()).isBetween(0L, 5L);
-        assertThat(Files.getLastModifiedTime(cacheFile()).toInstant()).isAfter(Instant.now().minusSeconds(60));
+        assertThat(Files.getLastModifiedTime(cacheFile())).isEqualTo(lastWrite);
+        UqpServingSnapshotStore restarted = store("", "console");
+        restarted.loadLocalCopy();
+        assertThat(restarted.getSource()).contains(Source.CACHE);
+        assertThat(restarted.getSnapshotAgeSeconds()).isBetween(3595L, 3660L);
+    }
+
+    @Test
+    void aFailedAtomicReplaceForcesAFullDownloadAndRepairsTheCache()
+            throws Exception
+    {
+        store = store(consoleUrl(), "console");
+        store.refreshQuietly();
+        Path cache = cacheFile();
+        Path previous = dir.resolve("last-good.json");
+        Files.move(cache, previous);
+        // A nonempty directory makes the rename fail even when the tests run as root.
+        Files.createDirectory(cache);
+        Path blocker = Files.createFile(cache.resolve("occupied"));
+        Path otherWriter = Files.writeString(cache.resolveSibling(cache.getFileName() + ".tmp"), "other writer");
+
+        String newer = CONSOLE_SNAPSHOT.replace("live-0123456789abcdef", "live-2");
+        answer.set(new Answer(200, newer, "\"e2\""));
+        store.refreshQuietly();
+        assertThat(requests.getLast()).containsEntry("If-None-Match", "\"e1\"");
+        assertThat(store.getSnapshot().version()).isEqualTo("live-2");
+        assertThat(store.getReloadFailures()).isEqualTo(1);
+        assertThat(Files.readString(otherWriter)).isEqualTo("other writer");
+        try (var entries = Files.list(cache.getParent())) {
+            assertThat(entries.toList()).containsExactlyInAnyOrder(cache, otherWriter);
+        }
+
+        Files.delete(blocker);
+        Files.delete(cache);
+        Files.move(previous, cache);
+        answer.set(new Answer(304, "", "\"e2\""));
+        store.refreshQuietly();
+        assertThat(requests.getLast()).containsEntry("If-None-Match", "null");
+        assertThat(store.getReloadFailures()).isEqualTo(2);
+        assertThat(Files.readString(cache)).isEqualTo(CONSOLE_SNAPSHOT);
+
+        answer.set(new Answer(200, newer, "\"e2\""));
+        store.refreshQuietly();
+        assertThat(requests.getLast()).containsEntry("If-None-Match", "null");
+        assertThat(Files.readString(cache)).isEqualTo(newer);
+        answer.set(new Answer(304, "", "\"e2\""));
+        store.refreshQuietly();
+        assertThat(requests.getLast()).containsEntry("If-None-Match", "\"e2\"");
+        assertThat(store.getReloadFailures()).isEqualTo(2);
+
+        UqpServingSnapshotStore restarted = store("", "console");
+        restarted.loadLocalCopy();
+        assertThat(restarted.getSource()).contains(Source.CACHE);
+        assertThat(restarted.getSnapshot().version()).isEqualTo("live-2");
+    }
+
+    @Test
+    void a304CannotRenewAnotherReplicasCacheOrConfirmAMismatchedEtag()
+            throws Exception
+    {
+        store = store(consoleUrl(), "console");
+        store.refreshQuietly();
+        UqpServingSnapshotStore other = store(consoleUrl(), "console");
+        String newer = CONSOLE_SNAPSHOT.replace("live-0123456789abcdef", "live-2");
+        answer.set(new Answer(200, newer, "\"e2\""));
+        other.refreshQuietly();
+        FileTime lastWrite = FileTime.fromMillis(System.currentTimeMillis() - 3_600_000);
+        Files.setLastModifiedTime(cacheFile(), lastWrite);
+
+        answer.set(new Answer(304, "", "\"e1\""));
+        store.refreshQuietly();
+        assertThat(store.getReloadFailures()).isZero();
+        assertThat(Files.readString(cacheFile())).isEqualTo(newer);
+        assertThat(Files.getLastModifiedTime(cacheFile())).isEqualTo(lastWrite);
+
+        answer.set(new Answer(304, "", "\"e2\""));
+        store.refreshQuietly();
+        assertThat(requests.getLast()).containsEntry("If-None-Match", "\"e1\"");
+        assertThat(store.getReloadFailures()).isEqualTo(1);
+        answer.set(new Answer(200, newer, "\"e2\""));
+        store.refreshQuietly();
+        assertThat(requests.getLast()).containsEntry("If-None-Match", "null");
+        assertThat(store.getSnapshot().version()).isEqualTo("live-2");
     }
 
     @Test

@@ -12,7 +12,7 @@ import io.uqp.console.tenant.TrinoBackstop.Cluster;
 import io.uqp.console.tenant.TrinoBackstop.Numbers;
 import io.uqp.console.tenant.TrinoBackstop.Part;
 import io.uqp.console.tenant.TrinoBackstopWriter;
-import io.uqp.console.tenant.TrinoInfoClient;
+import io.uqp.console.tenant.TrinoBackstopWriter.Target;
 import io.uqp.console.validation.Validation;
 import jakarta.validation.constraints.NotBlank;
 import jakarta.validation.constraints.Pattern;
@@ -47,14 +47,12 @@ public final class TrinoBackstopHandler
     private final Jdbi jdbi;
     private final AuditLog audit;
     private final TrinoBackstopWriter writer;
-    private final TrinoInfoClient info;
 
-    public TrinoBackstopHandler(Jdbi jdbi, AuditLog audit, TrinoBackstopWriter writer, TrinoInfoClient info)
+    public TrinoBackstopHandler(Jdbi jdbi, AuditLog audit, TrinoBackstopWriter writer)
     {
         this.jdbi = jdbi;
         this.audit = audit;
         this.writer = writer;
-        this.info = info;
     }
 
     public void register(Router router, Restorers restorers)
@@ -75,7 +73,7 @@ public final class TrinoBackstopHandler
                 }
                 return;
             }
-            store(h, user, cluster, TrinoBackstop.parseEnvironment(value.path("environment").asText("")), TrinoBackstop.parseParts(value.get("parts")));
+            store(h, user, cluster, TrinoBackstop.parseEnvironment(value.path("environment").asText("")), TrinoBackstop.parseParts(value.get("parts")), null);
             // The writer reads the numbers on its own connection, so it writes once they are committed.
             h.afterCommit(() -> {
                 try {
@@ -148,12 +146,7 @@ public final class TrinoBackstopHandler
         ConsoleUser user = req.user();
         String environment = TrinoBackstop.parseEnvironment(Validation.bind(body, EnvironmentBody.class).environment());
         Map<Part, Numbers> parts = TrinoBackstop.parseParts(body.get("parts"));
-        jdbi.useTransaction(h -> {
-            if (Sql.tableExists(h, "gateway_backend") && !backends(h).containsKey(cluster)) {
-                throw ApiException.notFound("没有名为 " + cluster + " 的 Trino 集群，请先在「Trino 转发组」页面登记它");
-            }
-            store(h, user, cluster, environment, parts);
-        });
+        jdbi.useTransaction(h -> store(h, user, cluster, environment, parts, null));
         return write(user, cluster);
     }
 
@@ -161,7 +154,7 @@ public final class TrinoBackstopHandler
      * Stores (and audits) one cluster's numbers; the tree is written afterwards. The environment must not belong to
      * another cluster, and Trino must be able to load the tree.
      */
-    void store(Handle h, ConsoleUser user, String cluster, String environment, Map<Part, Numbers> parts)
+    void store(Handle h, ConsoleUser user, String cluster, String environment, Map<Part, Numbers> parts, Target registration)
     {
         user.requirePlatformAdmin("设置 Trino 集群兜底");
         Cluster wanted = new Cluster(cluster, environment, parts);
@@ -169,8 +162,6 @@ public final class TrinoBackstopHandler
         if (!problems.isEmpty()) {
             throw new ApiException(400, "BACKSTOP_INVALID", "这些数值写进 Trino 后 Trino 会读不了：" + String.join("；", problems), null, Map.of("problems", problems));
         }
-        h.createQuery("SELECT part FROM uqp_trino_backstop WHERE cluster = :c FOR UPDATE").bind("c", cluster).mapTo(String.class).list();
-        Optional<Cluster> before = TrinoBackstopWriter.stored(h, cluster);
         Optional<String> other = h.createQuery("SELECT cluster FROM uqp_trino_backstop WHERE environment = :e AND cluster <> :c ORDER BY cluster LIMIT 1")
                 .bind("e", environment)
                 .bind("c", cluster)
@@ -180,6 +171,11 @@ public final class TrinoBackstopHandler
             throw new ApiException(409, "ENVIRONMENT_TAKEN", "Trino 集群 " + other.get() + " 已经用了 environment " + environment
                     + "。每个 Trino 集群的 node.environment 要不一样，否则它们会共用一棵资源组树", "environment", Map.of("cluster", other.get()));
         }
+        Target target = registration != null ? registration : writer.registeredTarget(h, cluster);
+        target.requireEnvironment(environment);
+        TrinoBackstopWriter.checkBinding(h, target, registration != null);
+        h.createQuery("SELECT part FROM uqp_trino_backstop WHERE cluster = :c ORDER BY part FOR UPDATE").bind("c", cluster).mapTo(String.class).list();
+        Optional<Cluster> before = TrinoBackstopWriter.stored(h, cluster);
         for (Part p : Part.values()) {
             Numbers n = parts.get(p);
             var upsert = h.createUpdate("""
@@ -211,10 +207,15 @@ public final class TrinoBackstopHandler
     /** Writes the stored numbers into Trino's tables; the numbers are already saved when this fails. */
     Map<String, Object> write(ConsoleUser user, String cluster)
     {
+        return write(user, cluster, null);
+    }
+
+    Map<String, Object> write(ConsoleUser user, String cluster, String registrationUrl)
+    {
         user.requirePlatformAdmin("写入 Trino 集群兜底");
         TrinoBackstopWriter.Outcome outcome;
         try {
-            outcome = writer.apply(cluster);
+            outcome = registrationUrl == null ? writer.apply(cluster) : writer.applyBeforeRegistration(cluster, registrationUrl);
         }
         catch (ApiException e) {
             if ("NOT_FOUND".equals(e.code())) {
@@ -268,30 +269,20 @@ public final class TrinoBackstopHandler
     private Object environment(Request req)
     {
         String cluster = req.path("cluster");
-        String url = jdbi.withHandle(h -> Rows.text(backends(h).getOrDefault(cluster, Map.of()).get("backend_url")));
-        if (url == null) {
-            throw ApiException.notFound("没有名为 " + cluster + " 的 Trino 集群，请先在「Trino 转发组」页面登记它");
-        }
-        String environment = readEnvironment(cluster, url);
+        Target target = jdbi.withHandle(h -> writer.registeredTarget(h, cluster));
+        String environment = target.environment();
         Map<String, Object> out = new LinkedHashMap<>();
         out.put("cluster", cluster);
         out.put("environment", environment);
-        out.put("url", url);
+        out.put("url", target.url());
         out.put("existing", writer.existing(environment).map(TrinoBackstop::partsJson).orElse(null));
         return out;
     }
 
     /** {@code node.environment} from the coordinator's {@code GET /v1/info}; 502 TRINO_UNREACHABLE when unreadable. */
-    String readEnvironment(String cluster, String url)
+    Target probe(String cluster, String url)
     {
-        try {
-            return TrinoBackstop.parseEnvironment(info.environment(url));
-        }
-        catch (IOException | IllegalArgumentException e) {
-            log.warn("Could not read the environment of Trino cluster {} at {}: {}", cluster, url, e.toString());
-            throw new ApiException(502, "TRINO_UNREACHABLE", "读不到 Trino 集群 " + cluster + "（" + url + "）的 environment：" + e.getMessage()
-                    + "。请确认它在运行、控制台能访问它的 8080 端口");
-        }
+        return writer.probe(cluster, url);
     }
 
     /** The numbers already in Trino's database for an environment, when that tree has the fixed shape. */

@@ -20,6 +20,7 @@ import io.trino.gateway.uqp.config.UqpConfig;
 import io.trino.gateway.uqp.config.UqpModels.AccountType;
 import io.trino.gateway.uqp.config.UqpModels.AnalyticSnapshot;
 import io.trino.gateway.uqp.config.UqpModels.EnterpriseIdentity;
+import io.trino.gateway.uqp.config.UqpModels.TableAccess;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -124,6 +125,32 @@ class TestDefaultAccessAuthorizer
     private EnterpriseIdentity resolve()
     {
         return authorizer.resolveIdentity("alice", AccountType.PERSON, "ADHOC");
+    }
+
+    @Test
+    void responsesAndCachedGrantsMatchTheExactRequestedTable()
+            throws IOException
+    {
+        AtomicInteger requests = new AtomicInteger();
+        server.createContext("/authz/table-grants", exchange -> {
+            requests.incrementAndGet();
+            respond(exchange, 200, """
+                    {"grants":[{"permissionName":"c48","schema":"A.B","table":"Orders","read":["r_vip"],"write":[]}]}
+                    """);
+        });
+        EnterpriseIdentity identity = resolve();
+        TableAccess granted = new TableAccess("c48", "A.B", "Orders", false);
+        TableAccess differentCase = new TableAccess("c48", "A.B", "orders", false);
+        TableAccess differentParts = new TableAccess("c48", "A", "B.Orders", false);
+
+        assertThat(authorizer.authorizeTables(identity, List.of(differentCase)).allowed()).isFalse();
+        assertThat(authorizer.authorizeTables(identity, List.of(granted)).allowed()).isTrue();
+        assertThat(requests.get()).isEqualTo(2); // the unsolicited table in the first response was not cached
+        assertThat(authorizer.authorizeTables(identity, List.of(granted)).allowed()).isTrue();
+        assertThat(requests.get()).isEqualTo(2);
+        var combined = authorizer.authorizeTables(identity, List.of(granted, differentCase, differentParts));
+        assertThat(combined.allowed()).isFalse();
+        assertThat(combined.deniedTables()).containsExactly("c48.\"A.B\".orders(READ)", "c48.A.\"B.Orders\"(READ)");
     }
 
     private void advance(Duration duration)

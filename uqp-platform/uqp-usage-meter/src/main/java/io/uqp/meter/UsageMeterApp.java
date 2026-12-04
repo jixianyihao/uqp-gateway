@@ -7,6 +7,7 @@ import org.apache.commons.pool2.impl.GenericObjectPoolConfig;
 import org.apache.kafka.clients.consumer.ConsumerConfig;
 import org.apache.kafka.clients.consumer.KafkaConsumer;
 import org.apache.kafka.common.serialization.StringDeserializer;
+import org.apache.kafka.common.utils.Utils;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import redis.clients.jedis.Connection;
@@ -31,7 +32,7 @@ import java.util.concurrent.TimeUnit;
 /**
  * Kafka consumer of {@code uqp-audit-trino} and {@code uqp-audit-adapter} completion records (LLD §3.4):
  * adds Trino CPU and Spark occupancy to the Redis day buckets once per query and releases any
- * concurrency slot the gateway still holds. Serves {@code /livez} and {@code /metrics}.
+ * concurrency slot the gateway still holds. Serves {@code /livez}, {@code /readyz} and {@code /metrics}.
  */
 public final class UsageMeterApp
 {
@@ -44,6 +45,7 @@ public final class UsageMeterApp
     {
         String bootstrap = env("UQP_KAFKA_BOOTSTRAP_SERVERS", "uqp-kafka.uqp.svc.cluster.local:9092");
         String groupId = env("UQP_KAFKA_GROUP_ID", "uqp-usage-meter");
+        Properties kafkaConfig = consumerProperties(bootstrap, groupId, env("UQP_KAFKA_CLIENT_CONFIG_FILE", ""));
         List<String> topics = Arrays.stream(env("UQP_KAFKA_TOPICS", "uqp-audit-trino,uqp-audit-adapter").split(","))
                 .map(String::trim)
                 .filter(s -> !s.isEmpty())
@@ -56,7 +58,7 @@ public final class UsageMeterApp
         GenericObjectPoolConfig<Connection> poolConfig = new GenericObjectPoolConfig<>();
         poolConfig.setMaxTotal(4);
         UnifiedJedis redis = new JedisPooled(poolConfig, redisUri, 2_000);
-        KafkaConsumer<String, String> consumer = new KafkaConsumer<>(consumerProperties(bootstrap, groupId));
+        KafkaConsumer<String, String> consumer = new KafkaConsumer<>(kafkaConfig);
         MeterMetrics metrics = new MeterMetrics(clock);
         MeterLoop loop = new MeterLoop(consumer, new UsageStore(redis), metrics, dayOffset, clock);
         HttpServer http = startHttp(port, loop, metrics);
@@ -94,9 +96,10 @@ public final class UsageMeterApp
         }
     }
 
-    static Properties consumerProperties(String bootstrap, String groupId)
+    static Properties consumerProperties(String bootstrap, String groupId, String clientConfigFile)
+            throws IOException
     {
-        Properties p = new Properties();
+        Properties p = clientConfigFile.isBlank() ? new Properties() : Utils.loadProps(clientConfigFile);
         p.put(ConsumerConfig.BOOTSTRAP_SERVERS_CONFIG, bootstrap);
         p.put(ConsumerConfig.GROUP_ID_CONFIG, groupId);
         p.put(ConsumerConfig.KEY_DESERIALIZER_CLASS_CONFIG, StringDeserializer.class.getName());
@@ -115,6 +118,11 @@ public final class UsageMeterApp
     {
         HttpServer server = HttpServer.create(new InetSocketAddress(port), 0);
         server.createContext("/livez", ex -> livez(ex, loop, metrics));
+        server.createContext("/readyz", ex -> {
+            MeterLoop.Readiness state = loop.readiness();
+            sendHealth(ex, state.ready(), "{\"ready\":" + state.ready() + ",\"kafkaReady\":" + state.kafkaReady()
+                    + ",\"redisReady\":" + state.redisReady() + "}");
+        });
         // The Prometheus client's own handler: text format by default, OpenMetrics when the scraper asks.
         server.createContext("/metrics", new MetricsHandler(metrics.registry));
         server.setExecutor(Executors.newVirtualThreadPerTaskExecutor());
@@ -128,9 +136,15 @@ public final class UsageMeterApp
         boolean live = loop.live();
         String body = "{\"status\":\"" + (live ? "ok" : "down") + "\",\"lastPollAgeSeconds\":" + loop.lastPollAgeMs() / 1000.0
                 + ",\"lagSeconds\":" + metrics.lagSeconds() + "}";
+        sendHealth(ex, live, body);
+    }
+
+    private static void sendHealth(HttpExchange ex, boolean healthy, String body)
+            throws IOException
+    {
         byte[] bytes = body.getBytes(StandardCharsets.UTF_8);
         ex.getResponseHeaders().set("Content-Type", "application/json");
-        ex.sendResponseHeaders(live ? 200 : 503, bytes.length);
+        ex.sendResponseHeaders(healthy ? 200 : 503, bytes.length);
         try (OutputStream os = ex.getResponseBody()) {
             os.write(bytes);
         }

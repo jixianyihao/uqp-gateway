@@ -34,35 +34,59 @@ final class UsageStore
 
     private static final DateTimeFormatter DAY = DateTimeFormatter.BASIC_ISO_DATE;
 
-    // KEYS: slot record, tombstone. Takes the gateway's slot record of a finished query; if the gateway
-    // has not bound it yet, leaves a tombstone so that its bind releases the slot at once.
+    // KEYS: slot record, tombstone. Mark the record so renewals stop but retries can still read its sets.
+    // The tombstone prevents a bind racing with the final deletion from recreating the slot.
     // Returns rg, acct, pool, tenant, engine; '' for a field the record lacks (records from before tenants).
     // One HGET per field: jedis-mock, used by the tests, misreads an HMGET reply after an empty value.
     private static final Script CLAIM_SLOT = new Script("""
+            local v = {}
             if redis.call('EXISTS', KEYS[1]) == 1 then
-              local v = {}
               for i, f in ipairs({'rg', 'acct', 'pool', 'tenant', 'engine'}) do
                 v[i] = redis.call('HGET', KEYS[1], f) or ''
               end
-              redis.call('DEL', KEYS[1])
-              return v
+              redis.call('HSET', KEYS[1], 'releasing', '1')
             end
             redis.call('SET', KEYS[2], '1', 'EX', ARGV[1])
-            return {}
+            return v
+            """);
+
+    // Renew the tombstone on removal in case a cross-slot cleanup took longer than its original TTL.
+    private static final Script FINISH_RELEASE = new Script("""
+            if redis.call('HGET', KEYS[1], 'releasing') ~= '1' then return 0 end
+            redis.call('SET', KEYS[2], '1', 'EX', ARGV[1])
+            return redis.call('DEL', KEYS[1])
             """);
 
     // KEYS (all in {rg}): group set, account set [, dedupe mark, group day total, account day totals].
-    // ARGV: queryId, account, usageMs, expireAt (unix seconds).
+    // ARGV: queryId, account, usageMs, expireAt (unix seconds), largest total to which usageMs can be added.
     private static final Script RECORD_USAGE = new Script("""
             redis.call('ZREM', KEYS[1], ARGV[1])
             redis.call('ZREM', KEYS[2], ARGV[1])
-            if tonumber(ARGV[3]) <= 0 then return {'NOT_METERED'} end
-            if not redis.call('SET', KEYS[3], '1', 'NX') then return {'DUPLICATE'} end
-            redis.call('EXPIREAT', KEYS[3], ARGV[4])
+            if ARGV[3] == '0' then return {'NOT_METERED'} end
+            if redis.call('EXISTS', KEYS[3]) == 1 then return {'DUPLICATE'} end
+
+            -- Redis does not roll back a script on error. Check both buckets before changing either.
+            -- Lua numbers cannot distinguish adjacent integers above 2^53.
+            local function exceeds(digits, limit)
+              return #digits > #limit or (#digits == #limit and digits > limit)
+            end
+            local function checkTotal(value)
+              if not value or value == '0' then return end
+              local negative = value:sub(1, 1) == '-'
+              local digits = negative and value:sub(2) or value
+              local maxDigits = negative and '9223372036854775808' or '9223372036854775807'
+              if not digits:match('^[1-9][0-9]*$') or exceeds(digits, maxDigits) then
+                error('not an integer or out of range')
+              end
+              if not negative and exceeds(digits, ARGV[5]) then error('increment would overflow') end
+            end
+            checkTotal(redis.call('GET', KEYS[4]))
+            checkTotal(redis.call('HGET', KEYS[5], ARGV[2]))
             redis.call('INCRBY', KEYS[4], ARGV[3])
             redis.call('EXPIREAT', KEYS[4], ARGV[4])
             redis.call('HINCRBY', KEYS[5], ARGV[2], ARGV[3])
             redis.call('EXPIREAT', KEYS[5], ARGV[4])
+            redis.call('SET', KEYS[3], '1', 'EXAT', ARGV[4])
             return {'METERED'}
             """);
 
@@ -100,6 +124,16 @@ final class UsageStore
         this.redis = requireNonNull(redis, "redis is null");
     }
 
+    boolean reachable()
+    {
+        try {
+            return "PONG".equals(redis.ping());
+        }
+        catch (JedisException ignored) {
+            return false;
+        }
+    }
+
     /**
      * Releases the query's concurrency slot the way the gateway does (slot record, group, account,
      * Spark pool and tenant sets) and adds its usage to the bucket of {@code day}, at most once per query.
@@ -107,24 +141,25 @@ final class UsageStore
     Result apply(MeterEvent e, LocalDate day, long expireAtEpochSec)
     {
         String qid = e.queryId();
-        // Take the slot record first: a renewal racing with this release then finds nothing to renew.
-        Slot slot = Slot.of((List<?>) eval(CLAIM_SLOT, claimKeys(qid), List.of(Integer.toString(TOMBSTONE_TTL_SEC))));
-        // Free what the record names before anything else can fail: a retry finds no record, and the event
-        // does not name the tenant's set (LLD §3.3: that member would wait out its expiry).
+        List<String> slotKeys = claimKeys(qid);
+        List<String> ttl = List.of(Integer.toString(TOMBSTONE_TTL_SEC));
+        Slot slot = Slot.of((List<?>) eval(CLAIM_SLOT, slotKeys, ttl));
         if (slot != null) {
             for (String set : releaseSets(slot, e)) {
                 redis.zrem(set, qid);
             }
         }
-        boolean meter = e.usageMs() > 0 && !MeterEvent.NONE.equals(e.meter());
-        List<?> reply = (List<?>) eval(RECORD_USAGE, usageKeys(e, day, meter),
-                List.of(qid, e.account(), Long.toString(meter ? e.usageMs() : 0), Long.toString(expireAtEpochSec)));
-        // Without a slot record (released by the gateway, or taken by an earlier attempt) the event's
-        // own pool is used, so a retry still frees it.
+        long usageMs = MeterEvent.NONE.equals(e.meter()) ? 0 : Math.max(0, e.usageMs());
+        List<?> reply = (List<?>) eval(RECORD_USAGE, usageKeys(e, day, usageMs > 0),
+                List.of(qid, e.account(), Long.toString(usageMs), Long.toString(expireAtEpochSec), Long.toString(Long.MAX_VALUE - usageMs)));
+        // Older records and completions arriving before bind can name a pool only in the event.
         if ((slot == null || slot.pool().isEmpty()) && !e.sparkPool().isEmpty()) {
             redis.zrem(poolSetKey(e.sparkPool()), qid);
         }
-        return new Result(Status.valueOf(str(reply.get(0))), slot != null);
+        // RECORD_USAGE also releases the event's group and account on duplicate and zero-usage events.
+        // Only the final removal counts, even when another meter or gateway is releasing the same query.
+        boolean released = slot != null && Long.valueOf(1).equals(eval(FINISH_RELEASE, slotKeys, ttl));
+        return new Result(Status.valueOf(str(reply.get(0))), released);
     }
 
     /**

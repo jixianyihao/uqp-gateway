@@ -230,7 +230,7 @@ def _reject_in_table(dialect: str, root: exp.Expression) -> None:
 
 def _reject_nested_statements(root: exp.Expression) -> None:
     for node in root.walk():
-        if node is root:
+        if node is root or type(node) is exp.Literal:
             continue
         if isinstance(node, exp.Into):
             raise Rejected("UNSUPPORTED_STATEMENT", "不支持 SELECT … INTO")
@@ -260,7 +260,7 @@ def _collect_tables(dialect: str, root: exp.Expression, default_schema: str, wri
             continue
         schema = table.db or default_schema
         _check_system_table(dialect, schema, table.name)
-        key = (schema.lower(), table.name.lower())
+        key = (schema, table.name)
         if access_by_key.get(key) != "WRITE":
             access_by_key[key] = "WRITE" if write else "READ"
     return [{"schema": s, "table": t, "access": a} for (s, t), a in sorted(access_by_key.items())]
@@ -281,7 +281,7 @@ def _delete_target_refs(delete: exp.Delete) -> set[int]:
     refs = delete.args.get("tables") or []
     if not refs:
         return set()
-    names: set[str] = set()
+    names: set[tuple[str, str]] = set()
     for arg in ("this", "using"):
         source = delete.args.get(arg)
         if source is None:
@@ -289,12 +289,12 @@ def _delete_target_refs(delete: exp.Delete) -> set[int]:
         for table in source.find_all(exp.Table):
             if _has_ancestor(table, delete, exp.Query):
                 continue
-            names.add(table.name.lower())
+            names.add(("", table.name))
             if table.alias:
-                names.add(table.alias.lower())
+                names.add(("", table.alias))
             if table.db:
-                names.add(f"{table.db}.{table.name}".lower())
-    return {id(ref) for ref in refs if (f"{ref.db}.{ref.name}" if ref.db else ref.name).lower() in names}
+                names.add((table.db, table.name))
+    return {id(ref) for ref in refs if (ref.db, ref.name) in names}
 
 
 def _is_cte_reference(table: exp.Table) -> bool:

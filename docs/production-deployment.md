@@ -1,0 +1,179 @@
+# UQP 生产部署与企业接入手册
+
+面向发布运维、公共数据库团队、身份权限团队和首个业务租户。UQP 团队交付两个查询入口、控制台、适配器、解析器和计量器，并负责租户专属 Spark Connect 池。本文约定已有公共服务怎样接入。部署命令使用 Bash，示例中的租户名、域名、仓库和存储前缀均须替换为现场值。
+
+## 1. 申请资源与分工
+
+| 负责人 | 上线前交付 | 消费方 |
+|---|---|---|
+| K8s 平台 | 应用命名空间、租户池命名空间、可执行 NetworkPolicy 的 CNI、内部 DNS、镜像仓库、入口与证书、Secret 分发、监控采集 | UQP 应用与租户计算池 |
+| 公共 Redis | 单分片高可用主从、自动切主、固定可写域名、应用账号、TLS 信任链、内存和备份策略 | 分析 Gateway、Usage Meter |
+| 公共 PG | 独立 UQP 配置库或专用 schema、应用角色、发布连接、备份恢复点；另提供 Trino 实际使用的资源组库连接 | 分析 Gateway、Console；资源组库只向需要的服务授权 |
+| 公共 Kafka | broker、TLS/SASL 资料、三个审计主题、保留期、环境独立的消费组及对应 ACL；启用在线补录时申请独立恢复主题 | Gateway、Adapter、Trino 写事件，在线 Meter 和历史归档各自消费 |
+| 企业身份与权限团队 | SSO 校验地址和 audience、HR 组织接口、账号角色和表授权接口、联调账号、允许和拒绝样例 | 分析 Gateway、Console |
+| 数据与对象存储团队 | Trino 协调器及其转发验签、完成事件 listener；MySQL、Doris、ClickHouse 地址和业务账号；Hive Metastore URI、自建 S3 endpoint、region、bucket/prefix、租户 AK/SK 或等价身份 | Trino 转发组、DB Adapter、Spark 租户池 |
+
+基础清单含 5 个 Deployment（两个 Gateway、Console、SQL Parser、Usage Meter）及 3 个 StatefulSet（分析 DB、网站 DB、Spark Adapter）。示例每个 2 副本，合计 16 个应用 Pod，租户的 Spark Driver/Executor 另计。PG 保存配置，Redis 保存在线配额，分页结果依附处理查询的 Adapter Pod。需要长期查询和对账时，另部署用量归档 CronJob 及收据接收器，复用公共 Kafka、HMS 和 S3。历史明细、补录收据和归档位点均可保存在集群外，无须 K8s 持久卷。[基础渲染器](../uqp-platform/deploy/k8s-production/render.py) · [历史用量部署与恢复](../uqp-platform/deploy/usage-archive/README.md)
+
+## 2. 公共 Redis 选型
+
+**申请单分片、一主至少一副本、跨故障域自动切主的托管规格。应用只拿一个始终指向可写主节点的域名。** 托管服务内部可用 Sentinel 管理切主。当前 Gateway 使用 `JedisPool`、Meter 使用 `JedisPooled`，共同读取一个 Redis URI。Sentinel 节点列表或要求客户端处理 `MOVED/ASK` 的原生 Redis Cluster 节点列表都不适配这套发布配置。仅当供应商提供透明代理且已验证 Lua、事务语义所需的命令和切主重连时，再评估代理分片规格。[Gateway 客户端](../trino-gateway/uqp-gateway-plugin/src/main/java/io/trino/gateway/uqp/quota/RedisQuotaManager.java) · [Meter 客户端](../uqp-platform/uqp-usage-meter/src/main/java/io/uqp/meter/UsageMeterApp.java) · [Redis Sentinel](https://redis.io/docs/latest/operate/oss_and_stack/management/sentinel/) · [Redis Cluster 协议](https://redis.io/docs/latest/operate/oss_and_stack/reference/cluster-spec/)
+
+| 申请项 | 交付约定 |
+|---|---|
+| 地址和环境隔离 | 首选每环境独立的托管实例。若共用实例，划出独占逻辑库并核对供应商对 `SELECT` 的支持；应用键前缀固定为 `uqp:`，逻辑库也共用实例的内存、淘汰和故障域。两个服务使用相同库号和日期偏移。 |
+| 凭据 | 在 `uqp-redis-secret` 的 `uri` 键保存完整 URI，例如 `rediss://<user>:<encoded-password>@<writer-fqdn>:<port>/0`。特殊字符做 URL 编码，Gateway 与 Meter 的 JVM 均信任服务端 CA。当前客户端没有显式设置主机名校验器；有 SAN 校验要求时，需验证错误域名确实被拒，或接入已执行此校验的受控 TLS 代理。[Jedis 5.2 TLS 实现](https://github.com/redis/jedis/blob/v5.2.0/src/main/java/redis/clients/jedis/DefaultJedisSocketFactory.java#L82-L97) |
+| 用途和内存 | 保存配额占位、用量窗口和事件去重标记。结果页留在 Adapter。申请 `noeviction`，按峰值活跃查询和保留期内的计量事件估算内存，监控内存余量、拒写和副本延迟。 |
+| 权限和切主验收 | 将应用键权限限定到 `~uqp:*`，允许 `EVAL`、`EVALSHA` 及脚本实际使用的字符串、哈希、有序集合和过期命令，并允许 Meter 执行 `PING`。上线以真实占位、续租、释放、计量及去重验证 ACL。切主时保留在途查询，持续拉页，核对固定域名重连之后能写、新查询准入情况与用量差异。 |
+
+**业务取舍需在开流量前确认。** 当前分析 Gateway 遇到 Redis 占位异常会放行需要配额的新查询，并累计 `uqp_slot_bypassed_total`。如果业务要求故障时「只拒新、老查询继续取」，该版本需要先变更准入行为。主从异步复制也可能在切主时丢失近期写入，备份恢复和计量对账应由公共 Redis 与 UQP 团队联合演练。
+
+## 3. 公共 PostgreSQL 与凭据权限
+
+推荐在公共 PG 实例上为每套环境划出独立数据库，或使用专用 schema 和对象 owner。分析 Gateway 与 Console 读取相同的 `UQP_DB_URL`、`UQP_DB_USER` 和 `uqp-postgres-secret/password`。在同一库和 schema 中，Gateway 使用 `flyway_schema_history`，Console 使用 `uqp_schema_history`。首次安装和升级都会检查迁移，生产渲染关闭演示数据。
+
+| 连接 | 角色用途与边界 |
+|---|---|
+| UQP 配置库 | 应用角色需要 CONNECT、应用 schema 的 USAGE/CREATE，以及迁移既有自有对象、读写应用表和序列的权利。由 DBA 将 UQP 对象交给专用 owner；免授超级用户、建库及其他应用 schema 权限。当前部署由启动进程迁移，仅发运行时 DML 账号会阻碍首次安装或升级。 |
+| 配置库发布连接 | 执行拓扑初始化的角色需要数据库 TEMP，以及对 `uqp_spark_pool`、`uqp_adapter_group` 的读取、插入和加锁权限。应用 JDBC 与发布机的 `PGSERVICE` 都执行下方查询，核对同一数据库和 `current_schema()`。连接按现场要求校验 TLS 主机名和 CA。 |
+| Trino 资源组库 | Console 从独立 Secret `uqp-console-trino-rg` 中读取 `url/user/password`。DBA 提供目标 Trino 已使用的 `resource_groups`、`selectors` 表及所需结构，授权对应 schema 元数据可见、表读取/写入/行锁、生成主键所需序列及应用使用的 advisory lock。联调做一次资源组预览、应用和回读；只检查 Console 就绪不能验证这条连接。 |
+| 业务数据源 | MySQL、Doris、ClickHouse 的账号按 `(cid, usage)` 在 Console 登记，使用主密钥加密保存。分析与网站凭据分开，网站库账号由 DBA 限为只读；租户和终端用户无需拿到任何配置库账号。 |
+
+```sql
+SELECT current_database(), current_schema(), current_user;
+```
+
+备份交付物包括应用 schema、迁移历史和仍在使用的 Console 加密主密钥版本；恢复演练要能解密历史数据源凭据并读回实际业务探针。资源组库若由另一团队维护，切换前同时核对配置版本与 Trino 所用 environment。[Console 迁移](../uqp-platform/uqp-console/src/main/java/io/uqp/console/SchemaMigration.java) · [资源组写入实现](../uqp-platform/uqp-console/src/main/java/io/uqp/console/tenant/TrinoBackstopWriter.java)
+
+## 4. 企业登录、权限中心和租户集成
+
+个人或代表个人运行的 CLI 通过 HTTPS 把企业 token 交给分析网关。企业 SSO 给出账号，HR 给出组织，权限中心给出数据角色与表授权。**租户、专属计算池、资源组及其配额由 UQP 管理。** 接口实现方用同一个稳定账号 ID 贯通 SSO 的 `sub`、HR、数据角色、Console 成员和审计。
+
+| 系统 | UQP 发出的请求 | 成功响应示例及含义 |
+|---|---|---|
+| 企业 SSO | `POST <UQP_SSO_INTROSPECT_URL>`，表单 `token=<URL 编码的用户令牌>` | `{"active":true,"sub":"alice","aud":"uqp-gateway","exp":1893456000}`。使用现场约定的 `UQP_SSO_AUDIENCE`；`aud` 也支持字符串数组。无效 token 或错误 audience 首次校验返回 401，SSO 不可达时首次认证返回 503。 |
+| HR | `GET <UQP_HR_URL>/employees/{account}` | `{"employeeId":"E42","deptPath":["D1","D12"]}`。路径使用稳定部门 ID，按根到叶排列。404 表示查无此人，影响后面的租户匹配。 |
+| 权限中心 · 账号角色 | `GET <UQP_AUTHZ_URL>/accounts/{account}/data-roles` | `{"roles":["sales_reader"]}`。角色字符串与表授权中的角色原样匹配。 |
+| 权限中心 · 批量表授权 | `POST <UQP_AUTHZ_URL>/table-grants`，JSON 请求体 `{"tables":[{"permissionName":"warehouse","schema":"sales","table":"orders"}]}` | `{"grants":[{"permissionName":"warehouse","schema":"sales","table":"orders","read":["sales_reader"],"write":[]}]}`。每个业务表按实际读/写动作检查角色交集，JOIN 的每张表都要通过。未返回对应授权或无交集时查询报 `TABLE_DENIED`。 |
+
+与权限团队约定每个 catalog 对应的 `permissionName`。非 Trino 数据源有多个别名时，统一指向同一权限名。分析网关对上述外部调用默认超时 3 秒，Console 的 SSO 请求超时 5 秒。角色与表授权各缓存 60 秒。路由用的完整组织身份缓存 5 分钟，HR 或角色查询临时失败可复用一小时内的最后完整身份并短时重试。未命中授权缓存且权限服务不可用时，需表授权的查询可返回 `AUTHZ_UNAVAILABLE`。
+
+**个人 token 的有效期要单独签认。** 网关对首次认证成功的 token 建立默认 12 小时的本地复用窗口，当前实现未用企业 SSO 的 `exp` 截短该窗口，窗口内也不会逐次向 SSO 复核。急撤走 UQP 的按人吊销并核对快照生效。若企业要求每个请求严格遵守原 token 到期或即时撤权，上线前须解决这个差异。[身份校验](../trino-gateway/uqp-gateway-plugin/src/main/java/io/trino/gateway/uqp/auth/UqpAuthService.java) · [HR 与表权限客户端](../trino-gateway/uqp-gateway-plugin/src/main/java/io/trino/gateway/uqp/spi/DefaultAccessAuthorizer.java)
+
+上述默认客户端按约定发出表单或 JSON，使用 JVM 信任的 HTTPS 证书。若企业接口强制 OAuth 客户端凭据、额外签名头、专用 mTLS 客户端身份，或返回另一套字段，接入时由既有企业 API 代理做适配，或交付经联调的客户端实现。Gateway 与 Console 的登录分别经过各自的客户端，两处都要验收。
+
+**接入一个租户时，按以下顺序联调。**
+
+1. 平台管理员先登记计算目标，再在 Console 建租户，设置允许的 Trino 转发组及 Spark 池、该租户的默认资源组和并发/用量上限。分析入口的业务表授权由权限中心提供。确认 `public` 的默认资源和表授权符合未归属账号的预期。
+2. 在租户归属中登记个人账号或部门 ID。对个人，显式 `PERSON` 映射优先，其次沿 HR 的 `deptPath` 从叶向根查 `DEPT` 映射，均无匹配则归 `public`。服务账号使用在 Console 登记的租户。客户端传的用户名、CID 和 client tag 都不能作为租户归属凭据。[租户匹配实现](../trino-gateway/uqp-gateway-plugin/src/main/java/io/trino/gateway/uqp/tenant/TenantResolver.java)
+3. 分析入口使用个人 token 或 Console 签发给 `ETL`、`AGENT` 服务账号的 JWT。第三方网站使用独立的 `SERVING` 服务账号、来源网段、逐 CID 授权和网站只读凭据，从网站入口访问。网站 Gateway 验证 JWT 签名，并从经过内部认证的 Console HTTPS 接口拉取配置快照，检查账号状态和 CID 授权。企业 HR 和在线表权限查询在分析入口执行。服务账号的 owner、租户、凭据有效期和吊销责任人应随接入记录交接。
+4. 用真实企业身份验证四种结果：本租户允许表可读，另一张未授权表被拒，未归属账号落入预期的 `public` 策略，网站账号访问未授权 CID 被拒。分别以账号和查询 ID 核对租户、资源组及审计。若第三方已有自己的租户目录，维护其成员/部门到 UQP 的映射并演练转岗和离职；当前默认 HR 接口只提供组织路径。
+
+第三方租户目录接入可先由平台管理员在 Console 同步。自动化对接使用同一组管理接口。`POST /api/v1/tenants` 建租户，`POST /api/v1/tenants/{id}/members` 登记成员，例如 `{"kind":"DEPT","value":"D12"}`。已归属其他租户时 POST 返回 409。已批准的转移用同一路径的 PUT。服务账号通过 `/api/v1/service-accounts` 登记，`POST /api/v1/service-accounts/{account}/tokens` 签发。成员变更要求 Console 平台管理员身份，第三方应用日常查询使用自己的查询凭据。数据角色用于表授权，也可用于资源组匹配；Console 管理权限单独授予。[租户管理 API](../uqp-platform/uqp-console/src/main/java/io/uqp/console/api/TenantHandler.java) · [服务账号 API](../uqp-platform/uqp-console/src/main/java/io/uqp/console/api/ServiceAccountHandler.java)
+
+## 5. 租户 Spark Connect 池
+
+生产 Connect 版本目标为 **Apache Spark 4.3.0**。本节原有镜像、Iceberg 依赖组合与文中本地端到端及性能数据的验收基线是 **4.0.5**。发布 4.3 时应使用与目标 Spark/Scala 版本匹配的 Connect、Iceberg 运行包和 listener，并在这一组合上验收查询、CPU 事件及归档。Driver 采集与读取 Iceberg 的归档作业可以各自升级。[Spark 4.3.0 发布说明](https://spark.apache.org/releases/spark-release-4-3-0.html)
+
+每个隔离租户使用一个常驻 Connect Driver、一个专属 Spark Adapter 组和一把独立 token。Driver/Executor 由 UQP 计算平台团队部署；Hive Metastore 和 S3 只提供连接。首版用一个 Driver 和固定 Executor 数量。当前 UQP 渲染器只创建首组 Adapter，以下池部署参数由现场 GitOps 管理。
+
+| 池对象 | 配置约定 |
+|---|---|
+| Driver | 在租户计算命名空间运行单副本 Driver，采用 Recreate 或等效的单活更新方式。Pod 通过 `spec.serviceAccountName` 指定 Driver 身份，仅在本命名空间管理 Spark 所需的 Executor Pod 和配套对象；预建低权限 `spark-executor` 身份给 Executor。回连专用 Headless Service 只选择本池 Driver，开放 7078/7079，设置 `publishNotReadyAddresses: true` 使启动中的 Executor 能解析地址。 |
+| gRPC 和 token | Driver 从 Kubernetes Secret 注入 `SPARK_CONNECT_AUTHENTICATE_TOKEN`；对应 Adapter 从只读 Secret 挂载 `/etc/uqp/scs-token/token`。二者分属不同命名空间时，由密钥平台将同一池 token 同步至各自 Secret。Connect 客户端独立使用只发布 Ready 端点的内部 TLS Service，限制到对应 Adapter。若用同 Pod 的 HTTP/2 TLS 边车，Driver 将原生 gRPC 绑定到 loopback。Adapter 配 `sc://<池服务DNS>:443/;use_ssl=true`，私有 CA 用 `UQP_SPARK_CA_FILE`，证书 SAN 匹配服务 DNS。轮换时协调 Driver 重启、Adapter Secret 和在途查询。 |
+| 网络 | Connect 客户端端口只允许本池 Adapter。按端口分开放行池内 Driver RPC、BlockManager、Executor 间 shuffle、DNS、K8s API、HMS 和 S3。验证实际 CNI 阻断普通 Pod 和其他租户访问，同时允许本池 Executor 回连 Driver。 |
+| S3 权限 | 由数据团队为每租户分配 bucket/prefix 权限，查询账号按需授予 LIST/GET，承担写入的身份另约写权限。在 Driver 和 Executor 注入同一租户的 AWS 身份；S3 凭据、Connect token 和企业用户 token 各自独立。 |
+
+以下为 Driver 容器前台入口。由 Pod 注入 `POD_NAME`、`POD_NAMESPACE`（Downward API）、`DRIVER_DNS`（本池 Headless Service DNS）、`SPARK_IMAGE`（执行镜像 digest）；池参数文件只存非敏感配置。Driver 和 Executor 都使用固定依赖的内部镜像，包内包含 Spark 4.0.5、Scala 2.13、`iceberg-spark-runtime-4.0_2.13` 与 `iceberg-aws-bundle` 1.10.2。[Spark 官方启动脚本](https://github.com/apache/spark/blob/v4.0.5/sbin/start-connect-server.sh) · [Kubernetes client mode](https://spark.apache.org/docs/4.0.5/running-on-kubernetes.html#client-mode-networking)
+
+```bash
+exec /opt/spark/sbin/start-connect-server.sh --wait \
+  --master k8s://https://kubernetes.default.svc:443 --deploy-mode client \
+  --properties-file /etc/spark/pool/spark-defaults.conf \
+  --conf "spark.kubernetes.namespace=${POD_NAMESPACE:?}" \
+  --conf "spark.kubernetes.driver.pod.name=${POD_NAME:?}" \
+  --conf "spark.driver.host=${DRIVER_DNS:?}" \
+  --conf "spark.kubernetes.container.image=${SPARK_IMAGE:?}"
+```
+
+示例池参数如下，HMS、S3 地址、region 及寻址方式以提供方确认为准。Driver Pod 用 `secretKeyRef` 把租户 S3 Secret 注入 `AWS_ACCESS_KEY_ID`、`AWS_SECRET_ACCESS_KEY`；下列配置使 Executor 从同命名空间同一 Secret 获取对应值。私有 HTTPS CA 同时加入访问 S3 的 Driver 和 Executor 信任库。S3 兼容性验收要从已登记的 Iceberg 小表读取已知值；有写权限的测试前缀可另做写入后逐字节读回。
+
+```properties
+spark.driver.bindAddress                          0.0.0.0
+spark.driver.port                                 7078
+spark.blockManager.port                           7079
+spark.connect.grpc.binding.address                127.0.0.1
+spark.connect.grpc.binding.port                   15002
+spark.connect.session.manager.defaultSessionTimeout 4h
+spark.ui.enabled                                  false
+spark.executor.instances                          1
+spark.kubernetes.authenticate.executor.serviceAccountName spark-executor
+spark.sql.defaultCatalog                          ice
+spark.sql.catalog.ice                             org.apache.iceberg.spark.SparkCatalog
+spark.sql.catalog.ice.type                        hive
+spark.sql.catalog.ice.uri                         thrift://hms.example.internal:9083
+spark.sql.catalog.ice.warehouse                   s3://warehouse/tenant-a/
+spark.sql.catalog.ice.io-impl                     org.apache.iceberg.aws.s3.S3FileIO
+spark.sql.catalog.ice.s3.endpoint                 https://s3.example.internal
+spark.sql.catalog.ice.s3.path-style-access        true
+spark.sql.catalog.ice.client.region               us-east-1
+spark.kubernetes.executor.secretKeyRef.AWS_ACCESS_KEY_ID     pool-s3:access-key
+spark.kubernetes.executor.secretKeyRef.AWS_SECRET_ACCESS_KEY pool-s3:secret-key
+```
+
+此示例的 TLS 边车在 Pod 内转发至 `127.0.0.1:15002`，健康检查须走实际可达的入口。根据池预算设置 Driver/Executor 的 CPU、堆、堆外内存和临时磁盘。需要弹性时可启用 Executor 动态分配，显式设置 min/initial/max、shuffle tracking 并压测；Driver 重建后原会话与在途查询需要按失败处理。多个 Driver 并排挂在一个轮询 Service 后面不能保证会话连续。[Iceberg catalog 配置](https://iceberg.apache.org/docs/1.10.2/spark-configuration/) · [Iceberg S3 配置](https://iceberg.apache.org/docs/1.10.2/aws/) · [Spark 动态分配](https://spark.apache.org/docs/4.0.5/job-scheduling.html#dynamic-resource-allocation)
+
+增加第二个池时，为新 Adapter 组分配独立 StatefulSet、Headless Service、selector、网络策略、池 URL、Secret、组名和全局唯一的小写字母数字 slug。在 Console 建池，通过元数据发布登记 `uqp_adapter_group` 中池名、StatefulSet、Headless DNS、端口 8080 和策略，再将租户允许池、默认资源组或匹配规则、Spark 数据源 CID 关联起来。首装 SQL 固定首组三个工作负载名；新增池使用单独的元数据变更。上线用 A 租户凭据访问 B 池应失败，用 A 的企业身份经 Gateway 访问自己池的 Iceberg 表应成功。
+
+**按查询采集 executor CPU（可选）**。随租户 Connect Driver 镜像装入匹配 Spark 4.0.5 的 listener JAR 和 Kafka 客户端。以下设置加入该池的 `spark-defaults.conf`，已有 `spark.extraListeners` 时把类名追加到列表。池名取平台配置中随 Adapter 完成事件上报的 `spark_pool`，来源标识与该环境的用量归档一致。Kafka 客户端的 TLS/SASL 属性文件通过 Driver 的只读 Secret 挂载。由平台维护的 Driver 身份写专用主题，历史归档身份具有读取权限。池间需要独立授权时给各池分配各自的主题。
+
+```properties
+spark.extraListeners                 io.uqp.spark.StageCpuListener
+spark.uqp.stageCpu.sourceId          prod-a
+spark.uqp.stageCpu.sparkPool         analytics-a
+spark.uqp.stageCpu.bootstrapServers   kafka.example.internal:9093
+spark.uqp.stageCpu.topic             uqp-spark-stage-cpu
+spark.uqp.stageCpu.kafkaProperties   /etc/spark/secrets/stage-cpu-producer.properties
+```
+
+切换此设置要排空并重启该池的 Driver。上线验收以实际业务 SQL 的平台查询 ID 核对指标主题和 Iceberg 关联结果，同时记录 listener 开关前后的查询 P95、Driver CPU 和有 CPU 读数的查询比例。[归档接入](../uqp-platform/deploy/usage-archive/README.md#spark-connect-在线-stage-cpu)
+
+## 6. 首次上线与放量
+
+1. **准备发行物。** 五个服务镜像推入目标 registry，以实际推送返回的 digest 填配置。采用本次离线交付时，基础 `uqp-20261203.4` 提供五个镜像与 CLI；再以五引擎验收包的整幅 Gateway 镜像更新 `images.uqp-gateway`，对应两个入口，配套领取 `verify_engines.py`。上线验收的版本应支持 `SHOW CATALOGS` 返回 `Catalog`、`Engine` 两列。
+2. **注入现场参数。** 准备 `uqp-production-settings`、CA、Gateway/Console TLS 证书、转发和 Console 签名密钥、Console 加密主密钥、内部账号及三个 Kafka 客户端 Secret。私库拉取权限配到工作负载所用 ServiceAccount。Kafka 主题为 `uqp-audit-gateway`、`uqp-audit-trino`、`uqp-audit-adapter`；Trino 验证网关签名并由其 listener 上报完成事件。为两入口和管理入口配置不同来源网段、生产 DNS 与证书 SAN。完整对象名、key 和挂载位置以[配置输入清单](../uqp-platform/deploy/k8s-production/README.md#配置输入)为准。
+3. **渲染和应用。** 在仓库根目录打开下面的发布目录，使用 Python 3.10+、PyYAML 6、kubectl。从 `release.example.json` 复制出现场的 `release.json`，填命名空间、镜像和副本数；仅在经过可信上游代理时配置其确切 CIDR。保持外部业务流量关闭。通过 GitOps 发布的环境将同一份清单交其同步。
+
+```bash
+cd uqp-platform/deploy/k8s-production
+: "${CTX:?目标集群 context}" "${NS:?与 release.json 相同的命名空间}"
+python -B render.py release.json --output manifests.yaml
+kubectl --context "$CTX" -n "$NS" apply --dry-run=server -f manifests.yaml
+kubectl --context "$CTX" -n "$NS" diff -f manifests.yaml
+# diff 返回 1 表示存在差异。审核差异后执行下一行。
+kubectl --context "$CTX" -n "$NS" apply -f manifests.yaml
+kubectl --context "$CTX" -n "$NS" rollout status deployment/uqp-console --timeout=10m
+```
+
+4. **初始化与登记。** Console 完成 Flyway 后，由数据库发布角色执行[首次拓扑初始化命令及全部 psql 参数](../uqp-platform/deploy/k8s-production/README.md#首次接入的元数据)。该事务登记分析与网站 DB Adapter 及一个 Spark 池和 Adapter 组。三个组名、slug、命名空间和集群 DNS 域必须与实际部署一致。随后在 Console 登记实际数据源、catalog 权限名、Trino 后端和转发组、数据库凭据、访问来源、租户与资源组。网站 Trino 标准协议路径要求一个稳定的协调器 URL；换址先排空在途页请求。
+5. **验收后放量。** 在目标集群核对所有 Deployment、StatefulSet、Service EndpointSlice 和就绪探针。分析与网站 Gateway 使用 HTTPS `/uqp/readyz`，Console 使用 HTTPS `/readyz`；Adapter、Parser、Meter 各自使用 `/readyz`。新网站 Gateway Pod 首次启动需取到 Console 快照。先对一个受控租户放开分析入口，再对一个独立服务账号放开网站入口。两边分别记录 query ID 和预期结果。
+
+```bash
+kubectl --context "$CTX" -n "$NS" get deployment,statefulset,pod,endpointslice
+# 查询终端预先注入 BD_CLI_SERVER（分析入口）、BD_CLI_TOKEN、BD_CLI_CA_FILE。
+# engine-probes.json 来自 engine-probes.example.json，替换为本站五个有权查询的小表。
+python verify_engines.py engine-probes.json --cli /opt/uqp/bd-cli.jar > verification.json
+```
+
+| 放量检查 | 通过标准 |
+|---|---|
+| 五引擎和两入口 | 分析验收脚本退出 0，五条业务探针均有真实返回和后端 query ID。网站用独立 SERVING 账号和授权 CID 查已知记录、跟随下一页，并验证未授权 CID 被拒。 |
+| 租户与权限 | 通过第 4 节正反例、Spark 跨池拒绝和本池成功查询，目标 K8s CNI 的隔离实际生效。核对转岗、账号吊销及表授权撤回后的生效时间。 |
+| 用量与依赖故障 | 用同一 query ID 对齐引擎终态、Redis 近期计数和 Iceberg 明细。受控环境中断 Kafka，验证已有 S3 收据能补入历史，再重复回放并核对用量。Redis 切主另测在途分页、重新准入和计数。若两个事件出口均未成功持久化，需查引擎的独立终态证据。[故障验收与在线补录](../uqp-platform/deploy/usage-archive/README.md#查询与恢复) |
+| 容量 | 按真实业务行宽测试 Doris 百万行和慢拉取，观察 Gateway 延迟、Adapter RSS/GC、缓存门槛、429、末页重试和连接回收。已有百万行基线为单列整数直达 Adapter，正式网关的小样本不能用作生产并发上限。 |
+
+## 7. 扩缩容、监控和回滚
+
+- **监控与告警。** 按 Pod 采集 Adapter `uqp_adapter_cached_result_bytes`、`uqp_adapter_result_cache_max_bytes`、`uqp_adapter_rejected_total`、`uqp_adapter_running_queries` 和 RSS。按增量监控配额绕过与审计丢弃，Kafka 从消费组已提交位点和分区末位点观测积压。将告警关联到租户、CID、query ID、实例和故障时间窗。[指标与采集端口](../uqp-platform/deploy/k8s-production/README.md#adapter-监控)
+- **Adapter 缩容或升级。** 先把新提交导向其他可用组或暂停相关入口的新提交，保留旧查询取页和取消。按 ordinal 检查原实例 `/readyz` 的 `activeQueries`、`cachedResultBytes`，等未取数据和末页重试窗口结束，再逐个替换或从最高 ordinal 缩容。SIGTERM 触发内置排空，DB 默认 120 秒、Spark 默认 1800 秒；超时仍在执行的查询可能失败。Pod 被强杀后新 Pod 没有旧游标。
+- **回滚。** 停止放量，保留旧实例和可取页路径，恢复上一版受审清单、镜像 digest、环境设置、仍有效的密钥及入口指向。变更涉及 PG schema 或资源组时，先由 DBA 验证旧二进制与当前 schema 兼容；恢复备份走独立数据库恢复流程。Gateway 与 Meter 若涉及配额协议变更，按已验证的兼容版本组合回退。以同一份探针配置重新验收两入口、计量和首个租户，再开放流量。

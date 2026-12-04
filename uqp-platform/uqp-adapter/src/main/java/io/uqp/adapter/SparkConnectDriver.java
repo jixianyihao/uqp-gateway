@@ -51,9 +51,11 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.math.BigDecimal;
 import java.math.BigInteger;
 import java.net.URI;
+import java.nio.file.Path;
 import java.time.Instant;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
@@ -127,7 +129,12 @@ public final class SparkConnectDriver
      */
     public SparkConnectDriver(String url, Supplier<String> token, long arrowMemoryBytes)
     {
-        this(channel(Target.parse(url)), token, arrowMemoryBytes);
+        this(url, token, arrowMemoryBytes, null);
+    }
+
+    SparkConnectDriver(String url, Supplier<String> token, long arrowMemoryBytes, Path caFile)
+    {
+        this(channel(Target.parse(url), caFile), token, arrowMemoryBytes);
     }
 
     SparkConnectDriver(ManagedChannel channel, Supplier<String> token, long arrowMemoryBytes)
@@ -137,9 +144,17 @@ public final class SparkConnectDriver
         this.allocator = new RootAllocator(arrowMemoryBytes);
     }
 
-    private static ManagedChannel channel(Target target)
+    private static ManagedChannel channel(Target target, Path caFile)
     {
         ChannelCredentials credentials = target.tls() ? TlsChannelCredentials.create() : InsecureChannelCredentials.create();
+        if (target.tls() && caFile != null) {
+            try {
+                credentials = TlsChannelCredentials.newBuilder().trustManager(caFile.toFile()).build();
+            }
+            catch (IOException e) {
+                throw new UncheckedIOException("Cannot read Spark Connect CA bundle " + caFile, e);
+            }
+        }
         return Grpc.newChannelBuilderForAddress(target.host(), target.port(), credentials)
                 .maxInboundMessageSize(MAX_MESSAGE_BYTES)
                 .userAgent(CLIENT_TYPE)
@@ -246,8 +261,10 @@ public final class SparkConnectDriver
         Iterator<ExecutePlanResponse> responses = stub.withDeadlineAfter(deadlineSec, SECONDS)
                 .executePlan(request(run, query, run.operationId(), req.queryId()));
         ArrowRows rows = new ArrowRows(sink, allocator);
+        SparkExecutionMetrics metrics = new SparkExecutionMetrics();
         while (responses.hasNext()) {
             ExecutePlanResponse response = responses.next();
+            metrics.observe(response);
             if (response.hasArrowBatch() && !rows.read(response.getArrowBatch().getData())) {
                 // the shell refused a row (cancel or result limit): stop the engine work
                 stop(run);
@@ -255,7 +272,7 @@ public final class SparkConnectDriver
             }
         }
         rows.finish();
-        sink.onCompleted(Math.max(1L, (System.nanoTime() - startNs) / 1_000_000L));
+        sink.onCompleted(Math.max(1L, (System.nanoTime() - startNs) / 1_000_000L), metrics.result());
     }
 
     private static ExecutePlanRequest request(Running run, Relation root, String operationId, String queryId)

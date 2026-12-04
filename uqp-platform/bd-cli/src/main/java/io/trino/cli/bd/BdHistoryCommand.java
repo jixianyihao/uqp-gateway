@@ -21,6 +21,7 @@ import java.io.IOException;
 import java.io.OutputStreamWriter;
 import java.io.PrintStream;
 import java.io.Writer;
+import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.time.Instant;
@@ -221,6 +222,9 @@ public class BdHistoryCommand
         @Option(names = "--cid", paramLabel = "<cid>", description = "和 --sql 一起用：数据源")
         Optional<String> cid = Optional.empty();
 
+        @Option(names = "--catalog", paramLabel = "<catalog>", description = "和 --sql 一起用：保存实际查询的 catalog")
+        Optional<String> catalog = Optional.empty();
+
         @Option(names = "--schema", paramLabel = "<schema>", description = "和 --sql 一起用：默认 schema")
         Optional<String> schema = Optional.empty();
 
@@ -241,8 +245,11 @@ public class BdHistoryCommand
             if (from.isPresent() == sql.isPresent()) {
                 throw new ParameterException(spec.commandLine(), "请用 --from <历史 id> 或 --sql <SQL> 二选一指定书签内容");
             }
-            if (from.isPresent() && (cid.isPresent() || schema.isPresent())) {
-                throw new ParameterException(spec.commandLine(), "--from 会带上那条历史的数据源和 schema，不能再加 --cid / --schema");
+            if (from.isPresent() && (cid.isPresent() || catalog.isPresent() || schema.isPresent())) {
+                throw new ParameterException(spec.commandLine(), "--from 会带上历史记录的数据源、catalog 和 schema，不能再指定这些选项");
+            }
+            if (cid.isPresent() && catalog.isPresent()) {
+                throw new ParameterException(spec.commandLine(), "--cid 与 --catalog 不能同时使用");
             }
             BdHistoryStore.SavedQuery query = new BdHistoryStore.SavedQuery();
             query.name = name;
@@ -256,6 +263,7 @@ public class BdHistoryCommand
                         throw new ParameterException(spec.commandLine(), "这条历史的 SQL 超过 64KB，只保存了开头，不能存成书签");
                     }
                     query.cid = entry.cid;
+                    query.catalog = entry.catalog;
                     query.schema = entry.schema;
                     query.engine = entry.engine;
                     query.sql = entry.sql;
@@ -265,9 +273,12 @@ public class BdHistoryCommand
                     if (text.isEmpty()) {
                         throw new ParameterException(spec.commandLine(), "--sql 不能为空");
                     }
-                    query.cid = cid.map(BdHistoryStore::normalizeCid).orElse("");
+                    query.catalog = catalog.orElse(null);
+                    URI server = BdCli.configuredCatalogServer();
+                    query.cid = catalog.isPresent() ? BdCatalogClient.cidOf(server, catalog).orElse(catalog.get())
+                            : cid.map(BdHistoryStore::normalizeCid).orElse("");
                     query.schema = schema.orElse(null);
-                    query.engine = BdCatalogClient.engineOf(query.cid).orElse(null);
+                    query.engine = BdCatalogClient.engineOf(server, query.cid).orElse(null);
                     query.sql = text;
                 }
                 store.save(query, System.currentTimeMillis() / 1000);
@@ -317,11 +328,7 @@ public class BdHistoryCommand
                     store.markUsed(name, System.currentTimeMillis() / 1000);
                 }
             }
-            if (dryRun) {
-                printTarget(query.cid, query.schema, sql);
-                return 0;
-            }
-            return BdCli.runStatement(sql, query.cid, query.schema, queryOptions);
+            return BdCli.runStatement(sql, query.cid, query.catalog, query.schema, queryOptions, dryRun);
         }
     }
 
@@ -354,11 +361,7 @@ public class BdHistoryCommand
             if (entry.sqlTruncated) {
                 throw new ParameterException(spec.commandLine(), "这条历史的 SQL 超过 64KB，只保存了开头，不能重跑");
             }
-            if (dryRun) {
-                printTarget(entry.cid, entry.schema, entry.sql);
-                return 0;
-            }
-            return BdCli.runStatement(entry.sql, entry.cid, entry.schema, queryOptions);
+            return BdCli.runStatement(entry.sql, entry.cid, entry.catalog, entry.schema, queryOptions, dryRun);
         }
     }
 
@@ -411,9 +414,10 @@ public class BdHistoryCommand
         }
     }
 
-    private static void printTarget(String cid, String schema, String sql)
+    static void printTarget(String cid, String catalog, String schema, String sql)
     {
-        System.out.println("数据源：" + (cid == null || cid.isEmpty() ? "默认" : cid) + (schema == null ? "" : "，schema：" + schema));
+        System.out.println("数据源：" + (cid == null || cid.isEmpty() ? "默认" : cid) + (schema == null ? "" : "，schema：" + schema)
+                + (catalog == null ? "" : "，catalog：" + catalog));
         System.out.println(sql);
     }
 

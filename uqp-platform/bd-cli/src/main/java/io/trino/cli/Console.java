@@ -150,16 +150,11 @@ public class Console
         // Read queries from stdin
         if (!hasQuery && !isRealTerminal()) {
             try {
-                if (System.in.available() > 0) {
-                    query = new String(System.in.readAllBytes(), terminalEncoding()) + ";";
-
-                    if (query.length() > 1) {
-                        hasQuery = true;
-                    }
-                }
+                query = new String(System.in.readAllBytes(), terminalEncoding()) + ";";
+                hasQuery = true;
             }
             catch (IOException e) {
-                // ignored
+                throw new RuntimeException("Error reading standard input: " + e.getMessage(), e);
             }
         }
 
@@ -387,7 +382,7 @@ public class Console
         try (Query query = queryRunner.startQuery(finalSql)) {
             bdGuard = query.bdGuard(); // bd-cli
             boolean success = query.renderOutput(terminal, out, errorChannel, outputFormat, pager, showProgress, decimalDataSize);
-            bdGuard.finished(success); // bd-cli: agent summary line and local history
+            success = bdGuard.finished(success); // bd-cli: include result delivery in the statement outcome
 
             ClientSession session = queryRunner.getSession();
 

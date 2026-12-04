@@ -186,11 +186,22 @@ class ApiMappingTest
     void catalogsAreObjectsWithAPermissionName()
     {
         assertEquals("[{\"name\":\"tpch\",\"permissionName\":\"tpch\"},{\"name\":\"spark_default\",\"permissionName\":\"hive\"}]",
-                DataSourceHandler.parseCatalogs(Json.tryParse("[{\"name\":\" tpch \"},{\"name\":\"spark_default\",\"permissionName\":\"hive\"}]")));
-        assertEquals("[]", DataSourceHandler.parseCatalogs(Json.tryParse("null")));
+                DataSourceHandler.parseCatalogs("trino", Json.tryParse("[{\"name\":\" tpch \"},{\"name\":\"spark_default\",\"permissionName\":\"hive\"}]")));
+        assertEquals("[]", DataSourceHandler.parseCatalogs("MYSQL", Json.tryParse("null")));
         for (String bad : List.of("\"tpch\"", "[\"tpch\"]", "[{\"permissionName\":\"x\"}]", "[{\"name\":\"a\"},{\"name\":\"A\"}]")) {
-            ApiException e = assertThrows(ApiException.class, () -> DataSourceHandler.parseCatalogs(Json.tryParse(bad)), bad);
+            ApiException e = assertThrows(ApiException.class, () -> DataSourceHandler.parseCatalogs("TRINO", Json.tryParse(bad)), bad);
             assertEquals("catalogs", e.field());
+        }
+    }
+
+    @Test
+    void externalCatalogAliasesShareOneCaseSensitivePermissionName()
+    {
+        for (String engine : List.of("MYSQL", "SPARK", "DORIS", "CLICKHOUSE")) {
+            var shared = Json.tryParse("[{\"name\":\"lake\"},{\"name\":\"orders\",\"permissionName\":\"lake\"}]");
+            assertEquals("lake", Json.tryParse(DataSourceHandler.parseCatalogs(engine, shared)).get(1).get("permissionName").asText());
+            var conflicting = Json.tryParse("[{\"name\":\"lake\"},{\"name\":\"orders\",\"permissionName\":\"Lake\"}]");
+            assertEquals("catalogs", assertThrows(ApiException.class, () -> DataSourceHandler.parseCatalogs(engine, conflicting)).field());
         }
     }
 

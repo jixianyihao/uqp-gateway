@@ -45,7 +45,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
-import java.util.Base64;
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
@@ -129,11 +129,12 @@ class TestUqpServingQueryResource
         AdapterGroupMeta group = new AdapterGroupMeta("db-serving-g1", "dbsg1", "DB", "serving", null, "uqp-db-adapter-serving", "svc", 8080, SelectionStrategy.ROUND_ROBIN);
         store = mock(UqpServingSnapshotStore.class);
         when(store.getSnapshot()).thenReturn(new ServingSnapshot("v1", List.of("0.0.0.0/0"),
-                Map.of("svc_web", new ServingAccount("ACTIVE", "SERVING")), Set.of(),
-                Map.of(group.name(), group), Map.of("trino-test", backendUrl),
+                Map.of("svc_web", new ServingAccount("ACTIVE", "SERVING"), "svc_reports", new ServingAccount("ACTIVE", "SERVING")), Set.of(),
+                Map.of(group.name(), group), Map.of("trino-test", backendUrl, "trino-other", "http://127.0.0.1:1"),
                 Map.of("48", new ServingDataSource(EngineType.MYSQL, group.name(), null), "10", new ServingDataSource(EngineType.TRINO, null, "trino-test"),
+                        "11", new ServingDataSource(EngineType.TRINO, null, "trino-other"),
                         "49", new ServingDataSource(EngineType.MYSQL, group.name(), null)),
-                Map.of("svc_web", Set.of("48", "10")),
+                Map.of("svc_web", Set.of("48", "10"), "svc_reports", Set.of("48", "10")),
                 Map.of("48", new ServingGuardRule(15, 10_000L, 20_971_520L, 16), "*", new ServingGuardRule(30, null, null, 4))));
         discovery = mock(HeadlessAdapterDiscovery.class);
         when(discovery.selectHealthyInstance(any())).thenReturn(Optional.of(new AdapterInstance(group.name(), "127.0.0.1", 8080, backendUrl)));
@@ -255,16 +256,25 @@ class TestUqpServingQueryResource
         Map<?, ?> body = (Map<?, ?>) submitted.getEntity();
         String queryId = (String) body.get("queryId");
         String cursor = (String) body.get("nextCursor");
-        assertThat(new String(Base64.getUrlDecoder().decode(cursor), StandardCharsets.UTF_8)).isEqualTo("/v1/statement/executing/20261201_000000_00003_dbsg1x0/s1/1");
+        assertThat(cursor).isNotBlank();
 
         // Without the cursor there is no real nextUri to cancel; a made-up one was refused by the adapter while the caller heard CANCELED
         Response noCursor = api.cancelAsync(request("DELETE", "/uqp/v1/query/async/x"), queryId, null);
         assertThat(noCursor.getStatus()).isEqualTo(400);
         assertThat(code(noCursor)).isEqualTo("INVALID_CURSOR");
 
-        Response canceled = api.cancelAsync(request("DELETE", "/uqp/v1/query/async/x"), queryId, cursor);
+        // Another pod accepts the same service account after its JWT and source address change.
+        UqpServingQueryResource otherPod = resource(true);
+        when(authService.authenticateRequest(any())).thenReturn(new AuthenticatedIdentity("svc_web", AccountType.SERVICE, "SERVING", "standard", "j2", "10.0.0.6"));
+        submitBody.set(submitBody.get().replace("/s1/1", "/s1/2"));
+        Response polled = otherPod.pollAsync(request("GET", "/uqp/v1/query/async/x"), queryId, cursor);
+        assertThat(polled.getStatus()).isEqualTo(200);
+        assertThat(received.getLast()).containsEntry("method", "GET").containsEntry("path", "/v1/statement/executing/20261201_000000_00003_dbsg1x0/s1/1");
+        String nextCursor = (String) ((Map<?, ?>) polled.getEntity()).get("nextCursor");
+        assertThat(nextCursor).isNotBlank().isNotEqualTo(cursor);
+        Response canceled = api.cancelAsync(request("DELETE", "/uqp/v1/query/async/x"), queryId, nextCursor);
         assertThat(canceled.getStatus()).isEqualTo(200);
-        assertThat(received.getLast()).containsEntry("method", "DELETE").containsEntry("path", "/v1/statement/executing/20261201_000000_00003_dbsg1x0/s1/1");
+        assertThat(received.getLast()).containsEntry("method", "DELETE").containsEntry("path", "/v1/statement/executing/20261201_000000_00003_dbsg1x0/s1/2");
         cancelStatus.set(404);
         assertThat(api.cancelAsync(request("DELETE", "/uqp/v1/query/async/x"), queryId, cursor).getStatus()).isEqualTo(404);
 
@@ -272,11 +282,73 @@ class TestUqpServingQueryResource
         assertThat(api.pollAsync(request("GET", "/uqp/v1/query/async/x"), queryId.substring(0, queryId.length() - 2) + "AA", cursor).getStatus()).isEqualTo(400);
     }
 
+    @Test
+    void asyncSubmissionReturnsTheFirstRowsAlongsideItsCursor()
+            throws Exception
+    {
+        Files.writeString(dir.resolve("hmac"), "test-hmac-key-0123456789abcdef", StandardCharsets.UTF_8);
+        UqpServingQueryResource api = resource(true);
+        String id = "20261201_000000_00003_dbsg1x0";
+        List<Map<String, String>> columns = List.of(Map.of("name", "n", "type", "bigint"));
+        submitBody.set(MAPPER.writeValueAsString(Map.of("id", id, "columns", columns, "data", List.of(List.of(1)),
+                "nextUri", "https://gw/v1/statement/executing/" + id + "/s1/1")));
+        Response submitted = api.submitAsync(request("POST", "/uqp/v1/query/async"), query("48", "SELECT n FROM t", null));
+        assertThat(submitted.getStatus()).isEqualTo(200);
+        Map<?, ?> first = (Map<?, ?>) submitted.getEntity();
+        assertThat(first.get("state")).isEqualTo("RUNNING");
+        assertThat(first.get("columns")).isEqualTo(columns);
+        assertThat(first.get("rowCount")).isEqualTo(1);
+        String cursor = (String) first.get("nextCursor");
+        assertThat(cursor).isNotBlank();
+
+        submitBody.set(MAPPER.writeValueAsString(Map.of("id", id, "columns", columns, "data", List.of(List.of(2)))));
+        Response polled = api.pollAsync(request("GET", "/uqp/v1/query/async/x"), (String) first.get("queryId"), cursor);
+        assertThat(polled.getStatus()).isEqualTo(200);
+        Map<?, ?> second = (Map<?, ?>) polled.getEntity();
+        assertThat(second.get("state")).isEqualTo("FINISHED");
+        assertThat(second.get("rowCount")).isEqualTo(1);
+        assertThat(second.get("nextCursor")).isNull();
+        List<Object> rows = new ArrayList<>((List<?>) first.get("rows"));
+        rows.addAll((List<?>) second.get("rows"));
+        assertThat(rows).containsExactly(List.of(1), List.of(2));
+    }
+
+    @Test
+    void continuationsBelongToTheSubmittingAccountBackendAndQuery()
+            throws Exception
+    {
+        Files.writeString(dir.resolve("hmac"), "test-hmac-key-0123456789abcdef", StandardCharsets.UTF_8);
+        UqpServingQueryResource api = resource(true);
+        String nativeId = "20261201_000000_00003_dbsg1x0";
+        String page = "{\"id\":\"" + nativeId + "\",\"nextUri\":\"https://gw/v1/statement/executing/" + nativeId + "/s1/1\"}";
+        HttpServletRequest post = request("POST", "/uqp/v1/query/async");
+        HttpServletRequest get = request("GET", "/uqp/v1/query/async/x");
+        HttpServletRequest delete = request("DELETE", "/uqp/v1/query/async/x");
+        submitBody.set(page);
+        Map<?, ?> first = (Map<?, ?>) api.submitAsync(post, query("48", "SELECT 1", null)).getEntity();
+        Map<?, ?> otherBackend = (Map<?, ?>) api.submitAsync(post, query("10", "SELECT 1", null)).getEntity();
+        submitBody.set(page.replace("00003_dbsg1x0", "00004_dbsg1x0"));
+        Map<?, ?> otherQuery = (Map<?, ?>) api.submitAsync(post, query("48", "SELECT 2", null)).getEntity();
+        String queryId = (String) first.get("queryId");
+        String cursor = (String) first.get("nextCursor");
+        for (Map<?, ?> other : List.of(otherQuery, otherBackend)) {
+            String otherCursor = (String) other.get("nextCursor");
+            assertThat(code(api.pollAsync(get, queryId, otherCursor))).isEqualTo("INVALID_CURSOR");
+            assertThat(code(api.cancelAsync(delete, queryId, otherCursor))).isEqualTo("INVALID_CURSOR");
+        }
+
+        when(authService.authenticateRequest(any())).thenReturn(new AuthenticatedIdentity("svc_reports", AccountType.SERVICE, "SERVING", "standard", "reports-jti", "10.0.0.5"));
+        assertThat(code(api.pollAsync(get, queryId, cursor))).isEqualTo("INVALID_QUERY_ID");
+        assertThat(code(api.cancelAsync(delete, queryId, cursor))).isEqualTo("INVALID_QUERY_ID");
+        assertThat(received).hasSize(3).allSatisfy(call -> assertThat(call).containsEntry("method", "POST"));
+    }
+
     private UqpServingQueryResource resource(boolean enabled)
     {
         UqpConfig config = UqpConfig.fromProperties(Map.of(
                 "uqp.mode", "serving",
                 "uqp.serving.http-api.enabled", String.valueOf(enabled),
+                "uqp.serving.trino-protocol.require-single-coordinator", "true",
                 "uqp.serving.query-id-hmac-key-file", dir.resolve("hmac").toString()));
         return new UqpServingQueryResource(config, authService, signer, store, discovery, audit);
     }

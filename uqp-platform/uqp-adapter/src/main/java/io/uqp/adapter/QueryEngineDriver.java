@@ -12,6 +12,9 @@ public interface QueryEngineDriver
 {
     record ColumnDef(String name, TrinoType type) {}
 
+    /** Optional native Spark observations. A missing measurement is distinct from a reported zero. */
+    record SparkScanMetrics(Long scanOutputRows, Long scanFileBytes, Long observedStageInputBytes) {}
+
     /**
      * @param catalog session catalog (X-Trino-Catalog), may be null
      * @param schema session schema (X-Trino-Schema), may be null; unqualified names resolve in it when set
@@ -38,6 +41,17 @@ public interface QueryEngineDriver
         boolean onRow(List<Object> row);
 
         void onCompleted(long cpuTimeMs);
+
+        default void onCompleted(long driverTimeMs, SparkScanMetrics metrics)
+        {
+            onCompleted(driverTimeMs);
+        }
+
+        /** Called when the driver learns the remote engine's ID for the statement, before publishing its outcome. */
+        default void onBackendQueryId(String queryId) {}
+
+        /** The UQP-generated correlation marker sent with a JDBC statement. */
+        default void onJdbcTraceId(String traceId) {}
 
         void onFailed(String errorName, String message);
 

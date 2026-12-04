@@ -1,0 +1,20 @@
+{
+  "namespace": "uqp-prod",
+  "replicas": {
+    "uqp-gateway": 2,
+    "uqp-gateway-serving": 2,
+    "uqp-console": 2,
+    "uqp-db-adapter-analytic": 2,
+    "uqp-db-adapter-serving": 2,
+    "uqp-spark-adapter": 2,
+    "uqp-sql-parser": 2,
+    "uqp-usage-meter": 2
+  },
+  "images": {
+    "uqp-gateway": "registry.example.org/uqp/gateway@sha256:<digest>",
+    "uqp-console": "registry.example.org/uqp/console@sha256:<digest>",
+    "uqp-adapter": "registry.example.org/uqp/adapter@sha256:<digest>",
+    "uqp-sql-parser": "registry.example.org/uqp/sql-parser@sha256:<digest>",
+    "uqp-usage-meter": "registry.example.org/uqp/usage-meter@sha256:<digest>"
+  }
+}

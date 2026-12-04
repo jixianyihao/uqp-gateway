@@ -9,7 +9,7 @@ import java.util.concurrent.locks.ReentrantLock;
 
 /**
  * Admission control of one adapter instance: a cap per datasource (cid) taken from the request,
- * bounded by the instance-wide cap. A permit is held until the engine work has returned.
+ * bounded by the instance-wide cap. A query holds its permit until engine work and audit handoff have both returned.
  */
 final class ConcurrencyLimiter
 {

@@ -1,0 +1,5 @@
+/trino-gateway/mvnw text eol=lf
+/trino-gateway/.github/bin/retry text eol=lf
+/trino-gateway/docker/*.sh text eol=lf
+/trino-gateway/docker/bin/health-check text eol=lf
+/uqp-platform/deploy/k8s-production/test_bootstrap_topology.sh text eol=lf

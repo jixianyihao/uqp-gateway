@@ -14,11 +14,13 @@
 package io.trino.cli;
 
 import com.google.common.collect.ImmutableList;
+import io.trino.client.Row;
 import org.junit.jupiter.api.Test;
 
 import java.io.IOException;
 import java.io.StringWriter;
 import java.util.List;
+import java.util.Map;
 
 import static io.trino.cli.TestAlignedTablePrinter.row;
 import static io.trino.cli.TestAlignedTablePrinter.rows;
@@ -50,6 +52,29 @@ public class TestJsonPrinter
                 "{\"first\":\"bye\",\"last\":\"done\",\"quantity\":-15}\n";
 
         assertThat(writer.getBuffer().toString()).isEqualTo(expected);
+    }
+
+    @Test
+    public void testNestedValuesAndDuplicateColumns()
+            throws IOException
+    {
+        StringWriter writer = new StringWriter();
+        OutputPrinter printer = new JsonPrinter(List.of("value", "value", "value_2", "value"), writer);
+        Row nested = Row.builder().addField("binary", new byte[] {0, 15}).addUnnamedField(null).build();
+        printer.printRows(rows(row(List.of(Map.of("items", nested)), 2, 3, 4)), true);
+        printer.finish();
+        assertThat(writer.toString()).isEqualTo("{\"value\":[{\"items\":[\"00 0f\",null]}],\"value_3\":2,\"value_2\":3,\"value_4\":4}\n");
+    }
+
+    @Test
+    public void testCompositeMapKeyRetainsElements()
+            throws IOException
+    {
+        StringWriter writer = new StringWriter();
+        OutputPrinter printer = new JsonPrinter(List.of("values"), writer);
+        printer.printRows(rows(row(Map.of(List.of("a,b", "c"), 1))), true);
+        printer.finish();
+        assertThat(writer.toString()).isEqualTo("{\"values\":[[[\"a,b\",\"c\"],1]]}\n");
     }
 
     @Test

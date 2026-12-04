@@ -79,7 +79,7 @@ const FIELD_LABEL = {
   trinoClusterServing: '网站用的 Trino 集群', secrets: '凭据', analyticSecret: '分析用凭据', servingSecret: '网站用凭据',
   proxyTo: 'Trino 地址', externalUrl: '对外地址', routingGroup: '转发组', memoryMb: '可用内存',
   cluster: 'Trino 集群', environment: '集群标识', parts: '数值', written: '写入',
-  usage: '用途', fields: '填了哪些', secretVersion: '版本', result: '结果', request: '请求',
+  usage: '用途', fields: '填了哪些', secretVersion: '版本', result: '结果', request: '请求', resetLogId: '清零记录号',
 };
 
 /** 凭据里各项的名字（设置凭据的记录只记填了哪些项，不记值）。 */
@@ -114,10 +114,10 @@ const same = (a, b) => JSON.stringify(a ?? null) === JSON.stringify(b ?? null);
 const fieldName = (k, type) => (type === 'token' && k === 'ttlSeconds' ? '有效期' : FIELD_LABEL[k] || k);
 const wl = (w) => (w === '*' ? '其余' : label(WORKLOAD_LABEL, w));
 
-/** 清零、释放占位时网关的回答：{status, body} 或 {status: null, error}。 */
+/** 清零和释放占位的结果；旧的 I/O 错误也可能发生在网关收到请求之后。 */
 function resultText(r) {
   if (!isObj(r)) return r === null || r === undefined || r === '' ? '—' : String(r);
-  if ((r.status === null || r.status === undefined) && r.error) return '没连上网关';
+  if (r.state === 'UNCONFIRMED' || ((r.status === null || r.status === undefined) && r.error)) return '结果未确认';
   const body = isObj(r.body) ? r.body : r;
   if (body.clearedMs !== null && body.clearedMs !== undefined) return `清掉 ${fmtMs(body.clearedMs)}`;
   if (body.released === true) return '已释放';

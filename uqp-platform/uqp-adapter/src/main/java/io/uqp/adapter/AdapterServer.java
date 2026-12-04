@@ -14,13 +14,8 @@ import io.javalin.http.Context;
 import io.javalin.http.HandlerType;
 import io.javalin.http.MethodNotAllowedResponse;
 import io.javalin.http.NotFoundResponse;
-import io.trino.client.Column;
-import io.trino.client.QueryData;
+import io.prometheus.metrics.core.datapoints.CounterDataPoint;
 import io.trino.client.QueryDataJacksonModule;
-import io.trino.client.QueryError;
-import io.trino.client.QueryResults;
-import io.trino.client.StatementStats;
-import io.trino.client.TypedQueryData;
 import io.uqp.adapter.QueryEngineDriver.ColumnDef;
 import io.uqp.adapter.QuerySession.Page;
 import io.uqp.adapter.QuerySession.PageResult;
@@ -48,10 +43,9 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
-import java.util.OptionalDouble;
-import java.util.OptionalLong;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -94,14 +88,14 @@ public final class AdapterServer
     private static final Pattern CID = Pattern.compile("[A-Za-z0-9_-]{1,64}");
     private static final Pattern PLAIN_SECONDS = Pattern.compile("\\d+(?:\\.\\d+)?");
     private static final String STATEMENT = "/v1/statement";
-    private static final String EXECUTING = "/v1/statement/executing/";
-    private static final String EXECUTING_ROUTE = EXECUTING + "{queryId}/{slug}/{token}";
+    private static final String EXECUTING_ROUTE = TrinoResultPages.EXECUTING_PATH + "{queryId}/{slug}/{token}";
     /** Answered to GET without the gateway's forward JWT. */
     private static final Set<String> OPEN_PATHS = Set.of("/livez", "/readyz", "/v1/info");
     private static final String FORWARD_JWT = "uqp.forwardJwt";
     private static final SecureRandom RANDOM = new SecureRandom();
     /** LLD §4.3: errorMessage is at most 2 KB. */
     private static final int ERROR_MESSAGE_MAX_BYTES = 2048;
+    private static final String RESULT_CACHE_FULL = "该执行实例的结果缓存已满，请稍后重试";
 
     /** LLD §5.1: an adapter page is at most about 1 MB of JSON. */
     static final int PAGE_MAX_BYTES = 1 << 20;
@@ -134,8 +128,16 @@ public final class AdapterServer
             long admissionWaitMs,
             long idleTimeoutMs,
             long drainTimeoutMs,
-            long retentionMs)
+            long retentionMs,
+            long resultCacheMaxBytes)
     {
+        Settings
+        {
+            if (resultCacheMaxBytes <= 0) {
+                throw new IllegalArgumentException("UQP_RESULT_CACHE_MAX_BYTES must be positive");
+            }
+        }
+
         boolean serving()
         {
             return "serving".equals(usage);
@@ -148,8 +150,10 @@ public final class AdapterServer
     private final GatewayKeyStore gatewayKeys;
     private final AuditPublisher audit;
     private final ConcurrencyLimiter limiter;
+    private final AdapterMetrics metrics;
     private final AtomicBoolean draining = new AtomicBoolean();
     private final AtomicLong seq = new AtomicLong(1);
+    private final AtomicLong cachedResultBytes = new AtomicLong();
     private final ConcurrentHashMap<String, QuerySession> sessions = new ConcurrentHashMap<>();
     private final ExecutorService workers = Executors.newVirtualThreadPerTaskExecutor();
     private final ScheduledExecutorService housekeeping = Executors.newSingleThreadScheduledExecutor(r -> {
@@ -171,6 +175,8 @@ public final class AdapterServer
         this.gatewayKeys = gatewayKeys;
         this.audit = audit;
         this.limiter = new ConcurrencyLimiter(settings.maxConcurrency());
+        this.metrics = new AdapterMetrics(cachedResultBytes::get, settings.resultCacheMaxBytes(), audit::dropped,
+                audit::receiptFailures, draining::get);
     }
 
     public static void main(String[] args)
@@ -181,6 +187,8 @@ public final class AdapterServer
         String groupSlug = env("UQP_GROUP_SLUG", "dbag1");
         String podName = env("POD_NAME", "uqp-adapter-0");
         int maxConcurrency = Integer.parseInt(env("UQP_MAX_CONCURRENCY", "16"));
+        int port = Integer.parseInt(env("UQP_ADAPTER_PORT", "8080"));
+        int metricsPort = Integer.parseInt(env("UQP_METRICS_PORT", "8090"));
         boolean serving = "serving".equals(usage);
         boolean spark = "SPARK".equals(kind);
         Settings settings = new Settings(
@@ -197,7 +205,8 @@ public final class AdapterServer
                 longEnv("UQP_IDLE_TIMEOUT_SEC", 300) * 1_000,
                 // LLD §5.3: drain_timeout_sec, 1800 s for spark-adapter and 120 s for db-adapter
                 longEnv("UQP_DRAIN_TIMEOUT_SEC", spark ? 1_800 : 120) * 1_000,
-                60_000L);
+                60_000L,
+                Long.parseLong(env("UQP_RESULT_CACHE_MAX_BYTES", Long.toString(Runtime.getRuntime().maxMemory() / 8))));
 
         QueryEngineDriver driver;
         Function<String, ConnectionCache.ConnectionSpec> connections;
@@ -205,10 +214,12 @@ public final class AdapterServer
         if (spark) {
             // LLD §5.4: the pool's own Spark Connect server with the shared token; no console credentials
             String url = env("UQP_SPARK_CONNECT_URL", "sc://uqp-spark-connect.uqp.svc.cluster.local:15002");
+            String caFile = env("UQP_SPARK_CA_FILE", "");
             driver = new SparkConnectDriver(
                     url,
                     secretFile(Path.of(env("UQP_SCS_TOKEN_FILE", "/etc/uqp/scs-token/token")), "Spark Connect token"),
-                    longEnv("UQP_ARROW_MEMORY_MB", 128) << 20);
+                    longEnv("UQP_ARROW_MEMORY_MB", 128) << 20,
+                    caFile.isBlank() ? null : Path.of(caFile));
             connections = cid -> new ConnectionCache.ConnectionSpec(cid, usage, "SPARK", "", url, "", "", 0);
         }
         else {
@@ -220,7 +231,7 @@ public final class AdapterServer
                     secretFile(Path.of(env("UQP_INTERNAL_API_TOKEN_FILE", "/etc/uqp/internal-api/token")), "internal API token"),
                     ConnectionCache.httpClient(consoleUrl, Path.of(env("UQP_CA_CERT_FILE", "/etc/uqp/ca/ca.crt"))),
                     Duration.ofSeconds(longEnv("UQP_CONN_REFRESH_SEC", 60)));
-            driver = new JdbcQueryDriver(serving, maxConcurrency);
+            driver = new JdbcQueryDriver(serving, maxConcurrency, Boolean.parseBoolean(env("UQP_JDBC_RESOURCE_TRACE_ENABLED", "false")));
             connections = connectionCache::getOrFetch;
         }
 
@@ -229,14 +240,25 @@ public final class AdapterServer
         if (gatewayKeys.reload() == 0) {
             throw new IllegalStateException("No gateway forward-JWT public key (<kid>.pem) in " + keysDir);
         }
-        AuditPublisher audit = AuditPublisher.kafka(env("UQP_KAFKA_BOOTSTRAP_SERVERS", ""), env("UQP_AUDIT_TOPIC", "uqp-audit-adapter"));
+        AuditPublisher audit = AuditPublisher.kafka(env("UQP_KAFKA_BOOTSTRAP_SERVERS", ""), env("UQP_AUDIT_TOPIC", "uqp-audit-adapter"),
+                env("UQP_KAFKA_CLIENT_CONFIG_FILE", ""));
 
         AdapterServer adapter = new AdapterServer(settings, driver, connections, gatewayKeys, audit);
-        adapter.startHousekeeping();
-        int port = Integer.parseInt(env("UQP_ADAPTER_PORT", "8080"));
-        Javalin http = adapter.httpServer(config -> {}).start(port);
-        log.info("uqp-adapter started kind={} usage={} group={} slug={} instance={} port={} maxConcurrency={} admissionWaitMs={} idleTimeoutMs={} drainTimeoutMs={}",
-                kind, usage, settings.adapterGroup(), groupSlug, podName, port, maxConcurrency,
+        Javalin http;
+        try {
+            adapter.startHousekeeping();
+            adapter.startMetrics(metricsPort);
+            http = adapter.httpServer(config -> {}).start(port);
+        }
+        catch (IOException | RuntimeException e) {
+            adapter.close();
+            if (connectionCache != null) {
+                connectionCache.close();
+            }
+            throw e;
+        }
+        log.info("uqp-adapter started kind={} usage={} group={} slug={} instance={} port={} metricsPort={} maxConcurrency={} admissionWaitMs={} idleTimeoutMs={} drainTimeoutMs={}",
+                kind, usage, settings.adapterGroup(), groupSlug, podName, port, metricsPort, maxConcurrency,
                 settings.admissionWaitMs(), settings.idleTimeoutMs(), settings.drainTimeoutMs());
 
         ConnectionCache cacheToClose = connectionCache;
@@ -261,6 +283,12 @@ public final class AdapterServer
             }
         }, HOUSEKEEPING_INTERVAL_MS, HOUSEKEEPING_INTERVAL_MS, TimeUnit.MILLISECONDS);
         housekeeping.scheduleWithFixedDelay(gatewayKeys::reload, 60, 60, TimeUnit.SECONDS);
+    }
+
+    int startMetrics(int port)
+            throws IOException
+    {
+        return metrics.start(port);
     }
 
     /**
@@ -297,7 +325,7 @@ public final class AdapterServer
 
             config.routes.exception(NotFoundResponse.class, (e, ctx) -> {
                 // a malformed nextUri is an unknown query to the caller
-                if (ctx.path().startsWith(EXECUTING)) {
+                if (ctx.path().startsWith(TrinoResultPages.EXECUTING_PATH)) {
                     sendErrorQuietly(ctx, 404, "QUERY_NOT_FOUND", "查询不存在或已结束");
                 }
                 else {
@@ -324,16 +352,16 @@ public final class AdapterServer
     private void readyz(Context ctx)
             throws IOException
     {
-        if (draining.get()) {
-            sendJson(ctx, 503, Map.of("status", "draining", "activeQueries", sessions.size()));
-            return;
-        }
-        sendJson(ctx, 200, Map.of(
-                "status", "ready",
+        boolean stopping = draining.get();
+        sendJson(ctx, stopping ? 503 : 200, Map.of(
+                "status", stopping ? "draining" : "ready",
                 "slug", settings.groupSlug(),
                 "ordinal", settings.podOrdinal(),
                 "usage", settings.usage(),
                 "kind", settings.kind(),
+                "droppedAuditRecords", audit.dropped(),
+                "cachedResultBytes", cachedResultBytes.get(),
+                "resultCacheMaxBytes", settings.resultCacheMaxBytes(),
                 "activeQueries", sessions.size()));
     }
 
@@ -394,6 +422,10 @@ public final class AdapterServer
             sendError(ctx, 400, "INVALID_PARAMS", "查询参数格式不对：X-Uqp-Params 须为 JSON 数组的 Base64 编码");
             return;
         }
+        if (resultCacheFull()) {
+            sendFull(ctx, RESULT_CACHE_FULL, metrics.cacheRejections);
+            return;
+        }
         ConnectionCache.ConnectionSpec spec;
         try {
             spec = connections.apply(cid);
@@ -406,12 +438,16 @@ public final class AdapterServer
         int cidCap = (int) Math.min(Integer.MAX_VALUE, parseLong(props.get("uqp_max_concurrency_per_instance"), settings.maxConcurrency()));
         ConcurrencyLimiter.Permit permit = limiter.tryAcquire(cid, cidCap, settings.admissionWaitMs());
         if (permit == null) {
-            // LLD §4.1: Retry-After 5 on the analytic entry, 1 on the serving entry
-            ctx.header("Retry-After", settings.serving() ? "1" : "5");
-            sendError(ctx, 429, "ADAPTER_FULL", "数据源 " + cid + " 的并发已满，请稍后重试");
+            sendFull(ctx, "数据源 " + cid + " 的并发已满，请稍后重试", metrics.concurrencyRejections);
             return;
         }
         QuerySession session;
+        // Existing queries may have filled the cache while this request waited for a slot.
+        if (resultCacheFull()) {
+            permit.release();
+            sendFull(ctx, RESULT_CACHE_FULL, metrics.cacheRejections);
+            return;
+        }
         try {
             // the admission wait can span a credential refresh; a stale spec would move the pool back to old credentials
             spec = latestSpec(cid, spec);
@@ -426,9 +462,30 @@ public final class AdapterServer
         Page first = session.page(0, syncWaitMs).page();
         if (first.terminal()) {
             // the whole result fits in the submit response
-            sessions.remove(session.queryId, session);
+            removeSession(session);
         }
         sendResults(ctx, session, first);
+    }
+
+    private boolean resultCacheFull()
+    {
+        return cachedResultBytes.get() >= settings.resultCacheMaxBytes();
+    }
+
+    private void sendFull(Context ctx, String message, CounterDataPoint rejections)
+            throws IOException
+    {
+        rejections.inc();
+        // LLD §4.1: Retry-After 5 on the analytic entry, 1 on the serving entry
+        ctx.header("Retry-After", settings.serving() ? "1" : "5");
+        sendError(ctx, 429, "ADAPTER_FULL", message);
+    }
+
+    private void removeSession(QuerySession session)
+    {
+        if (sessions.remove(session.queryId, session)) {
+            session.detachFromCache();
+        }
     }
 
     private QuerySession start(
@@ -455,26 +512,28 @@ public final class AdapterServer
         long maxBytes = resultCap(props.get("uqp_max_result_bytes"), spark ? 0 : DEFAULT_DB_MAX_BYTES);
 
         String queryId = newQueryId();
+        CompletableFuture<Void> auditHandedOff = new CompletableFuture<>();
         QuerySession session = new QuerySession(
                 queryId,
                 newSlug(),
                 // the meter charges a resource group only when the analytic gateway named one (uqp.rg)
-                new QuerySession.QueryInfo(cid, user, blankToNull(tags.get("uqp.rg")), workload, spec.engine(),
+                new QuerySession.QueryInfo(cid, user, blankToNull(tags.get("uqp.tenant")), blankToNull(tags.get("uqp.rg")), workload, spec.engine(),
                         blankToNull(tags.get("uqp.pool")), catalog, schema, sql),
                 new QuerySession.Limits(maxRows, maxBytes, maxRunTimeSec * 1_000L),
                 arrivedMs,
                 System.currentTimeMillis() - arrivedMs,
                 PAGE_MAX_BYTES,
                 PAGE_MAX_BYTES,
-                this::publishCompleted);
+                cachedResultBytes,
+                s -> audit.publishAsync(queryId, completedRecord(s), workers, auditHandedOff));
         QueryEngineDriver.ExecutionRequest request = new QueryEngineDriver.ExecutionRequest(
                 queryId, cid, catalog, schema, sql, params, user, workload, readOnly, maxRunTimeSec, maxRows);
         sessions.put(queryId, session);
         try {
-            workers.execute(() -> runQuery(session, request, spec, permit));
+            workers.execute(() -> runQuery(session, request, spec, permit, auditHandedOff));
         }
         catch (RejectedExecutionException e) {
-            sessions.remove(queryId, session);
+            removeSession(session);
             throw new IllegalStateException("执行实例正在停止", e);
         }
         return session;
@@ -490,10 +549,17 @@ public final class AdapterServer
         }
     }
 
-    private void runQuery(QuerySession session, QueryEngineDriver.ExecutionRequest request, ConnectionCache.ConnectionSpec spec, ConcurrencyLimiter.Permit permit)
+    private void runQuery(QuerySession session, QueryEngineDriver.ExecutionRequest request, ConnectionCache.ConnectionSpec spec,
+            ConcurrencyLimiter.Permit permit, CompletableFuture<Void> auditHandedOff)
     {
         try {
-            driver.execute(request, spec, new SessionSink(session));
+            metrics.running.inc();
+            try {
+                driver.execute(request, spec, new SessionSink(session));
+            }
+            finally {
+                metrics.running.dec();
+            }
         }
         catch (Throwable t) {
             log.warn("Engine driver failed for query {}", session.queryId, t);
@@ -503,8 +569,8 @@ public final class AdapterServer
             // no-op unless the driver returned without an outcome
             session.fail("ADAPTER_ERROR", "执行引擎没有返回结果");
             session.driverFinished();
-            // the slot is free only once the engine work has really returned
-            permit.release();
+            // One permit covers both the engine call and one producer.send, including a wait for Kafka buffer space.
+            auditHandedOff.thenRun(permit::release);
         }
     }
 
@@ -614,7 +680,7 @@ public final class AdapterServer
             }
             // kept while the engine work still runs, so a lost cancel is sent again
             if (s.closedAtMs() != 0 && nowMs - s.closedAtMs() > settings.retentionMs() && !s.isDriverRunning()) {
-                sessions.remove(s.queryId, s);
+                removeSession(s);
             }
         }
     }
@@ -659,6 +725,7 @@ public final class AdapterServer
             if (s.terminate("INSTANCE_STOPPING", "执行实例正在停止，查询已取消，请重新提交")) {
                 cancelEngineWork(s, now);
             }
+            removeSession(s);
         }
         // queued cancels still run; then wait briefly for the engine work to return
         workers.shutdown();
@@ -668,7 +735,8 @@ public final class AdapterServer
         catch (InterruptedException e) {
             Thread.currentThread().interrupt();
         }
-        // COMPLETED records of the canceled queries are with the producer by now; closing sends what it still buffers
+        metrics.close();
+        // Flush buffered records; closing also wakes send calls still waiting for Kafka metadata or buffer space.
         audit.close(5_000);
         driver.close();
     }
@@ -687,87 +755,7 @@ public final class AdapterServer
     private static void sendResults(Context ctx, QuerySession session, Page page)
             throws IOException
     {
-        sendJson(ctx, 200, results(URI.create(ctx.url()), session, page));
-    }
-
-    /**
-     * The Trino QueryResults of a page. It writes id, infoUri and nextUri before columns and data: the gateway looks
-     * for nextUri in the first 4 KB. Both URIs are resolved against the request URL, the gateway address the client used.
-     */
-    static QueryResults results(URI requestUrl, QuerySession session, Page page)
-    {
-        List<ColumnDef> defs = session.columns();
-        List<Column> columns = defs.isEmpty() ? null : defs.stream().map(c -> c.type().column(c.name())).toList();
-        // Trino clients refuse rows without columns
-        QueryData data = columns == null || page.rows().isEmpty() ? null : TypedQueryData.of(page.rows());
-        return new QueryResults(
-                session.queryId,
-                requestUrl.resolve("/ui/query.html?" + session.queryId),
-                null,
-                page.terminal() ? null : requestUrl.resolve(EXECUTING + session.queryId + "/" + session.slug + "/" + (page.token() + 1)),
-                columns,
-                data,
-                stats(session, page),
-                page.state() == State.FAILED ? queryError(page.errorName(), page.errorMessage()) : null,
-                List.of(),
-                null,
-                OptionalLong.empty());
-    }
-
-    private static StatementStats stats(QuerySession session, Page page)
-    {
-        long end = page.terminal() && session.endTimeMs() > 0 ? session.endTimeMs() : System.currentTimeMillis();
-        long elapsed = Math.max(1L, end - session.createdAtMs);
-        // one node; splits, input, memory and spill are not measured and stay 0
-        return StatementStats.builder()
-                .setState(page.state().name())
-                .setQueued(false)
-                .setScheduled(true)
-                .setProgressPercentage(OptionalDouble.empty())
-                .setRunningPercentage(OptionalDouble.empty())
-                .setNodes(1)
-                .setCpuTimeMillis(session.cpuTimeMs())
-                .setWallTimeMillis(elapsed)
-                .setQueuedTimeMillis(session.queuedMs)
-                .setElapsedTimeMillis(elapsed)
-                .setProcessedRows(session.rowCount())
-                .setProcessedBytes(session.totalBytes())
-                .build();
-    }
-
-    /** The error of a failed query, with Trino's standard error code where one exists. */
-    static QueryError queryError(String name, String message)
-    {
-        String errorName = name == null ? "GENERIC_INTERNAL_ERROR" : name;
-        int code;
-        String type;
-        switch (errorName) {
-            case "USER_CANCELED" -> {
-                code = 3;
-                type = "USER_ERROR";
-            }
-            case "ABANDONED_QUERY" -> {
-                code = 2;
-                type = "USER_ERROR";
-            }
-            case "EXCEEDED_TIME_LIMIT" -> {
-                code = 131075;
-                type = "INSUFFICIENT_RESOURCES";
-            }
-            case "EXCEEDED_RESULT_LIMIT" -> {
-                code = 131072;
-                type = "INSUFFICIENT_RESOURCES";
-            }
-            case "INSTANCE_STOPPING", "ADAPTER_ERROR", "GENERIC_INTERNAL_ERROR" -> {
-                code = 65536;
-                type = "INTERNAL_ERROR";
-            }
-            default -> {
-                code = 0;
-                type = "USER_ERROR";
-            }
-        }
-        return new QueryError(message == null ? "查询失败" : message, null, code, errorName, type, null, null);
+        sendJson(ctx, 200, TrinoResultPages.results(URI.create(ctx.url()), session, page, System.currentTimeMillis()));
     }
 
     /**
@@ -787,6 +775,7 @@ public final class AdapterServer
         r.put("adapterInstance", settings.instance());
         r.put("usage", settings.usage());
         r.put("account", s.info.user());
+        r.put("tenant", s.info.tenant());
         // absent unless the analytic gateway tagged the query (uqp.rg); never a made-up group
         r.put("resourceGroup", s.info.resourceGroup());
         r.put("sparkPool", s.info.sparkPool());
@@ -806,12 +795,19 @@ public final class AdapterServer
         r.put("usageMs", "SPARK".equals(settings.kind()) ? elapsed : null);
         r.put("rows", s.rowCount());
         r.put("bytes", s.totalBytes());
-        return r;
-    }
-
-    private void publishCompleted(QuerySession session)
-    {
-        audit.publish(session.queryId, completedRecord(session));
+        if (s.backendQueryId() != null) {
+            r.put("backendQueryId", s.backendQueryId());
+        }
+        if (s.jdbcTraceId() != null) {
+            r.put("jdbcTraceId", s.jdbcTraceId());
+        }
+        QueryEngineDriver.SparkScanMetrics scan = s.sparkScanMetrics();
+        if (scan != null) {
+            r.put("sparkScanOutputRows", scan.scanOutputRows());
+            r.put("sparkScanFileBytes", scan.scanFileBytes());
+            r.put("sparkObservedStageInputBytes", scan.observedStageInputBytes());
+        }
+        return Collections.unmodifiableMap(r);
     }
 
     private static String bearerToken(String authorization)
@@ -1085,6 +1081,24 @@ public final class AdapterServer
         public void onCompleted(long cpuTimeMs)
         {
             session.complete(cpuTimeMs);
+        }
+
+        @Override
+        public void onCompleted(long driverTimeMs, QueryEngineDriver.SparkScanMetrics metrics)
+        {
+            session.complete(driverTimeMs, metrics);
+        }
+
+        @Override
+        public void onBackendQueryId(String queryId)
+        {
+            session.setBackendQueryId(queryId);
+        }
+
+        @Override
+        public void onJdbcTraceId(String traceId)
+        {
+            session.setJdbcTraceId(traceId);
         }
 
         @Override

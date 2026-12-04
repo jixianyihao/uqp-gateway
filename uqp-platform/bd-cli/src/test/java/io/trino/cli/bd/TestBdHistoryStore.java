@@ -70,9 +70,9 @@ class TestBdHistoryStore
         try (Connection conn = DriverManager.getConnection("jdbc:sqlite:" + db()); Statement st = conn.createStatement()) {
             assertThat(columns(st, "query_history")).containsExactly("id", "executed_at", "query_id", "cid", "schema_name", "engine",
                     "tables_hint", "sql_text", "sql_hash", "sql_truncated", "status", "error_code", "error_msg", "elapsed_ms", "row_count",
-                    "truncated", "caller", "session_id");
+                    "truncated", "caller", "session_id", "catalog_name");
             assertThat(columns(st, "saved_query")).containsExactly("name", "cid", "schema_name", "engine", "sql_text", "description",
-                    "tags", "use_count", "last_used_at", "created_at", "updated_at");
+                    "tags", "use_count", "last_used_at", "created_at", "updated_at", "catalog_name");
             try (ResultSet rs = st.executeQuery("SELECT sql FROM sqlite_master WHERE name = 'query_history_fts'")) {
                 assertThat(rs.next()).isTrue();
                 assertThat(rs.getString(1)).contains("fts5").contains("content='query_history'");
@@ -224,14 +224,17 @@ class TestBdHistoryStore
             query.name = "daily";
             query.cid = "48";
             query.schema = "uqp_biz";
+            query.catalog = "hive";
             query.sql = "SELECT * FROM daily_sales WHERE dt = '${dt}'";
             store.save(query, NOW);
             store.markUsed("daily", NOW + 1);
             store.markUsed("daily", NOW + 2);
             query.sql = "SELECT 1";
+            query.catalog = "";
             store.save(query, NOW + 3);
             BdHistoryStore.SavedQuery saved = store.saved("daily").orElseThrow();
             assertThat(saved.sql).isEqualTo("SELECT 1");
+            assertThat(saved.catalog).isEmpty();
             assertThat(saved.useCount).isEqualTo(2);
             assertThat(saved.lastUsedAt).isEqualTo(NOW + 2);
             assertThat(saved.createdAt).isEqualTo(NOW);
@@ -245,11 +248,16 @@ class TestBdHistoryStore
     {
         Path file = temp.resolve("export.json");
         try (BdHistoryStore store = open()) {
-            store.record(entry("48", "SELECT 1", BdHistoryStore.SUCCEEDED, NOW));
+            BdHistoryStore.Entry entry = entry("48", "SELECT 1", BdHistoryStore.SUCCEEDED, NOW);
+            for (String catalog : new String[] {null, "", "hive", "iceberg"}) {
+                entry.catalog = catalog;
+                store.record(entry);
+            }
             store.record(entry("48", "SELECT broken", BdHistoryStore.FAILED, NOW + 1));
             BdHistoryStore.SavedQuery query = new BdHistoryStore.SavedQuery();
             query.name = "daily";
             query.cid = "48";
+            query.catalog = "hive";
             query.sql = "SELECT 2";
             store.save(query, NOW);
             store.exportTo(file, NOW);
@@ -258,15 +266,62 @@ class TestBdHistoryStore
             assertThat(PosixFilePermissions.toString(Files.getPosixFilePermissions(file))).isEqualTo("rw-------");
         }
         try (BdHistoryStore other = BdHistoryStore.open(temp.resolve("other").resolve("history.db"))) {
-            assertThat(other.importFrom(file)).containsExactly(1, 1);
+            assertThat(other.importFrom(file)).containsExactly(1, 4);
             // importing again changes nothing
             assertThat(other.importFrom(file)).containsExactly(0, 0);
-            assertThat(other.saved("daily").orElseThrow().sql).isEqualTo("SELECT 2");
-            assertThat(other.list(Optional.empty(), Optional.empty(), Optional.empty(), 10)).extracting(e -> e.sql).containsExactly("SELECT 1");
+            BdHistoryStore.SavedQuery saved = other.saved("daily").orElseThrow();
+            assertThat(saved.sql).isEqualTo("SELECT 2");
+            assertThat(saved.catalog).isEqualTo("hive");
+            List<BdHistoryStore.Entry> entries = other.list(Optional.empty(), Optional.empty(), Optional.empty(), 10);
+            assertThat(entries).extracting(e -> e.sql).containsOnly("SELECT 1");
+            assertThat(entries).extracting(e -> e.catalog).containsExactlyInAnyOrder(null, "", "hive", "iceberg");
+            assertThat(other.topQueries(Optional.empty(), Optional.empty(), 30, 10, NOW))
+                    .extracting(q -> q.catalog).containsExactlyInAnyOrder(null, "", "hive", "iceberg");
         }
         Path notAnExport = Files.writeString(temp.resolve("other.json"), "{\"hello\":1}");
         try (BdHistoryStore other = BdHistoryStore.open(temp.resolve("other").resolve("history.db"))) {
             assertThatThrownBy(() -> other.importFrom(notAnExport)).hasMessageContaining("不是 bd-cli history export 导出的文件");
+        }
+    }
+
+    @Test
+    void importAcceptsV1RowsWithoutCatalog()
+            throws Exception
+    {
+        Path file = Files.writeString(temp.resolve("legacy.json"), "{\"format\":\"bd-cli-history\",\"version\":1,"
+                + "\"history\":[{\"sql\":\"SELECT 1\",\"status\":\"SUCCEEDED\",\"executedAt\":" + NOW + "}],"
+                + "\"savedQueries\":[{\"name\":\"old\",\"sql\":\"SELECT 1\"}]}");
+        try (BdHistoryStore store = open()) {
+            assertThat(store.importFrom(file)).containsExactly(1, 1);
+            assertThat(store.latest().orElseThrow().catalog).isNull();
+            assertThat(store.saved("old").orElseThrow().catalog).isNull();
+        }
+    }
+
+    @Test
+    void previousSchemaAddsCatalogAndPreservesRows()
+            throws Exception
+    {
+        try (BdHistoryStore store = open()) {
+            store.record(entry("48", "SELECT * FROM daily_sales", BdHistoryStore.SUCCEEDED, NOW));
+            BdHistoryStore.SavedQuery query = new BdHistoryStore.SavedQuery();
+            query.name = "sales";
+            query.sql = "SELECT * FROM daily_sales";
+            store.save(query, NOW);
+        }
+        try (Connection conn = DriverManager.getConnection("jdbc:sqlite:" + db()); Statement st = conn.createStatement()) {
+            st.execute("ALTER TABLE query_history DROP COLUMN catalog_name");
+            st.execute("ALTER TABLE saved_query DROP COLUMN catalog_name");
+        }
+        try (BdHistoryStore store = open()) {
+            assertThat(search(store, "daily_sales")).singleElement().satisfies(e -> assertThat(e.catalog).isNull());
+            assertThat(store.saved("sales").orElseThrow().catalog).isNull();
+            BdHistoryStore.Entry entry = entry("48", "SELECT 2", BdHistoryStore.SUCCEEDED, NOW + 1);
+            entry.catalog = "iceberg";
+            store.record(entry);
+        }
+        try (BdHistoryStore store = open()) {
+            assertThat(store.latest().orElseThrow().catalog).isEqualTo("iceberg");
         }
     }
 
@@ -287,7 +342,8 @@ class TestBdHistoryStore
         try (BdHistoryStore store = open()) {
             assertThat(store.list(Optional.empty(), Optional.empty(), Optional.empty(), 10)).extracting(e -> e.status)
                     .containsExactlyInAnyOrder(BdHistoryStore.SUCCEEDED, BdHistoryStore.FAILED);
-            assertThat(search(store, "daily_sales")).hasSize(1);
+            assertThat(search(store, "daily_sales")).singleElement().satisfies(e -> assertThat(e.catalog).isNull());
+            assertThat(store.saved("top_sales").orElseThrow().catalog).isNull();
             assertThat(store.saved("top_sales").orElseThrow().description).isEqualTo("Region");
         }
         try (Connection conn = DriverManager.getConnection("jdbc:sqlite:" + db()); Statement st = conn.createStatement();

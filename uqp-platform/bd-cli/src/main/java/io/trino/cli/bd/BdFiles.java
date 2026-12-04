@@ -60,6 +60,12 @@ final class BdFiles
     static BufferedWriter newWriter(Path file)
             throws IOException
     {
+        return newWriter(file, false);
+    }
+
+    static BufferedWriter newWriter(Path file, boolean append)
+            throws IOException
+    {
         Path absolute = file.toAbsolutePath();
         if (absolute.getParent() != null && !Files.isDirectory(absolute.getParent())) {
             throw new IOException("目录不存在：" + absolute.getParent());
@@ -77,7 +83,8 @@ final class BdFiles
                 // opened below
             }
         }
-        return Files.newBufferedWriter(absolute, StandardCharsets.UTF_8, StandardOpenOption.WRITE, StandardOpenOption.TRUNCATE_EXISTING);
+        return Files.newBufferedWriter(absolute, StandardCharsets.UTF_8, StandardOpenOption.WRITE,
+                append ? StandardOpenOption.APPEND : StandardOpenOption.TRUNCATE_EXISTING);
     }
 
     /** Replaces the file atomically with a 0600 file holding the content. */

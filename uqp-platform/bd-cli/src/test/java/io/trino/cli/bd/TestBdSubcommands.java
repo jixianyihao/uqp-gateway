@@ -20,6 +20,9 @@ import java.io.PrintStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.sql.Connection;
+import java.sql.DriverManager;
+import java.sql.Statement;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
@@ -97,6 +100,31 @@ class TestBdSubcommands
     }
 
     @Test
+    void replayPreviewBookmarksAndHistoryUseTheSelectedGatewayDirectory()
+            throws Exception
+    {
+        try (FakeGateway other = new FakeGateway()) {
+            other.catalogsBody = "[{\"cid\":\"10\",\"catalog\":\"iceberg\",\"engine\":\"TRINO\"}]";
+            assertThat(run("catalogs").code).isZero();
+            assertThat(run("catalogs", "--server", other.url()).code).isZero();
+            assertThat(run("save", "old", "--sql", "SELECT 1", "--cid", "10").code).isZero();
+            assertThat(run("run", "old", "--dry-run").stderr).contains("--catalog");
+            assertThat(run("run", "old", "--server", other.url(), "--dry-run").stdout).contains("catalog：iceberg");
+            assertThat(run("save", "on-first", "--sql", "SELECT 1", "--catalog", "memory").code).isZero();
+            env.put(BdEnv.SERVER, other.url());
+            assertThat(run("save", "on-second", "--sql", "SELECT 1", "--catalog", "memory").code).isZero();
+            assertThat(run("--catalog", "memory", "--execute", "SELECT 1").code).isZero();
+            try (BdHistoryStore store = store()) {
+                assertThat(store.saved("on-first").orElseThrow().cid).isEqualTo("10");
+                assertThat(store.saved("on-second").orElseThrow().cid).isEqualTo("memory");
+                assertThat(store.saved("on-second").orElseThrow().engine).isNull();
+                assertThat(store.latest().orElseThrow().cid).isEqualTo("memory");
+                assertThat(store.latest().orElseThrow().engine).isNull();
+            }
+        }
+    }
+
+    @Test
     void savedQueryRunsWithVariablesOnItsDatasourceAndSchema()
             throws Exception
     {
@@ -133,6 +161,58 @@ class TestBdSubcommands
     }
 
     @Test
+    void migratingLegacyBookmarksKeepsBothTiedWritesAndReplaysTheCorrectTarget()
+            throws Exception
+    {
+        assertThat(run("save", "sales", "--sql", "SELECT 1", "--catalog", "memory", "--schema", "tiny").code).isZero();
+        assertThat(run("run", "sales").code).isZero();
+        long updated;
+        try (BdHistoryStore store = store()) {
+            updated = store.saved("sales").orElseThrow().updatedAt;
+        }
+        String prefix = "sales-legacy-" + updated;
+        assertThat(run("save", prefix, "--sql", "SELECT 3").code).isZero();
+        Path database = temp.resolve("home").resolve("history.db");
+        String createLegacy = "CREATE TABLE bookmarks(name TEXT PRIMARY KEY, cid TEXT NOT NULL, sql_text TEXT NOT NULL, description TEXT NOT NULL, updated_at INTEGER NOT NULL)";
+        try (Connection connection = DriverManager.getConnection("jdbc:sqlite:" + database); Statement st = connection.createStatement()) {
+            st.execute(createLegacy);
+            st.execute("INSERT INTO bookmarks VALUES('sales','48','SELECT 2',''," + updated + "),"
+                    + "('" + prefix + "-2','48','SELECT 4',''," + updated + ")");
+        }
+        CliRun original = run("run", "sales", "--dry-run");
+        assertThat(original.code).isZero();
+        assertThat(original.stdout).contains("SELECT 1", "memory", "tiny");
+        assertThat(original.stderr).contains(prefix + "-3");
+        assertThat(run("run", prefix + "-3").code).isZero();
+        assertThat(gateway.calls("POST").get(1).headers()).containsEntry("x-trino-catalog", "c48");
+        assertThat(gateway.calls("POST").get(1).body()).isEqualTo("SELECT 2");
+        // Reopening the old CLI can recreate the same source row after a successful migration.
+        try (Connection connection = DriverManager.getConnection("jdbc:sqlite:" + database); Statement st = connection.createStatement()) {
+            st.execute(createLegacy);
+            st.execute("INSERT INTO bookmarks VALUES('sales','48','SELECT 2',''," + updated + ")");
+        }
+        try (BdHistoryStore store = store()) {
+            assertThat(store.savedQueries()).hasSize(4);
+        }
+        try (Connection connection = DriverManager.getConnection("jdbc:sqlite:" + database); Statement st = connection.createStatement()) {
+            st.execute(createLegacy);
+            st.execute("INSERT INTO bookmarks VALUES('sales','48','SELECT 5','legacy edit'," + (updated + 1) + ")");
+        }
+        try (BdHistoryStore store = store()) {
+            BdHistoryStore.SavedQuery latest = store.saved("sales").orElseThrow();
+            assertThat(latest.sql).isEqualTo("SELECT 5");
+            assertThat(latest.cid).isEqualTo("48");
+            assertThat(latest.catalog).isNull();
+            assertThat(latest.schema).isNull();
+            assertThat(latest.engine).isNull();
+            assertThat(latest.useCount).isEqualTo(1);
+            assertThat(latest.createdAt).isEqualTo(updated);
+            assertThat(store.saved(prefix).orElseThrow().sql).isEqualTo("SELECT 3");
+            assertThat(store.saved(prefix + "-2").orElseThrow().sql).isEqualTo("SELECT 4");
+        }
+    }
+
+    @Test
     void historyEntryCanBeSavedAndRerunOnItsOwnDatasource()
             throws Exception
     {
@@ -160,6 +240,56 @@ class TestBdSubcommands
         assertThat(gateway.calls("POST").get(2).headers()).containsEntry("x-trino-catalog", "spark_default");
 
         assertThat(run("rerun", "999").code).isEqualTo(2);
+    }
+
+    @Test
+    void historyAndBookmarksReplayTheRecordedCatalogOnASharedDatasource()
+            throws Exception
+    {
+        assertThat(run("catalogs").code).isZero();
+        assertThat(run("--catalog", "memory", "--schema", "tiny", "--execute", "SELECT * FROM orders").code).isZero();
+        String id;
+        try (BdHistoryStore store = store()) {
+            BdHistoryStore.Entry entry = store.latest().orElseThrow();
+            assertThat(entry.cid).isEqualTo("10");
+            assertThat(entry.catalog).isEqualTo("memory");
+            id = entry.id.toString();
+        }
+        assertThat(run("save", "orders", "--from", id).code).isZero();
+        assertThat(run("rerun", id).code).isZero();
+        assertThat(run("run", "orders").code).isZero();
+        assertThat(run("rerun", id, "--catalog", "tpch").code).isZero();
+        assertThat(run("run", "orders", "--catalog=tpch").code).isZero();
+        assertThat(run("save", "manual", "--sql", "SELECT * FROM orders", "--catalog", "memory", "--schema", "tiny").code).isZero();
+        assertThat(run("run", "manual").code).isZero();
+        assertThat(gateway.calls("POST")).extracting(call -> call.headers().get("x-trino-catalog"))
+                .containsExactly("memory", "memory", "memory", "tpch", "tpch", "memory");
+        assertThat(gateway.calls("POST")).allSatisfy(call -> assertThat(call.headers()).containsEntry("x-trino-schema", "tiny"));
+    }
+
+    @Test
+    void legacyReplayRequiresACatalogForASharedDatasource()
+            throws Exception
+    {
+        String id;
+        try (BdHistoryStore store = store()) {
+            BdHistoryStore.Entry entry = new BdHistoryStore.Entry();
+            entry.cid = "10";
+            entry.sql = "SELECT 1";
+            entry.status = BdHistoryStore.SUCCEEDED;
+            entry.executedAt = System.currentTimeMillis() / 1000;
+            id = Long.toString(store.record(entry));
+        }
+        assertThat(run("save", "old", "--from", id).code).isZero();
+        for (CliRun result : new CliRun[] {run("rerun", id), run("run", "old"), run("rerun", id, "--cid", "10")}) {
+            assertThat(result.code).isNotZero();
+            assertThat(result.stderr).contains("--catalog");
+        }
+        assertThat(gateway.calls("POST")).isEmpty();
+        assertThat(run("rerun", id, "--catalog", "memory").code).isZero();
+        assertThat(run("run", "old", "--catalog", "tpch").code).isZero();
+        assertThat(gateway.calls("POST")).extracting(call -> call.headers().get("x-trino-catalog"))
+                .containsExactly("memory", "tpch");
     }
 
     @Test
@@ -251,6 +381,45 @@ class TestBdSubcommands
             assertThat(capture(() -> BdRepl.handle("help", runner, () -> {}))).contains("RERUN <id>", "USE [<catalog>.]<schema>");
             assertThat(BdRepl.handle("select 1", runner, () -> {}).handled()).isFalse();
             assertThat(BdRepl.handle("select 1", runner, () -> {}).statement()).isEmpty();
+        }
+    }
+
+    @Test
+    void replRunAndRerunRestoreCatalogOrUseExplicitOverride()
+            throws Exception
+    {
+        assertThat(run("--execute", "SELECT 1").code).isZero();
+        String defaultId;
+        try (BdHistoryStore store = store()) {
+            BdHistoryStore.Entry entry = store.latest().orElseThrow();
+            assertThat(entry.catalog).isEmpty();
+            defaultId = entry.id.toString();
+        }
+        assertThat(run("--catalog", "memory", "--schema", "tiny", "--execute", "SELECT 2").code).isZero();
+        String memoryId;
+        try (BdHistoryStore store = store()) {
+            memoryId = store.latest().orElseThrow().id.toString();
+        }
+        BdEnv.override(env);
+        Console console = new Console();
+        CommandLine.ParseResult parsed = Trino.createCommandLine(console).parseArgs("--catalog", "tpch");
+        BdCli.prepare(console.clientOptions, parsed);
+        TrinoUri uri = console.clientOptions.getTrinoUri();
+        try (QueryRunner runner = new QueryRunner(Theme.NONE, uri, console.clientOptions.toClientSession(uri), false, 100, 100)) {
+            BdCli.attach(uri, runner);
+            assertThat(BdRepl.handle("SAVE mem " + memoryId, runner, () -> {}).handled()).isTrue();
+            assertThat(BdRepl.handle("RUN mem", runner, () -> {}).statement()).contains("SELECT 2;");
+            assertThat(runner.getSession().getCatalog()).contains("memory");
+            assertThat(runner.getSession().getSchema()).contains("tiny");
+            assertThat(BdRepl.handle("RUN mem --catalog tpch", runner, () -> {}).statement()).contains("SELECT 2;");
+            assertThat(runner.getSession().getCatalog()).contains("tpch");
+            assertThat(BdRepl.handle("RERUN " + memoryId, runner, () -> {}).statement()).contains("SELECT 2;");
+            assertThat(runner.getSession().getCatalog()).contains("memory");
+            assertThat(BdRepl.handle("RERUN " + memoryId + " --catalog=tpch", runner, () -> {}).statement()).contains("SELECT 2;");
+            assertThat(runner.getSession().getCatalog()).contains("tpch");
+            assertThat(BdRepl.handle("RERUN " + defaultId, runner, () -> {}).statement()).contains("SELECT 1;");
+            assertThat(runner.getSession().getCatalog()).isEmpty();
+            assertThat(runner.getSession().getSchema()).isEmpty();
         }
     }
 

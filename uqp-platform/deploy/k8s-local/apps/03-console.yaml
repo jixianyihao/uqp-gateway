@@ -121,11 +121,13 @@ spec:
               readOnly: true
           readinessProbe:
             httpGet:
-              path: /healthz
+              path: /readyz
               port: 8443
               scheme: HTTPS
             initialDelaySeconds: 5
             periodSeconds: 5
+            # The application allows 10 seconds to borrow a connection and 1 second to validate it.
+            timeoutSeconds: 15
           livenessProbe:
             httpGet:
               path: /healthz

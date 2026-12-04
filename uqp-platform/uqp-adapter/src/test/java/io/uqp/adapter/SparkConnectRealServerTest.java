@@ -31,7 +31,8 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
  * The Spark driver against a real Spark Connect server, e.g. the local one of infra/07-spark-connect.yaml run in Docker:
- * UQP_TEST_SPARK_CONNECT=sc://host:15002 and UQP_TEST_SPARK_TOKEN=token. Skipped when not set.
+ * UQP_TEST_SPARK_CONNECT=sc://host:15002 and UQP_TEST_SPARK_TOKEN=token. For TLS, set use_ssl=true
+ * on the URL and optionally UQP_SPARK_CA_FILE to a PEM bundle. Skipped when the URL is not set.
  */
 @EnabledIfEnvironmentVariable(named = "UQP_TEST_SPARK_CONNECT", matches = "sc://.+")
 class SparkConnectRealServerTest
@@ -46,7 +47,7 @@ class SparkConnectRealServerTest
     static void start()
             throws Exception
     {
-        driver = new SparkConnectDriver(URL, () -> TOKEN, 128L << 20);
+        driver = client(TOKEN, 128L << 20);
         dir = Files.createTempDirectory("uqp-spark-it");
         TestTls tls = TestTls.create(dir, "adapter");
         t = new TestAdapter(Files.createDirectories(dir.resolve("keys")), TestAdapter.settings("analytic", "SPARK", 4, 1_000, 60_000, 2_000),
@@ -64,6 +65,12 @@ class SparkConnectRealServerTest
     private static ExecutionRequest request(String queryId, String sql, String schema, List<Object> params)
     {
         return new ExecutionRequest(queryId, "30", "c30", schema, sql, params, "alice", "ADHOC", false, 600, 0);
+    }
+
+    private static SparkConnectDriver client(String token, long memoryBytes)
+    {
+        String caFile = System.getenv().getOrDefault("UQP_SPARK_CA_FILE", "");
+        return new SparkConnectDriver(URL, () -> token, memoryBytes, caFile.isBlank() ? null : Path.of(caFile));
     }
 
     private static Sink run(String sql, String schema, List<Object> params)
@@ -269,11 +276,12 @@ class SparkConnectRealServerTest
     void wrongTokenIsRefused()
     {
         org.junit.jupiter.api.Assumptions.assumeFalse(TOKEN.isEmpty(), "the server runs without a token");
-        SparkConnectDriver stranger = new SparkConnectDriver(URL, () -> "not-the-token", 16L << 20);
+        SparkConnectDriver stranger = client("not-the-token", 16L << 20);
         try {
             Sink sink = new Sink();
             stranger.execute(request("it_auth", "SELECT 1", null, List.of()), null, sink);
             assertEquals("SPARK_UNAVAILABLE", sink.errorName, sink.error);
+            assertTrue(sink.error.contains("不认这个连接凭证"), sink.error);
         }
         finally {
             stranger.close();

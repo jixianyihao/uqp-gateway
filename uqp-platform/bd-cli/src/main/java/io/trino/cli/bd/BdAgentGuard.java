@@ -15,6 +15,7 @@ import io.trino.client.StatementClient;
 import java.io.IOException;
 import java.io.StringWriter;
 import java.io.Writer;
+import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -50,6 +51,7 @@ public final class BdAgentGuard
     private final BdSettings settings;
     private final StatementClient client;
     private final String sql;
+    private final URI server;
     private final Optional<String> catalog;
     private final Optional<String> schema;
     private final long startedAtMillis = System.currentTimeMillis();
@@ -60,16 +62,18 @@ public final class BdAgentGuard
     private long printedRows;
     private boolean truncated;
     private boolean cancelledAtLimit;
+    private boolean readToEnd;
     private Path fullResultFile;
     private boolean spill;
     private String spillProblem;
     private boolean completed;
 
-    BdAgentGuard(BdSettings settings, StatementClient client, String sql, Optional<String> catalog, Optional<String> schema)
+    BdAgentGuard(BdSettings settings, StatementClient client, String sql, URI server, Optional<String> catalog, Optional<String> schema)
     {
         this.settings = settings;
         this.client = client;
         this.sql = sql;
+        this.server = server;
         this.catalog = catalog;
         this.schema = schema;
     }
@@ -85,7 +89,7 @@ public final class BdAgentGuard
         if (settings.outputFile().isPresent()) {
             fullResultFile = settings.outputFile().get();
             try {
-                fullWriter = BdFiles.newWriter(fullResultFile);
+                fullWriter = settings.openOutputFile();
             }
             catch (IOException e) {
                 throw new IOException("无法写入 --output-file " + fullResultFile + "：" + e.getMessage(), e);
@@ -103,7 +107,7 @@ public final class BdAgentGuard
             }
             catch (IOException | RuntimeException e) {
                 fullResultFile = null;
-                spillProblem = e.getMessage();
+                spillProblem = e.toString();
             }
         }
         return new GuardedPrinter(stdout, format, names, full, fullWriter);
@@ -116,14 +120,20 @@ public final class BdAgentGuard
     }
 
     /** Console.process: the statement ended (success, query failure or user abort). */
-    public void finished(boolean success)
+    public boolean finished(boolean success)
     {
         QueryStatusInfo status = status();
         QueryError error = status == null ? null : status.getError();
-        if (cancelledAtLimit || (success && error == null)) {
-            complete(BdHistoryStore.SUCCEEDED, status, null, null);
+        readToEnd = success && error == null && !cancelledAtLimit;
+        if (spillProblem != null && truncated && (readToEnd || cancelledAtLimit)) {
+            complete(BdHistoryStore.FAILED, status, "RESULT_SPILL_FAILED", "无法保存完整查询结果：" + spillProblem);
+            return false;
         }
-        else if (client != null && client.isClientAborted()) {
+        if (cancelledAtLimit || readToEnd) {
+            complete(BdHistoryStore.SUCCEEDED, status, null, null);
+            return true;
+        }
+        if (client != null && client.isClientAborted()) {
             complete(BdHistoryStore.CANCELED, status, "USER_CANCELED", "查询被用户取消");
         }
         else if (error != null) {
@@ -132,6 +142,7 @@ public final class BdAgentGuard
         else {
             complete(BdHistoryStore.FAILED, status, "CLIENT_ERROR", "查询没有正常结束");
         }
+        return false;
     }
 
     /** Console.process: the statement threw (submission rejected, transport error, unwritable output file). */
@@ -171,8 +182,17 @@ public final class BdAgentGuard
                 : TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos);
         Long rowCount = wrapped ? Long.valueOf(rows)
                 : (status != null && status.getUpdateCount().isPresent() ? Long.valueOf(status.getUpdateCount().getAsLong()) : null);
-        Optional<String> cid = BdCatalogClient.cidOf(catalog);
-        Optional<String> engine = cid.flatMap(BdCatalogClient::engineOf);
+        if (settings.agent() && !readToEnd) {
+            rowCount = null;
+        }
+        if (settings.agent() && !BdHistoryStore.SUCCEEDED.equals(state)) {
+            if (spill) {
+                deleteQuietly(fullResultFile);
+            }
+            fullResultFile = null;
+        }
+        Optional<String> cid = BdCatalogClient.cidOf(server, catalog);
+        Optional<String> engine = cid.flatMap(value -> BdCatalogClient.engineOf(server, value));
         String warning = warning();
 
         if (settings.agent()) {
@@ -211,6 +231,7 @@ public final class BdAgentGuard
             entry.executedAt = startedAtMillis / 1000;
             entry.queryId = queryId;
             entry.cid = cid.orElse(catalog.orElse(""));
+            entry.catalog = catalog.orElse("");
             entry.schema = schema.orElse(null);
             entry.engine = engine.orElse(null);
             entry.sql = sql;
@@ -349,7 +370,7 @@ public final class BdAgentGuard
 
         private void abandonSpill(Exception e)
         {
-            spillProblem = e.getMessage();
+            spillProblem = e.toString();
             full = null;
             closeQuietly(fullWriter);
             fullWriter = null;

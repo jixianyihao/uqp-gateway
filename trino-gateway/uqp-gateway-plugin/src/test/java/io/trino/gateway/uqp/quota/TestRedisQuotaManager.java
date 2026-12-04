@@ -21,17 +21,25 @@ import io.trino.gateway.uqp.quota.RedisQuotaManager.SlotRef;
 import io.trino.gateway.uqp.quota.RedisQuotaManager.TenantQuota;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
+import org.mockito.stubbing.Answer;
 import redis.clients.jedis.Jedis;
+import redis.clients.jedis.exceptions.JedisConnectionException;
 import redis.clients.jedis.util.JedisClusterCRC16;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.net.URI;
+import java.time.Clock;
 import java.time.Instant;
 import java.time.LocalDate;
 import java.time.ZoneOffset;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Consumer;
 
 import static io.trino.gateway.uqp.quota.RedisQuotaManager.TENANT_QUOTA_FULL;
@@ -47,6 +55,10 @@ import static io.trino.gateway.uqp.quota.RedisQuotaManager.slotKey;
 import static io.trino.gateway.uqp.quota.RedisQuotaManager.tenantSetKey;
 import static io.trino.gateway.uqp.quota.RedisQuotaManager.tombstoneKey;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.AdditionalAnswers.delegatesTo;
+import static org.mockito.Mockito.doNothing;
+import static org.mockito.Mockito.mock;
 
 /**
  * The script checks run against an in-process Redis (jedis-mock), or against a real one when
@@ -60,6 +72,7 @@ class TestRedisQuotaManager
     private static final TenantQuota BI_SPARK = new TenantQuota("bi", "spark", 10);
 
     private RedisQuotaManager manager;
+    private final AtomicLong tickerNanos = new AtomicLong();
 
     @AfterEach
     void tearDown()
@@ -144,6 +157,164 @@ class TestRedisQuotaManager
             assertThat(manager.releaseSlot("q1", false)).isFalse();
             for (String set : List.of(rgSetKey("rg_default"), accountSetKey("rg_default", "alice"), "uqp:conc:tenant_z:{bi}:spark", poolSetKey("pool-a"))) {
                 assertThat(redis.zcard(set)).as(set).isZero();
+            }
+        });
+    }
+
+    @Test
+    void releaseCanRetryAfterLosingTheMarkOrASetRemovalReply()
+    {
+        withRedis(redis -> {
+            String rg = "rg_default";
+            String account = "alice";
+            for (String query : List.of("lost_mark", "partial_cleanup")) {
+                String record = slotKey(query, false);
+                assertThat(manager.acquireSlot("p_" + query, group(1, 1, null), account, BI_SPARK, "pool-a", 1, "spark"))
+                        .isEqualTo(AcquireResult.admittedResult());
+                manager.bindSlot("p_" + query, query);
+                List<String> interruptedKeys = query.equals("lost_mark") ? List.of(record, tombstoneKey(query)) : groupKeys(rg, account);
+                Jedis interrupted = afterReply(redis, interruptedKeys, () -> { throw new JedisConnectionException("reply lost"); });
+                assertThatThrownBy(() -> RedisQuotaManager.releaseSlot(interrupted, query, false)).isInstanceOf(JedisConnectionException.class);
+                assertThat(redis.hgetAll(record)).containsEntry("releasing", "1").containsEntry("tenant", "bi").containsEntry("pool", "pool-a");
+                assertThat(redis.ttl(record)).isBetween(1L, 360L);
+                assertThat(redis.zscore(poolSetKey("pool-a"), query)).isNotNull();
+                assertThat(redis.zscore(rgSetKey(rg), query) == null).isEqualTo(query.equals("partial_cleanup"));
+
+                assertThat(manager.releaseSlot(query, false)).isTrue();
+                assertThat(manager.releaseSlot(query, false)).isFalse();
+                for (String key : List.of(rgSetKey(rg), accountSetKey(rg, account), tenantSetKey("bi", "spark"), poolSetKey("pool-a"))) {
+                    assertThat(redis.zscore(key, query)).as(key).isNull();
+                }
+                assertThat(redis.exists(record)).isFalse();
+                assertThat(redis.ttl(tombstoneKey(query))).isBetween(1L, 60L);
+            }
+        });
+    }
+
+    @Test
+    void twoReleasersCanFinishInEitherOrderAndOnlyOneReportsSuccess()
+    {
+        withRedis(redis -> {
+            assertThat(manager.acquireSlot("p", group(3, 3, null), "alice", BI_SPARK, "pool-a", 3, "spark").admitted()).isTrue();
+            manager.bindSlot("p", "q");
+            // The first caller already holds the original dimensions when the second one removes the same slot.
+            Jedis paused = afterReply(redis, List.of(slotKey("q", false), tombstoneKey("q")), () -> {
+                assertThat(manager.releaseSlot("q", false)).isTrue();
+                assertThat(manager.acquireSlot("p_late", group(3, 3, null), "alice", BI_SPARK, "pool-a", 3, "spark").admitted()).isTrue();
+                manager.bindSlot("p_late", "q");
+                assertThat(redis.exists(slotKey("q", false))).isFalse();
+            });
+            assertThat(RedisQuotaManager.releaseSlot(paused, "q", false)).isFalse();
+            assertThat(redis.zcard(tenantSetKey("bi", "spark"))).isZero();
+            assertThat(redis.zcard(poolSetKey("pool-a"))).isZero();
+        });
+    }
+
+    @Test
+    void markedPendingCannotBindAndMarkedQueryCannotRenewOrRebind()
+    {
+        withRedis(redis -> {
+            var rg = group(3, 3, null);
+            assertThat(manager.acquireSlot("p_stop", rg, "alice", BI_SPARK, "pool-a", 3, "spark").admitted()).isTrue();
+            redis.hset(slotKey("p_stop", true), "releasing", "1");
+            manager.bindSlot("p_stop", "q_unused");
+            assertThat(redis.exists(slotKey("q_unused", false))).isFalse();
+            assertThat(redis.zscore(tenantSetKey("bi", "spark"), "p_stop")).isNotNull();
+            assertThat(manager.releaseSlot("p_stop", true)).isTrue();
+            assertThat(redis.exists(tombstoneKey("p_stop"))).isFalse();
+
+            assertThat(manager.acquireSlot("p1", rg, "alice", BI_SPARK, "pool-a", 3, "spark").admitted()).isTrue();
+            manager.bindSlot("p1", "q1");
+            String record = slotKey("q1", false);
+            redis.hset(record, "releasing", "1");
+            redis.expire(record, 30);
+            double score = Instant.now().getEpochSecond() + 30;
+            redis.zadd(poolSetKey("pool-a"), score, "q1");
+            manager.renewSlotDebounced("q1");
+            assertThat(redis.ttl(record)).isBetween(1L, 30L);
+            assertThat(redis.zscore(poolSetKey("pool-a"), "q1")).isEqualTo(score);
+            assertThat(manager.acquireSlot("p2", rg, "bob", BI_SPARK, "pool-b", 3, "spark").admitted()).isTrue();
+            manager.bindSlot("p2", "q1");
+            assertThat(redis.hgetAll(record)).containsEntry("acct", "alice").containsEntry("pool", "pool-a").containsEntry("releasing", "1");
+            assertThat(redis.zscore(poolSetKey("pool-b"), "q1")).isNull();
+            assertThat(manager.releaseSlot("q1", false)).isTrue();
+        });
+    }
+
+    // Run the script on the server first; interrupt only its reply or interleave another caller before returning it.
+    private static Jedis afterReply(Jedis redis, List<String> keys, Runnable action)
+    {
+        AtomicBoolean first = new AtomicBoolean(true);
+        Answer<Object> delegate = delegatesTo(redis);
+        return mock(Jedis.class, call -> {
+            Object reply = delegate.answer(call);
+            if (call.getMethod().getName().startsWith("eval") && keys.equals(call.getArgument(1)) && first.getAndSet(false)) {
+                action.run();
+            }
+            return reply;
+        });
+    }
+
+    @Test
+    void failedPartialRenewalRetriesImmediatelyAndOnlySuccessStartsThe55SecondWindow()
+    {
+        withRedis(redis -> {
+            assertThat(manager.acquireSlot("p", group(1, 1, null), "alice", BI_SPARK, "pool-a", 1, "spark")).isEqualTo(AcquireResult.admittedResult());
+            manager.bindSlot("p", "q");
+            List<String> firstSets = groupKeys("rg_default", "alice");
+            List<String> sets = List.of(firstSets.get(0), firstSets.get(1), tenantSetKey("bi", "spark"), poolSetKey("pool-a"));
+            long now = Instant.now().getEpochSecond();
+            for (String set : sets) {
+                redis.zadd(set, now + 30, "q");
+            }
+            Jedis interrupted = afterReply(redis, firstSets, () -> { throw new JedisConnectionException("reply lost"); });
+            // The test owns the underlying client; keep it for inspecting Redis after the simulated disconnect.
+            doNothing().when(interrupted).close();
+            manager.renewSlotDebounced("q", () -> interrupted);
+            assertThat(redis.zscore(firstSets.getFirst(), "q")).isGreaterThan(now + 300.0);
+            assertThat(redis.zscore(poolSetKey("pool-a"), "q")).isEqualTo(now + 30.0);
+
+            tickerNanos.addAndGet(TimeUnit.SECONDS.toNanos(4));
+            manager.renewSlotDebounced("q");
+            for (String set : sets) {
+                assertThat(redis.zscore(set, "q")).as(set).isGreaterThan(now + 300.0);
+            }
+            redis.zadd(poolSetKey("pool-a"), now + 30, "q");
+            tickerNanos.addAndGet(TimeUnit.SECONDS.toNanos(54));
+            manager.renewSlotDebounced("q");
+            assertThat(redis.zscore(poolSetKey("pool-a"), "q")).isEqualTo(now + 30.0);
+            tickerNanos.addAndGet(TimeUnit.SECONDS.toNanos(1));
+            manager.renewSlotDebounced("q");
+            assertThat(redis.zscore(poolSetKey("pool-a"), "q")).isGreaterThan(now + 300.0);
+        });
+    }
+
+    @Test
+    void overlappingHeartbeatsDoNotWaitForOrDuplicateTheRedisOperation()
+    {
+        withRedis(redis -> {
+            assertThat(manager.acquireSlot("p", group(1, 1, null), "alice", BI_TRINO, null, 0, "cpu")).isEqualTo(AcquireResult.admittedResult());
+            manager.bindSlot("p", "q");
+            Jedis borrowed = mock(Jedis.class, delegatesTo(redis));
+            doNothing().when(borrowed).close();
+            CompletableFuture<Void> entered = new CompletableFuture<>();
+            CompletableFuture<Void> resume = new CompletableFuture<>();
+            try (var callers = Executors.newVirtualThreadPerTaskExecutor()) {
+                var leader = CompletableFuture.runAsync(() -> manager.renewSlotDebounced("q", () -> {
+                    entered.complete(null);
+                    resume.join();
+                    return borrowed;
+                }), callers);
+                try {
+                    entered.orTimeout(5, TimeUnit.SECONDS).join();
+                    CompletableFuture.runAsync(() -> manager.renewSlotDebounced("q", () -> {
+                        throw new AssertionError("a concurrent heartbeat borrowed a second Redis connection");
+                    }), callers).orTimeout(5, TimeUnit.SECONDS).join();
+                }
+                finally {
+                    resume.complete(null);
+                }
+                leader.orTimeout(5, TimeUnit.SECONDS).join();
             }
         });
     }
@@ -423,6 +594,98 @@ class TestRedisQuotaManager
     }
 
     @Test
+    void resetDoesNotChangeTheNextReleaseOrOneDayQuotaReply()
+    {
+        withRedis(redis -> {
+            LocalDate today = Instant.now().atOffset(CST).toLocalDate();
+            String day = rgUsageKey("rg_default", "cpu", today);
+            redis.set(day, "100");
+            assertThat(manager.resetUsage("rg_default", "", "cpu", 1)).isEqualTo(100);
+
+            assertThat(manager.acquireSlot("p1", group(10, 3, null), "alice", BI_TRINO, null, 0, "cpu").admitted()).isTrue();
+            manager.bindSlot("p1", "q1");
+            assertThat(manager.releaseSlot("q1", false)).isTrue();
+            assertThat(redis.exists(slotKey("q1", false))).isFalse();
+
+            redis.set(day, "100");
+            AcquireResult denied = manager.acquireSlot("p2", group(10, 3, 100L), "alice", BI_TRINO, null, 0, "cpu");
+            assertThat(denied.reason()).isEqualTo("CPU_1D");
+            assertThat(denied.daysUntilFree()).isEqualTo(1);
+        });
+    }
+
+    @Test
+    void resetReturnsExactSignedLongsAndChecksOnlyTheFinalSum()
+    {
+        withRedis(redis -> {
+            List<String> keys = List.of("d1:{reset}", "d2:{reset}", "d3:{reset}", "h1:{reset}", "h2:{reset}", "h3:{reset}");
+            for (long amount : List.of(Long.MIN_VALUE, Long.MAX_VALUE, 9_007_199_254_740_993L, -9_007_199_254_740_993L, 0L)) {
+                redis.set(keys.getFirst(), Long.toString(amount));
+                assertThat(RedisQuotaManager.resetUsage(redis, keys, "", 3)).isEqualTo(amount);
+                assertThat(redis.exists(keys.getFirst())).isFalse();
+            }
+            // The first two buckets overflow a long; the third cancels the excess before the result is returned.
+            for (long bound : List.of(Long.MIN_VALUE, Long.MAX_VALUE)) {
+                redis.hset(keys.get(3), Map.of("alice", Long.toString(bound), "bob", "3"));
+                redis.hset(keys.get(4), "alice", Long.toString(Long.signum(bound)));
+                redis.hset(keys.get(5), "alice", Long.toString(-Long.signum(bound)));
+                assertThat(RedisQuotaManager.resetUsage(redis, keys.subList(3, 6), "alice", 0)).isEqualTo(bound);
+                assertThat(redis.hgetAll(keys.get(3))).containsExactlyEntriesOf(Map.of("bob", "3"));
+            }
+        });
+    }
+
+    @Test
+    void resetDataErrorsPreserveEveryEarlierKeyAndField()
+    {
+        withRedis(redis -> {
+            List<String> keys = List.of("d1:{reset}", "d2:{reset}", "h1:{reset}", "h2:{reset}");
+            redis.set(keys.getFirst(), "9");
+            redis.hset(keys.get(2), Map.of("alice", "7", "bob", "2"));
+            for (String bad : List.of("1e3", "+1", "01", "-0", "9223372036854775808", "-9223372036854775809", Long.toString(Long.MAX_VALUE))) {
+                redis.set(keys.get(1), bad);
+                assertThatThrownBy(() -> RedisQuotaManager.resetUsage(redis, keys, "", 2)).isInstanceOf(RedisQuotaManager.ResetDataException.class);
+                assertThat(redis.get(keys.getFirst())).isEqualTo("9");
+                assertThat(redis.get(keys.get(1))).isEqualTo(bad);
+                assertThat(redis.hgetAll(keys.get(2))).containsExactlyInAnyOrderEntriesOf(Map.of("alice", "7", "bob", "2"));
+            }
+            redis.set(keys.getFirst(), "-1");
+            redis.set(keys.get(1), Long.toString(Long.MIN_VALUE));
+            assertThatThrownBy(() -> RedisQuotaManager.resetUsage(redis, keys, "", 2)).isInstanceOf(RedisQuotaManager.ResetDataException.class);
+            assertThat(redis.get(keys.getFirst())).isEqualTo("-1");
+            redis.set(keys.get(1), "0");
+            redis.set(keys.get(3), "wrong hash type");
+            assertThatThrownBy(() -> RedisQuotaManager.resetUsage(redis, keys, "", 2)).isInstanceOf(RedisQuotaManager.ResetDataException.class);
+            assertThat(redis.get(keys.getFirst())).isEqualTo("-1");
+            assertThat(redis.get(keys.get(3))).isEqualTo("wrong hash type");
+            assertThatThrownBy(() -> RedisQuotaManager.resetUsage(redis, keys.subList(2, 4), "alice", 0))
+                    .isInstanceOf(RedisQuotaManager.ResetDataException.class);
+            assertThat(redis.hget(keys.get(2), "alice")).isEqualTo("7");
+            redis.del(keys.get(3));
+            redis.hset(keys.get(3), "alice", "bad");
+            assertThatThrownBy(() -> RedisQuotaManager.resetUsage(redis, keys.subList(2, 4), "alice", 0))
+                    .isInstanceOf(RedisQuotaManager.ResetDataException.class);
+            assertThat(redis.hgetAll(keys.get(2))).containsExactlyInAnyOrderEntriesOf(Map.of("alice", "7", "bob", "2"));
+        });
+    }
+
+    @Test
+    void lostResetReplyDoesNotReplayTheMutation()
+    {
+        withRedis(redis -> {
+            List<String> keys = List.of("day:{reset}", "accounts:{reset}");
+            redis.set(keys.getFirst(), "100");
+            Jedis lost = afterReply(redis, keys, () -> {
+                assertThat(redis.exists(keys.getFirst())).isFalse();
+                redis.incrBy(keys.getFirst(), 3);
+                throw new JedisConnectionException("reply lost");
+            });
+            assertThatThrownBy(() -> RedisQuotaManager.resetUsage(lost, keys, "", 1)).isInstanceOf(RedisQuotaManager.ResetUnconfirmedException.class);
+            assertThat(redis.get(keys.getFirst())).isEqualTo("3");
+        });
+    }
+
+    @Test
     void resetAndUsageRead()
     {
         withRedis(redis -> {
@@ -452,10 +715,10 @@ class TestRedisQuotaManager
             runAgainst(URI.create("redis://" + address + "/0"), test);
             return;
         }
-        RedisServer server = RedisServer.newRedisServer();
+        RedisServer server = RedisServer.newRedisServer().setClock(Clock.fixed(Instant.now(), ZoneOffset.UTC));
         try {
             server.start();
-            runAgainst(URI.create("redis://" + server.getHost() + ":" + server.getBindPort() + "/0"), test);
+            runAgainst(URI.create("redis://127.0.0.1:" + server.getBindPort() + "/0"), test);
         }
         catch (IOException e) {
             throw new UncheckedIOException(e);
@@ -474,7 +737,7 @@ class TestRedisQuotaManager
     {
         try (Jedis redis = new Jedis(uri)) {
             redis.flushDB();
-            manager = new RedisQuotaManager(UqpConfig.fromProperties(Map.of("uqp.redis.uri", uri.toString(), "uqp.redis.timeout", "2s")));
+            manager = new RedisQuotaManager(UqpConfig.fromProperties(Map.of("uqp.redis.uri", uri.toString(), "uqp.redis.timeout", "2s")), tickerNanos::get);
             manager.start();
             test.accept(redis);
         }

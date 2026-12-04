@@ -27,12 +27,12 @@ export async function render(root) {
     try {
       const [ds, ag, tb] = await Promise.all([
         api.get('/api/v1/datasources'),
-        api.get('/api/v1/adapter-groups').catch((e) => { if (e.handled) throw e; return null; }),
+        api.get('/api/v1/adapter-groups'),
         api.get('/api/v1/trino-backends').catch((e) => { if (e.handled) throw e; return null; }),
       ]);
       data = {
         list: ds.datasources || [],
-        adapterGroups: (ag && ag.adapterGroups) || [],
+        adapterGroups: ag.adapterGroups,
         backends: ((tb && tb.backends) || []).map((b) => b.name),
       };
       addBtn.disabled = false;
@@ -211,8 +211,9 @@ function openDataSourcePanel(ds, data, reload) {
   const isNew = !ds;
   const v = ds || { engine: 'MYSQL', status: 'ACTIVE', catalogs: [] };
   const cids = new Set(data.list.map((d) => String(d.cid)));
-  const groupOptions = (entry, none) => [{ value: '', label: none }, ...data.adapterGroups
-    .filter((g) => g.entry === entry)
+  const groupOptions = (entry, engine, none) => [{ value: '', label: none }, ...data.adapterGroups
+    .filter((g) => engine !== 'TRINO' && String(g.entry).toLowerCase() === entry
+      && String(g.kind).toUpperCase() === (engine === 'SPARK' ? 'SPARK' : 'DB'))
     .map((g) => ({ value: g.name, label: `${g.name}（${label(KIND_LABEL, g.kind)}）` }))];
 
   const form = new Form();
@@ -240,11 +241,13 @@ function openDataSourcePanel(ds, data, reload) {
   form.add('catalogs', catalogEditor(v.catalogs || []), {});
 
   form.section('入口');
-  form.add('adapterGroupAnalytic', selectInput({ options: groupOptions('analytic', '不指定（分析入口不能查）'), value: v.adapterGroupAnalytic || '' }), {
+  const analyticGroup = selectInput({ options: [], value: v.adapterGroupAnalytic || '' });
+  const servingGroup = selectInput({ options: [], value: v.adapterGroupServing || '' });
+  form.add('adapterGroupAnalytic', analyticGroup, {
     label: '分析用的 Adapter 组',
     showIf: (vals) => isDb(vals.engine),
   });
-  form.add('adapterGroupServing', selectInput({ options: groupOptions('serving', '不用（网站不能查）'), value: v.adapterGroupServing || '' }), {
+  form.add('adapterGroupServing', servingGroup, {
     label: '网站用的 Adapter 组',
     showIf: (vals) => vals.engine !== 'TRINO',
   });
@@ -259,6 +262,12 @@ function openDataSourcePanel(ds, data, reload) {
   const credSection = form.section('连接凭据', { tip: 'secret' });
   const metaByUsage = Object.fromEntries(((ds && ds.secrets) || []).map((s) => [s.usage, s]));
   const engineOf = () => form.field('engine').control.get();
+  const updateGroupOptions = () => {
+    analyticGroup.setOptions(groupOptions('analytic', engineOf(), '不指定（分析入口不能查）'));
+    servingGroup.setOptions(groupOptions('serving', engineOf(), '不用（网站不能查）'));
+  };
+  form.field('engine').control.input.addEventListener('change', updateGroupOptions);
+  updateGroupOptions();
   const secrets = [];
   for (const u of USAGES) {
     // 字段名和接口一致（analyticSecret / servingSecret），服务端指出的错误能落在对应的凭据下面。
@@ -291,8 +300,8 @@ function openDataSourcePanel(ds, data, reload) {
         name: val.name,
         engine: val.engine,
         catalogs: val.catalogs,
-        // 分析用的 Adapter 组只对扩展库显示；别的引擎照旧带回原来的值。
-        adapterGroupAnalytic: isDb(val.engine) ? (val.adapterGroupAnalytic || null) : ((ds && ds.adapterGroupAnalytic) || null),
+        // 旧 Spark 数据源可保留与引擎兼容的登记值；分析请求实际按资源池选组。
+        adapterGroupAnalytic: analyticGroup.get(),
         adapterGroupServing: val.adapterGroupServing || null,
         trinoClusterServing: val.trinoClusterServing || null,
         status: val.status,

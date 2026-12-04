@@ -118,8 +118,7 @@ Invoke-Kubectl apply -f (Join-Path $Infra '10-network-policies.yaml')
 # ---- 2. 基础服务 -----------------------------------------------------------------------------------------
 # Redis and Kafka used to be Deployments without volumes; they are StatefulSets with volumes now.
 Invoke-Kubectl delete deployment/uqp-redis deployment/uqp-kafka --ignore-not-found
-# Retire the old platform MySQL resources if upgrading an existing local cluster (uqp-biz-mysql stays).
-Invoke-Kubectl delete statefulset/uqp-mysql service/uqp-mysql job/uqp-mysql-setup configmap/uqp-mysql-setup configmap/uqp-mysql-init networkpolicy/uqp-mysql pvc/data-uqp-mysql-0 --ignore-not-found
+# The former platform MySQL may hold unmigrated data. Its retirement is a separate operator action.
 Write-Step '部署 PostgreSQL 15、Redis、Kafka、Spark Connect 和模拟的企业服务'
 Invoke-Kubectl apply -f (Join-Path $Infra '01-postgres.yaml') -f (Join-Path $Infra '02-redis.yaml') -f (Join-Path $Infra '03-kafka.yaml') `
     -f (Join-Path $Infra '05-mock-enterprise.yaml') -f (Join-Path $Infra '06-biz-mysql.yaml') -f (Join-Path $Infra '07-spark-connect.yaml')

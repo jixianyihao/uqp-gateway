@@ -2,10 +2,13 @@ package io.uqp.meter;
 
 import org.apache.kafka.clients.consumer.CommitFailedException;
 import org.apache.kafka.clients.consumer.Consumer;
+import org.apache.kafka.clients.consumer.ConsumerGroupMetadata;
 import org.apache.kafka.clients.consumer.ConsumerRecord;
 import org.apache.kafka.clients.consumer.ConsumerRecords;
 import org.apache.kafka.clients.consumer.OffsetAndMetadata;
+import org.apache.kafka.common.KafkaException;
 import org.apache.kafka.common.TopicPartition;
+import org.apache.kafka.common.errors.InterruptException;
 import org.apache.kafka.common.errors.RebalanceInProgressException;
 import org.apache.kafka.common.errors.RetriableException;
 import org.apache.kafka.common.errors.WakeupException;
@@ -22,8 +25,10 @@ import java.util.Collection;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.stream.Collectors;
 
 import static java.util.Objects.requireNonNull;
 
@@ -41,6 +46,20 @@ final class MeterLoop
     static final long MAX_BACKOFF_MS = 30_000;
     /** /livez fails when no poll has completed for this long. */
     static final long MAX_POLL_GAP_MS = 120_000;
+    static final long READINESS_INTERVAL_MS = 10_000;
+    // Leave room for a processing batch and the Redis retry back-off between checks.
+    static final long READINESS_MAX_AGE_MS = 90_000;
+    static final Duration OFFSET_FETCH_TIMEOUT = Duration.ofSeconds(2);
+
+    record Readiness(boolean kafkaReady, boolean redisReady, long checkedAtMs)
+    {
+        boolean ready()
+        {
+            return kafkaReady && redisReady;
+        }
+    }
+
+    private static final Readiness NOT_READY = new Readiness(false, false, 0);
 
     private final Consumer<String, String> consumer;
     private final UsageStore store;
@@ -50,6 +69,7 @@ final class MeterLoop
     private final AtomicBoolean running = new AtomicBoolean(true);
     private volatile long lastPollMs;
     private volatile boolean dead;
+    private volatile Readiness lastCheck = NOT_READY;
 
     MeterLoop(Consumer<String, String> consumer, UsageStore store, MeterMetrics metrics, ZoneOffset dayOffset, Clock clock)
     {
@@ -64,11 +84,16 @@ final class MeterLoop
     /** Runs until {@link #stop()}. Anything it throws means the loop is dead and the process should exit. */
     void run(Collection<String> topics)
     {
+        Set<TopicPartition> probePartitions = topics.stream()
+                .map(topic -> new TopicPartition(topic, 0))
+                .collect(Collectors.toUnmodifiableSet());
         consumer.subscribe(topics);
         long backoffMs = 0;
         try {
             while (running.get()) {
-                if (pollOnce()) {
+                boolean applied = pollOnce();
+                checkReadiness(probePartitions);
+                if (applied) {
                     backoffMs = 0;
                 }
                 else {
@@ -110,6 +135,37 @@ final class MeterLoop
         return clock.millis() - lastPollMs;
     }
 
+    /** The HTTP thread only reads this snapshot. Dependency checks run on the consumer thread. */
+    Readiness readiness()
+    {
+        Readiness result = lastCheck;
+        return running.get() && live() && clock.millis() - result.checkedAtMs() <= READINESS_MAX_AGE_MS ? result : NOT_READY;
+    }
+
+    void checkReadiness(Set<TopicPartition> probePartitions)
+    {
+        if (lastCheck != NOT_READY && clock.millis() - lastCheck.checkedAtMs() < READINESS_INTERVAL_MS) {
+            return;
+        }
+        boolean kafkaReady = false;
+        try {
+            ConsumerGroupMetadata group = consumer.groupMetadata();
+            if (group.generationId() >= 0 && !group.memberId().isEmpty() && !probePartitions.isEmpty()) {
+                // OffsetFetch asks our coordinator even on a standby with no assigned partitions.
+                // A successful response with no committed offsets is normal for a new group.
+                consumer.committed(probePartitions, OFFSET_FETCH_TIMEOUT);
+                kafkaReady = true;
+            }
+        }
+        catch (WakeupException | InterruptException e) {
+            throw e;
+        }
+        catch (KafkaException ignored) {
+            // The next probe can recover without changing the consumer's position or exposing its configuration.
+        }
+        lastCheck = new Readiness(kafkaReady, store.reachable(), clock.millis());
+    }
+
     /**
      * Polls once and applies the records. Returns false when Redis was unavailable: the offsets of the
      * applied records are committed and the rest is rewound, to be fetched again after a back-off.
@@ -119,7 +175,7 @@ final class MeterLoop
         ConsumerRecords<String, String> records = consumer.poll(POLL_TIMEOUT);
         lastPollMs = clock.millis();
         if (records.isEmpty()) {
-            metrics.caughtUp();
+            metrics.emptyPoll();
             return true;
         }
         long deadline = lastPollMs + BATCH_BUDGET_MS;

@@ -9,6 +9,8 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.stream.LongStream;
@@ -16,25 +18,46 @@ import java.util.stream.LongStream;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class QuerySessionTest
 {
     private static final QuerySession.QueryInfo INFO = new QuerySession.QueryInfo(
-            "48", "alice", "rg_default", "ADHOC", "MYSQL", null, "c48", null, "select 1");
+            "48", "alice", "public", "rg_default", "ADHOC", "MYSQL", null, "c48", null, "select 1");
 
     private final List<QuerySession> terminals = new CopyOnWriteArrayList<>();
+    private final AtomicLong instanceCachedBytes = new AtomicLong();
 
     private QuerySession session(long pageBytes, long maxRows, long maxBytes)
     {
         return new QuerySession("q1", AdapterServer.newSlug(), INFO, new QuerySession.Limits(maxRows, maxBytes, 60_000),
-                System.currentTimeMillis(), 0, pageBytes, pageBytes, terminals::add);
+                System.currentTimeMillis(), 0, pageBytes, pageBytes, instanceCachedBytes, terminals::add);
     }
 
     private static List<Object> row(long i)
     {
         return List.of(i, "r" + i);
+    }
+
+    @Test
+    void jdbcTraceAndEngineIdAreIndependentAndFrozenAtCompletion()
+    {
+        QuerySession s = session(100, 0, 0);
+        s.setJdbcTraceId(" ");
+        assertNull(s.jdbcTraceId());
+        s.setBackendQueryId("native-id");
+        s.setJdbcTraceId("uqp-trace");
+        s.setJdbcTraceId("other-marker");
+        assertTrue(s.fail("ENGINE_ERROR", "query failed"));
+        s.setJdbcTraceId("late-marker");
+        assertEquals("uqp-trace", terminals.getFirst().jdbcTraceId());
+        assertEquals("native-id", terminals.getFirst().backendQueryId());
+        QuerySession untagged = session(100, 0, 0);
+        assertTrue(untagged.complete(5));
+        untagged.setJdbcTraceId("late-marker");
+        assertNull(untagged.jdbcTraceId());
     }
 
     /** Offers count rows from another thread and completes the query. */
@@ -174,6 +197,67 @@ class QuerySessionTest
     }
 
     @Test
+    void stagedAndRetryRowsAreChargedOnceAcrossSessions()
+            throws Exception
+    {
+        QuerySession first = session(100, 0, 0);
+        QuerySession second = session(100, 0, 0);
+        long one = TrinoType.jsonBytes(row(1)) + 1;
+        long two = TrinoType.jsonBytes(row(222)) + 1;
+        assertTrue(first.offer(row(1)));
+        assertTrue(second.offer(row(222)));
+        assertEquals(one + two, instanceCachedBytes.get());
+        Page retry = first.page(0, 0).page();
+        assertSame(retry, first.page(0, 0).page());
+        assertEquals(one + two, instanceCachedBytes.get());
+        assertTrue(first.offer(row(222)));
+        assertEquals(one + 2 * two, instanceCachedBytes.get());
+        first.terminate("ABANDONED_QUERY", "idle");
+        first.close(System.currentTimeMillis());
+        assertSame(retry, first.page(0, 0).page());
+        assertEquals(one + two, instanceCachedBytes.get());
+        assertTrue(first.page(1, 0).page().terminal());
+        assertEquals(two, instanceCachedBytes.get());
+        assertTrue(second.complete(0));
+        assertTrue(second.page(0, 0).page().terminal());
+        assertEquals(two, instanceCachedBytes.get());
+        second.detachFromCache();
+        assertEquals(0, instanceCachedBytes.get());
+    }
+
+    @Test
+    void pageRacingWithEvictionDoesNotSubtractAnotherSessionsBytes()
+            throws Exception
+    {
+        QuerySession retained = session(100, 0, 0);
+        assertTrue(retained.offer(row(7)));
+        long retainedBytes = instanceCachedBytes.get();
+        try (var workers = Executors.newVirtualThreadPerTaskExecutor()) {
+            for (int i = 0; i < 50; i++) {
+                QuerySession expiring = session(100, 0, 0);
+                assertTrue(expiring.offer(row(1)));
+                expiring.page(0, 0);
+                assertTrue(expiring.offer(row(2)));
+                expiring.complete(0);
+                CountDownLatch start = new CountDownLatch(1);
+                Future<?> page = workers.submit(() -> {
+                    start.await();
+                    return expiring.page(1, 0);
+                });
+                Future<?> remove = workers.submit(() -> {
+                    start.await();
+                    expiring.detachFromCache();
+                    return null;
+                });
+                start.countDown();
+                page.get(5, TimeUnit.SECONDS);
+                remove.get(5, TimeUnit.SECONDS);
+                assertEquals(retainedBytes, instanceCachedBytes.get());
+            }
+        }
+    }
+
+    @Test
     void resultLimitsFailTheQuery()
             throws Exception
     {
@@ -228,7 +312,7 @@ class QuerySessionTest
         String slug = AdapterServer.newSlug();
         assertTrue(slug.matches("x[0-9a-f]{32}"), slug);
         assertNotEquals(slug, AdapterServer.newSlug());
-        QuerySession s = new QuerySession("q1", slug, INFO, new QuerySession.Limits(0, 0, 0), System.currentTimeMillis(), 0, 100, 100, q -> {});
+        QuerySession s = new QuerySession("q1", slug, INFO, new QuerySession.Limits(0, 0, 0), System.currentTimeMillis(), 0, 100, 100, instanceCachedBytes, q -> {});
         assertTrue(s.slugMatches(slug));
         assertFalse(s.slugMatches("x" + "0".repeat(32)));
         assertFalse(s.slugMatches("x"));

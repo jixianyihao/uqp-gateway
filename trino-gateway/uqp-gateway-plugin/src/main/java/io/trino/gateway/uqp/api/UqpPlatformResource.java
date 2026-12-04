@@ -199,9 +199,17 @@ public class UqpPlatformResource
             long cleared = quotaManager.resetUsage(rg, account, meter, days.getAsInt());
             return Response.ok(Map.of("resourceGroup", rg, "account", account, "meter", meter, "days", days.getAsInt(), "clearedMs", cleared)).build();
         }
+        catch (RedisQuotaManager.ResetDataException e) {
+            log.warn("Usage reset preflight rejected data for resource group %s", rg);
+            return error(Response.Status.SERVICE_UNAVAILABLE, "RESET_INVALID_DATA", "用量数据类型、整数格式或窗口总和无效，未执行清零");
+        }
+        catch (RedisQuotaManager.ResetUnconfirmedException e) {
+            log.warn("Usage reset outcome unconfirmed for resource group %s", rg);
+            return error(Response.Status.SERVICE_UNAVAILABLE, "RESET_UNCONFIRMED", "无法确认清零结果，请核对用量和审计记录");
+        }
         catch (RuntimeException e) {
-            log.warn(e, "Usage reset failed for resource group %s", rg);
-            return usageUnavailable("清零没有成功：" + describe(e));
+            log.warn("Could not start usage reset for resource group %s", rg);
+            return usageUnavailable("暂时无法连接额度服务，未执行清零");
         }
     }
 

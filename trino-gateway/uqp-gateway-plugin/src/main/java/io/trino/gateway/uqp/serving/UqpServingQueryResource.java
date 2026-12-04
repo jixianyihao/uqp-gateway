@@ -78,6 +78,8 @@ public class UqpServingQueryResource
     private static final Logger log = Logger.get(UqpServingQueryResource.class);
     private static final ObjectMapper MAPPER = new ObjectMapper();
     private static final String AUDIT_TOPIC = "uqp-audit-gateway";
+    private static final String QUERY_TOKEN = "query-v2";
+    private static final String CURSOR_TOKEN = "cursor-v2";
     private static final Duration MAX_POLL_WAIT = Duration.ofSeconds(30);
     private static final String BACKEND_UNAVAILABLE_MESSAGE = "后端暂时不可用，请稍后重试";
 
@@ -228,25 +230,23 @@ public class UqpServingQueryResource
         JsonNode firstPage = sent.firstPage();
         String nativeQueryId = firstPage.path("id").asText("");
         String nextUri = firstPage.path("nextUri").asText("");
-        String publicId = encodePublicQueryId(backendKey(sent.admitted().target()), nativeQueryId);
+        String publicId = encodePublicQueryId(identity.account(), backendKey(sent.admitted().target()), nativeQueryId);
         String state = nextUri.isBlank()
                 ? (firstPage.hasNonNull("error") ? "FAILED" : "FINISHED")
                 : "RUNNING";
         Map<String, Object> out = new LinkedHashMap<>();
         out.put("queryId", publicId);
         out.put("state", state);
+        out.put("columns", extractColumns(firstPage));
+        List<Object> rows = new ArrayList<>();
+        appendRows(firstPage, rows);
+        out.put("rows", rows);
+        out.put("rowCount", rows.size());
         if (!nextUri.isBlank()) {
-            out.put("nextCursor", encodeCursor(extractPathAndQuery(nextUri)));
+            out.put("nextCursor", signToken(CURSOR_TOKEN, publicId, extractPathAndQuery(nextUri)));
         }
-        else {
-            out.put("columns", extractColumns(firstPage));
-            List<Object> rows = new ArrayList<>();
-            appendRows(firstPage, rows);
-            out.put("rows", rows);
-            out.put("rowCount", rows.size());
-            if (firstPage.hasNonNull("error")) {
-                out.put("error", firstPage.path("error"));
-            }
+        else if (firstPage.hasNonNull("error")) {
+            out.put("error", firstPage.path("error"));
         }
         return Response.ok(out).build();
     }
@@ -261,24 +261,25 @@ public class UqpServingQueryResource
         if (!enabled()) {
             return disabled(servletReq);
         }
+        AuthenticatedIdentity identity;
         try {
-            authService.authenticateRequest(servletReq);
+            identity = authService.authenticateRequest(servletReq);
         }
         catch (AuthFailureException e) {
             authService.publishRejected(servletReq, e);
             return authError(e);
         }
-        DecodedQueryHandle handle = decodePublicQueryId(publicQueryId);
+        DecodedQueryHandle handle = decodePublicQueryId(identity.account(), publicQueryId);
         if (handle == null) {
             return err(400, "INVALID_QUERY_ID", "查询号无效或被改动过", publicQueryId);
+        }
+        String relPath = decodeCursor(publicQueryId, cursor);
+        if (relPath == null) {
+            return err(400, "INVALID_CURSOR", "缺少或无效的 cursor 参数", publicQueryId);
         }
         String baseUrl = resolveBackendBaseUrl(snapshotStore.getSnapshot(), handle.backendKey(), handle.nativeQueryId());
         if (baseUrl == null) {
             return err(404, "QUERY_NOT_FOUND", "找不到这个查询所在的后端", publicQueryId);
-        }
-        String relPath = cursor == null || cursor.isBlank() ? null : decodeCursor(cursor);
-        if (relPath == null || !relPath.startsWith("/v1/statement/")) {
-            return err(400, "INVALID_CURSOR", "缺少或无效的 cursor 参数", publicQueryId);
         }
         try {
             JsonNode page = pollBackendUri(baseUrl + relPath, MAX_POLL_WAIT);
@@ -294,7 +295,7 @@ public class UqpServingQueryResource
             out.put("columns", extractColumns(page));
             out.put("rows", rows);
             out.put("rowCount", rows.size());
-            out.put("nextCursor", nextUri.isBlank() ? null : encodeCursor(extractPathAndQuery(nextUri)));
+            out.put("nextCursor", nextUri.isBlank() ? null : signToken(CURSOR_TOKEN, publicQueryId, extractPathAndQuery(nextUri)));
             out.put("error", page.hasNonNull("error") ? page.path("error") : null);
             out.put("elapsedMs", page.path("stats").path("elapsedTimeMillis").asLong(0));
             return Response.ok(out).build();
@@ -318,25 +319,25 @@ public class UqpServingQueryResource
         if (!enabled()) {
             return disabled(servletReq);
         }
+        AuthenticatedIdentity identity;
         try {
-            authService.authenticateRequest(servletReq);
+            identity = authService.authenticateRequest(servletReq);
         }
         catch (AuthFailureException e) {
             authService.publishRejected(servletReq, e);
             return authError(e);
         }
-        DecodedQueryHandle handle = decodePublicQueryId(publicQueryId);
+        DecodedQueryHandle handle = decodePublicQueryId(identity.account(), publicQueryId);
         if (handle == null) {
             return err(400, "INVALID_QUERY_ID", "查询号无效或被改动过", publicQueryId);
+        }
+        String relPath = decodeCursor(publicQueryId, cursor);
+        if (relPath == null) {
+            return err(400, "INVALID_CURSOR", "取消查询需要最近一次返回的 cursor", publicQueryId);
         }
         String baseUrl = resolveBackendBaseUrl(snapshotStore.getSnapshot(), handle.backendKey(), handle.nativeQueryId());
         if (baseUrl == null) {
             return err(404, "QUERY_NOT_FOUND", "找不到这个查询所在的后端", publicQueryId);
-        }
-        // The cancel goes to the query's current nextUri: a made-up one is refused by the backend (wrong slug)
-        String relPath = cursor == null || cursor.isBlank() ? null : decodeCursor(cursor);
-        if (relPath == null || !relPath.startsWith("/v1/statement/")) {
-            return err(400, "INVALID_CURSOR", "取消查询需要最近一次返回的 cursor", publicQueryId);
         }
         int status = cancelBackendUri(baseUrl + relPath);
         if (status >= 200 && status < 300) {
@@ -551,33 +552,54 @@ public class UqpServingQueryResource
         return null;
     }
 
-    private String encodePublicQueryId(String backendKey, String nativeQueryId)
+    private String encodePublicQueryId(String account, String backendKey, String nativeQueryId)
     {
-        String payload = backendKey + "~" + nativeQueryId;
-        String sig = hmacHex16(payload);
-        return Base64.getUrlEncoder().withoutPadding().encodeToString((payload + "~" + sig).getBytes(StandardCharsets.UTF_8));
+        return signToken(QUERY_TOKEN, account, encodeText(backendKey) + "~" + nativeQueryId);
     }
 
-    private DecodedQueryHandle decodePublicQueryId(String encoded)
+    private DecodedQueryHandle decodePublicQueryId(String account, String encoded)
     {
-        try {
-            String raw = new String(Base64.getUrlDecoder().decode(encoded), StandardCharsets.UTF_8);
-            String[] parts = raw.split("~", 3);
-            if (parts.length != 3) {
-                return null;
-            }
-            String expected = hmacHex16(parts[0] + "~" + parts[1]);
-            if (!MessageDigest.isEqual(expected.getBytes(StandardCharsets.UTF_8), parts[2].getBytes(StandardCharsets.UTF_8))) {
-                return null;
-            }
-            return new DecodedQueryHandle(parts[0], parts[1]);
-        }
-        catch (RuntimeException _) {
+        String payload = verifyToken(QUERY_TOKEN, account, encoded);
+        if (payload == null) {
             return null;
         }
+        int separator = payload.indexOf('~');
+        if (separator <= 0 || separator == payload.length() - 1) {
+            return null;
+        }
+        return new DecodedQueryHandle(decodeText(payload.substring(0, separator)), payload.substring(separator + 1));
     }
 
-    private String hmacHex16(String data)
+    private String signToken(String purpose, String binding, String payload)
+    {
+        return encodeText(payload + "~" + signature(purpose, binding, payload));
+    }
+
+    private String verifyToken(String purpose, String binding, String token)
+    {
+        if (token == null || token.isBlank() || hmacKeyBytes.length == 0) {
+            return null;
+        }
+        String raw;
+        try {
+            raw = decodeText(token);
+        }
+        catch (IllegalArgumentException _) {
+            return null;
+        }
+        int separator = raw.lastIndexOf('~');
+        if (separator <= 0) {
+            return null;
+        }
+        String payload = raw.substring(0, separator);
+        String expected = signature(purpose, binding, payload);
+        if (!MessageDigest.isEqual(expected.getBytes(StandardCharsets.US_ASCII), raw.substring(separator + 1).getBytes(StandardCharsets.UTF_8))) {
+            return null;
+        }
+        return payload;
+    }
+
+    private String signature(String purpose, String binding, String payload)
     {
         if (hmacKeyBytes.length == 0) {
             throw new IllegalStateException("No serving query id HMAC key in " + config.servingHmacKeyFile());
@@ -585,7 +607,8 @@ public class UqpServingQueryResource
         try {
             Mac mac = Mac.getInstance("HmacSHA256");
             mac.init(new SecretKeySpec(hmacKeyBytes, "HmacSHA256"));
-            byte[] full = mac.doFinal(data.getBytes(StandardCharsets.UTF_8));
+            // The binding is the submitting service account or its signed query ID. Base64url has no dots.
+            byte[] full = mac.doFinal((purpose + "." + encodeText(binding) + "." + payload).getBytes(StandardCharsets.UTF_8));
             return HexFormat.of().formatHex(full, 0, 16);
         }
         catch (Exception e) {
@@ -608,21 +631,23 @@ public class UqpServingQueryResource
         return new byte[0];
     }
 
-    private static String encodeCursor(String pathAndQuery)
+    private static String encodeText(String text)
     {
-        return Base64.getUrlEncoder().withoutPadding().encodeToString(pathAndQuery.getBytes(StandardCharsets.UTF_8));
+        return Base64.getUrlEncoder().withoutPadding().encodeToString(text.getBytes(StandardCharsets.UTF_8));
     }
 
-    private static String decodeCursor(String cursor)
+    private static String decodeText(String text)
     {
-        try {
-            String path = new String(Base64.getUrlDecoder().decode(cursor), StandardCharsets.UTF_8);
-            // Only a nextUri path of the backend, never another host or a path outside the protocol
-            return path.contains("..") || path.contains("//") ? null : path;
-        }
-        catch (IllegalArgumentException _) {
+        return new String(Base64.getUrlDecoder().decode(text), StandardCharsets.UTF_8);
+    }
+
+    private String decodeCursor(String publicQueryId, String cursor)
+    {
+        String path = verifyToken(CURSOR_TOKEN, publicQueryId, cursor);
+        if (path == null || !path.startsWith("/v1/statement/") || path.contains("..") || path.contains("//")) {
             return null;
         }
+        return path;
     }
 
     private static String extractPathAndQuery(String uri)

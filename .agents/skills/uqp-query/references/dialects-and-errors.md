@@ -26,7 +26,7 @@
 ### 环境变量（优先级：命令行 > 配置文件 > 环境变量）
 | 变量 | 说明 |
 | --- | --- |
-| `BD_CLI_HOME` | 本地状态目录（默认 `~/.bd-cli`），存放 `config`、`history.db`、`catalogs.json`、`tmp/*.jsonl` |
+| `BD_CLI_HOME` | 本地状态目录（默认 `~/.bd-cli`），存放 `config`、`history.db`、`catalogs-<网关来源的 SHA-256>.json`、`tmp/*.jsonl` |
 | `BD_CLI_CONFIG` | 指定配置文件路径（优先于 `$BD_CLI_HOME/config` 与 `~/.trino_config`） |
 | `BD_CLI_SERVER` | UQP 分析网关 HTTPS 地址 |
 | `BD_CLI_TOKEN` | 访问 Token（个人 SSO Token 或服务账号 Token） |

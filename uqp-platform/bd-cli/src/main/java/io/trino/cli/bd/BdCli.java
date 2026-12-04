@@ -173,14 +173,33 @@ public final class BdCli
     /** Server and token from the environment when neither the command line nor the config file set them; built-in CA. */
     static void connectionDefaults(ClientOptions options)
     {
-        if (isEmpty(options.server) && isEmpty(options.url)) {
-            BdEnv.get(BdEnv.SERVER).ifPresent(server -> options.server = Optional.of(server));
-        }
+        applyServerDefault(options);
         if (isEmpty(options.accessToken)) {
             BdEnv.get(BdEnv.TOKEN).ifPresent(token -> options.accessToken = Optional.of(token));
         }
         if (!options.insecure && isEmpty(options.truststorePath) && !options.useSystemTruststore) {
             BdTlsSupport.install();
+        }
+    }
+
+    private static void applyServerDefault(ClientOptions options)
+    {
+        if (isEmpty(options.server) && isEmpty(options.url)) {
+            BdEnv.get(BdEnv.SERVER).ifPresent(server -> options.server = Optional.of(server));
+        }
+    }
+
+    /** Offline bookmark metadata uses this command's configured gateway without prompting for credentials. */
+    static URI configuredCatalogServer()
+    {
+        try {
+            ClientOptions options = clientOptions(List.of());
+            applyServerDefault(options);
+            options.password = false;
+            return options.getTrinoUri().getHttpUri();
+        }
+        catch (RuntimeException unavailable) {
+            return null;
         }
     }
 
@@ -201,10 +220,10 @@ public final class BdCli
     {
         Context current = context;
         if (current == null || current.runner == null) {
-            return new BdAgentGuard(BdSettings.DISABLED, client, client.getQuery(), Optional.empty(), Optional.empty());
+            return new BdAgentGuard(BdSettings.DISABLED, client, client.getQuery(), null, Optional.empty(), Optional.empty());
         }
         ClientSession session = current.runner.getSession();
-        return new BdAgentGuard(current.settings, client, client.getQuery(), session.getCatalog(), session.getSchema());
+        return new BdAgentGuard(current.settings, client, client.getQuery(), session.getServer(), session.getCatalog(), session.getSchema());
     }
 
     /** Console.process: a statement threw; the guard is null when the submission itself failed. */
@@ -217,7 +236,7 @@ public final class BdCli
                 return;
             }
             ClientSession session = current.runner.getSession();
-            target = new BdAgentGuard(current.settings, null, sql, session.getCatalog(), session.getSchema());
+            target = new BdAgentGuard(current.settings, null, sql, session.getServer(), session.getCatalog(), session.getSchema());
         }
         target.failed(exception);
     }
@@ -234,8 +253,8 @@ public final class BdCli
         if (catalog.get().matches("[cC]\\d+")) {
             return true;
         }
-        return BdCatalogClient.cidOf(catalog)
-                .flatMap(BdCatalogClient::engineOf)
+        return BdCatalogClient.cidOf(session.getServer(), catalog)
+                .flatMap(cid -> BdCatalogClient.engineOf(session.getServer(), cid))
                 .map(engine -> !"TRINO".equalsIgnoreCase(engine))
                 .orElse(false);
     }
@@ -294,24 +313,42 @@ public final class BdCli
     }
 
     /** run / rerun: runs one statement through the normal query path, on its datasource and schema unless overridden. */
-    static int runStatement(String sql, String cid, String schema, List<String> clientArgs)
+    static int runStatement(String sql, String cid, String catalog, String schema, List<String> clientArgs, boolean dryRun)
     {
+        Console console = new Console();
+        CommandLine command = Trino.createCommandLine(console);
+        CommandLine.IExecutionStrategy execute = command.getExecutionStrategy();
+        command.setExecutionStrategy(parsed -> {
+            ClientOptions options = console.clientOptions;
+            boolean explicitCid = parsed.hasMatchedOption("--cid");
+            boolean explicitCatalog = parsed.hasMatchedOption("--catalog");
+            // Repeating the old CID still leaves its original catalog unknown.
+            boolean sameLegacyCid = catalog == null && explicitCid
+                    && options.bd.cid.map(BdHistoryStore::normalizeCid).orElse("").equals(BdHistoryStore.normalizeCid(cid));
+            if (!explicitCatalog && (!explicitCid || sameLegacyCid) && (catalog != null || !cid.isEmpty())) {
+                options.bd.cid = Optional.empty();
+                String resolved = BdCatalogClient.replayCatalog(cid, catalog, () -> {
+                    connectionDefaults(options);
+                    return options.getTrinoUri();
+                });
+                options.catalog = Optional.of(resolved).filter(name -> !name.isEmpty());
+            }
+            if (explicitCatalog && !explicitCid) {
+                options.bd.cid = Optional.empty();
+            }
+            if (!parsed.hasMatchedOption("--schema") && (schema != null || catalog != null)) {
+                options.schema = Optional.ofNullable(schema);
+            }
+            if (dryRun) {
+                BdHistoryCommand.printTarget(explicitCatalog ? "" : options.bd.cid.orElse(cid), options.catalog.orElse(null),
+                        options.schema.orElse(null), sql);
+                return 0;
+            }
+            return execute.execute(parsed);
+        });
         List<String> args = new ArrayList<>(clientArgs);
-        boolean targetGiven = clientArgs.stream().anyMatch(arg -> isOption(arg, "--cid") || isOption(arg, "--catalog"));
-        if (!targetGiven && cid != null && !cid.isBlank()) {
-            args.add("--cid=" + cid);
-        }
-        boolean schemaGiven = clientArgs.stream().anyMatch(arg -> isOption(arg, "--schema"));
-        if (!schemaGiven && schema != null && !schema.isBlank()) {
-            args.add("--schema=" + schema);
-        }
         args.add("--execute=" + sql);
-        return Trino.createCommandLine(new Console()).execute(args.toArray(new String[0]));
-    }
-
-    private static boolean isOption(String arg, String name)
-    {
-        return arg.equals(name) || arg.startsWith(name + "=");
+        return command.execute(args.toArray(new String[0]));
     }
 
     /** "认证失败（HTTP 401 TOKEN_INVALID）：..." from a gateway JSON error ({"code": ..., "message": ...}) or plain text. */

@@ -26,7 +26,7 @@ public class BdOptions
     @Option(names = "--max-output-bytes", paramLabel = "<n>", description = "标准输出最多多少字节，0 表示不限（--agent 默认 65536）")
     public Optional<Long> maxOutputBytes = Optional.empty();
 
-    @Option(names = "--output-file", paramLabel = "<file>", description = "把完整结果另存到这个文件（格式同输出格式）；输出达到上限时继续读完，不取消查询")
+    @Option(names = "--output-file", paramLabel = "<file>", description = "将完整结果另存为所选格式。一次运行内多个结果集按顺序写入同一文件，输出达到上限时继续读完")
     public Optional<String> outputFile = Optional.empty();
 
     @Option(names = "--session-id", paramLabel = "<id>", description = "会话标识：作为 X-Trino-Client-Info 发给网关，并记入本地历史")

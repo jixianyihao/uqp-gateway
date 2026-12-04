@@ -131,7 +131,8 @@ public final class TrinoBackendHandler
      */
     private void prepareBackstop(ConsoleUser user, String name, String proxyTo, JsonNode body)
     {
-        String environment = backstop.readEnvironment(name, proxyTo);
+        TrinoBackstopWriter.Target target = backstop.probe(name, proxyTo);
+        String environment = target.environment();
         Map<Part, Numbers> parts;
         if (body.hasNonNull("backstop")) {
             parts = TrinoBackstop.parseParts(body.get("backstop"));
@@ -150,9 +151,9 @@ public final class TrinoBackendHandler
             }
         }
         Map<Part, Numbers> numbers = parts;
-        jdbi.useTransaction(h -> backstop.store(h, user, name, environment, numbers));
+        jdbi.useTransaction(h -> backstop.store(h, user, name, environment, numbers, target));
         try {
-            backstop.write(user, name);
+            backstop.write(user, name, proxyTo);
         }
         catch (ApiException e) {
             throw new ApiException(e.status(), e.code(), "还没登记：" + e.getMessage(), e.field(), Map.of());
@@ -162,14 +163,18 @@ public final class TrinoBackendHandler
     /** A new address must still be the same cluster (the same environment), or its tree would belong to another. */
     private void requireSameCluster(String name, String proxyTo)
     {
-        Optional<String> stored = jdbi.withHandle(h -> TrinoBackstopWriter.stored(h, name)).map(TrinoBackstop.Cluster::environment);
+        Optional<TrinoBackstop.Cluster> stored = jdbi.withHandle(h -> TrinoBackstopWriter.stored(h, name));
         if (stored.isEmpty()) {
             return;
         }
-        String environment = backstop.readEnvironment(name, proxyTo);
-        if (!environment.equals(stored.get())) {
+        String expected = stored.get().environment();
+        if (expected == null) {
+            throw ApiException.conflict("BACKSTOP_INCOMPLETE", "集群各层兜底配置的 environment 不一致，请先按当前集群的实际环境修复");
+        }
+        String environment = backstop.probe(name, proxyTo).environment();
+        if (!environment.equals(expected)) {
             throw new ApiException(409, "ENVIRONMENT_CHANGED", "新地址上的 Trino 集群 environment 是 " + environment + "，和登记时的 "
-                    + stored.get() + " 不一样，是另一个集群。请把它当新的 Trino 集群登记", "proxyTo", Map.of());
+                    + expected + " 不一样，是另一个集群。请把它当新的 Trino 集群登记", "proxyTo", Map.of());
         }
     }
 

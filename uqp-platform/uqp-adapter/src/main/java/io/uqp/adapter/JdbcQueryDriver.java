@@ -9,9 +9,13 @@ import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.ResultSetMetaData;
+import java.sql.SQLDataException;
 import java.sql.SQLException;
 import java.sql.SQLTimeoutException;
 import java.sql.Statement;
+import java.sql.Types;
+import java.time.LocalTime;
+import java.time.format.DateTimeParseException;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
@@ -19,6 +23,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.regex.Pattern;
 
 /**
  * JDBC engine driver for MySQL, Doris (through the MySQL driver) and ClickHouse (official driver). One HikariCP pool
@@ -31,6 +36,7 @@ public final class JdbcQueryDriver
 {
     private static final Logger log = LoggerFactory.getLogger(JdbcQueryDriver.class);
     private static final int FETCH_SIZE = 1_000;
+    private static final Pattern RESOURCE_TRACE_ID = Pattern.compile("[0-9]{8}_[0-9]{6}_[0-9]{5}_[a-z0-9]+x[0-9]+");
     /** Statements that only read and leave no state on the connection. */
     private static final Set<String> READ_KEYWORDS = Set.of("SELECT", "WITH", "SHOW", "DESC", "DESCRIBE", "EXPLAIN", "VALUES", "TABLE");
 
@@ -80,14 +86,21 @@ public final class JdbcQueryDriver
     }
 
     private final boolean forceReadOnly;
+    private final boolean resourceTrace;
     private final int maxPoolSize;
     private final Map<String, Pool> pools = new ConcurrentHashMap<>();
     private final Map<String, Statement> activeStatements = new ConcurrentHashMap<>();
 
     public JdbcQueryDriver(boolean forceReadOnly, int maxPoolSize)
     {
+        this(forceReadOnly, maxPoolSize, false);
+    }
+
+    JdbcQueryDriver(boolean forceReadOnly, int maxPoolSize, boolean resourceTrace)
+    {
         this.forceReadOnly = forceReadOnly;
         this.maxPoolSize = Math.max(1, maxPoolSize);
+        this.resourceTrace = resourceTrace;
     }
 
     @Override
@@ -99,7 +112,7 @@ public final class JdbcQueryDriver
     @Override
     public void execute(ExecutionRequest req, ConnectionCache.ConnectionSpec spec, ResultSink sink)
     {
-        long startNs = System.nanoTime();
+        ResultDelivery delivery = new ResultDelivery(sink);
         Pool pool;
         try {
             pool = acquirePool(spec);
@@ -110,16 +123,21 @@ public final class JdbcQueryDriver
             return;
         }
         try {
-            run(pool, req, Dialect.of(spec.jdbcUrl()), sink, startNs);
-        }
-        catch (SQLTimeoutException e) {
-            sink.onFailed("EXCEEDED_TIME_LIMIT", "查询超过最长运行时间 " + req.maxRunTimeSec() + " 秒，已取消");
+            run(pool, req, Dialect.of(spec.jdbcUrl()), delivery);
         }
         catch (Exception e) {
-            if (!sink.isCancelled()) {
-                log.warn("JDBC query {} failed on cid={}: {}", req.queryId(), req.cid(), e.getMessage());
+            if (delivery.completed) {
+                log.warn("JDBC error after query {} delivered its result on cid={}", req.queryId(), req.cid(), e);
             }
-            sink.onFailed("JDBC_EXECUTION_ERROR", messageOf(e));
+            else if (e instanceof SQLTimeoutException) {
+                sink.onFailed("EXCEEDED_TIME_LIMIT", "查询超过最长运行时间 " + req.maxRunTimeSec() + " 秒，已取消");
+            }
+            else {
+                if (!sink.isCancelled()) {
+                    log.warn("JDBC query {} failed on cid={}: {}", req.queryId(), req.cid(), e.getMessage());
+                }
+                sink.onFailed("JDBC_EXECUTION_ERROR", messageOf(e));
+            }
         }
         finally {
             pool.release();
@@ -135,51 +153,62 @@ public final class JdbcQueryDriver
         }
     }
 
-    private void run(Pool pool, ExecutionRequest req, Dialect dialect, ResultSink sink, long startNs)
+    private void run(Pool pool, ExecutionRequest req, Dialect dialect, ResultDelivery delivery)
             throws SQLException
     {
-        try (Connection conn = pool.ds.getConnection()) {
-            if (sink.isCancelled()) {
+        Connection conn = pool.ds.getConnection();
+        boolean reusable = false;
+        try {
+            if (delivery.sink.isCancelled()) {
+                reusable = true;
                 return;
             }
+            boolean readOnlyConfigured = true;
             try {
                 conn.setReadOnly(forceReadOnly || req.readOnly());
             }
             catch (SQLException ignored) {
-                // some drivers and servers ignore or reject setReadOnly; the read-only account still applies
+                // The read-only database account still applies. Discard a connection whose state is uncertain.
+                readOnlyConfigured = false;
             }
             String schema = req.schema() == null || req.schema().isBlank() ? null : req.schema().trim();
             String previous = null;
-            boolean clean = false;
-            try {
-                if (schema != null) {
-                    previous = dialect.database(conn);
-                    dialect.useDatabase(conn, schema);
-                }
-                boolean resultSet = runStatement(conn, dialect, req, sink, startNs);
-                clean = resultSet && isPlainRead(req.sql());
+            if (schema != null) {
+                previous = dialect.database(conn);
+                dialect.useDatabase(conn, schema);
             }
-            finally {
-                if (!clean) {
-                    discard(pool, conn);
-                }
-                else if (schema != null) {
-                    restoreDatabase(pool, conn, dialect, previous);
-                }
+            boolean resultSet = runStatement(conn, dialect, req, delivery);
+            reusable = resultSet && readOnlyConfigured && isPlainRead(req.sql())
+                    && (schema == null || restoreDatabase(conn, dialect, previous));
+        }
+        finally {
+            if (reusable) {
+                conn.close();
+            }
+            else {
+                // Eviction takes ownership of this checked-out connection, including its physical close.
+                discard(pool, conn);
             }
         }
     }
 
     /** Runs the statement; returns whether it produced a result set (false for an update count or an early stop). */
-    private boolean runStatement(Connection conn, Dialect dialect, ExecutionRequest req, ResultSink sink, long startNs)
+    private boolean runStatement(Connection conn, Dialect dialect, ExecutionRequest req, ResultDelivery delivery)
             throws SQLException
     {
         boolean prepared = req.params() != null && !req.params().isEmpty();
-        try (Statement st = prepared ? conn.prepareStatement(req.sql()) : conn.createStatement()) {
+        String sql = req.sql();
+        boolean traced = resourceTrace && dialect == Dialect.MYSQL && RESOURCE_TRACE_ID.matcher(req.queryId()).matches();
+        if (traced) {
+            // Only platform-generated identifiers may enter the backend's audit marker.
+            // Keep it first so an exporter can distinguish it from comments in the user's SQL.
+            sql = "/*uqp:" + req.queryId() + "*/ " + sql;
+        }
+        try (Statement st = prepared ? conn.prepareStatement(sql) : conn.createStatement()) {
             activeStatements.put(req.queryId(), st);
             try {
                 // a cancel that arrived before the statement was registered
-                if (sink.isCancelled()) {
+                if (delivery.sink.isCancelled()) {
                     return false;
                 }
                 configure(st, req, dialect);
@@ -191,13 +220,37 @@ public final class JdbcQueryDriver
                     hasResultSet = ps.execute();
                 }
                 else {
-                    hasResultSet = st.execute(req.sql());
+                    hasResultSet = st.execute(sql);
                 }
-                return readResult(st, hasResultSet, sink, startNs) && hasResultSet;
+                if (traced) {
+                    delivery.sink.onJdbcTraceId(req.queryId());
+                }
+                if (dialect == Dialect.CLICKHOUSE) {
+                    captureClickHouseQueryId(st, delivery.sink);
+                }
+                return readResult(st, hasResultSet, delivery) && hasResultSet;
             }
             finally {
                 activeStatements.remove(req.queryId(), st);
             }
+        }
+    }
+
+    private static void captureClickHouseQueryId(Statement statement, ResultSink sink)
+    {
+        // This JDBC statement is private to this execution. The v2 driver sends this ID with the SQL;
+        // its HTTP query statistics are private, so the ID is the link to the server's query_log.
+        try {
+            if (statement.isWrapperFor(com.clickhouse.jdbc.StatementImpl.class)) {
+                String id = statement.unwrap(com.clickhouse.jdbc.StatementImpl.class).getLastQueryId();
+                if (id != null && !id.isBlank()) {
+                    sink.onBackendQueryId(id);
+                }
+            }
+        }
+        catch (SQLException e) {
+            // Optional driver metadata must not turn a successfully executed query into a failure.
+            log.debug("ClickHouse JDBC query ID is unavailable (SQL state {})", e.getSQLState());
         }
     }
 
@@ -219,13 +272,14 @@ public final class JdbcQueryDriver
     }
 
     /** Returns false when the sink stopped the query early. */
-    private static boolean readResult(Statement st, boolean hasResultSet, ResultSink sink, long startNs)
+    private static boolean readResult(Statement st, boolean hasResultSet, ResultDelivery delivery)
             throws SQLException
     {
+        ResultSink sink = delivery.sink;
         if (!hasResultSet) {
             sink.onColumns(List.of(new ColumnDef("rows_affected", TrinoType.BIGINT)));
             if (sink.onRow(List.of((long) st.getUpdateCount()))) {
-                sink.onCompleted(elapsedMs(startNs));
+                delivery.finish();
                 return true;
             }
             return false;
@@ -233,17 +287,27 @@ public final class JdbcQueryDriver
         try (ResultSet rs = st.getResultSet()) {
             ResultSetMetaData md = rs.getMetaData();
             int count = md.getColumnCount();
-            TrinoType[] types = new TrinoType[count];
+            boolean[] mysqlTimes = new boolean[count];
             List<ColumnDef> columns = new ArrayList<>(count);
             for (int i = 1; i <= count; i++) {
-                types[i - 1] = TrinoType.fromJdbc(md.getColumnType(i), precision(md, i), scale(md, i), signed(md, i));
-                columns.add(new ColumnDef(md.getColumnLabel(i), types[i - 1]));
+                int jdbcType = md.getColumnType(i);
+                TrinoType type;
+                if (jdbcType == Types.TIME && md instanceof com.mysql.cj.jdbc.result.ResultSetMetaData mysql) {
+                    // Connector/J reports getScale() = 0 for TIME. The MySQL field carries the declared precision.
+                    type = TrinoType.time(mysql.getFields()[i - 1].getDecimals());
+                    mysqlTimes[i - 1] = true;
+                }
+                else {
+                    type = TrinoType.fromJdbc(jdbcType, precision(md, i), scale(md, i), signed(md, i));
+                }
+                columns.add(new ColumnDef(md.getColumnLabel(i), type));
             }
             sink.onColumns(columns);
             while (rs.next()) {
                 List<Object> row = new ArrayList<>(count);
                 for (int i = 0; i < count; i++) {
-                    row.add(types[i].encode(rs.getObject(i + 1)));
+                    Object value = mysqlTimes[i] ? readMysqlTime(rs, i + 1) : rs.getObject(i + 1);
+                    row.add(columns.get(i).type().encode(value));
                 }
                 if (!sink.onRow(row)) {
                     // stop the server side first, so closing a streaming result does not read the rest
@@ -251,9 +315,49 @@ public final class JdbcQueryDriver
                     return false;
                 }
             }
-            sink.onCompleted(elapsedMs(startNs));
+            delivery.finish();
             return true;
         }
+    }
+
+    /** An update count or the full row stream was accepted before JDBC resource cleanup starts. */
+    private static final class ResultDelivery
+    {
+        final ResultSink sink;
+        final long startNs = System.nanoTime();
+        boolean completed;
+
+        ResultDelivery(ResultSink sink)
+        {
+            this.sink = sink;
+        }
+
+        void finish()
+        {
+            completed = true;
+            sink.onCompleted(elapsedMs(startNs));
+        }
+    }
+
+    private static LocalTime readMysqlTime(ResultSet rs, int column)
+            throws SQLException
+    {
+        byte[] raw = rs.getBytes(column);
+        if (raw == null) {
+            return null;
+        }
+        // Connector/J can drop the sign of negative durations in getString(). The first byte is '-' in a
+        // text row or 1 in a binary row. Binary midnight can have an empty payload.
+        boolean negative = raw.length > 0 && (raw[0] == '-' || raw[0] == 1);
+        if (!negative) {
+            try {
+                return LocalTime.parse(rs.getString(column));
+            }
+            catch (DateTimeParseException ignored) {
+                // MySQL TIME also holds durations of 24 hours and longer.
+            }
+        }
+        throw new SQLDataException("第 " + column + " 列的时长超出 Trino TIME 的一天范围，请用 CAST(... AS CHAR) 返回原值", "22007");
     }
 
     /**
@@ -302,21 +406,22 @@ public final class JdbcQueryDriver
         catch (SQLException ignored) {
             // the connection is closed below either way, which also ends a transaction on the server
         }
-        pool.ds.evictConnection(conn);
+        finally {
+            pool.ds.evictConnection(conn);
+        }
     }
 
-    private static void restoreDatabase(Pool pool, Connection conn, Dialect dialect, String previous)
+    private static boolean restoreDatabase(Connection conn, Dialect dialect, String previous)
     {
+        if (previous == null) {
+            return false;
+        }
         try {
-            if (previous == null) {
-                // the pool's default cannot be restored; do not hand this connection to another query
-                pool.ds.evictConnection(conn);
-                return;
-            }
             dialect.useDatabase(conn, previous);
+            return true;
         }
         catch (SQLException e) {
-            pool.ds.evictConnection(conn);
+            return false;
         }
     }
 

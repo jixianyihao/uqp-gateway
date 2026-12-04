@@ -18,11 +18,17 @@ import com.fasterxml.jackson.core.JsonFactoryBuilder;
 import com.fasterxml.jackson.core.JsonGenerator;
 import com.fasterxml.jackson.core.StreamReadConstraints;
 import com.google.common.collect.ImmutableList;
+import io.trino.client.Row;
 import org.gaul.modernizer_maven_annotations.SuppressModernizer;
 
 import java.io.IOException;
 import java.io.Writer;
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
+import java.util.Set;
 
 import static io.trino.cli.FormatUtils.formatHexDump;
 import static java.util.Objects.requireNonNull;
@@ -30,12 +36,13 @@ import static java.util.Objects.requireNonNull;
 public class JsonPrinter
         implements OutputPrinter
 {
+    private static final JsonFactory JSON = jsonFactory();
     private final List<String> fieldNames;
     private final Writer writer;
 
     public JsonPrinter(List<String> fieldNames, Writer writer)
     {
-        this.fieldNames = ImmutableList.copyOf(requireNonNull(fieldNames, "fieldNames is null"));
+        this.fieldNames = distinctFieldNames(requireNonNull(fieldNames, "fieldNames is null"));
         this.writer = requireNonNull(writer, "writer is null");
     }
 
@@ -43,14 +50,14 @@ public class JsonPrinter
     public void printRows(List<List<?>> rows, boolean complete)
             throws IOException
     {
-        JsonFactory jsonFactory = jsonFactory();
-        try (JsonGenerator jsonGenerator = jsonFactory.createGenerator(writer)) {
+        try (JsonGenerator jsonGenerator = JSON.createGenerator(writer)) {
             jsonGenerator.setRootValueSeparator(null);
             for (List<?> row : rows) {
                 jsonGenerator.writeStartObject();
                 for (int position = 0; position < row.size(); position++) {
                     String columnName = fieldNames.get(position);
-                    jsonGenerator.writeObjectField(columnName, formatValue(row.get(position)));
+                    jsonGenerator.writeFieldName(columnName);
+                    writeValue(jsonGenerator, row.get(position));
                 }
                 jsonGenerator.writeEndObject();
                 jsonGenerator.writeRaw('\n');
@@ -66,12 +73,77 @@ public class JsonPrinter
         writer.flush();
     }
 
-    private static Object formatValue(Object o)
+    private static List<String> distinctFieldNames(List<String> names)
     {
-        if (o instanceof byte[]) {
-            return formatHexDump((byte[]) o);
+        Set<String> original = new HashSet<>(names);
+        if (original.size() == names.size()) {
+            return ImmutableList.copyOf(names);
         }
-        return o;
+        Set<String> used = new HashSet<>();
+        Map<String, Integer> nextSuffix = new HashMap<>();
+        List<String> result = new ArrayList<>(names.size());
+        for (String name : names) {
+            String candidate = name;
+            if (!used.add(name)) {
+                int suffix = nextSuffix.getOrDefault(name, 2);
+                do {
+                    candidate = name + "_" + suffix++;
+                }
+                while (!original.add(candidate));
+                nextSuffix.put(name, suffix);
+            }
+            result.add(candidate);
+        }
+        return ImmutableList.copyOf(result);
+    }
+
+    private static void writeValue(JsonGenerator json, Object value)
+            throws IOException
+    {
+        if (value instanceof byte[]) {
+            json.writeString(formatHexDump((byte[]) value));
+        }
+        else if (value instanceof List<?>) {
+            json.writeStartArray();
+            for (Object element : (List<?>) value) {
+                writeValue(json, element);
+            }
+            json.writeEndArray();
+        }
+        else if (value instanceof Row) {
+            // Trino wire rows are ordered; unnamed and duplicate fields retain their positions.
+            json.writeStartArray();
+            for (var field : ((Row) value).getFields()) {
+                writeValue(json, field.getValue());
+            }
+            json.writeEndArray();
+        }
+        else if (value instanceof Map<?, ?>) {
+            Map<?, ?> map = (Map<?, ?>) value;
+            boolean compositeKeys = map.keySet().stream().anyMatch(key -> key instanceof List<?> || key instanceof Row || key instanceof Map<?, ?>);
+            if (compositeKeys) {
+                json.writeStartArray();
+                for (var entry : map.entrySet()) {
+                    json.writeStartArray();
+                    writeValue(json, entry.getKey());
+                    writeValue(json, entry.getValue());
+                    json.writeEndArray();
+                }
+                json.writeEndArray();
+            }
+            else {
+                json.writeStartObject();
+                for (var entry : map.entrySet()) {
+                    Object key = entry.getKey();
+                    json.writeFieldName(key instanceof byte[] ? formatHexDump((byte[]) key) : String.valueOf(key));
+                    writeValue(json, entry.getValue());
+                }
+                json.writeEndObject();
+            }
+        }
+        else {
+            json.writeObject(value);
+        }
     }
 
     @SuppressModernizer

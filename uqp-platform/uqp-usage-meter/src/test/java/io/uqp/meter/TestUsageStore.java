@@ -4,6 +4,8 @@ import com.github.fppt.jedismock.RedisServer;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import redis.clients.jedis.JedisPooled;
 import redis.clients.jedis.Protocol;
 import redis.clients.jedis.exceptions.JedisBusyException;
@@ -37,6 +39,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class TestUsageStore
@@ -128,6 +131,48 @@ class TestUsageStore
         assertEquals("2000", redis.hget(accountUsageKey("rg_default", "cpu", TODAY), "alice"));
     }
 
+    @ParameterizedTest
+    @ValueSource(strings = {"001", "-0", "-9223372036854775809", "9223372036854775807", "9223372036854775808"})
+    void invalidOrOverflowingAccountLeavesBothTotalsAndDedupeUntouched(String badTotal)
+    {
+        MeterEvent event = cpu("q1", 1, NOW);
+        String group = rgUsageKey("rg_default", "cpu", TODAY);
+        String accounts = accountUsageKey("rg_default", "cpu", TODAY);
+        redis.set(group, "9007199254740993");
+        redis.hset(accounts, "alice", badTotal);
+
+        assertFalse(UsageStore.isRetryable(assertThrows(JedisDataException.class, () -> apply(event))));
+        assertEquals("9007199254740993", redis.get(group));
+        assertEquals(badTotal, redis.hget(accounts, "alice"));
+        assertFalse(redis.exists(meteredKey("rg_default", "q1")));
+
+        redis.hset(accounts, "alice", "9223372036854775806");
+        assertEquals(UsageStore.Status.METERED, apply(event).status());
+        assertEquals(UsageStore.Status.DUPLICATE, apply(event).status());
+        assertEquals("9007199254740994", redis.get(group));
+        assertEquals("9223372036854775807", redis.hget(accounts, "alice"));
+    }
+
+    @Test
+    void wrongAccountTypeOrGroupOverflowDoesNotCreateTheOtherBucket()
+    {
+        MeterEvent event = cpu("q1", 1, NOW);
+        String group = rgUsageKey("rg_default", "cpu", TODAY);
+        String accounts = accountUsageKey("rg_default", "cpu", TODAY);
+        String mark = meteredKey("rg_default", "q1");
+        redis.set(accounts, "wrong type");
+        assertFalse(UsageStore.isRetryable(assertThrows(JedisDataException.class, () -> apply(event))));
+        assertFalse(redis.exists(group));
+        assertFalse(redis.exists(mark));
+
+        redis.del(accounts);
+        redis.set(group, Long.toString(Long.MAX_VALUE));
+        assertFalse(UsageStore.isRetryable(assertThrows(JedisDataException.class, () -> apply(event))));
+        assertFalse(redis.exists(accounts));
+        assertFalse(redis.exists(mark));
+        assertEquals(Long.toString(Long.MAX_VALUE), redis.get(group));
+    }
+
     // F15: release exactly what the gateway holds: slot record, group, account and the real Spark pool.
     @Test
     void releasesTheSlotTheGatewayHolds()
@@ -147,7 +192,7 @@ class TestUsageStore
         }
         assertNotNull(redis.zscore(poolSetKey("pool-a"), "q2-not-here"));
         assertFalse(redis.exists(slotKey("q2")));
-        assertFalse(redis.exists(tombstoneKey("q2")));
+        assertEquals("1", redis.get(tombstoneKey("q2")));
         assertEquals("7200000", redis.get(rgUsageKey("rg_default", "spark", TODAY)));
     }
 
@@ -184,9 +229,9 @@ class TestUsageStore
         assertTrue(redis.keys("uqp:usage:*").isEmpty());
     }
 
-    // F05: an attempt that took the slot record and then failed is applied again without double charge.
+    // The event can still free the sets it names when the gateway has already released the record.
     @Test
-    void retryAfterTheSlotRecordWasTakenStillFreesEverything()
+    void completionWithoutTheSlotRecordReleasesTheEventSets()
     {
         MeterEvent spark = new MeterEvent("q6", MeterEvent.SPARK, "rg_default", "alice", "pool-c", 1_000, NOW);
         bindLikeTheGateway("q6", "rg_default", "alice", "pool-c");
@@ -199,6 +244,98 @@ class TestUsageStore
 
         assertEquals(UsageStore.Status.DUPLICATE, apply(spark).status());
         assertEquals("1000", redis.get(rgUsageKey("rg_default", "spark", TODAY)));
+    }
+
+    @ParameterizedTest
+    @ValueSource(longs = {0, 10})
+    void retryAfterLostReplyReleasesTheOriginalAndEventSets(long usageMs)
+    {
+        String qid = "q-retry";
+        MeterEvent event = cpu(qid, usageMs, NOW);
+        bindLikeTheGateway(qid, "rg_vip", "bob", "bi", "spark", "pool-b");
+        redis.expire(slotKey(qid), 360);
+        String tenantSet = tenantSetKey("bi", "spark");
+        String eventGroup = rgSetKey(event.resourceGroup());
+        String eventAccount = accountSetKey(event.resourceGroup(), event.account());
+        redis.zadd(eventGroup, SLOT_EXPIRY, qid);
+        redis.zadd(eventAccount, SLOT_EXPIRY, qid);
+
+        try (JedisPooled interrupted = new JedisPooled(server.getHost(), server.getBindPort()) {
+            @Override
+            public long zrem(String key, String... members)
+            {
+                long removed = super.zrem(key, members);
+                if (key.equals(tenantSet)) {
+                    throw new JedisConnectionException("lost ZREM reply");
+                }
+                return removed;
+            }
+        }) {
+            UsageStore firstAttempt = new UsageStore(interrupted);
+            assertThrows(JedisConnectionException.class, () -> firstAttempt.apply(event, TODAY, expireAt(TODAY, CST)));
+        }
+        assertEquals(Map.of("rg", "rg_vip", "acct", "bob", "pool", "pool-b", "tenant", "bi", "engine", "spark", "releasing", "1"),
+                redis.hgetAll(slotKey(qid)));
+        assertEquals(360, redis.ttl(slotKey(qid)));
+        assertEquals("1", redis.get(tombstoneKey(qid)));
+        assertNull(redis.zscore(tenantSet, qid));
+        assertNotNull(redis.zscore(poolSetKey("pool-b"), qid));
+
+        UsageStore.Status status = usageMs == 0 ? UsageStore.Status.NOT_METERED : UsageStore.Status.METERED;
+        assertEquals(new UsageStore.Result(status, true), apply(event));
+        for (String set : List.of(tenantSet, poolSetKey("pool-b"), rgSetKey("rg_vip"), accountSetKey("rg_vip", "bob"), eventGroup, eventAccount)) {
+            assertNull(redis.zscore(set, qid), set);
+        }
+        assertFalse(redis.exists(slotKey(qid)));
+        assertEquals(new UsageStore.Result(usageMs == 0 ? UsageStore.Status.NOT_METERED : UsageStore.Status.DUPLICATE, false), apply(event));
+        assertEquals(usageMs == 0 ? null : "10", redis.get(rgUsageKey(event.resourceGroup(), "cpu", TODAY)));
+    }
+
+    @Test
+    void onlyTheCallerThatFinishesDeletingTheRecordCountsTheRelease()
+    {
+        String qid = "q-race";
+        MeterEvent event = new MeterEvent(qid, MeterEvent.SPARK, "rg_default", "alice", "pool-c", 42, NOW);
+        bindLikeTheGateway(qid, "rg_default", "alice", "");
+        redis.zadd(poolSetKey("pool-c"), SLOT_EXPIRY, qid);
+        // The old hash names no tenant or pool. Both finishers must clean the pool from the event.
+        try (JedisPooled interleaved = new JedisPooled(server.getHost(), server.getBindPort()) {
+            @Override
+            public long zrem(String key, String... members)
+            {
+                assertEquals(poolSetKey("pool-c"), key);
+                assertNotNull(redis.zscore(key, qid));
+                assertEquals("1", redis.hget(slotKey(qid), "releasing"));
+                assertEquals(new UsageStore.Result(UsageStore.Status.DUPLICATE, true), apply(event));
+                return super.zrem(key, members);
+            }
+        }) {
+            UsageStore first = new UsageStore(interleaved);
+            assertEquals(new UsageStore.Result(UsageStore.Status.METERED, false), first.apply(event, TODAY, expireAt(TODAY, CST)));
+        }
+        assertNull(redis.zscore(poolSetKey("pool-c"), qid));
+        assertFalse(redis.exists(slotKey(qid)));
+        assertEquals("42", redis.hget(accountUsageKey("rg_default", "spark", TODAY), "alice"));
+    }
+
+    @Test
+    void finishingASlowReleaseRefreshesTheTombstoneForLateBinds()
+    {
+        String qid = "q-slow";
+        bindLikeTheGateway(qid, "rg_default", "alice", "pool-c");
+        try (JedisPooled delayed = new JedisPooled(server.getHost(), server.getBindPort()) {
+            @Override
+            public long zrem(String key, String... members)
+            {
+                assertEquals(poolSetKey("pool-c"), key);
+                redis.del(tombstoneKey(qid)); // Simulate the 60s tombstone expiring during cross-slot cleanup.
+                return super.zrem(key, members);
+            }
+        }) {
+            assertTrue(new UsageStore(delayed).apply(cpu(qid, 0, NOW), TODAY, expireAt(TODAY, CST)).slotReleased());
+        }
+        assertEquals("1", redis.get(tombstoneKey(qid)));
+        assertEquals((long) UsageStore.TOMBSTONE_TTL_SEC, redis.ttl(tombstoneKey(qid)));
     }
 
     @Test

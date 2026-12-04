@@ -15,6 +15,7 @@ package io.trino.gateway.uqp.quota;
 
 import com.github.benmanes.caffeine.cache.Cache;
 import com.github.benmanes.caffeine.cache.Caffeine;
+import com.github.benmanes.caffeine.cache.Ticker;
 import io.airlift.log.Logger;
 import io.trino.gateway.uqp.config.UqpConfig;
 import io.trino.gateway.uqp.config.UqpModels.ResourceGroupMeta;
@@ -42,7 +43,10 @@ import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.Supplier;
 
 import static java.util.Objects.requireNonNull;
 
@@ -61,6 +65,7 @@ public class RedisQuotaManager
     private static final DateTimeFormatter DAY_FMT = DateTimeFormatter.BASIC_ISO_DATE;
     static final int PENDING_TTL_SECONDS = 60;
     static final int QUERY_TTL_SECONDS = 360;
+    private static final int TOMBSTONE_TTL_SECONDS = 60;
     private static final long WARN_INTERVAL_MS = 30_000;
     public static final String TENANT_QUOTA_FULL = "TENANT_QUOTA_FULL";
     public static final String POOL_FULL = "POOL_FULL";
@@ -162,31 +167,44 @@ public class RedisQuotaManager
     // {queryId} KEYS: slot record, tombstone. ARGV as PUT_RECORD. The meter leaves the tombstone when the query
     // finished before this bind.
     private static final Script BIND_RECORD = new Script("""
-            if redis.call('EXISTS', KEYS[2]) == 1 then return 'ALREADY_DONE' end
+            if redis.call('EXISTS', KEYS[2]) == 1 or redis.call('HGET', KEYS[1], 'releasing') == '1' then return 'ALREADY_DONE' end
             for i = 1, #ARGV - 1, 2 do redis.call('HSET', KEYS[1], ARGV[i], ARGV[i + 1]) end
             redis.call('EXPIRE', KEYS[1], ARGV[#ARGV])
             return 'OK'
             """);
 
-    // {id} KEYS: slot record. Takes it, as the meter does: whoever takes the record releases the sets.
-    // Returns rg, acct, tenant, engine, pool, '' for a field the record lacks (a Trino or extension-DB query has no
-    // pool, a record written before tenancy has no tenant). One HGET per field, the way uqp-usage-meter reads the same
-    // record, so a missing field reads as '' on Redis and on jedis-mock alike.
-    private static final Script CLAIM_RECORD = new Script("""
+    // Missing fields in pre-tenancy records are empty strings. Read each field separately, as the meter does.
+    private static final String READ_FIELDS = """
             if redis.call('EXISTS', KEYS[1]) == 0 then return {} end
             local v = {}
             for i, f in ipairs({'rg', 'acct', 'tenant', 'engine', 'pool'}) do v[i] = redis.call('HGET', KEYS[1], f) or '' end
+            """;
+
+    // Bind consumes the pending record, unless a releaser already owns its cleanup.
+    private static final Script TAKE_PENDING = new Script(READ_FIELDS + """
+            if redis.call('HGET', KEYS[1], 'releasing') == '1' then return {} end
             redis.call('DEL', KEYS[1])
             return v
             """);
 
-    // {queryId} KEYS: slot record. ARGV: ttl. Returns the fields as CLAIM_RECORD does.
-    private static final Script TOUCH_RECORD = new Script("""
-            if redis.call('EXISTS', KEYS[1]) == 0 then return {} end
-            local v = {}
-            for i, f in ipairs({'rg', 'acct', 'tenant', 'engine', 'pool'}) do v[i] = redis.call('HGET', KEYS[1], f) or '' end
+    private static final Script TOUCH_RECORD = new Script(READ_FIELDS + """
+            if redis.call('HGET', KEYS[1], 'releasing') == '1' then return {} end
             redis.call('EXPIRE', KEYS[1], ARGV[1])
             return v
+            """);
+
+    // HSET preserves the original lease TTL. A retry can read every dimension until cleanup completes.
+    private static final Script BEGIN_RELEASE = new Script(READ_FIELDS + """
+            redis.call('HSET', KEYS[1], 'releasing', '1')
+            if KEYS[2] then redis.call('SET', KEYS[2], '1', 'EX', ARGV[1]) end
+            return v
+            """);
+
+    // Only the caller that removes the marked record reports a release. Fence late binds on the same query slot.
+    private static final Script FINISH_RELEASE = new Script("""
+            if redis.call('HGET', KEYS[1], 'releasing') ~= '1' then return 0 end
+            if KEYS[2] then redis.call('SET', KEYS[2], '1', 'EX', ARGV[1]) end
+            return redis.call('DEL', KEYS[1])
             """);
 
     // KEYS: sets of one slot. ARGV: old member, new member, new score.
@@ -213,19 +231,58 @@ public class RedisQuotaManager
     // {rg} KEYS: ARGV[2] group day totals, then account day totals. ARGV: account ('' clears the whole group), count.
     private static final Script RESET = new Script("""
             local groupKeys = tonumber(ARGV[2])
-            local cleared = 0
-            if ARGV[1] == '' then
-              for i = 1, #KEYS do
-                if i <= groupKeys then cleared = cleared + tonumber(redis.call('GET', KEYS[i]) or '0') end
-                redis.call('DEL', KEYS[i])
-              end
-            else
-              for i = groupKeys + 1, #KEYS do
-                cleared = cleared + tonumber(redis.call('HGET', KEYS[i], ARGV[1]) or '0')
-                redis.call('HDEL', KEYS[i], ARGV[1])
-              end
+            local base = 1000000000
+            local high, low = 0, 0
+            local function fits(upper, lower, negative)
+              return upper < 9223372036 or (upper == 9223372036 and lower <= (negative and 854775808 or 854775807))
             end
-            return tostring(cleared)
+            -- Read canonical int64 bytes into two exact numbers, with nine decimal digits in the lower part.
+            local function add(value)
+              if not value then return true end
+              local negative = string.byte(value, 1) == 45
+              local first = negative and 2 or 1
+              local count = #value - first + 1
+              if count < 1 or count > 19 then return false end
+              if string.byte(value, first) == 48 then return count == 1 and not negative end
+              local upper, lower = 0, 0
+              for i = first, #value do
+                local digit = string.byte(value, i) - 48
+                if digit < 0 or digit > 9 then return false end
+                if i <= #value - 9 then upper = upper * 10 + digit
+                else lower = lower * 10 + digit end
+              end
+              if not fits(upper, lower, negative) then return false end
+              local sign = negative and -1 or 1
+              high, low = high + sign * upper, low + sign * lower
+              return true
+            end
+            -- Preflight the whole window. Whole-group totals already include all accounts; check the account hash type.
+            for i, key in ipairs(KEYS) do
+              local kind = redis.call('TYPE', key)
+              if type(kind) == 'table' then kind = kind.ok end
+              local expected = i <= groupKeys and 'string' or 'hash'
+              if kind ~= 'none' and kind ~= expected then return {'INVALID_DATA'} end
+              local value
+              if i <= groupKeys then value = redis.call('GET', key)
+              elseif ARGV[1] ~= '' then value = redis.call('HGET', key, ARGV[1]) end
+              if not add(value) then return {'INVALID_DATA'} end
+            end
+            local carry = math.floor(low / base)
+            high, low = high + carry, low - carry * base
+            local negative = high < 0
+            if negative then
+              high = -high
+              if low > 0 then high, low = high - 1, base - low end
+            end
+            if not fits(high, low, negative) then return {'INVALID_DATA'} end
+            local digits = high == 0 and tostring(low) or tostring(high) .. string.format('%09d', low)
+            local cleared = negative and '-' .. digits or digits
+            if ARGV[1] == '' then
+              redis.call('DEL', unpack(KEYS))
+            else
+              for _, key in ipairs(KEYS) do redis.call('HDEL', key, ARGV[1]) end
+            end
+            return {'OK', cleared}
             """);
 
     /**
@@ -282,17 +339,25 @@ public class RedisQuotaManager
 
     private final UqpConfig config;
     private volatile JedisPool jedisPool;
-    private final Cache<String, Long> lastRenewedMs = Caffeine.newBuilder()
-            .maximumSize(100_000)
-            .expireAfterWrite(Duration.ofSeconds(55))
-            .build();
+    private final Cache<String, Boolean> recentRenewals;
+    private final Set<String> renewalsInFlight = ConcurrentHashMap.newKeySet();
     private final AtomicLong bypassedCounter = new AtomicLong();
     private final AtomicLong lastWarnMs = new AtomicLong();
     private volatile MBeanExport mbeanExport;
 
     public RedisQuotaManager(UqpConfig config)
     {
+        this(config, Ticker.systemTicker());
+    }
+
+    RedisQuotaManager(UqpConfig config, Ticker ticker)
+    {
         this.config = requireNonNull(config, "config is null");
+        recentRenewals = Caffeine.newBuilder()
+                .maximumSize(100_000)
+                .expireAfterWrite(Duration.ofSeconds(55))
+                .ticker(ticker)
+                .build();
     }
 
     @PostConstruct
@@ -427,7 +492,7 @@ public class RedisQuotaManager
             return;
         }
         try (Jedis jedis = pool.getResource()) {
-            SlotRef slot = slotRef(eval(jedis, CLAIM_RECORD, List.of(slotKey(pendingId, true)), List.of()));
+            SlotRef slot = slotRef(eval(jedis, TAKE_PENDING, List.of(slotKey(pendingId, true)), List.of()));
             if (slot == null) {
                 // The pending slot expired or was released meanwhile; nothing is counted for this query
                 return;
@@ -449,26 +514,39 @@ public class RedisQuotaManager
 
     public void renewSlotDebounced(String queryId)
     {
-        if (lastRenewedMs.getIfPresent(queryId) != null) {
-            return;
-        }
-        lastRenewedMs.put(queryId, System.currentTimeMillis());
         JedisPool pool = jedisPool;
-        if (pool == null) {
+        if (pool != null) {
+            renewSlotDebounced(queryId, pool::getResource);
+        }
+    }
+
+    void renewSlotDebounced(String queryId, Supplier<Jedis> connection)
+    {
+        if (recentRenewals.getIfPresent(queryId) != null || !renewalsInFlight.add(queryId)) {
             return;
         }
-        try (Jedis jedis = pool.getResource()) {
-            SlotRef slot = slotRef(eval(jedis, TOUCH_RECORD, List.of(slotKey(queryId, false)), List.of(String.valueOf(QUERY_TTL_SECONDS))));
-            if (slot == null) {
+        try {
+            // A preceding renewal may have finished between the cache check and our claim.
+            if (recentRenewals.getIfPresent(queryId) != null) {
                 return;
             }
-            String score = String.valueOf(Instant.now().getEpochSecond() + QUERY_TTL_SECONDS);
-            for (List<String> sets : setKeys(slot)) {
-                eval(jedis, RENEW_MEMBER, sets, List.of(score, queryId));
+            try (Jedis jedis = connection.get()) {
+                SlotRef slot = slotRef(eval(jedis, TOUCH_RECORD, List.of(slotKey(queryId, false)), List.of(String.valueOf(QUERY_TTL_SECONDS))));
+                if (slot != null) {
+                    String score = String.valueOf(Instant.now().getEpochSecond() + QUERY_TTL_SECONDS);
+                    for (List<String> sets : setKeys(slot)) {
+                        eval(jedis, RENEW_MEMBER, sets, List.of(score, queryId));
+                    }
+                }
             }
+            // Redis completed every step (or confirmed that this query has no renewable slot).
+            recentRenewals.put(queryId, true);
         }
         catch (RuntimeException e) {
             warnRateLimited("Redis renew_slot failed for " + queryId + ": " + e.getMessage());
+        }
+        finally {
+            renewalsInFlight.remove(queryId);
         }
     }
 
@@ -477,19 +555,27 @@ public class RedisQuotaManager
      */
     public boolean releaseSlot(String id, boolean isPending)
     {
-        lastRenewedMs.invalidate(id);
+        recentRenewals.invalidate(id);
         JedisPool pool = jedisPool;
         if (pool == null) {
             return false;
         }
         try (Jedis jedis = pool.getResource()) {
-            SlotRef slot = slotRef(eval(jedis, CLAIM_RECORD, List.of(slotKey(id, isPending)), List.of()));
-            if (slot == null) {
-                return false;
-            }
-            removeMembers(jedis, slot, id);
-            return true;
+            return releaseSlot(jedis, id, isPending);
         }
+    }
+
+    static boolean releaseSlot(Jedis jedis, String id, boolean isPending)
+    {
+        String record = slotKey(id, isPending);
+        List<String> keys = isPending ? List.of(record) : List.of(record, tombstoneKey(id));
+        List<String> ttl = List.of(String.valueOf(TOMBSTONE_TTL_SECONDS));
+        SlotRef slot = slotRef(eval(jedis, BEGIN_RELEASE, keys, ttl));
+        if (slot == null) {
+            return false;
+        }
+        removeMembers(jedis, slot, id);
+        return Long.valueOf(1).equals(eval(jedis, FINISH_RELEASE, keys, ttl));
     }
 
     public Map<String, Object> queryUsage(String rgName, String account, String sparkPool, ResourceGroupMeta rgMeta)
@@ -586,9 +672,53 @@ public class RedisQuotaManager
         for (int i = 0; i < window; i++) {
             keys.add(accountUsageKey(rgName, meter, today.minusDays(i)));
         }
-        try (Jedis jedis = pool.getResource()) {
-            Object res = eval(jedis, RESET, keys, List.of(wholeGroup ? "" : account, String.valueOf(groupKeys)));
-            return res == null ? 0L : parseLong(res.toString());
+        // A failure to borrow a connection is known to precede the destructive command.
+        Jedis jedis = pool.getResource();
+        try {
+            return resetUsage(jedis, keys, wholeGroup ? "" : account, groupKeys);
+        }
+        finally {
+            try {
+                jedis.close();
+            }
+            catch (RuntimeException e) {
+                // Returning the client to its pool cannot change the script outcome or its reply.
+                log.warn("Could not return the Redis connection after a usage reset");
+            }
+        }
+    }
+
+    static long resetUsage(Jedis jedis, List<String> keys, String account, int groupKeys)
+    {
+        try {
+            Object result = eval(jedis, RESET, keys, List.of(account, String.valueOf(groupKeys)));
+            if (result instanceof List<?> reply) {
+                if (reply.equals(List.of("INVALID_DATA"))) {
+                    throw new ResetDataException();
+                }
+                if (reply.size() == 2 && "OK".equals(reply.getFirst()) && reply.get(1) instanceof String amount) {
+                    return Long.parseLong(amount);
+                }
+            }
+            throw new IllegalStateException("Unexpected Redis reset reply");
+        }
+        catch (ResetDataException e) {
+            throw e;
+        }
+        catch (RuntimeException e) {
+            throw new ResetUnconfirmedException(e);
+        }
+    }
+
+    public static final class ResetDataException
+            extends RuntimeException {}
+
+    public static final class ResetUnconfirmedException
+            extends RuntimeException
+    {
+        public ResetUnconfirmedException(Throwable cause)
+        {
+            super(cause);
         }
     }
 
@@ -731,7 +861,7 @@ public class RedisQuotaManager
                 (int) parseLong(String.valueOf(reply.get(4))));
     }
 
-    // The reply of CLAIM_RECORD or TOUCH_RECORD: rg, acct, tenant, engine, pool; null when there was no record
+    // The slot-reading scripts return rg, acct, tenant, engine and pool.
     private static SlotRef slotRef(Object reply)
     {
         if (!(reply instanceof List<?> values) || values.size() < 5) {

@@ -1,5 +1,7 @@
 package io.trino.cli.bd;
 
+import java.io.BufferedWriter;
+import java.io.IOException;
 import java.nio.file.Path;
 import java.util.Optional;
 
@@ -20,6 +22,7 @@ final class BdSettings
     private final int maxCellChars;
     private final long maxOutputBytes;
     private final Optional<Path> outputFile;
+    private boolean outputStarted;
     private final Optional<String> sessionId;
     private final boolean debug;
     private final boolean history;
@@ -76,6 +79,15 @@ final class BdSettings
     Optional<Path> outputFile()
     {
         return outputFile;
+    }
+
+    /** Replace pre-existing output once per invocation, then append each additional result set. */
+    synchronized BufferedWriter openOutputFile()
+            throws IOException
+    {
+        BufferedWriter writer = BdFiles.newWriter(outputFile.orElseThrow(), outputStarted);
+        outputStarted = true;
+        return writer;
     }
 
     Optional<String> sessionId()

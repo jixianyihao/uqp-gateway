@@ -18,6 +18,7 @@ import java.util.List;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
@@ -77,6 +78,7 @@ class ClickHouseRealServerTest
         volatile List<ColumnDef> columns;
         volatile boolean stopped;
         volatile boolean completed;
+        int completions;
         volatile String error;
 
         @Override
@@ -95,6 +97,7 @@ class ClickHouseRealServerTest
         @Override
         public void onCompleted(long cpuTimeMs)
         {
+            completions++;
             completed = true;
         }
 
@@ -172,9 +175,15 @@ class ClickHouseRealServerTest
     void writesRunAndTheConnectionIsNotReused()
     {
         Sink write = run("ch_write", "INSERT INTO uqp_it.writes VALUES (1), (2)", null, 1_000);
-        assertTrue(write.completed, write.error);
+        assertEquals(1, write.completions, write.error);
+        assertNull(write.error, "a committed INSERT must never be reported as failed during eviction");
         Sink count = run("ch_count", "SELECT count() FROM writes", "uqp_it", 1_000);
         assertTrue(count.completed, count.error);
         assertEquals("2", String.valueOf(count.rows.getFirst().getFirst()));
+        Sink drop = run("ch_drop", "DROP TABLE uqp_it.writes", null, 1_000);
+        assertEquals(1, drop.completions, drop.error);
+        assertNull(drop.error, "a completed DROP must never be reported as failed during eviction");
+        Sink exists = run("ch_exists", "EXISTS TABLE uqp_it.writes", null, 1_000);
+        assertEquals("0", String.valueOf(exists.rows.getFirst().getFirst()));
     }
 }

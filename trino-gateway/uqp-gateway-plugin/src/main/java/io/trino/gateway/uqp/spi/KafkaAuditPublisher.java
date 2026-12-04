@@ -26,13 +26,13 @@ import org.apache.kafka.clients.producer.ProducerConfig;
 import org.apache.kafka.clients.producer.ProducerRecord;
 import org.apache.kafka.common.serialization.ByteArraySerializer;
 import org.apache.kafka.common.serialization.StringSerializer;
+import org.apache.kafka.common.utils.Utils;
 import org.weakref.jmx.MBeanExport;
 import org.weakref.jmx.MBeanExporter;
 import org.weakref.jmx.Managed;
 
-import java.io.InputStream;
-import java.nio.file.Files;
-import java.nio.file.Path;
+import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.time.Duration;
 import java.util.Map;
 import java.util.Properties;
@@ -69,21 +69,16 @@ public class KafkaAuditPublisher
     @PostConstruct
     public void start()
     {
+        Properties props;
+        try {
+            props = config.kafkaClientConfigFile().isBlank() ? new Properties() : Utils.loadProps(config.kafkaClientConfigFile());
+        }
+        catch (IOException e) {
+            throw new UncheckedIOException("Cannot read uqp.kafka.client-config-file", e);
+        }
         if (config.kafkaBootstrapServers().isBlank()) {
             log.info("Kafka bootstrap servers not configured; audit events will be dropped");
             return;
-        }
-        Properties props = new Properties();
-        if (!config.kafkaClientConfigFile().isBlank()) {
-            Path p = Path.of(config.kafkaClientConfigFile());
-            if (Files.isRegularFile(p)) {
-                try (InputStream is = Files.newInputStream(p)) {
-                    props.load(is);
-                }
-                catch (Exception e) {
-                    log.warn(e, "Failed reading kafka client config %s", p);
-                }
-            }
         }
         props.put(ProducerConfig.BOOTSTRAP_SERVERS_CONFIG, config.kafkaBootstrapServers());
         props.put(ProducerConfig.KEY_SERIALIZER_CLASS_CONFIG, StringSerializer.class.getName());

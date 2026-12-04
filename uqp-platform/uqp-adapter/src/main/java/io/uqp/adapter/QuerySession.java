@@ -7,6 +7,7 @@ import java.security.MessageDigest;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Consumer;
 
 /**
@@ -30,6 +31,7 @@ final class QuerySession
     record QueryInfo(
             String cid,
             String user,
+            String tenant,
             String resourceGroup,
             String workload,
             String engine,
@@ -60,8 +62,14 @@ final class QuerySession
     // guarded by this
     private final ArrayDeque<Row> buffer = new ArrayDeque<>();
     private long bufferBytes;
+    private long lastPageBytes;
+    // Shared by the instance until this session leaves its lookup map.
+    private AtomicLong instanceCachedBytes;
     private long rowCount;
     private long totalBytes;
+    private String backendQueryId;
+    private String jdbcTraceId;
+    private QueryEngineDriver.SparkScanMetrics sparkScanMetrics;
     private State state = State.RUNNING;
     private String errorName;
     private String errorMessage;
@@ -85,6 +93,7 @@ final class QuerySession
             long queuedMs,
             long pageMaxBytes,
             long bufferMaxBytes,
+            AtomicLong instanceCachedBytes,
             Consumer<QuerySession> onTerminal)
     {
         this.queryId = queryId;
@@ -96,6 +105,7 @@ final class QuerySession
         this.pageMaxBytes = pageMaxBytes;
         // the producer must be able to fill a whole page, or a waiting page request never wakes up
         this.bufferMaxBytes = Math.max(bufferMaxBytes, pageMaxBytes);
+        this.instanceCachedBytes = instanceCachedBytes;
         this.onTerminal = onTerminal;
         this.lastAccessedMs = System.currentTimeMillis();
     }
@@ -144,6 +154,7 @@ final class QuerySession
             else {
                 buffer.addLast(new Row(row, bytes));
                 bufferBytes += bytes;
+                adjustCachedBytes(bytes);
                 rowCount++;
                 totalBytes += bytes;
                 notifyAll();
@@ -155,31 +166,63 @@ final class QuerySession
     }
 
     /** Engine finished successfully. Rows still in the buffer stay readable. */
-    boolean complete(long cpuMs)
+    synchronized boolean complete(long cpuMs)
     {
-        synchronized (this) {
-            if (state != State.RUNNING) {
-                return false;
-            }
-            state = State.FINISHED;
-            cpuTimeMs = cpuMs;
-            endTimeMs = System.currentTimeMillis();
-            notifyAll();
+        return complete(cpuMs, null);
+    }
+
+    synchronized boolean complete(long cpuMs, QueryEngineDriver.SparkScanMetrics metrics)
+    {
+        if (state != State.RUNNING) {
+            return false;
         }
+        state = State.FINISHED;
+        sparkScanMetrics = metrics;
+        cpuTimeMs = cpuMs;
+        endTimeMs = System.currentTimeMillis();
+        notifyAll();
+        // Capture the engine outcome before a client cancel can change an unread final page.
         onTerminal.accept(this);
         return true;
     }
 
-    /** Fails a running query (engine error, limit, run time). Returns true if this call ended it. */
-    boolean fail(String name, String message)
+    synchronized QueryEngineDriver.SparkScanMetrics sparkScanMetrics()
     {
-        synchronized (this) {
-            if (state != State.RUNNING) {
-                return false;
-            }
-            endTimeMs = System.currentTimeMillis();
-            setFailed(name, message);
+        return sparkScanMetrics;
+    }
+
+    synchronized void setBackendQueryId(String id)
+    {
+        if (state == State.RUNNING && backendQueryId == null && id != null && !id.isBlank()) {
+            backendQueryId = id;
         }
+    }
+
+    synchronized String backendQueryId()
+    {
+        return backendQueryId;
+    }
+
+    synchronized void setJdbcTraceId(String id)
+    {
+        if (state == State.RUNNING && jdbcTraceId == null && id != null && !id.isBlank()) {
+            jdbcTraceId = id;
+        }
+    }
+
+    synchronized String jdbcTraceId()
+    {
+        return jdbcTraceId;
+    }
+
+    /** Fails a running query (engine error, limit, run time). Returns true if this call ended it. */
+    synchronized boolean fail(String name, String message)
+    {
+        if (state != State.RUNNING) {
+            return false;
+        }
+        endTimeMs = System.currentTimeMillis();
+        setFailed(name, message);
         onTerminal.accept(this);
         return true;
     }
@@ -205,8 +248,7 @@ final class QuerySession
         state = State.FAILED;
         errorName = name;
         errorMessage = message;
-        buffer.clear();
-        bufferBytes = 0;
+        clearBuffer();
         notifyAll();
     }
 
@@ -256,6 +298,9 @@ final class QuerySession
             notifyAll();
         }
         boolean terminal = state == State.FAILED || (state == State.FINISHED && buffer.isEmpty());
+        // The new page's rows were already counted on offer. Only the previous retry page expires.
+        adjustCachedBytes(-lastPageBytes);
+        lastPageBytes = bytes;
         lastPage = new Page(token, rows, terminal, terminal ? state : State.RUNNING, errorName, errorMessage);
         lastAccessedMs = System.currentTimeMillis();
         if (terminal && closedAtMs == 0) {
@@ -276,9 +321,29 @@ final class QuerySession
         if (closedAtMs == 0) {
             closedAtMs = nowMs;
         }
+        clearBuffer();
+        notifyAll();
+    }
+
+    private void clearBuffer()
+    {
+        adjustCachedBytes(-bufferBytes);
         buffer.clear();
         bufferBytes = 0;
-        notifyAll();
+    }
+
+    /** A request that already holds this session may still finish after removal. */
+    synchronized void detachFromCache()
+    {
+        adjustCachedBytes(-bufferBytes - lastPageBytes);
+        instanceCachedBytes = null;
+    }
+
+    private void adjustCachedBytes(long delta)
+    {
+        if (instanceCachedBytes != null && delta != 0) {
+            instanceCachedBytes.addAndGet(delta);
+        }
     }
 
     void driverFinished()
