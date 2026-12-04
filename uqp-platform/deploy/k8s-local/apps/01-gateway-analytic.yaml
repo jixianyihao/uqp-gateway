@@ -31,7 +31,7 @@ data:
       uqp.parser.timeout: "2s"
       uqp.config.reload-interval: "10s"
       uqp.adapter.dns-reload-interval: "5s"
-      uqp.redis.uri: "redis://default:${ENV:UQP_REDIS_PASSWORD}@uqp-redis.uqp.svc.cluster.local:6379/0"
+      uqp.redis.uri: "${ENV:UQP_REDIS_URI}"
       uqp.redis.timeout: "200ms"
       uqp.usage.day-offset: "+08:00"
       uqp.default-trino-datasource: "10"
@@ -107,11 +107,13 @@ spec:
                 secretKeyRef:
                   name: uqp-postgres-secret
                   key: password
-            - name: UQP_REDIS_PASSWORD   # read by ${ENV:...} in uqp.redis.uri
+            - name: UQP_REDIS_PASSWORD
               valueFrom:
                 secretKeyRef:
                   name: uqp-redis-secret
                   key: password
+            - name: UQP_REDIS_URI
+              value: "redis://default:$(UQP_REDIS_PASSWORD)@uqp-redis.uqp.svc.cluster.local:6379/0"
           ports:
             - containerPort: 8443
               name: https

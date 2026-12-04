@@ -33,6 +33,7 @@ import io.trino.gateway.uqp.config.UqpServingSnapshotStore;
 import io.trino.gateway.uqp.quota.RedisQuotaManager;
 import io.trino.gateway.uqp.routing.HeadlessAdapterDiscovery;
 import io.trino.gateway.uqp.routing.HeadlessAdapterDiscovery.AdapterInstance;
+import io.trino.gateway.uqp.routing.HeadlessAdapterDiscovery.OwnerRouteException;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.ws.rs.WebApplicationException;
 import org.junit.jupiter.api.BeforeEach;
@@ -283,6 +284,24 @@ class TestUqpProxyInterceptorServing
                 .hasValueSatisfying(d -> assertThat(d.clusterHost()).isEqualTo(TRINO_URL));
         assertThat(interceptor.beforeRoute(request("GET", page, "", Map.of())).directDestination())
                 .hasValueSatisfying(d -> assertThat(d.clusterHost()).isEqualTo(TRINO_URL));
+    }
+
+    @Test
+    void ownerMissCannotFallThroughToTheWebsiteTrinoCluster()
+            throws Exception
+    {
+        String id = "20261201_000000_00001_uqpa" + "ab".repeat(32) + "zdbsg1z";
+        String path = "/v1/statement/executing/" + id + "/abc/1";
+        for (boolean gone : List.of(false, true)) {
+            OwnerRouteException failure = new OwnerRouteException(gone);
+            org.mockito.Mockito.doThrow(failure).when(discovery).resolveDirectPodUrlByQueryId(id);
+            for (String method : List.of("GET", "HEAD", "DELETE")) {
+                assertThatThrownBy(() -> interceptor.beforeRoute(request(method, path, "", Map.of())))
+                        .isInstanceOfSatisfying(WebApplicationException.class, e -> assertThat(e.getResponse().getStatus()).isEqualTo(failure.status()));
+            }
+        }
+        assertThatThrownBy(() -> interceptor.beforeRoute(request("GET", path.replace("zdbsg1z", "_invalid"), "", Map.of())))
+                .isInstanceOfSatisfying(WebApplicationException.class, e -> assertThat(e.getResponse().getStatus()).isEqualTo(410));
     }
 
     @Test

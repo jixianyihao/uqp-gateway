@@ -58,7 +58,8 @@ def test_serving_gateway_follows_c3():
     assert cfg["uqp.serving.snapshot-url"] == "https://uqp-console.uqp.svc.cluster.local:8443/internal/v1/serving/snapshot"
     assert cfg["uqp.serving.snapshot-cache-file"].startswith("/var/cache/uqp/")
     assert cfg["uqp.config.reload-interval"] == "30s"
-    assert not any(k.startswith(("uqp.redis", "uqp.parser")) for k in cfg)
+    assert not any(k.startswith("uqp.parser") for k in cfg)
+    assert cfg["uqp.redis.uri"] == "${ENV:UQP_REDIS_URI}"
     assert "dataStore" not in server_config("apps/02-gateway-serving.yaml", "uqp-gateway-serving-config")
     gw = one("apps/02-gateway-serving.yaml", "Deployment", "uqp-gateway-serving")
     assert volume_by_mount(gw, "/var/cache/uqp")["persistentVolumeClaim"]["claimName"] == "uqp-gateway-serving-cache"
@@ -83,13 +84,13 @@ def test_serving_seed_has_the_snapshot_shape():
 
 def test_db_adapters_fetch_credentials_over_https_with_the_adapter_token_only():
     for name in ("uqp-db-adapter-serving", "uqp-db-adapter-analytic"):
-        a = one("apps/04-db-adapters.yaml", "StatefulSet", name)
+        a = one("apps/04-db-adapters.yaml", "Deployment", name)
         e = env(container(a))
         assert e["UQP_CONSOLE_URL"]["value"] == "https://uqp-console.uqp.svc.cluster.local:8443"
         token = volume_by_mount(a, "/etc/uqp/internal-api")["secret"]
         assert token["secretName"] == "uqp-internal-tokens" and token["items"] == [{"key": "adapter", "path": "token"}]
         assert volume_by_mount(a, "/etc/uqp/ca")["configMap"]["name"] == "uqp-ca-bundle"
-    serving = container(one("apps/04-db-adapters.yaml", "StatefulSet", "uqp-db-adapter-serving"))
+    serving = container(one("apps/04-db-adapters.yaml", "Deployment", "uqp-db-adapter-serving"))
     limit = serving["resources"]["limits"]["memory"]
     assert env(serving)["UQP_MAX_CONCURRENCY"]["value"] == "12" or limit in ("768Mi", "1Gi")
 
@@ -102,15 +103,20 @@ def test_redis_requires_a_password_and_never_evicts():
     assert secret_ref(env(c)["REDISCLI_AUTH"]) == ("uqp-redis-secret", "password")  # probes authenticate
 
 
-def test_gateway_and_meter_pass_the_redis_password():
-    cfg = server_config("apps/01-gateway-analytic.yaml", "uqp-gateway-analytic-config")
-    assert cfg["serverConfig"]["uqp.redis.uri"].startswith("redis://default:${ENV:UQP_REDIS_PASSWORD}@")
-    gw = container(one("apps/01-gateway-analytic.yaml", "Deployment", "uqp-gateway"))
-    assert secret_ref(env(gw)["UQP_REDIS_PASSWORD"]) == ("uqp-redis-secret", "password")
-    meter = container(one("apps/07-usage-meter.yaml", "Deployment", "uqp-usage-meter"))
-    names = [e["name"] for e in meter["env"]]
-    assert names.index("UQP_REDIS_PASSWORD") < names.index("UQP_REDIS_URI")  # $(...) needs the earlier entry
-    assert env(meter)["UQP_REDIS_URI"]["value"].startswith("redis://default:$(UQP_REDIS_PASSWORD)@")
+def test_gateways_adapters_and_meter_receive_the_redis_uri():
+    consumers = [
+        ("01-gateway-analytic", "uqp-gateway"), ("02-gateway-serving", "uqp-gateway-serving"),
+        ("04-db-adapters", "uqp-db-adapter-serving"), ("04-db-adapters", "uqp-db-adapter-analytic"),
+        ("05-spark-adapter", "uqp-spark-adapter"), ("07-usage-meter", "uqp-usage-meter"),
+    ]
+    for manifest, name in consumers:
+        values = env(container(one(f"apps/{manifest}.yaml", "Deployment", name)))
+        assert secret_ref(values["UQP_REDIS_PASSWORD"]) == ("uqp-redis-secret", "password")
+        assert list(values).index("UQP_REDIS_PASSWORD") < list(values).index("UQP_REDIS_URI")
+        assert values["UQP_REDIS_URI"]["value"] == "redis://default:$(UQP_REDIS_PASSWORD)@uqp-redis.uqp.svc.cluster.local:6379/0"
+    for filename, mode in (("01-gateway-analytic", "analytic"), ("02-gateway-serving", "serving")):
+        cfg = server_config(f"apps/{filename}.yaml", f"uqp-gateway-{mode}-config")
+        assert cfg["serverConfig"]["uqp.redis.uri"] == "${ENV:UQP_REDIS_URI}"
 
 
 def test_analytic_config_db_timeouts():

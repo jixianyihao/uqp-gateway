@@ -51,7 +51,9 @@ flowchart LR
   subgraph GOV["分析查询准入"]
     G["分析网关"] --> ENT["企业 SSO / HR / 表权限"]
     G --> SP["uqp-sql-parser"]
-    G --> RD[("Redis<br/>并发占位与近期配额")]
+    G --> RD[("Redis<br/>配额 / Adapter 查询归属")]
+    GWS -->|查询归属| RD
+    AD["Spark / DB Adapter"] -->|登记查询 ID 和进程标识| RD
   end
   subgraph AP["异步计量与审计"]
     SRC["网关 / Trino / Adapter"] -.-> KF[["Kafka"]]
@@ -70,9 +72,9 @@ flowchart LR
 | 客户端 | `bd-cli`，基于 trino-cli 484 | HTTPS，Trino 协议 | 支持 `--cid`、交互式 SQL、本地 SQLite 历史与书签，以及 `--agent` 的只读模式和超限结果写文件。生产发行包使用现场信任配置，如 `BD_CLI_CA_FILE` 或 `--truststore-path`。 |
 | 分析入口 | `uqp-gateway` Deployment | HTTPS 8443，指标 9404 | 验证请求、查表权限、匹配租户与资源组、在 Redis 占位，签名转发、分页和发审计事件。依赖 PG、Redis、Kafka、解析服务和企业 SPI。 |
 | SQL 解析 | `uqp-sql-parser` Deployment | HTTP 8090 | 为分析网关解析 Spark、MySQL、Doris、ClickHouse 方言，抽取表与读写动作，处理多语句和非法注释。使用 Python 与 sqlglot。 |
-| 网站入口 | `uqp-gateway-serving` Deployment | HTTPS 8443，指标 9404 | 校验服务账号、CID 白名单及只读规则，签名转发查询，向 Kafka 发审计。每个 Pod 独立缓存 Console 快照。 |
-| Spark 执行 | `uqp-spark-adapter` StatefulSet 和 Headless Service | HTTP 8080，Trino 协议 | 验证网关签名，用 Spark Connect 调用租户池，保存查询会话和分页缓冲，支持排空并向 Kafka 发完成事件。 |
-| 数据库执行 | 分析与网站两组 `uqp-db-adapter` StatefulSet 和 Headless Service | HTTP 8080，Trino 协议 | 通过 Console 获取凭据，以 JDBC 执行 MySQL、ClickHouse、Doris 查询。按池隔离连接，对超时、行数、字节和单库并发设限。 |
+| 网站入口 | `uqp-gateway-serving` Deployment | HTTPS 8443，指标 9404 | 校验服务账号、CID 白名单及只读规则，签名转发查询，向 Kafka 发审计。每个 Pod 独立缓存 Console 快照，通过 Redis 和组内实例发现定位 Adapter 游标。 |
+| Spark 执行 | `uqp-spark-adapter` Deployment 和 Headless Service | HTTP 8080，Trino 协议 | 验证网关签名，向 Redis 登记查询归属，在租户的 Spark Connect 池执行。原 Adapter 持有会话和待取页，完成事件发 Kafka。 |
+| 数据库执行 | 分析与网站两个独立的 `uqp-db-adapter` Deployment，各有 Headless Service | HTTP 8080，Trino 协议 | 从 Console 取凭据，向 Redis 登记归属，以 JDBC 查询 MySQL、ClickHouse、Doris。原 Adapter 保留游标，两池分别限制连接、超时、行数和字节数。 |
 | 控制面 | `uqp-console` Deployment | HTTPS 8443，Web UI / REST | 在 PG 保存数据源与加密凭据、租户、资源组、分组规则、临时提额、服务账号及 token。管理 Trino 资源组兜底树，对接企业目录并向网站网关、DB Adapter 发布配置。 |
 | 在线计量 | `uqp-usage-meter` Deployment | HTTP 8081，`/livez`、`/readyz`、`/metrics` | 消费后端完成事件，释放残留的并发占位，按查询 ID 去重，在 Redis 累加一天和七天窗口内的账号与组级用量。 |
 | 历史明细 | `uqp-usage-archive`，可选 CronJob | Kafka → Iceberg | 从公共 Kafka 批量写入各引擎可观测的输入、输出和计算指标，使用外部 Hive Metastore 和 S3。原生引擎日志可补齐部分指标。使用独立收据的环境另部署 HTTPS 接收器 `uqp-usage-receipts`。 [指标与部署](../../uqp-platform/deploy/usage-archive/README.md) |
@@ -102,6 +104,9 @@ sequenceDiagram
   rect rgb(245,255,248)
     Note over GW,BE: 签名转发
     GW->>BE: 清洗头部，注入平台标签、查询限额和转发 JWT
+    opt Adapter 执行
+      BE->>RD: 在执行 SQL 前登记查询 ID 和本次启动标识
+    end
     BE-->>GW: 校验签名后返回 queryId 和初始页
     GW->>RD: 绑定正式 queryId，单页终态可立即释放
     GW--)KF: 异步发送 SUBMITTED
@@ -111,7 +116,7 @@ sequenceDiagram
     Note over C,BE: 取页与取消
     loop 拉取直至终态或取消
       C->>GW: 取页或取消
-      GW->>BE: 定位原 Trino 集群或 Adapter 实例
+      GW->>BE: 按原 Trino 集群或已验证的 Adapter 启动标识取页
       BE-->>GW: 返回结果
       GW-->>C: 流式返回结果
       alt 有下一页
@@ -130,21 +135,22 @@ sequenceDiagram
 ```
 
 - **元数据。** 网关直接应答 `SHOW CATALOGS` 和 `USE`。识别为纯元数据的 `SHOW`、`DESCRIBE`、`information_schema` 和 `system.jdbc` 等探测可跳过业务表授权及并发占位。
-- **配额和权限。** 缺少表权限时返回 403，权限服务不可用且无有效授权缓存时返回 503。配额满返回 429。Redis 占位异常时，当前分析网关允许新查询继续并记录 `uqp_slot_bypassed_total`。已提交的查询按原路由取页。
+- **配额和权限。** 缺少表权限时返回 403，权限服务不可用且无有效授权缓存时返回 503。配额满返回 429。分析网关遇到 Redis 配额占位异常时记录 `uqp_slot_bypassed_total` 并放行该步。原生 Trino 沿原准入路径。新 Adapter 查询还须成功写入归属，登记失败时返回 503，SQL 尚未启动。
 - **转发身份。** 网关清除客户端提供的内部路由头，覆盖平台标签和上限，签发含账号的下游 JWT。Adapter 验证签名。Trino 需要现场配置转发验签。租户 Spark Connect 另以池 token、TLS 和网络策略限制可访问的 Adapter。
 - **分页和配额释放。** 网关查看分页 JSON 正文起始至多 4 KiB，判断有无 `nextUri` 并流式转发。每个网关实例会对同一查询的成功续租去重 55 秒，减少连续翻页时的 Redis 请求。未能及时释放的占位还可由完成事件清理。
-- **查询状态。** Adapter 工作线程从引擎取数，实例内的 `QuerySession` 保存有界行缓冲和可重试的最近一页。客户端跟随 `nextUri`，查询号中的组和实例编号把后续请求送回原 Pod。Pod 替换后原游标失效，StatefulSet 重新获得同一编号也无法恢复内存中的行。运维变更前应排空在途查询。 [会话实现](../../uqp-platform/uqp-adapter/src/main/java/io/uqp/adapter/QuerySession.java) · [生产副本与维护](../../uqp-platform/deploy/k8s-production/README.md#副本与维护)
+- **查询归属。** Spark 和 DB Adapter 在执行 SQL 前为查询登记 Redis 键 `uqp:adapter-owner:<queryId>`，值为创建游标的进程启动标识 `bootId`。分析和网站网关读归属并从已配置的 Adapter 组定位该进程，取页或取消都回到原实例。Redis 失联时，网关仍可凭查询号内的启动标识和组内发现找到存活进程。旧版查询号在迁移期间沿原组和副本序号路径取页。
+- **结果与故障。** JDBC 连接和结果集、Spark Connect 的客户端会话和结果迭代器、有界行缓冲以及可重试的最近一页都留在执行进程。Redis 只保存这笔查询的归属元数据。原进程丢失后，平台结束该查询的取页，客户端判断 SQL 可安全再执行时才重新提交。网关和 Adapter 均不自动重跑 SQL。 [会话实现](../../uqp-platform/uqp-adapter/src/main/java/io/uqp/adapter/QuerySession.java) · [生产副本与维护](../../uqp-platform/deploy/k8s-production/README.md#副本与维护)
 
 ### 网站查询链路（`uqp-gateway-serving`）
 
-网站通过独立入口提交标准 Trino 请求。网关从已加载的配置中校验服务账号 JWT、CID 白名单和只读约束，应用护库上限，然后签名转发并异步发送审计。网站的在线准入独立于分析侧的配置库、Redis、外部 SQL 解析器和企业目录。生产清单为每个网站网关 Pod 分配 64 MiB 的 `emptyDir`。同一 Pod 内进程重启可复用缓存，替换成新 Pod 时需从 Console 取得有效快照。 [网络与缓存](../../uqp-platform/deploy/k8s-production/README.md#网络与缓存)
+网站通过独立入口提交标准 Trino 请求。网关从已加载的配置中校验服务账号 JWT、CID 白名单和只读约束，应用护库上限，然后签名转发并异步发送审计。网站授权仅使用快照，跳过分析侧的 Redis 配额。网站 Adapter 查询和分析 Adapter 查询使用相同的归属登记、取页和故障恢复规则。生产清单为每个网站网关 Pod 分配 64 MiB 的 `emptyDir`。同一 Pod 内进程重启可复用缓存，替换成新 Pod 时需从 Console 取得有效快照。 [网络与缓存](../../uqp-platform/deploy/k8s-production/README.md#网络与缓存)
 
 ## 基础设施与企业集成契约
 
 | 依赖 | 生产接入约定 |
 | --- | --- |
 | PostgreSQL 15 | 承载 UQP 配置和 Trino 资源组数据库，按用途授权，配置现场需要的 JDBC TLS 验证。 |
-| Redis | 分析网关与在线计量器使用单个可写端点。申请主从高可用和 `noeviction`，按占位、窗口计量与去重规模配置容量。 |
+| Redis | 公共 Redis 提供单个可写端点，采用主从高可用和 `noeviction`。分析网关与在线计量器使用配额、窗口和去重键。Adapter 写入查询 ID 与进程归属，两个网关读取归属键。容量估算还需计入归属键数及其保留期。 |
 | Kafka | 网关、Trino、Adapter 分别向审计主题发事件。采集 Spark stage CPU 时另用专用主题。生产凭据、TLS/SASL 和主题 ACL 由公共 Kafka 提供。 |
 | HMS 与对象存储 | Spark 与可选归档作业通过 Hive Metastore 访问 Iceberg 元数据，按租户、环境和用途授予 S3 bucket / prefix 权限。 |
 | 企业系统与引擎驱动 | SSO、HR/表权限、数据源目录、审计投递通过四个网关边界 SPI 接入。执行代理通过 `QueryEngineDriver` 对接引擎。 |

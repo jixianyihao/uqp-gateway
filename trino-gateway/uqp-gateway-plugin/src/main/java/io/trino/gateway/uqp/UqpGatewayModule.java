@@ -54,7 +54,7 @@ import static java.util.Objects.requireNonNull;
 
 /**
  * Main Guice entry module loaded via {@code modules: [io.trino.gateway.uqp.UqpGatewayModule]}.
- * Cleanly switches between full analytic mode and zero-DB/zero-Redis serving mode based on {@code uqp.mode}.
+ * Switches between analytic mode and snapshot-backed serving mode. Both entries resolve Adapter owners.
  */
 public class UqpGatewayModule
         extends AbstractModule

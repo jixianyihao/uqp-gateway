@@ -11,8 +11,8 @@
 
 - **一个入口**：客户端用标准 Trino 协议连网关（trino-cli、JDBC、BI 工具，或我们的 `bd-cli`），按数据源（编号 `cid`，或它对应的 catalog）选查哪里，不用知道底层连接和账号密码。
 - **网关是唯一管事的地方**：认证、表权限、租户、资源组、限额、选路都在网关做。Trino 和 Adapter 只管执行，只认网关签名的请求。
-- **两组网关，同一个镜像**：分析网关（`uqp-gateway`）给人、调度和 Agent 用；网站网关（`uqp-gateway-serving`）给网站用，不连配置库和 Redis，每 30 秒从 console 拉一份配置快照，console 停了也照常服务。网站网关走标准 Trino 协议，自定义的 HTTP 同步/异步接口默认关闭。
-- **Adapter（执行代理）**：对网关表现得和 Trino 一样。spark-adapter 经 Spark Connect 在 Spark 上执行；db-adapter 执行 MySQL、ClickHouse、Doris 查询。
+- **两组网关，同一个镜像。** 分析网关给个人、调度和 Agent 使用。网站网关从 Console 定时拉取只读快照进行授权，查询时跳过配置库和分析配额。两组网关都能从 Redis 和本组实例目录找到持有查询游标的 Adapter。网站默认使用 Trino 协议，自定义 HTTP 查询接口默认关闭。
+- **Adapter 执行与取页。** Spark Adapter 连接租户 Spark Connect 池，DB Adapter 使用 JDBC 执行 MySQL、ClickHouse、Doris 查询。执行前 Adapter 在 Redis 只登记查询 ID 和进程启动标识，结果页留在原进程。Redis 失联时拒绝新 Adapter 查询，已提交查询可通过实例发现继续取页。原进程退出后游标失效，客户端自行决定是否重提 SQL。 [归属与故障语义](../docs/architecture/README.md#分析查询链路uqp-gateway)
 - **租户**：一条业务线一个租户，在 Trino、Spark 上各有一个配额（最多同时跑几个查询），另有一张能用哪些 Trino 转发组和 Spark 池的清单。
 - **配置在线改**：限额、租户、资源组、数据源、token 都在 console 页面上改，网关定时重读，不用重启。
 - **用量走 Kafka**：查询结束的记录写进 Kafka，由 `uqp-usage-meter` 累加到 Redis。
@@ -28,7 +28,7 @@
 | `uqp-adapter/` | Adapter，一个镜像两种用法：spark-adapter、db-adapter |
 | `uqp-usage-meter/` | 计量服务：读 Kafka 里的完成记录，补放没释放的并发占位，把用量记进 Redis |
 | `uqp-sql-parser/` | SQL 解析服务（Python + sqlglot），只给分析网关解析非 Trino 的 SQL |
-| `bd-cli/` | 命令行工具，基于官方 trino-cli 484，内置平台 CA，用 `--cid` 选数据源 |
+| `bd-cli/` | 命令行工具，基于官方 trino-cli 484，生产客户端通过 `BD_CLI_CA_FILE` 或显式 truststore 信任网关，用 `--cid` 选数据源 |
 | `deploy/k8s-local/` | 本机 K8s 部署：`infra/` 中间件和模拟的企业系统，`apps/` 平台服务，`docker/` Dockerfile，`scripts/` 构建、部署、测试脚本 |
 
 Java 模块用 JDK 25（bd-cli 编译成 Java 11 字节码），本目录的 `pom.xml` 是它们的父工程；网关是单独的 Maven 工程。
@@ -126,7 +126,7 @@ bd-cli 的 JSON 输出按行生成对象。重复列名会依次选择未被原�
   ```powershell
   kubectl -n uqp get pods
   kubectl -n uqp logs deploy/uqp-gateway              # 也可换成 uqp-gateway-serving、uqp-console、uqp-usage-meter、uqp-sql-parser
-  kubectl -n uqp logs statefulset/uqp-spark-adapter   # Adapter 是 StatefulSet，另有 uqp-db-adapter-analytic、uqp-db-adapter-serving
+  kubectl -n uqp logs deployment/uqp-spark-adapter   # 两个数据库池同样使用 Deployment
   ```
 - **改配置**：限额、租户、资源组、分组规则、临时提额、服务账号和 token、按人吊销、入口允许网段、数据源、Trino 转发组和 Trino 集群兜底，都在 console 页面上改，不用重启。分析网关约 10 秒、网站网关约 30 秒、Trino 集群兜底约 1 秒后生效。每次修改都记在「变更记录」页，能改这个对象的人可以把它恢复到改动前。
 - **看用量**：console「用量」页；到上限时可以临时提额，或者清零（清零不能撤销，会记进清零记录）。
@@ -147,6 +147,7 @@ bd-cli 的 JSON 输出按行生成对象。重复列名会依次选择未被原�
 | 找不到 openssl | 装 OpenSSL，或用环境变量 `OPENSSL_BIN` 指向 openssl.exe（Git for Windows 自带一个） |
 | 任务 `uqp-kafka-topics` 或 `uqp-postgres-setup` 失败 | deploy.ps1 会打出任务最后 40 行日志再停下；也可以看 `kubectl -n uqp logs job/uqp-postgres-setup` |
 | deploy.ps1 在 Spark adapter 这一步等很久 | 旧实例在等正在跑的查询结束，最长 30 分钟 |
+| Redis 报错，新 Adapter 查询返回 503，但部分旧查询仍可翻页 | 检查公共 Redis 写入权限和连通性。新查询须先登记归属。继续使用旧查询的 `nextUri`，网关可按组内进程标识找回原游标。确认原进程已丢失时，由调用方决定是否安全重提 SQL。 |
 | 只改了 `apps/` 或 `infra/` 里 ConfigMap 的内容（例如网关的 config.yaml），部署后没生效 | 镜像标签没变时 Pod 不会重启：`kubectl -n uqp rollout restart deploy/<名字>`（StatefulSet 用 `statefulset/<名字>`） |
 | 表名没写全，被网关拒绝 | 写全表名，或在客户端设默认的 catalog 和 schema：trino-cli、bd-cli 用 `--catalog`、`--schema`，直接走 Trino 协议用请求头 `X-Trino-Catalog`、`X-Trino-Schema`。Spark 和数据库数据源只需要 schema：本机 Spark 是 `default`，模拟业务库是 `uqp_biz` |
 | 非 Trino 数据源提示 `AMBIGUOUS_PERMISSION_NAME` | 同一 CID 的 catalog 别名共用一个权限名，大小写也必须一致。在管理台统一各别名的权限名后重试。需要不同物理目标和权限域时分别登记 CID。 |

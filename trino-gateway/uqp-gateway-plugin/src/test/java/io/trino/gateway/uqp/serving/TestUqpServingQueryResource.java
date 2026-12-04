@@ -31,6 +31,7 @@ import io.trino.gateway.uqp.config.UqpModels.ServingSnapshot;
 import io.trino.gateway.uqp.config.UqpServingSnapshotStore;
 import io.trino.gateway.uqp.routing.HeadlessAdapterDiscovery;
 import io.trino.gateway.uqp.routing.HeadlessAdapterDiscovery.AdapterInstance;
+import io.trino.gateway.uqp.routing.HeadlessAdapterDiscovery.OwnerRouteException;
 import io.trino.gateway.uqp.serving.UqpServingQueryResource.ServingQueryRequest;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.ws.rs.core.Response;
@@ -277,6 +278,15 @@ class TestUqpServingQueryResource
         assertThat(received.getLast()).containsEntry("method", "DELETE").containsEntry("path", "/v1/statement/executing/20261201_000000_00003_dbsg1x0/s1/2");
         cancelStatus.set(404);
         assertThat(api.cancelAsync(request("DELETE", "/uqp/v1/query/async/x"), queryId, cursor).getStatus()).isEqualTo(404);
+        for (boolean gone : List.of(false, true)) {
+            OwnerRouteException failure = new OwnerRouteException(gone);
+            org.mockito.Mockito.doThrow(failure).when(discovery).resolveDirectPodUrlByQueryId("20261201_000000_00003_dbsg1x0");
+            for (Response response : List.of(api.pollAsync(request("GET", "/uqp/v1/query/async/x"), queryId, cursor),
+                    api.cancelAsync(request("DELETE", "/uqp/v1/query/async/x"), queryId, cursor))) {
+                assertThat(response.getStatus()).isEqualTo(failure.status());
+                assertThat(code(response)).isEqualTo(failure.code());
+            }
+        }
 
         // A tampered query id is refused
         assertThat(api.pollAsync(request("GET", "/uqp/v1/query/async/x"), queryId.substring(0, queryId.length() - 2) + "AA", cursor).getStatus()).isEqualTo(400);

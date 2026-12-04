@@ -23,6 +23,7 @@ import io.uqp.adapter.QuerySession.State;
 import org.eclipse.jetty.server.ForwardedRequestCustomizer;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import redis.clients.jedis.exceptions.JedisException;
 
 import java.io.IOException;
 import java.net.URI;
@@ -81,10 +82,11 @@ public final class AdapterServer
             .addModule(new QueryDataJacksonModule())
             .build();
     private static final String JSON_CONTENT_TYPE = "application/json; charset=utf-8";
-    private static final DateTimeFormatter QID_TIME = DateTimeFormatter.ofPattern("yyyyMMdd_HHmmss").withZone(ZoneOffset.UTC);
+    private static final DateTimeFormatter QID_TIME = DateTimeFormatter.ofPattern("yyyyMMdd_HHmmss", Locale.ROOT).withZone(ZoneOffset.UTC);
     private static final Pattern ORDINAL_PATTERN = Pattern.compile(".*-(\\d+)$");
     private static final Pattern PATH_PART = Pattern.compile("[A-Za-z0-9_]{1,128}");
     private static final Pattern TOKEN = Pattern.compile("\\d{1,18}");
+    private static final Pattern PAGE_SLUG = Pattern.compile("x[0-9a-f]{32}");
     private static final Pattern CID = Pattern.compile("[A-Za-z0-9_-]{1,64}");
     private static final Pattern PLAIN_SECONDS = Pattern.compile("\\d+(?:\\.\\d+)?");
     private static final String STATEMENT = "/v1/statement";
@@ -149,14 +151,17 @@ public final class AdapterServer
     private final Function<String, ConnectionCache.ConnectionSpec> connections;
     private final GatewayKeyStore gatewayKeys;
     private final AuditPublisher audit;
+    private final QueryOwnerStore owners;
+    private final String bootId = randomHex();
     private final ConcurrencyLimiter limiter;
     private final AdapterMetrics metrics;
     private final AtomicBoolean draining = new AtomicBoolean();
+    private final Object admissionGate = new Object();
     private final AtomicLong seq = new AtomicLong(1);
     private final AtomicLong cachedResultBytes = new AtomicLong();
     private final ConcurrentHashMap<String, QuerySession> sessions = new ConcurrentHashMap<>();
     private final ExecutorService workers = Executors.newVirtualThreadPerTaskExecutor();
-    private final ScheduledExecutorService housekeeping = Executors.newSingleThreadScheduledExecutor(r -> {
+    private final ScheduledExecutorService housekeeping = Executors.newScheduledThreadPool(2, r -> {
         Thread t = new Thread(r, "uqp-adapter-housekeeping");
         t.setDaemon(true);
         return t;
@@ -169,11 +174,21 @@ public final class AdapterServer
             GatewayKeyStore gatewayKeys,
             AuditPublisher audit)
     {
+        this(settings, driver, connections, gatewayKeys, audit, null);
+    }
+
+    AdapterServer(Settings settings, QueryEngineDriver driver, Function<String, ConnectionCache.ConnectionSpec> connections,
+            GatewayKeyStore gatewayKeys, AuditPublisher audit, QueryOwnerStore owners)
+    {
+        if (owners != null && !settings.groupSlug().matches(QueryOwnerStore.GROUP_SLUG)) {
+            throw new IllegalArgumentException("UQP_GROUP_SLUG must be 1 to 32 lowercase ASCII letters or digits");
+        }
         this.settings = settings;
         this.driver = driver;
         this.connections = connections;
         this.gatewayKeys = gatewayKeys;
         this.audit = audit;
+        this.owners = owners;
         this.limiter = new ConcurrencyLimiter(settings.maxConcurrency());
         this.metrics = new AdapterMetrics(cachedResultBytes::get, settings.resultCacheMaxBytes(), audit::dropped,
                 audit::receiptFailures, draining::get);
@@ -243,7 +258,9 @@ public final class AdapterServer
         AuditPublisher audit = AuditPublisher.kafka(env("UQP_KAFKA_BOOTSTRAP_SERVERS", ""), env("UQP_AUDIT_TOPIC", "uqp-audit-adapter"),
                 env("UQP_KAFKA_CLIENT_CONFIG_FILE", ""));
 
-        AdapterServer adapter = new AdapterServer(settings, driver, connections, gatewayKeys, audit);
+        String redisUri = System.getenv("UQP_REDIS_URI");
+        AdapterServer adapter = new AdapterServer(settings, driver, connections, gatewayKeys, audit,
+                redisUri == null ? null : new QueryOwnerStore(redisUri));
         Javalin http;
         try {
             adapter.startHousekeeping();
@@ -283,6 +300,19 @@ public final class AdapterServer
             }
         }, HOUSEKEEPING_INTERVAL_MS, HOUSEKEEPING_INTERVAL_MS, TimeUnit.MILLISECONDS);
         housekeeping.scheduleWithFixedDelay(gatewayKeys::reload, 60, 60, TimeUnit.SECONDS);
+        if (owners != null) {
+            housekeeping.scheduleWithFixedDelay(this::renewOwners, 60, 60, TimeUnit.SECONDS);
+        }
+    }
+
+    void renewOwners()
+    {
+        try {
+            owners.renew(sessions.keySet(), bootId);
+        }
+        catch (RuntimeException e) {
+            log.warn("Adapter owner renewal failed; will retry in 60 seconds", e);
+        }
     }
 
     int startMetrics(int port)
@@ -346,23 +376,25 @@ public final class AdapterServer
     private void livez(Context ctx)
             throws IOException
     {
-        sendJson(ctx, 200, Map.of("status", "ok", "slug", settings.groupSlug(), "ordinal", settings.podOrdinal()));
+        sendJson(ctx, 200, probe("ok"));
     }
 
     private void readyz(Context ctx)
             throws IOException
     {
         boolean stopping = draining.get();
-        sendJson(ctx, stopping ? 503 : 200, Map.of(
-                "status", stopping ? "draining" : "ready",
-                "slug", settings.groupSlug(),
-                "ordinal", settings.podOrdinal(),
-                "usage", settings.usage(),
-                "kind", settings.kind(),
-                "droppedAuditRecords", audit.dropped(),
-                "cachedResultBytes", cachedResultBytes.get(),
-                "resultCacheMaxBytes", settings.resultCacheMaxBytes(),
-                "activeQueries", sessions.size()));
+        Map<String, Object> status = probe(stopping ? "draining" : "ready");
+        status.put("droppedAuditRecords", audit.dropped());
+        status.put("cachedResultBytes", cachedResultBytes.get());
+        status.put("resultCacheMaxBytes", settings.resultCacheMaxBytes());
+        status.put("activeQueries", sessions.size());
+        sendJson(ctx, stopping ? 503 : 200, status);
+    }
+
+    private Map<String, Object> probe(String status)
+    {
+        return new LinkedHashMap<>(Map.of("status", status, "group", settings.adapterGroup(), "slug", settings.groupSlug(),
+                "bootId", bootId, "ordinal", settings.podOrdinal(), "usage", settings.usage(), "kind", settings.kind()));
     }
 
     private void info(Context ctx)
@@ -449,14 +481,25 @@ public final class AdapterServer
             return;
         }
         try {
+            String queryId = newQueryId();
+            if (!registerOwner(queryId)) {
+                permit.release();
+                sendError(ctx, 503, "ADAPTER_OWNER_UNAVAILABLE", "暂时无法登记查询归属，请稍后重试");
+                return;
+            }
             // the admission wait can span a credential refresh; a stale spec would move the pool back to old credentials
             spec = latestSpec(cid, spec);
             boolean readOnly = settings.serving() || "true".equalsIgnoreCase(ctx.header("X-Uqp-Read-Only"));
-            session = start(ctx.attribute(FORWARD_JWT), readOnly, sql, cid, catalog, schema, params, tags, props, spec, permit, arrivedMs);
+            session = start(queryId, ctx.attribute(FORWARD_JWT), readOnly, sql, cid, catalog, schema, params, tags, props, spec, permit, arrivedMs);
         }
         catch (RuntimeException e) {
             permit.release();
             throw e;
+        }
+        if (session == null) {
+            permit.release();
+            sendError(ctx, 503, "ADAPTER_DRAINING", "该执行实例正在下线，请重新提交查询");
+            return;
         }
         long syncWaitMs = Math.min(Math.max(0, parseLong(props.get("uqp_sync_wait_ms"), 200)), MAX_SYNC_WAIT_MS);
         Page first = session.page(0, syncWaitMs).page();
@@ -465,6 +508,17 @@ public final class AdapterServer
             removeSession(session);
         }
         sendResults(ctx, session, first);
+    }
+
+    private boolean registerOwner(String queryId)
+    {
+        try {
+            return owners == null || owners.claim(queryId, bootId);
+        }
+        catch (JedisException e) {
+            // A timeout is ambiguous: even if Redis persisted the key, this submit must never launch engine work.
+            return false;
+        }
     }
 
     private boolean resultCacheFull()
@@ -489,6 +543,7 @@ public final class AdapterServer
     }
 
     private QuerySession start(
+            String queryId,
             DecodedJWT jwt,
             boolean readOnly,
             String sql,
@@ -511,7 +566,6 @@ public final class AdapterServer
         long maxRows = resultCap(props.get("uqp_max_result_rows"), spark ? 0 : DEFAULT_DB_MAX_ROWS);
         long maxBytes = resultCap(props.get("uqp_max_result_bytes"), spark ? 0 : DEFAULT_DB_MAX_BYTES);
 
-        String queryId = newQueryId();
         CompletableFuture<Void> auditHandedOff = new CompletableFuture<>();
         QuerySession session = new QuerySession(
                 queryId,
@@ -528,13 +582,22 @@ public final class AdapterServer
                 s -> audit.publishAsync(queryId, completedRecord(s), workers, auditHandedOff));
         QueryEngineDriver.ExecutionRequest request = new QueryEngineDriver.ExecutionRequest(
                 queryId, cid, catalog, schema, sql, params, user, workload, readOnly, maxRunTimeSec, maxRows);
-        sessions.put(queryId, session);
-        try {
-            workers.execute(() -> runQuery(session, request, spec, permit, auditHandedOff));
-        }
-        catch (RejectedExecutionException e) {
-            removeSession(session);
-            throw new IllegalStateException("执行实例正在停止", e);
+        // Redis registration and credential refresh may overlap a drain. Publish the session and start its worker
+        // together before the drainer inspects sessions, or return without executing the SQL.
+        synchronized (admissionGate) {
+            if (draining.get()) {
+                return null;
+            }
+            if (sessions.putIfAbsent(queryId, session) != null) {
+                throw new IllegalStateException("重复的查询编号");
+            }
+            try {
+                workers.execute(() -> runQuery(session, request, spec, permit, auditHandedOff));
+            }
+            catch (RejectedExecutionException e) {
+                removeSession(session);
+                throw new IllegalStateException("执行实例正在停止", e);
+            }
         }
         return session;
     }
@@ -575,15 +638,21 @@ public final class AdapterServer
     }
 
     /**
-     * The query a nextUri names. An unknown query, a wrong slug and a malformed part look the same to the caller:
-     * 404, and null is returned.
+     * A valid page path for another boot in this group is gone. Locally absent sessions, wrong slugs and
+     * malformed paths all return the same 404.
      */
     private QuerySession executingSession(Context ctx)
             throws IOException
     {
         String queryId = ctx.pathParam("queryId");
         String slug = ctx.pathParam("slug");
-        QuerySession session = PATH_PART.matcher(queryId).matches() && PATH_PART.matcher(slug).matches() && TOKEN.matcher(ctx.pathParam("token")).matches()
+        boolean validPage = PAGE_SLUG.matcher(slug).matches() && TOKEN.matcher(ctx.pathParam("token")).matches();
+        Matcher owner = QueryOwnerStore.QUERY_ID.matcher(queryId);
+        if (validPage && owner.matches() && owner.group(2).equals(settings.groupSlug()) && !owner.group(1).equals(bootId)) {
+            sendError(ctx, 410, "ADAPTER_OWNER_GONE", "此查询所属的执行实例已更换");
+            return null;
+        }
+        QuerySession session = validPage && PATH_PART.matcher(queryId).matches()
                 ? sessions.get(queryId)
                 : null;
         if (session == null || !session.slugMatches(slug)) {
@@ -688,7 +757,9 @@ public final class AdapterServer
     /** Flips /readyz to 503, waits for running queries up to the drain timeout, then fails the rest. */
     void drain()
     {
-        draining.set(true);
+        synchronized (admissionGate) {
+            draining.set(true);
+        }
         long deadline = System.currentTimeMillis() + settings.drainTimeoutMs();
         log.info("Draining: /readyz answers 503; waiting up to {} ms for running queries", settings.drainTimeoutMs());
         while (sessions.values().stream().anyMatch(QuerySession::needsDrainWait)) {
@@ -719,6 +790,9 @@ public final class AdapterServer
     void close()
     {
         housekeeping.shutdownNow();
+        if (owners != null) {
+            owners.close();
+        }
         // normally drain() has done this already
         long now = System.currentTimeMillis();
         for (QuerySession s : sessions.values()) {
@@ -865,16 +939,22 @@ public final class AdapterServer
 
     private String newQueryId()
     {
-        return QID_TIME.format(Instant.now()) + "_" + String.format("%05d", seq.getAndIncrement() % 100_000)
-                + "_" + settings.groupSlug() + "x" + settings.podOrdinal();
+        String suffix = owners == null ? settings.groupSlug() + "x" + settings.podOrdinal()
+                : "uqpa" + bootId + randomHex() + "z" + settings.groupSlug() + "z";
+        return QID_TIME.format(Instant.now()) + "_" + String.format(Locale.ROOT, "%05d", seq.getAndIncrement() % 100_000) + "_" + suffix;
     }
 
     /** LLD §5.2: 128 random bits in nextUri. */
     static String newSlug()
     {
+        return "x" + randomHex();
+    }
+
+    private static String randomHex()
+    {
         byte[] bytes = new byte[16];
         RANDOM.nextBytes(bytes);
-        return "x" + HexFormat.of().formatHex(bytes);
+        return HexFormat.of().formatHex(bytes);
     }
 
     private static Map<String, String> parseKvList(List<String> headers, boolean urlDecodeValues)

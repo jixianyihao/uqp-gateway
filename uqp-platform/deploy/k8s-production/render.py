@@ -99,7 +99,6 @@ def gateway_config(resource, proxies, namespace):
             "uqp.auth.sso.audience": env("UQP_SSO_AUDIENCE"),
             "uqp.identity.hr.url": env("UQP_HR_URL"),
             "uqp.authz.url": env("UQP_AUTHZ_URL"),
-            "uqp.redis.uri": env("UQP_REDIS_URI"),
             "uqp.usage.day-offset": env("UQP_USAGE_DAY_OFFSET"),
             "uqp.default-trino-datasource": env("UQP_DEFAULT_TRINO_DATASOURCE"),
             "uqp.parser.url": f"http://{PARSER}.{namespace}.svc:8090",
@@ -148,9 +147,15 @@ def configure_workload(resource, images, namespace, replicas):
             setting(var)
     if name in {GATEWAY, METER, CONSOLE}:
         setting("UQP_USAGE_DAY_OFFSET")
-    if name in {GATEWAY, METER}:
+    if name in {GATEWAY, SERVING, DB_ANALYTIC, DB_SERVING, SPARK, METER}:
         entries.pop("UQP_REDIS_PASSWORD", None)
-        entries["UQP_REDIS_URI"] = {"name": "UQP_REDIS_URI", "valueFrom": {"secretKeyRef": {"name": "uqp-redis-secret", "key": "uri"}}}
+        key = "uri"
+        if name == SERVING:
+            key = "owner-read-uri"
+        elif name in {DB_ANALYTIC, DB_SERVING, SPARK}:
+            key = "owner-write-uri"
+        entries["UQP_REDIS_URI"] = {
+            "name": "UQP_REDIS_URI", "valueFrom": {"secretKeyRef": {"name": "uqp-redis-secret", "key": key}}}
     if name == GATEWAY:
         setting("UQP_DEFAULT_TRINO_DATASOURCE")
     if name == SERVING:
@@ -241,7 +246,7 @@ def render(release):
                 resource["metadata"]["namespace"] = namespace
                 if kind == "ConfigMap":
                     gateway_config(resource, proxies, namespace)
-                elif kind in {"Deployment", "StatefulSet"}:
+                elif kind == "Deployment":
                     configure_workload(resource, images, namespace, replicas)
                     if resource["spec"]["replicas"] >= 2:
                         resources.append({

@@ -20,6 +20,7 @@ import io.trino.gateway.uqp.config.UqpModels.SelectionStrategy;
 import io.trino.gateway.uqp.config.UqpModels.ServingSnapshot;
 import io.trino.gateway.uqp.config.UqpServingSnapshotStore;
 import io.trino.gateway.uqp.routing.HeadlessAdapterDiscovery.AdapterInstance;
+import io.trino.gateway.uqp.routing.HeadlessAdapterDiscovery.OwnerRouteException;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -27,6 +28,7 @@ import org.junit.jupiter.api.Test;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.UnknownHostException;
+import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.List;
 import java.util.Map;
@@ -37,7 +39,9 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 class TestHeadlessAdapterDiscovery
@@ -49,6 +53,9 @@ class TestHeadlessAdapterDiscovery
     private final AtomicReference<Boolean> dnsFails = new AtomicReference<>(false);
     private HeadlessAdapterDiscovery discovery;
     private HeadlessAdapterDiscovery.Resolver resolver;
+    private final AdapterOwnerReader owners = mock(AdapterOwnerReader.class);
+    private final AtomicReference<String> boot = new AtomicReference<>("ab".repeat(16));
+    private final AtomicReference<Integer> readyStatus = new AtomicReference<>(200);
 
     @BeforeEach
     void setUp()
@@ -56,7 +63,15 @@ class TestHeadlessAdapterDiscovery
     {
         readyPod = HttpServer.create(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0), 0);
         readyPod.createContext("/readyz", exchange -> {
-            exchange.sendResponseHeaders(200, -1);
+            exchange.sendResponseHeaders(readyStatus.get(), -1);
+            exchange.close();
+        });
+        readyPod.createContext("/livez", exchange -> {
+            byte[] body = """
+                    {"slug":"%s","group":"%s","usage":"%s","kind":"DB","bootId":"%s"}
+                    """.formatted(group.groupSlug(), group.name(), group.entry(), boot.get()).getBytes(StandardCharsets.UTF_8);
+            exchange.sendResponseHeaders(200, body.length);
+            exchange.getResponseBody().write(body);
             exchange.close();
         });
         readyPod.start();
@@ -75,7 +90,7 @@ class TestHeadlessAdapterDiscovery
             }
             return new InetAddress[] {InetAddress.getLoopbackAddress()};
         };
-        discovery = new HeadlessAdapterDiscovery(UqpConfig.fromProperties(Map.of()), null, null, resolver, Duration.ofMillis(200));
+        discovery = new HeadlessAdapterDiscovery(UqpConfig.fromProperties(Map.of()), null, null, resolver, Duration.ofMillis(200), owners);
     }
 
     @AfterEach
@@ -131,19 +146,63 @@ class TestHeadlessAdapterDiscovery
                 Map.of(), Map.of(), Map.of(), Map.of()));
         discovery.stop();
         dnsGate.set(new CountDownLatch(1));
-        discovery = new HeadlessAdapterDiscovery(UqpConfig.fromProperties(Map.of("uqp.mode", "serving")), null, store, resolver, Duration.ofMillis(200));
+        group = servingGroup;
+        discovery = new HeadlessAdapterDiscovery(UqpConfig.fromProperties(Map.of("uqp.mode", "serving")), null, store, resolver, Duration.ofSeconds(30), owners);
 
         long start = System.nanoTime();
         assertThat(discovery.selectHealthyInstance(servingGroup)).isEmpty();
         assertThat(Duration.ofNanos(System.nanoTime() - start)).isLessThan(Duration.ofSeconds(1));
         dnsGate.get().countDown();
-        group = servingGroup;
         assertThat(awaitInstance()).isPresent();
 
         // Pages of an adapter query go to the pod its id names, for a group the snapshot lists
         assertThat(discovery.resolveDirectPodUrlByQueryId("20261201_000000_00001_dbsg1x2"))
                 .contains("http://uqp-db-adapter-serving-2.adapters.test:" + readyPod.getAddress().getPort());
         assertThat(discovery.resolveDirectPodUrlByQueryId("20261201_000000_00001_otherx2")).isEmpty();
+    }
+
+    @Test
+    void ownerIsScopedToTheEntryAndSurvivesDrainAndRedisLossUntilTheOriginalProcessExits()
+    {
+        group = new AdapterGroupMeta("db-serving-g1", "dbsg1", "DB", "serving", null, "db", "adapters.test",
+                readyPod.getAddress().getPort(), SelectionStrategy.ROUND_ROBIN);
+        AdapterGroupMeta otherEntry = new AdapterGroupMeta("other", "foreign", "DB", "analytic", null, "db", "adapters.test", group.port(), null);
+        UqpServingSnapshotStore store = mock(UqpServingSnapshotStore.class);
+        when(store.getSnapshot()).thenReturn(new ServingSnapshot("v1", List.of(), Map.of(), Set.of(), Map.of(group.name(), group, otherEntry.name(), otherEntry),
+                Map.of(), Map.of(), Map.of(), Map.of()));
+        discovery.stop();
+        AdapterOwnerReader registry = mock(AdapterOwnerReader.class);
+        HeadlessAdapterDiscovery.Resolver twoPods = _ -> new InetAddress[] {InetAddress.getLoopbackAddress(), InetAddress.getByName("127.0.0.2")};
+        discovery = new HeadlessAdapterDiscovery(UqpConfig.fromProperties(Map.of("uqp.mode", "serving")), null, store, twoPods, Duration.ofSeconds(30), registry);
+        String query = "20261201_000000_00001_uqpa" + boot.get() + "12".repeat(16) + "zdbsg1z";
+        assertThat(discovery.resolveDirectPodUrlByQueryId("20261201_000000_00001_uqpab")).isEmpty(); // native Trino coordinator
+        assertThatThrownBy(() -> discovery.resolveDirectPodUrlByQueryId(query.replace("zdbsg1z", "zforeignz")))
+                .isInstanceOfSatisfying(OwnerRouteException.class, e -> assertThat(e.status()).isEqualTo(503));
+        when(store.isLoaded()).thenReturn(true);
+        assertThatThrownBy(() -> discovery.resolveDirectPodUrlByQueryId(query.replace("zdbsg1z", "zforeignz")))
+                .isInstanceOfSatisfying(OwnerRouteException.class, e -> assertThat(e.status()).isEqualTo(410));
+        verifyNoInteractions(registry);
+
+        readyStatus.set(503);
+        discovery.refreshGroup(group);
+        // A null registration covers both missing keys and Redis outages. No readiness or local query cache is needed.
+        String originalBoot = boot.get();
+        assertThat(discovery.resolveDirectPodUrlByQueryId(query)).contains("http://127.0.0.1:" + group.port());
+        when(registry.registeredBoot(query, originalBoot)).thenReturn(originalBoot);
+        assertThat(discovery.resolveDirectPodUrlByQueryId(query)).isPresent();
+        when(registry.registeredBoot(query, originalBoot)).thenReturn("cd".repeat(16));
+        assertThatThrownBy(() -> discovery.resolveDirectPodUrlByQueryId(query))
+                .isInstanceOfSatisfying(OwnerRouteException.class, e -> assertThat(e.status()).isEqualTo(410));
+
+        when(registry.registeredBoot(query, originalBoot)).thenReturn(null);
+        boot.set("ef".repeat(16)); // the same IP now belongs to a different process
+        discovery.refreshGroup(group);
+        assertThatThrownBy(() -> discovery.resolveDirectPodUrlByQueryId(query))
+                .isInstanceOfSatisfying(OwnerRouteException.class, e -> assertThat(e.status()).isEqualTo(503));
+        discovery.refreshGroup(group);
+        assertThatThrownBy(() -> discovery.resolveDirectPodUrlByQueryId(query))
+                .isInstanceOfSatisfying(OwnerRouteException.class, e -> assertThat(e.status()).isEqualTo(410));
+        assertThat(discovery.selectHealthyInstance(group)).isEmpty();
     }
 
     @Test

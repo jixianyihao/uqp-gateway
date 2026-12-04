@@ -26,6 +26,7 @@ import io.trino.gateway.uqp.config.UqpModels.AuthenticatedIdentity;
 import io.trino.gateway.uqp.config.UqpModels.ServingSnapshot;
 import io.trino.gateway.uqp.config.UqpServingSnapshotStore;
 import io.trino.gateway.uqp.routing.HeadlessAdapterDiscovery;
+import io.trino.gateway.uqp.routing.HeadlessAdapterDiscovery.OwnerRouteException;
 import io.trino.gateway.uqp.serving.ServingAdmission.Admitted;
 import io.trino.gateway.uqp.serving.ServingAdmission.Refusal;
 import io.trino.gateway.uqp.serving.ServingAdmission.Target;
@@ -47,6 +48,7 @@ import jakarta.ws.rs.core.Response;
 import javax.crypto.Mac;
 import javax.crypto.spec.SecretKeySpec;
 
+import java.io.IOException;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
@@ -277,11 +279,11 @@ public class UqpServingQueryResource
         if (relPath == null) {
             return err(400, "INVALID_CURSOR", "缺少或无效的 cursor 参数", publicQueryId);
         }
-        String baseUrl = resolveBackendBaseUrl(snapshotStore.getSnapshot(), handle.backendKey(), handle.nativeQueryId());
-        if (baseUrl == null) {
-            return err(404, "QUERY_NOT_FOUND", "找不到这个查询所在的后端", publicQueryId);
-        }
         try {
+            String baseUrl = resolveBackendBaseUrl(snapshotStore.getSnapshot(), handle.backendKey(), handle.nativeQueryId());
+            if (baseUrl == null) {
+                return err(404, "QUERY_NOT_FOUND", "找不到这个查询所在的后端", publicQueryId);
+            }
             JsonNode page = pollBackendUri(baseUrl + relPath, MAX_POLL_WAIT);
             String nextUri = page.path("nextUri").asText("");
             String state = nextUri.isBlank()
@@ -299,6 +301,9 @@ public class UqpServingQueryResource
             out.put("error", page.hasNonNull("error") ? page.path("error") : null);
             out.put("elapsedMs", page.path("stats").path("elapsedTimeMillis").asLong(0));
             return Response.ok(out).build();
+        }
+        catch (OwnerRouteException e) {
+            return err(e.status(), e.code(), e.getMessage(), publicQueryId);
         }
         catch (BackendHttpException e) {
             return err(e.statusCode, e.code, e.getMessage(), publicQueryId);
@@ -335,13 +340,22 @@ public class UqpServingQueryResource
         if (relPath == null) {
             return err(400, "INVALID_CURSOR", "取消查询需要最近一次返回的 cursor", publicQueryId);
         }
-        String baseUrl = resolveBackendBaseUrl(snapshotStore.getSnapshot(), handle.backendKey(), handle.nativeQueryId());
+        String baseUrl;
+        try {
+            baseUrl = resolveBackendBaseUrl(snapshotStore.getSnapshot(), handle.backendKey(), handle.nativeQueryId());
+        }
+        catch (OwnerRouteException e) {
+            return err(e.status(), e.code(), e.getMessage(), publicQueryId);
+        }
         if (baseUrl == null) {
             return err(404, "QUERY_NOT_FOUND", "找不到这个查询所在的后端", publicQueryId);
         }
         int status = cancelBackendUri(baseUrl + relPath);
         if (status >= 200 && status < 300) {
             return Response.ok(Map.of("queryId", publicQueryId, "state", "CANCELED")).build();
+        }
+        if (status == 410 && "adapter-qid".equals(handle.backendKey())) {
+            return err(410, "ADAPTER_OWNER_GONE", "原 Adapter 进程已失效", publicQueryId);
         }
         return status == 404 || status == 410
                 ? err(404, "QUERY_NOT_FOUND", "查询不存在或已结束", publicQueryId)
@@ -436,6 +450,9 @@ public class UqpServingQueryResource
                 .GET()
                 .build();
         HttpResponse<String> resp = backendClient.send(req, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+        if (resp.statusCode() == 410 && hasBackendCode(resp, "ADAPTER_OWNER_GONE")) {
+            throw new BackendHttpException(410, "ADAPTER_OWNER_GONE", "原 Adapter 进程已失效");
+        }
         if (resp.statusCode() == 404 || resp.statusCode() == 410) {
             throw new BackendHttpException(404, "QUERY_NOT_FOUND", "查询不存在或已结束");
         }
@@ -453,9 +470,23 @@ public class UqpServingQueryResource
         if (resp.statusCode() == 429) {
             throw new BackendHttpException(429, "ADAPTER_FULL", "数据源并发已满，请稍后重试");
         }
+        if (resp.statusCode() == 503 && hasBackendCode(resp, "ADAPTER_OWNER_UNAVAILABLE")) {
+            throw new BackendHttpException(503, "ADAPTER_OWNER_UNAVAILABLE", "Adapter 归属登记暂不可用");
+        }
         String body = resp.body() == null ? "" : resp.body();
         log.warn("Backend %s answered HTTP %s: %s", what, resp.statusCode(), body.length() > 500 ? body.substring(0, 500) : body);
         throw new BackendHttpException(503, "BACKEND_UNAVAILABLE", BACKEND_UNAVAILABLE_MESSAGE);
+    }
+
+    private static boolean hasBackendCode(HttpResponse<String> response, String code)
+    {
+        try {
+            JsonNode body = MAPPER.readTree(response.body());
+            return body != null && code.equals(body.path("code").asText());
+        }
+        catch (IOException e) {
+            return false;
+        }
     }
 
     private void cancelQuietly(Target target, String nextUri)

@@ -32,6 +32,14 @@ import static org.assertj.core.api.Assertions.assertThat;
 final class TestQueryIdCachingProxyHandler
 {
     @Test
+    void testDeploymentAdapterIdRetainsTrinoPagingFormat()
+    {
+        String queryId = "20261204_123456_00001_uqpa" + "a".repeat(32) + "b".repeat(32) + "zanalytic7z";
+        String page = "/v1/statement/executing/" + queryId + "/example/3";
+        assertThat(extractQueryIdIfPresent(page, null, List.of("/v1/statement"))).contains(queryId);
+    }
+
+    @Test
     void testExtractQueryIdFromUrl()
             throws IOException
     {

@@ -18,8 +18,8 @@ class ProductionRendering(unittest.TestCase):
 
     def test_only_application_workloads_are_included(self):
         self.assertEqual({kind for kind, _ in self.objects},
-                         {"Deployment", "StatefulSet", "Service", "NetworkPolicy", "ConfigMap", "PodDisruptionBudget"})
-        workloads = {name: obj for (kind, name), obj in self.objects.items() if kind in {"Deployment", "StatefulSet"}}
+                         {"Deployment", "Service", "NetworkPolicy", "ConfigMap", "PodDisruptionBudget"})
+        workloads = {name: obj for (kind, name), obj in self.objects.items() if kind == "Deployment"}
         self.assertEqual(set(workloads), {GATEWAY, SERVING, SPARK, DB_ANALYTIC, DB_SERVING, "uqp-console", METER, PARSER})
         self.assertEqual(set(workloads), {name for kind, name in self.objects if kind == "NetworkPolicy"})
         self.assertEqual({obj["metadata"]["namespace"] for obj in self.objects.values()}, {"warehouse"})
@@ -39,9 +39,33 @@ class ProductionRendering(unittest.TestCase):
         meter = workloads["uqp-usage-meter"]["spec"]["template"]["spec"]["containers"][0]
         self.assertEqual(meter["readinessProbe"]["httpGet"], {"port": 8081, "path": "/readyz"})
 
+    def test_adapter_deployments_and_redis_consumers(self):
+        consumers = {GATEWAY: "uri", METER: "uri", SERVING: "owner-read-uri",
+                     DB_ANALYTIC: "owner-write-uri", DB_SERVING: "owner-write-uri", SPARK: "owner-write-uri"}
+        for (kind, name), workload in self.objects.items():
+            if kind != "Deployment":
+                continue
+            env = {v["name"]: v for v in workload["spec"]["template"]["spec"]["containers"][0]["env"]}
+            self.assertEqual("UQP_REDIS_URI" in env, name in consumers, name)
+            self.assertNotIn("UQP_REDIS_PASSWORD", env)
+            if name in consumers:
+                self.assertEqual(env["UQP_REDIS_URI"]["valueFrom"],
+                                 {"secretKeyRef": {"name": "uqp-redis-secret", "key": consumers[name]}})
+        for group in (DB_ANALYTIC, DB_SERVING, SPARK):
+            spec = self.objects["Deployment", group]["spec"]
+            service = self.objects["Service", group]["spec"]
+            self.assertEqual(spec["strategy"]["rollingUpdate"], {"maxUnavailable": 1, "maxSurge": 0})
+            self.assertEqual(spec["selector"]["matchLabels"], service["selector"])
+            self.assertEqual(service["selector"], {"app": group, "uqp.io/adapter-controller": "deployment"})
+            self.assertTrue(service["publishNotReadyAddresses"])
+            self.assertEqual(service["clusterIP"], "None")
+            self.assertEqual(service["selector"], spec["template"]["metadata"]["labels"])
+            self.assertNotIn("podManagementPolicy", spec)
+            self.assertNotIn("serviceName", spec)
+
     def test_meter_can_subscribe_to_recovery_and_audit_topics(self):
         for (kind, name), workload in self.objects.items():
-            if kind not in {"Deployment", "StatefulSet"}:
+            if kind != "Deployment":
                 continue
             container, = workload["spec"]["template"]["spec"]["containers"]
             topics = [entry for entry in container["env"] if entry["name"] == "UQP_KAFKA_TOPICS"]
@@ -54,7 +78,7 @@ class ProductionRendering(unittest.TestCase):
         for counts in ({}, overrides):
             with self.subTest(counts=counts):
                 objects = render({**self.release, "replicas": counts}) if counts else list(self.objects.values())
-                workloads = [obj for obj in objects if obj["kind"] in {"Deployment", "StatefulSet"}]
+                workloads = [obj for obj in objects if obj["kind"] == "Deployment"]
                 budgets = {obj["metadata"]["name"]: obj for obj in objects if obj["kind"] == "PodDisruptionBudget"}
                 for workload in workloads:
                     name = workload["metadata"]["name"]
@@ -89,6 +113,7 @@ class ProductionRendering(unittest.TestCase):
             punctuation = 'P@ss: # [a]"\\'
             config = yaml.safe_load(re.sub(r"\$\{ENV:\w+}", lambda _: punctuation, content))
             server = config["serverConfig"]
+            self.assertEqual(server["uqp.redis.uri"], punctuation)
             self.assertEqual(server["uqp.kafka.client-config-file"], "/etc/uqp/kafka/client.properties")
             if mode == "analytic":
                 self.assertEqual(config["dataStore"]["password"], punctuation)
@@ -100,12 +125,11 @@ class ProductionRendering(unittest.TestCase):
                 cache = next(v for v in pod["volumes"] if v["name"] == "snapshot-cache")
                 self.assertIn("emptyDir", cache)
         for name in (GATEWAY, SERVING, DB_ANALYTIC, DB_SERVING, SPARK, METER):
-            kind = "StatefulSet" if name in (DB_ANALYTIC, DB_SERVING, SPARK) else "Deployment"
-            container = self.objects[kind, name]["spec"]["template"]["spec"]["containers"][0]
+            container = self.objects["Deployment", name]["spec"]["template"]["spec"]["containers"][0]
             self.assertTrue(any(m["mountPath"] == "/etc/uqp/kafka" and m["readOnly"] for m in container["volumeMounts"]))
 
     def test_spark_tls_can_use_the_existing_ca_bundle(self):
-        pod = self.objects["StatefulSet", SPARK]["spec"]["template"]["spec"]
+        pod = self.objects["Deployment", SPARK]["spec"]["template"]["spec"]
         container, = pod["containers"]
         self.assertIn({"name": "UQP_SPARK_CA_FILE", "valueFrom": {"configMapKeyRef": {
             "name": "uqp-production-settings", "key": "UQP_SPARK_CA_FILE", "optional": True}}}, container["env"])
@@ -114,7 +138,7 @@ class ProductionRendering(unittest.TestCase):
 
     def test_only_engine_adapters_can_use_the_independent_receipt_token(self):
         for (kind, name), obj in self.objects.items():
-            if kind not in {"Deployment", "StatefulSet"}:
+            if kind != "Deployment":
                 continue
             pod = obj["spec"]["template"]["spec"]
             volumes = {v["name"]: v for v in pod.get("volumes", [])}
@@ -147,7 +171,7 @@ class ProductionRendering(unittest.TestCase):
         monitoring = {"namespaceSelector": {"matchLabels": {"uqp.io/monitoring-client": "true"}}}
         for app, gateway in ((DB_ANALYTIC, GATEWAY), (DB_SERVING, SERVING), (SPARK, GATEWAY)):
             with self.subTest(app=app):
-                pod = self.objects["StatefulSet", app]["spec"]["template"]
+                pod = self.objects["Deployment", app]["spec"]["template"]
                 annotations = pod["metadata"]["annotations"]
                 self.assertEqual(annotations["prometheus.io/scrape"], "true")
                 self.assertEqual(annotations["prometheus.io/path"], "/metrics")

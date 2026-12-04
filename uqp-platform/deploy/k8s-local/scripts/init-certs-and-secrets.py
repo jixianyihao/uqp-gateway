@@ -72,11 +72,13 @@ def _password() -> str:
 VALUES = {
     # One console token per caller (the console accepts each only on its own path)
     "internal-token-serving": (_token, ["deploy/uqp-console", "deploy/uqp-gateway-serving"]),
-    "internal-token-adapter": (_token, ["deploy/uqp-console", "statefulset/uqp-db-adapter-analytic",
-                                        "statefulset/uqp-db-adapter-serving"]),
-    "scs-token": (_token, ["statefulset/uqp-spark-adapter", "deploy/uqp-spark-connect"]),
+    "internal-token-adapter": (_token, ["deploy/uqp-console", "deploy/uqp-db-adapter-analytic",
+                                        "deploy/uqp-db-adapter-serving"]),
+    "scs-token": (_token, ["deploy/uqp-spark-adapter", "deploy/uqp-spark-connect"]),
     "serving-hmac": (lambda: secrets.token_hex(32), ["deploy/uqp-gateway-serving"]),
-    "redis-password": (_password, ["statefulset/uqp-redis", "deploy/uqp-gateway", "deploy/uqp-usage-meter"]),
+    "redis-password": (_password, ["statefulset/uqp-redis", "deploy/uqp-gateway", "deploy/uqp-gateway-serving",
+                                  "deploy/uqp-db-adapter-analytic", "deploy/uqp-db-adapter-serving",
+                                  "deploy/uqp-spark-adapter", "deploy/uqp-usage-meter"]),
     "trino-shared-secret": (_token, ["deploy/uqp-trino"]),
     "trino-rg-password": (_password, ["deploy/uqp-trino"]),
     "console-trino-rg-password": (_password, ["deploy/uqp-console"]),

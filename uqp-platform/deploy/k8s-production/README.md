@@ -6,7 +6,7 @@
 
 ## Helm 发布
 
-从本目录使用 [UQP Chart](chart) 将 5 个 Deployment 和 3 个 StatefulSet 装进已有命名空间。默认每个工作负载 2 个副本。Service 和 Adapter 的稳定 DNS 名已与平台拓扑约定，每个命名空间部署一份 UQP release。发布前由运维团队准备好[配置、证书和凭据](#配置输入)，将私库拉取权限交给工作负载，并为实际入口和监控设置[允许访问的命名空间标签](#网络与缓存)。
+从本目录使用 [UQP Chart](chart) 将 8 个 Deployment 装进已有命名空间。默认每个工作负载 2 个副本。三个 Adapter 池各有一个 Headless Service，供 Gateway 发现各池实例。每个命名空间部署一份 UQP release。发布前由运维团队准备好[配置、证书和凭据](#配置输入)，将私库拉取权限交给工作负载，并为实际入口和监控设置[允许访问的命名空间标签](#网络与缓存)。
 
 复制 `release.example.json` 为 `release.json`，填入目标命名空间和五个镜像在生产 registry 中的真实 digest。该 JSON 可直接作为 Helm values 使用。以下示例将完整配置保存在这一个文件中。如果将环境覆盖项放在第二份文件，每次 lint、template、安装和升级都传入同一套有序参数，例如 `-f release.json -f site.yaml`。漏传第二份文件会使其中的归档开关等设置回到默认值。命令中的 `CTX` 是目标 Kubernetes context，`NS` 与发布文件的 `namespace` 一致。首次安装期间保持业务入口关闭。
 
@@ -19,7 +19,7 @@ helm upgrade --install uqp ./chart --kube-context "$CTX" -n "$NS" -f release.jso
 kubectl --context "$CTX" -n "$NS" rollout status deployment/uqp-console --timeout=10m
 ```
 
-Console 完成迁移后，执行[首次拓扑初始化](#首次接入的元数据)，登记租户、凭据和数据源。逐个确认 Deployment 和 StatefulSet 的 rollout，再运行[五引擎探针](#五种引擎的端到端验收)。首次发布命令返回只表示 Kubernetes 接受了此次 release。
+Console 完成迁移后，执行[首次拓扑初始化](#首次接入的元数据)，登记租户、凭据和数据源。逐个确认 Deployment 的 rollout，再运行[五引擎探针](#五种引擎的端到端验收)。首次发布命令返回只表示 Kubernetes 接受了此次 release。
 
 | 现场配置 | Helm values |
 |---|---|
@@ -46,6 +46,32 @@ helm rollback uqp "${REV:?已验收的 revision}" --kube-context "$CTX" -n "$NS"
 Chart 包中已包含基础对象，安装现场只需 Helm 和集群访问权限。维护方修改原有生产清单后，在本目录执行 `python chart/generate_core.py` 更新随包对象。CI 会重新生成并比对清单，同时检查 Helm 打包后的渲染结果。
 
 已通过 kubectl 或 GitOps 管理同名资源的环境，应先确定由哪个工具负责发布。迁移演练可在独立命名空间部署，使用隔离的配置库、Redis、Kafka 主题和归档 checkpoint 验证。生产切换前排空旧查询，保留可回退的入口和路由。采用 Argo CD 渲染 Chart 的环境，通过 Git 回退 values 和 Chart 版本、由 Argo CD 同步。现有清单发布流程见[离线渲染](#离线渲染)。
+
+## Adapter 迁移
+
+Chart 0.2.0 把分析 DB、网站 DB 和 Spark 三组 Adapter 由 StatefulSet 改为 Deployment。每条新查询先在公共 Redis 登记执行进程，然后才提交 SQL。查询进行中若客户端或 Gateway 切换实例，取页、重试末页、取消都回到原执行进程。原 Pod 被替换后，该查询明确失败。新旧 Adapter 镜像、Gateway 镜像和 Chart 版本应作为同一发布组合核验。
+
+首次安装直接使用上面的 Helm 命令。从 0.1.0 迁移时为 Adapter 查询安排维护窗口。仅依靠 kube rollout 不能保留 JDBC 游标。
+
+1. 记录 `helm history` 的旧 revision、旧镜像及完整 values。把支持 Redis 归属的新 Gateway 和 Adapter 镜像 digest 填入发布文件，并在原 `uqp-redis-secret` 增加 `owner-read-uri` 和 `owner-write-uri`。暂缓 GitOps 自动同步。关闭三组的新提交，保留旧分页和取消入口，逐 Pod 核对 `activeQueries` 和 `cachedResultBytes` 已归零。
+2. 缩容原三个 StatefulSet 并等待旧 Pod 全部退出。Headless Service、外部 Secret、PG 组记录继续供原命名空间使用。
+3. 用全套 values 升级 Helm release，等待 Gateway 和所有 Adapter 就绪。对三个池分别提交多页查询，从第二个 Gateway 拉下一页并取消。确认旧 Pod 退出、查询归属和错误行为后恢复新提交。
+
+```bash
+# 已暂停新提交并确认在途查询全部排空
+adapters=(uqp-db-adapter-analytic uqp-db-adapter-serving uqp-spark-adapter)
+for app in "${adapters[@]}"; do
+  kubectl --context "$CTX" -n "$NS" scale "statefulset/$app" --replicas=0
+  kubectl --context "$CTX" -n "$NS" wait --for=delete pod -l "app=$app" --timeout=40m
+done
+helm upgrade uqp ./chart --kube-context "$CTX" -n "$NS" -f release.json --wait --timeout 40m
+```
+
+Helm 连集群发布时需要在此命名空间读取 StatefulSet；发现旧控制器时还需列举 Pod，确认其已退出。离线 `helm template` 和 GitOps 渲染阶段看不到现场状态，由发布流程执行同样的排空检查。
+
+跨此版本回退时同样先停新提交并排空，再把三个新版 Deployment 缩到 0，确认 Pod 退出，随后以 `helm rollback` 恢复 0.1.0 的 revision。部署工具和现场入口各只保留一个发布者，避免回退时新旧控制器同时接流量。GitOps 和手工清单发布按相同顺序操作。
+
+2026-12-04 在独立 Kubernetes 1.36.1 集群用 Helm 4.3.2 验证了全新安装、升级、回滚和 0.1.0 ↔ 0.2.0 迁移。三个旧控制器有副本或有残留 Pod 时，升级按预期被拒绝。两个命名空间共检查九个 revision，每次都用真实 Parser 的 HTTP 接口解析出 `sales.orders`。其余七个工作负载在该集群验证了资源规格；生产连通性由放量前的五引擎探针覆盖。Helm 3.22.1 与 4.3.2 均通过本地打包和渲染回归。
 
 ## 从源码构建
 
@@ -158,11 +184,11 @@ kafka-consumer-groups.sh --bootstrap-server "$UQP_KAFKA_BOOTSTRAP_SERVERS" --com
 | `UQP_KAFKA_BOOTSTRAP_SERVERS`、`UQP_KAFKA_GROUP_ID` | broker 列表和环境专属计量消费组。准备审计主题 `uqp-audit-gateway`、`uqp-audit-trino`、`uqp-audit-adapter`。外部 Trino 需要产生约定格式的完成事件。 |
 | `DB_ANALYTIC_GROUP_NAME`、`DB_ANALYTIC_GROUP_SLUG`、`DB_SERVING_GROUP_NAME`、`DB_SERVING_GROUP_SLUG`、`SPARK_GROUP_NAME`、`SPARK_GROUP_SLUG` | 三个 Adapter 组的真实名称与全局唯一的小写字母数字 slug，必须与配置库记录相同。 |
 | `UQP_SPARK_CONNECT_URL` | Spark 池的 Connect 地址，TLS 连接使用驱动支持的 `sc://host:port/;use_ssl=true` 格式。 |
-| `UQP_SPARK_CA_FILE`（可选） | Spark Connect TLS 默认使用 JVM 信任库。使用私有 CA 时，在 `uqp-production-settings` 设置 `/etc/uqp/ca/ca.crt`，并将签发 CA 的 PEM 证书放入 `uqp-ca-bundle` 的 `ca.crt`。此时 Spark 连接只信任该文件中的 CA，URL 主机名应与服务证书的 SAN 匹配。更新 CA 后，滚动重启 `uqp-spark-adapter` StatefulSet 以重新加载。 |
+| `UQP_SPARK_CA_FILE`（可选） | Spark Connect TLS 默认使用 JVM 信任库。使用私有 CA 时，在 `uqp-production-settings` 设置 `/etc/uqp/ca/ca.crt`，将签发 CA 的 PEM 证书放入 `uqp-ca-bundle` 的 `ca.crt`。此时 Spark 连接只信任该文件中的 CA，URL 主机名应与服务证书的 SAN 匹配。更新 CA 后，排空并滚动重启 `uqp-spark-adapter` Deployment。 |
 
 | 同一命名空间内的已有对象 | 键或文件 |
 | --- | --- |
-| Secret `uqp-postgres-secret`、`uqp-redis-secret` | `password` 为配置库角色密码；`uri` 为含数据库编号及 URL 编码认证信息的完整 Redis URI。网关静态配置的输入为单行文本。 |
+| Secret `uqp-postgres-secret`、`uqp-redis-secret` | PG 使用 `password`。Redis 的 `uri` 用于分析 Gateway 和 Meter，`owner-read-uri` 用于网站 Gateway 读查询归属，`owner-write-uri` 用于 Adapter 登记及续期。三个 URI 都指向相同 Redis 逻辑库，携带各角色的 URL 编码凭据。 |
 | Secret `uqp-console-trino-rg` | `url`、`user`、`password`，连接已建表的 Trino 资源组库。目标 Trino 需使用该资源组库。 |
 | Secret `uqp-gateway-tls`、`uqp-console-tls` | 网关使用合并 PEM `server.pem`；Console 使用 `tls.crt`、`tls.key`。证书 SAN 应覆盖实际客户端名称及内部调用所用的 `uqp-gateway.<namespace>.svc`、`uqp-console.<namespace>.svc`。 |
 | ConfigMap `uqp-ca-bundle` | `ca.crt` 为内部 HTTPS 调用的信任 CA。 |
@@ -226,4 +252,4 @@ Console 返回 304 时只刷新运行中实例的快照年龄。进程离线重�
 
 已启用网站 JSON 异步接口的部署，升级前须先排空使用旧查询号和游标的请求。新版签名绑定提交查询的服务账号，同一账号更换 JWT 后仍可继续取页或取消。
 
-每个 Adapter 实例按待取行和可重取的最近一页估算 JSON 字节数。初始门槛为 JVM 最大堆的 1/8，可在对应 StatefulSet 的 Adapter 容器环境变量 `UQP_RESULT_CACHE_MAX_BYTES` 中设置正整数字节数。查看 `/readyz` 的 `cachedResultBytes` 和 `resultCacheMaxBytes` 可核对占用和门槛。达到门槛时，新提交返回 HTTP 429 和 `Retry-After`，已有查询仍可取页、发心跳或取消。已接纳查询可以继续产生结果，JVM 对象、驱动和在途响应也会占用额外内存，Pod 内存预算应按实测留出余量。
+每个 Adapter 实例按待取行和可重取的最近一页估算 JSON 字节数。初始门槛为 JVM 最大堆的 1/8，可在对应 Deployment 的 Adapter 容器环境变量 `UQP_RESULT_CACHE_MAX_BYTES` 中设置正整数字节数。查看 `/readyz` 的 `cachedResultBytes` 和 `resultCacheMaxBytes` 可核对占用和门槛。达到门槛时，新提交返回 HTTP 429 和 `Retry-After`，已有查询仍可取页、发心跳或取消。已接纳查询可以继续产生结果，JVM 对象、驱动和在途响应也会占用额外内存，Pod 内存预算应按实测留出余量。

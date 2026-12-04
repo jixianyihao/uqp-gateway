@@ -58,6 +58,7 @@ import io.trino.gateway.uqp.quota.RedisQuotaManager.AcquireResult;
 import io.trino.gateway.uqp.quota.RedisQuotaManager.TenantQuota;
 import io.trino.gateway.uqp.routing.HeadlessAdapterDiscovery;
 import io.trino.gateway.uqp.routing.HeadlessAdapterDiscovery.AdapterInstance;
+import io.trino.gateway.uqp.routing.HeadlessAdapterDiscovery.OwnerRouteException;
 import io.trino.gateway.uqp.serving.ServingAdmission;
 import io.trino.gateway.uqp.serving.ServingAdmission.Admitted;
 import io.trino.gateway.uqp.serving.ServingAdmission.Refusal;
@@ -128,6 +129,7 @@ public class UqpProxyInterceptor
     private static final String INFO_URI = "https://uqp-gateway.uqp.svc.cluster.local:8443/v1/info";
     // A Spark or extension-DB data source named by catalog: c<cid>
     private static final Pattern CID_CATALOG = Pattern.compile("[cC](\\d+)");
+    private static final Pattern INVALID_OWNER_PATH = Pattern.compile("/v1/statement/(?:queued|executing)/(?:partialCancel/)?[0-9]+_[0-9]+_[0-9]+_uqpa[^/]*(?:/|$)");
     // The Trino version behind the gateway (LLD 0); its SQL parser is built for the same version
     static final String TRINO_VERSION = "484";
     private static final int VARCHAR_UNBOUNDED_LENGTH = Integer.MAX_VALUE;
@@ -316,9 +318,18 @@ public class UqpProxyInterceptor
     {
         // The query comes from the path only, as in the core's callbacks: a query string cannot point elsewhere
         Optional<String> qid = ProxyUtils.extractQueryIdIfPresent(path, null, List.of("/v1/statement"));
+        if (qid.isEmpty() && INVALID_OWNER_PATH.matcher(path).lookingAt()) {
+            throw new WebApplicationException(jsonError(410, "ADAPTER_OWNER_GONE", "无效的 Adapter 查询号"));
+        }
         String pathAndQuery = path + (request.getQueryString() != null ? "?" + request.getQueryString() : "");
         if (qid.isPresent()) {
-            Optional<String> adapterUrl = adapterDiscovery.resolveDirectPodUrlByQueryId(qid.get());
+            Optional<String> adapterUrl;
+            try {
+                adapterUrl = adapterDiscovery.resolveDirectPodUrlByQueryId(qid.get());
+            }
+            catch (OwnerRouteException e) {
+                throw new WebApplicationException(jsonError(e.status(), e.code(), e.getMessage()));
+            }
             if (adapterUrl.isPresent()) {
                 RoutingDestination dest = new RoutingDestination("uqp-adapter-direct", adapterUrl.get(), URI.create(adapterUrl.get() + pathAndQuery), adapterUrl.get());
                 return new InterceptResult(Optional.of(dest), Optional.empty(), Map.of(), FORWARDED_HEADERS, true);
@@ -364,7 +375,7 @@ public class UqpProxyInterceptor
     /**
      * A website query on the Trino protocol (C3, gw-auth-serving F16): a SERVING account, a data source it was granted,
      * read-only SQL and the guard rule as session limits; routed straight to the adapter or Trino cluster. No config
-     * database, no Redis and no SQL parsing service, so it works while the console, PostgreSQL and Redis are down.
+     * database or SQL parsing service. Trino uses the snapshot alone; Adapter submissions register their owner in Redis.
      */
     private InterceptResult handleServingSubmit(HttpServletRequest request)
     {

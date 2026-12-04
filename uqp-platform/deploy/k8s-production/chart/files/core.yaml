@@ -119,6 +119,11 @@ resources:
               secretKeyRef:
                 name: uqp-postgres-secret
                 key: password
+          - name: UQP_REDIS_URI
+            valueFrom:
+              secretKeyRef:
+                name: uqp-redis-secret
+                key: uri
           - name: UQP_KAFKA_BOOTSTRAP_SERVERS
             valueFrom:
               configMapKeyRef:
@@ -164,11 +169,6 @@ resources:
               configMapKeyRef:
                 name: uqp-production-settings
                 key: UQP_USAGE_DAY_OFFSET
-          - name: UQP_REDIS_URI
-            valueFrom:
-              secretKeyRef:
-                name: uqp-redis-secret
-                key: uri
           - name: UQP_DEFAULT_TRINO_DATASOURCE
             valueFrom:
               configMapKeyRef:
@@ -295,6 +295,8 @@ resources:
         proxy.http-client.max-connections-per-server: '256'
         proxy.http-client.max-response-content-length: 16MB
         uqp.mode: serving
+        uqp.redis.uri: |-
+          ${ENV:UQP_REDIS_URI}
         uqp.auth.service-token.key-dir: /etc/uqp/console-keys
         uqp.config.reload-interval: 30s
         uqp.adapter.dns-reload-interval: 5s
@@ -362,6 +364,11 @@ resources:
             valueFrom:
               fieldRef:
                 fieldPath: metadata.name
+          - name: UQP_REDIS_URI
+            valueFrom:
+              secretKeyRef:
+                name: uqp-redis-secret
+                key: owner-read-uri
           - name: UQP_KAFKA_BOOTSTRAP_SERVERS
             valueFrom:
               configMapKeyRef:
@@ -712,6 +719,7 @@ resources:
     publishNotReadyAddresses: true
     selector:
       app: uqp-db-adapter-serving
+      uqp.io/adapter-controller: deployment
     ports:
     - port: 8080
       targetPort: 8080
@@ -725,20 +733,26 @@ resources:
     selector:
       matchLabels:
         app: uqp-db-adapter-serving
+        uqp.io/adapter-controller: deployment
 - apiVersion: apps/v1
-  kind: StatefulSet
+  kind: Deployment
   metadata:
     name: uqp-db-adapter-serving
   spec:
-    serviceName: uqp-db-adapter-serving
-    podManagementPolicy: Parallel
+    strategy:
+      type: RollingUpdate
+      rollingUpdate:
+        maxSurge: 0
+        maxUnavailable: 1
     selector:
       matchLabels:
         app: uqp-db-adapter-serving
+        uqp.io/adapter-controller: deployment
     template:
       metadata:
         labels:
           app: uqp-db-adapter-serving
+          uqp.io/adapter-controller: deployment
         annotations:
           prometheus.io/scrape: 'true'
           prometheus.io/path: /metrics
@@ -760,6 +774,11 @@ resources:
             valueFrom:
               fieldRef:
                 fieldPath: metadata.name
+          - name: UQP_REDIS_URI
+            valueFrom:
+              secretKeyRef:
+                name: uqp-redis-secret
+                key: owner-write-uri
           - name: UQP_DRAIN_TIMEOUT_SEC
             value: '120'
           - name: UQP_ADAPTER_KIND
@@ -889,6 +908,7 @@ resources:
           labelSelector:
             matchLabels:
               app: uqp-db-adapter-serving
+              uqp.io/adapter-controller: deployment
 - apiVersion: v1
   kind: Service
   metadata:
@@ -898,6 +918,7 @@ resources:
     publishNotReadyAddresses: true
     selector:
       app: uqp-db-adapter-analytic
+      uqp.io/adapter-controller: deployment
     ports:
     - port: 8080
       targetPort: 8080
@@ -911,20 +932,26 @@ resources:
     selector:
       matchLabels:
         app: uqp-db-adapter-analytic
+        uqp.io/adapter-controller: deployment
 - apiVersion: apps/v1
-  kind: StatefulSet
+  kind: Deployment
   metadata:
     name: uqp-db-adapter-analytic
   spec:
-    serviceName: uqp-db-adapter-analytic
-    podManagementPolicy: Parallel
+    strategy:
+      type: RollingUpdate
+      rollingUpdate:
+        maxSurge: 0
+        maxUnavailable: 1
     selector:
       matchLabels:
         app: uqp-db-adapter-analytic
+        uqp.io/adapter-controller: deployment
     template:
       metadata:
         labels:
           app: uqp-db-adapter-analytic
+          uqp.io/adapter-controller: deployment
         annotations:
           prometheus.io/scrape: 'true'
           prometheus.io/path: /metrics
@@ -946,6 +973,11 @@ resources:
             valueFrom:
               fieldRef:
                 fieldPath: metadata.name
+          - name: UQP_REDIS_URI
+            valueFrom:
+              secretKeyRef:
+                name: uqp-redis-secret
+                key: owner-write-uri
           - name: UQP_DRAIN_TIMEOUT_SEC
             value: '120'
           - name: UQP_ADAPTER_KIND
@@ -1075,6 +1107,7 @@ resources:
           labelSelector:
             matchLabels:
               app: uqp-db-adapter-analytic
+              uqp.io/adapter-controller: deployment
 - apiVersion: v1
   kind: Service
   metadata:
@@ -1084,6 +1117,7 @@ resources:
     publishNotReadyAddresses: true
     selector:
       app: uqp-spark-adapter
+      uqp.io/adapter-controller: deployment
     ports:
     - port: 8080
       targetPort: 8080
@@ -1097,20 +1131,27 @@ resources:
     selector:
       matchLabels:
         app: uqp-spark-adapter
+        uqp.io/adapter-controller: deployment
 - apiVersion: apps/v1
-  kind: StatefulSet
+  kind: Deployment
   metadata:
     name: uqp-spark-adapter
   spec:
-    serviceName: uqp-spark-adapter
-    podManagementPolicy: Parallel
+    progressDeadlineSeconds: 2160
+    strategy:
+      type: RollingUpdate
+      rollingUpdate:
+        maxSurge: 0
+        maxUnavailable: 1
     selector:
       matchLabels:
         app: uqp-spark-adapter
+        uqp.io/adapter-controller: deployment
     template:
       metadata:
         labels:
           app: uqp-spark-adapter
+          uqp.io/adapter-controller: deployment
         annotations:
           prometheus.io/scrape: 'true'
           prometheus.io/path: /metrics
@@ -1132,6 +1173,11 @@ resources:
             valueFrom:
               fieldRef:
                 fieldPath: metadata.name
+          - name: UQP_REDIS_URI
+            valueFrom:
+              secretKeyRef:
+                name: uqp-redis-secret
+                key: owner-write-uri
           - name: UQP_DRAIN_TIMEOUT_SEC
             value: '1800'
           - name: UQP_ADAPTER_KIND
@@ -1266,6 +1312,7 @@ resources:
           labelSelector:
             matchLabels:
               app: uqp-spark-adapter
+              uqp.io/adapter-controller: deployment
 - apiVersion: policy/v1
   kind: PodDisruptionBudget
   metadata:

@@ -49,9 +49,8 @@ metadata:
   name: uqp-gateway-serving-config
   namespace: uqp
 data:
-  # Website entry (Trino protocol): no config DB, no Redis, no SQL parser. It runs on the console's snapshot,
-  # pulled every 30 s over HTTPS (CA at /etc/uqp/ca/ca.crt) and kept on the PVC, so it keeps serving while the
-  # console, PostgreSQL and Redis are down. uqp.serving.http-api.enabled stays at its default (false):
+  # Website entry uses the console's HTTPS snapshot (refreshed every 30 s and cached on the PVC).
+  # Redis identifies Adapter owners. Direct Trino pagination uses the signed coordinator route. uqp.serving.http-api.enabled stays at its default (false):
   # /uqp/v1/query/** answers 403 PATH_DENIED.
   config.yaml: |
     serverConfig:
@@ -66,6 +65,7 @@ data:
       proxy.http-client.max-connections-per-server: "64"
       proxy.http-client.max-response-content-length: "16MB"
       uqp.mode: "serving"
+      uqp.redis.uri: "${ENV:UQP_REDIS_URI}"
       uqp.auth.service-token.key-dir: "/etc/uqp/console-keys"
       uqp.config.reload-interval: "30s"
       uqp.adapter.dns-reload-interval: "5s"
@@ -137,6 +137,13 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: metadata.name
+            - name: UQP_REDIS_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: uqp-redis-secret
+                  key: password
+            - name: UQP_REDIS_URI
+              value: "redis://default:$(UQP_REDIS_PASSWORD)@uqp-redis.uqp.svc.cluster.local:6379/0"
           ports:
             - containerPort: 8443
               name: https

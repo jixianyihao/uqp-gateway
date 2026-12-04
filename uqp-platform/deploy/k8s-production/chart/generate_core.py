@@ -34,7 +34,7 @@ def generate():
     image_keys = {digest: key for key, digest in images.items()}
     for obj in resources:
         del obj["metadata"]["namespace"]
-        if obj["kind"] in ("Deployment", "StatefulSet"):
+        if obj["kind"] == "Deployment":
             container, = obj["spec"]["template"]["spec"]["containers"]
             container["image"] = image_keys[container["image"]]
             del obj["spec"]["replicas"]

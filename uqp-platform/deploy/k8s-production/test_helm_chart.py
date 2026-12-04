@@ -94,6 +94,7 @@ class ProductionHelm(unittest.TestCase):
         self.helm("package", CHART, "--destination", self.tmp)
         package, = self.tmp.glob("*.tgz")
         meta = yaml.safe_load(self.helm("show", "chart", package))
+        self.assertEqual(meta["version"], "0.2.0")
         self.assertFalse(meta.get("dependencies"))
         expected = indexed(render(self.release))
         self.assert_base_equal(self.template(config, ns), expected)
@@ -108,7 +109,7 @@ class ProductionHelm(unittest.TestCase):
         config = {**self.release, "resources": {GATEWAY: resource_limits}, "imagePullSecrets": ["registry-only"]}
         actual = self.template(config, ns)
         for (kind, name), obj in expected.items():
-            if kind in {"Deployment", "StatefulSet"}:
+            if kind == "Deployment":
                 spec = obj["spec"]["template"]["spec"]
                 spec["imagePullSecrets"] = [{"name": "registry-only"}]
                 if name == GATEWAY:

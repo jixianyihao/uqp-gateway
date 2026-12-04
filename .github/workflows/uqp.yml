@@ -65,7 +65,7 @@ jobs:
           mvn -B -ntp -pl uqp-gateway-plugin -am package
           -Dmaven.gitcommitid.skip=true -Dskip.installnodepnpm -Dskip.pnpm
           -Dair.check.skip-all=true -Dair.check.skip-dependency=false -Dair.check.fail-dependency=false
-          '-Dtest=io/trino/gateway/uqp/**,io/trino/gateway/proxyserver/extension/**'
+          '-Dtest=io/trino/gateway/uqp/**,io/trino/gateway/proxyserver/extension/**,io/trino/gateway/ha/handler/TestQueryIdCachingProxyHandler'
           -Dsurefire.failIfNoSpecifiedTests=false
 
   python:

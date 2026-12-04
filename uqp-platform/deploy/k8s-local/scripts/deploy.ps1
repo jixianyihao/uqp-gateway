@@ -90,6 +90,16 @@ function Wait-SetupJob([string]$Name, [int]$Minutes) {
 
 # ---- 0. 检查上下文与镜像 ------------------------------------------------------------------------------
 if (-not (Test-Native kubectl @('config', 'get-contexts', $Context))) { throw "kubectl 里没有上下文 $Context" }
+$adapterGroups = @('uqp-db-adapter-analytic', 'uqp-db-adapter-serving', 'uqp-spark-adapter')
+foreach ($group in $adapterGroups) {
+    $count = (Invoke-Kubectl get "statefulset/$group" --ignore-not-found -o 'jsonpath={.spec.replicas}') -join ''
+    if ($count -and [int]$count -gt 0) {
+        throw "请先停止新 Adapter 查询并排空旧查询，将 StatefulSet $group 缩到零，等待旧 Pod 退出后再部署。"
+    }
+}
+$legacySelector = 'app in (' + ($adapterGroups -join ',') + '),statefulset.kubernetes.io/pod-name'
+$legacyPods = Invoke-Kubectl get pods -l $legacySelector -o name
+if ($legacyPods) { throw "请先等待旧 Adapter Pod 退出后再部署：$($legacyPods -join ', ')" }
 $tags = @{}
 if ($Tag) {
     foreach ($i in $PlatformImages) { $tags[$i] = $Tag }
@@ -155,8 +165,8 @@ foreach ($i in $PlatformImages) { $overlay += @("  - name: $i", "    newTag: `"$
 [IO.File]::WriteAllText((Join-Path $release 'kustomization.yaml'), (($overlay -join "`n") + "`n"), (New-Object Text.UTF8Encoding $false))
 Invoke-Kubectl apply -k $release
 Wait-Rollout @('deployment/uqp-console', 'deployment/uqp-sql-parser', 'deployment/uqp-gateway', 'deployment/uqp-gateway-serving',
-    'statefulset/uqp-db-adapter-analytic', 'statefulset/uqp-db-adapter-serving', 'deployment/uqp-usage-meter', 'deployment/uqp-client')
-Wait-Rollout @('statefulset/uqp-spark-adapter') '40m'
+    'deployment/uqp-db-adapter-analytic', 'deployment/uqp-db-adapter-serving', 'deployment/uqp-usage-meter', 'deployment/uqp-client')
+Wait-Rollout @('deployment/uqp-spark-adapter') '40m'
 
 # ---- 6. 删除已退役的 Secret（还有 Pod 挂载时保留并提示） -------------------------------------------------------
 foreach ($s in $RetiredSecrets) {

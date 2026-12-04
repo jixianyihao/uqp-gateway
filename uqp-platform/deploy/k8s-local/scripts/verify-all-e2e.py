@@ -406,8 +406,8 @@ def step_netpol():
     # Only ports a Service (or a headless pod name) really exposes say anything: on Docker Desktop a connection to a
     # port that no Service lists is accepted by the VM's network proxy whatever the policies are.
     blocked = [("uqp-redis", 6379), ("uqp-postgres", 5432), ("uqp-kafka", 9092), ("uqp-sql-parser", 8090),
-               ("uqp-db-adapter-serving-0.uqp-db-adapter-serving", 8080),
-               ("uqp-spark-adapter-0.uqp-spark-adapter", 8080), ("uqp-spark-connect", 15002)]
+               ("uqp-db-adapter-serving", 8080),
+               ("uqp-spark-adapter", 8080), ("uqp-spark-connect", 15002)]
     if FLAGS.get("skip_new_gateway"):
         note("gateway metrics ports 9404 not checked (--skip-new-gateway: the old Services do not expose 9404)")
     else:

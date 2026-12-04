@@ -87,12 +87,18 @@ final class TestAdapter
     TestAdapter(Path keyDir, AdapterServer.Settings settings, Producer<String, String> producer, SSLContext tls, QueryEngineDriver engine,
             UsageReceiptPublisher receipts, Function<String, ConnectionCache.ConnectionSpec> connections) throws Exception
     {
+        this(keyDir, settings, producer, tls, engine, receipts, connections, null);
+    }
+
+    TestAdapter(Path keyDir, AdapterServer.Settings settings, Producer<String, String> producer, SSLContext tls, QueryEngineDriver engine,
+            UsageReceiptPublisher receipts, Function<String, ConnectionCache.ConnectionSpec> connections, QueryOwnerStore owners) throws Exception
+    {
         keys = new TestKeys("k1");
         keys.writePublicKey(keyDir);
         GatewayKeyStore keyStore = new GatewayKeyStore(keyDir);
         keyStore.reload();
         audit = new AuditPublisher(producer != null ? producer : kafka, "uqp-audit-adapter", receipts);
-        adapter = new AdapterServer(settings, engine != null ? engine : driver, connections == null ? this::spec : connections, keyStore, audit);
+        adapter = new AdapterServer(settings, engine != null ? engine : driver, connections == null ? this::spec : connections, keyStore, audit, owners);
         server = adapter.httpServer(config -> {
             if (tls != null) {
                 httpsOnly(config, tls);

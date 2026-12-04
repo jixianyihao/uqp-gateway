@@ -11,27 +11,34 @@ spec:
   publishNotReadyAddresses: true
   selector:
     app: uqp-spark-adapter
+    uqp.io/adapter-controller: deployment
   ports:
     - port: 8080
       targetPort: 8080
       name: http
 ---
 apiVersion: apps/v1
-kind: StatefulSet
+kind: Deployment
 metadata:
   name: uqp-spark-adapter
   namespace: uqp
 spec:
-  serviceName: uqp-spark-adapter
-  podManagementPolicy: Parallel
   replicas: 1
+  progressDeadlineSeconds: 2160
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 0
+      maxUnavailable: 1
   selector:
     matchLabels:
       app: uqp-spark-adapter
+      uqp.io/adapter-controller: deployment
   template:
     metadata:
       labels:
         app: uqp-spark-adapter
+        uqp.io/adapter-controller: deployment
     spec:
       terminationGracePeriodSeconds: 1860   # LLD 8.2: the drain below plus a minute
       securityContext:
@@ -49,6 +56,13 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: metadata.name
+            - name: UQP_REDIS_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: uqp-redis-secret
+                  key: password
+            - name: UQP_REDIS_URI
+              value: "redis://default:$(UQP_REDIS_PASSWORD)@uqp-redis.uqp.svc.cluster.local:6379/0"
             - name: UQP_DRAIN_TIMEOUT_SEC   # stop taking queries, let running ones finish, then exit
               value: "1800"
             - name: UQP_ADAPTER_KIND

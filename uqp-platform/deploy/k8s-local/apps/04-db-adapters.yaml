@@ -1,4 +1,4 @@
-# Serving DB Adapter: fixed-replica Headless StatefulSet (publishNotReadyAddresses=true for draining pagination)
+# Serving DB Adapter: Deployment with a headless Service (publishNotReadyAddresses=true for draining pagination)
 apiVersion: v1
 kind: Service
 metadata:
@@ -9,27 +9,33 @@ spec:
   publishNotReadyAddresses: true
   selector:
     app: uqp-db-adapter-serving
+    uqp.io/adapter-controller: deployment
   ports:
     - port: 8080
       targetPort: 8080
       name: http
 ---
 apiVersion: apps/v1
-kind: StatefulSet
+kind: Deployment
 metadata:
   name: uqp-db-adapter-serving
   namespace: uqp
 spec:
-  serviceName: uqp-db-adapter-serving
-  podManagementPolicy: Parallel
   replicas: 1
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 0
+      maxUnavailable: 1
   selector:
     matchLabels:
       app: uqp-db-adapter-serving
+      uqp.io/adapter-controller: deployment
   template:
     metadata:
       labels:
         app: uqp-db-adapter-serving
+        uqp.io/adapter-controller: deployment
     spec:
       terminationGracePeriodSeconds: 180   # LLD 8.2: the drain below plus a minute
       securityContext:
@@ -47,6 +53,13 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: metadata.name
+            - name: UQP_REDIS_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: uqp-redis-secret
+                  key: password
+            - name: UQP_REDIS_URI
+              value: "redis://default:$(UQP_REDIS_PASSWORD)@uqp-redis.uqp.svc.cluster.local:6379/0"
             - name: UQP_DRAIN_TIMEOUT_SEC   # stop taking queries, let running ones finish, then exit
               value: "120"
             - name: UQP_ADAPTER_KIND
@@ -119,7 +132,7 @@ spec:
           configMap:
             name: uqp-ca-bundle
 ---
-# Analytic DB Adapter: Headless StatefulSet (publishNotReadyAddresses=true)
+# Analytic DB Adapter: Deployment with a headless Service (publishNotReadyAddresses=true)
 apiVersion: v1
 kind: Service
 metadata:
@@ -130,27 +143,33 @@ spec:
   publishNotReadyAddresses: true
   selector:
     app: uqp-db-adapter-analytic
+    uqp.io/adapter-controller: deployment
   ports:
     - port: 8080
       targetPort: 8080
       name: http
 ---
 apiVersion: apps/v1
-kind: StatefulSet
+kind: Deployment
 metadata:
   name: uqp-db-adapter-analytic
   namespace: uqp
 spec:
-  serviceName: uqp-db-adapter-analytic
-  podManagementPolicy: Parallel
   replicas: 1
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 0
+      maxUnavailable: 1
   selector:
     matchLabels:
       app: uqp-db-adapter-analytic
+      uqp.io/adapter-controller: deployment
   template:
     metadata:
       labels:
         app: uqp-db-adapter-analytic
+        uqp.io/adapter-controller: deployment
     spec:
       terminationGracePeriodSeconds: 180   # LLD 8.2: the drain below plus a minute
       securityContext:
@@ -168,6 +187,13 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: metadata.name
+            - name: UQP_REDIS_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: uqp-redis-secret
+                  key: password
+            - name: UQP_REDIS_URI
+              value: "redis://default:$(UQP_REDIS_PASSWORD)@uqp-redis.uqp.svc.cluster.local:6379/0"
             - name: UQP_DRAIN_TIMEOUT_SEC   # stop taking queries, let running ones finish, then exit
               value: "120"
             - name: UQP_ADAPTER_KIND

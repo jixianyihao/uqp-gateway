@@ -15,5 +15,5 @@ WHERE BINARY t.PROCESSLIST_USER = BINARY @resource_account
   AND (e.NESTING_EVENT_TYPE IS NULL OR e.NESTING_EVENT_TYPE = 'TRANSACTION')
   AND e.EVENT_NAME LIKE 'statement/sql/%'
   AND e.END_EVENT_ID IS NOT NULL
-  AND REGEXP_LIKE(e.SQL_TEXT, '^/[*]uqp:[0-9]{8}_[0-9]{6}_[0-9]{5}_[a-z0-9]+x[0-9]+[*]/ ', 'c')
+  AND REGEXP_LIKE(e.SQL_TEXT, '^/[*]uqp:[0-9]{8}_[0-9]{6}_[0-9]{5}_([a-z0-9]+x[0-9]+|uqpa[0-9a-f]{64}z[a-z0-9]{1,32}z)[*]/ ', 'c')
   AND @source_id IS NOT NULL AND @cid IS NOT NULL;

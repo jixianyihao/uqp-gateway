@@ -4,6 +4,25 @@
 {{- if and .Values.namespace (ne .Values.namespace .Release.Namespace) -}}
   {{- fail "values.namespace must match the Helm release namespace (--namespace)" -}}
 {{- end -}}
+{{- $legacy := dict -}}
+{{- range $name := list "uqp-db-adapter-analytic" "uqp-db-adapter-serving" "uqp-spark-adapter" -}}
+  {{- with (lookup "apps/v1" "StatefulSet" $.Release.Namespace $name) -}}
+    {{- $_ := set $legacy $name true -}}
+    {{- if or (gt (int .spec.replicas) 0) (gt (int (.status | default dict).replicas) 0) -}}
+      {{- fail (printf "Drain Adapter queries, scale legacy StatefulSet %s to zero and wait for its Pods to exit before installing the Adapter Deployments." $name) -}}
+    {{- end -}}
+  {{- end -}}
+{{- end -}}
+{{- if $legacy -}}
+  {{- range (lookup "v1" "Pod" .Release.Namespace "").items -}}
+    {{- $pod := .metadata.name -}}
+    {{- range .metadata.ownerReferences -}}
+      {{- if and (eq .kind "StatefulSet") (hasKey $legacy .name) -}}
+        {{- fail (printf "Legacy Adapter Pod %s still exists. Wait for it to exit before installing the Adapter Deployments." $pod) -}}
+      {{- end -}}
+    {{- end -}}
+  {{- end -}}
+{{- end -}}
 {{- $core := .Files.Get "files/core.yaml" | replace "uqp-helm-namespace" .Release.Namespace | fromYaml -}}
 {{- $objects := required "the chart is missing its generated core resources" $core.resources -}}
 {{- $configs := dict -}}
@@ -26,7 +45,7 @@
   {{- $name := $obj.metadata.name -}}
   {{- if or (ne $obj.kind "PodDisruptionBudget") (ge (int (index $.Values.replicas $name)) 2) -}}
     {{- $_ := set $obj.metadata "namespace" $.Release.Namespace -}}
-    {{- if has $obj.kind (list "StatefulSet" "Deployment") -}}
+    {{- if eq $obj.kind "Deployment" -}}
       {{- $_ = set $obj.spec "replicas" (index $.Values.replicas $name) -}}
       {{- $pod := $obj.spec.template.spec -}}
       {{- $container := first $pod.containers -}}
