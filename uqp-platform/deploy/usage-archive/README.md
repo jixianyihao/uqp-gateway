@@ -64,6 +64,12 @@ clickhouse-client --config-file /run/secrets/clickhouse-readonly.xml \
 
 在本目录复现 4.3.0 时，端到端脚本的 `--connect-image` 使用目标 Connect 镜像，`--expect-connect-version 4.3.0` 核对原生事件里的版本，`--spark-image` 使用带 Iceberg 和 Kafka connector 的归档镜像。性能脚本的 `--spark-image` 则使用 Connect 镜像，Driver 和 standalone Executor 将采用同一发行包。两个脚本均以 `--jar` 指向本次 4.3.0 编译件，以 `--output` 指向新的证据目录。依次运行端到端、性能对照，避免两个作业同时争用同一台机器。
 
+**Kafka 冷启动会影响 CPU 指标覆盖。** 在 Spark Connect 4.3.0 与 Redis 归属联测中，首条 SQL 已正常返回，原生事件日志也记录了该查询的完整 ID。Driver 后台发布器采用默认 `max.block.ms=1000`，等待 Kafka 首次返回主题元数据时超时，记录 `Dropped UQP stage CPU summaries: total=1, reason=TimeoutException`。这笔 CPU 未进入 Kafka。归属记录与查询结果仍可用。
+
+在 `spark.uqp.stageCpu.kafkaProperties` 指定的 Kafka 客户端属性文件中增加 `max.block.ms=10000`，可给首次获取元数据及等待发送缓冲多留时间。等待发生在后台发送线程。长时间不可用或发送队列满仍可能丢汇总，应同时报告查询数和有 CPU 的查询数。用端到端脚本的 `--redis-image redis:7-alpine --producer-max-block-ms 10000` 可复现该配置。上表的 P95 和 Driver CPU 数据来自独立的开关对照测试，其计时区间在预热之后。
+
+同机以 10 秒配置重跑，两条查询的 97 字符新 ID 均满足 Redis 归属值等于执行 Adapter 的 `/livez.bootId`。扫描聚合的 7 个 task 共 552,291,729 ns，分组聚合的 10 个 task 共 750,404,871 ns。Driver 仍在运行时，Kafka 和 Iceberg 分别读到 552 ms 与 750 ms。Iceberg 元数据确认 CPU 表物理分区为 `query_day=20261204`，基础表分区为 `ended_at_day=2026-12-04`。[复现脚本](tests/real_stage_cpu_e2e.py)
+
 启用前先创建仅供该来源使用的 Kafka 主题，授予可信 Driver 写权限以及归档角色读权限。在 `uqp-usage-archive-settings` 中配置下列变量，由现有归档 CronJob 消费。为每个输入保留独立的持久 checkpoint。共享主题的所有写者必须处于同一信任边界；单池独立授权可配专用主题和 `UQP_STAGE_CPU_POOL`。
 
 ```properties
