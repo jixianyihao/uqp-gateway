@@ -388,7 +388,7 @@ class TenancyPostgresTest
                 "extraConcurrency", 2, "ttlSeconds", 3600, "reason", "backfill");
         refused(li("POST", path, grant), 403, "PLATFORM_ADMIN_ONLY");
         for (Map<String, Object> changes : List.<Map<String, Object>>of(Map.of("extraConcurrency", 0),
-                Map.of("engine", "mysql"), Map.of("account", " "), Map.of("ttlSeconds", 1),
+                Map.of("engine", "mysql"), Map.of("account", "a".repeat(129)), Map.of("ttlSeconds", 1),
                 Map.of("reason", ""), Map.of("resourceGroup", "rg_default"), Map.of("maxConcurrency", 8))) {
             var invalid = new LinkedHashMap<>(grant);
             invalid.putAll(changes);
@@ -456,6 +456,72 @@ class TenancyPostgresTest
         assertEquals(2, removed.json().path("deletedOverrides").size());
         assertEquals(0, count("SELECT count(*) FROM uqp_tenant_quota_protection WHERE tenant='qextra'"));
         assertEquals(1, count("SELECT count(*) FROM uqp_tenant_quota_protection WHERE tenant='qextraother'"));
+    }
+
+    @Test
+    @Order(23)
+    void sharedTenantGrantCoexistsWithNamedGrantsAndRestoresAsNull()
+            throws Exception
+    {
+        String path = "/api/v1/quota-overrides";
+        jdbi.useTransaction(h -> {
+            h.execute("INSERT INTO uqp_tenant (id, name, updated_by, updated_at) VALUES ('qshared', 'shared test', 'root', CURRENT_TIMESTAMP)");
+            h.execute("INSERT INTO uqp_tenant_admin (tenant, account) VALUES ('qshared', ?)", LI);
+        });
+        Map<String, Object> shared = Map.of("tenant", "qshared", "engine", "trino", "extraConcurrency", 4,
+                "ttlSeconds", 3600, "reason", "team backfill");
+        var explicitNull = new LinkedHashMap<>(shared);
+        explicitNull.put("account", null);
+        var blank = new LinkedHashMap<>(shared);
+        blank.put("account", " \t\u3000 ");
+        refused(li("POST", path, shared), 403, "PLATFORM_ADMIN_ONLY");
+        var misspelled = new LinkedHashMap<>(shared);
+        misspelled.put("acount", "alice");
+        Answer typo = root("POST", path, misspelled);
+        refused(typo, 400, "VALIDATION_FAILED");
+        assertEquals("acount", typo.field());
+        assertEquals(0, count("SELECT count(*) FROM uqp_quota_override WHERE grant_tenant='qshared'"));
+
+        String id;
+        try (var workers = Executors.newVirtualThreadPerTaskExecutor()) {
+            CountDownLatch start = new CountDownLatch(1);
+            var a = workers.submit(() -> { start.await(); return root("POST", path, shared); });
+            var b = workers.submit(() -> { start.await(); return root("POST", path, explicitNull); });
+            var c = workers.submit(() -> { start.await(); return root("POST", path, blank); });
+            start.countDown();
+            List<Answer> answers = List.of(a.get(30, TimeUnit.SECONDS), b.get(30, TimeUnit.SECONDS), c.get(30, TimeUnit.SECONDS));
+            assertEquals(2, answers.stream().filter(r -> r.status() == 409 && "ACTIVE_TENANT_EXTRA".equals(r.code())).count());
+            Answer winner = answers.stream().filter(r -> r.status() != 409).findFirst().orElseThrow();
+            ok(winner);
+            id = winner.json().path("id").asText();
+        }
+        JsonNode listed = li("GET", path + "?tenant=qshared", null).json().get("overrides").get(0);
+        assertEquals(id, listed.path("id").asText());
+        assertTrue(listed.path("account").isNull());
+        for (String name : List.of("alice", "bob")) {
+            var person = new LinkedHashMap<>(shared);
+            person.put("account", name);
+            ok(root("POST", path, person));
+        }
+        var spark = new LinkedHashMap<>(shared);
+        spark.put("engine", "spark");
+        ok(root("POST", path, spark));
+        refused(li("DELETE", path + "/" + id, null), 403, "PLATFORM_ADMIN_ONLY");
+        ok(root("DELETE", path + "/" + id, null));
+        long deletion = lastChange("quota-override", id, "DELETE");
+        String restore = "/api/v1/changes/" + deletion + "/restore";
+        assertTrue(Json.MAPPER.readTree(text("SELECT detail_json FROM uqp_console_audit WHERE id=" + deletion))
+                .path("before").path("account").isNull());
+        refused(li("POST", restore, null), 403, "PLATFORM_ADMIN_ONLY");
+        Answer replacement = root("POST", path, blank);
+        ok(replacement);
+        refused(root("POST", restore, null), 409, "ACTIVE_TENANT_EXTRA");
+        ok(root("DELETE", path + "/" + replacement.json().path("id").asLong(), null));
+        ok(root("POST", restore, null));
+        assertEquals(1, count("SELECT count(*) FROM uqp_quota_override WHERE id=" + id + " AND account IS NULL AND engine='trino'"));
+        assertEquals(2, count("SELECT count(*) FROM uqp_quota_override WHERE grant_tenant='qshared' AND account IN ('alice','bob')"));
+        assertEquals(1, count("SELECT count(*) FROM uqp_quota_override WHERE grant_tenant='qshared' AND account IS NULL AND engine='spark'"));
+        ok(root("DELETE", "/api/v1/tenants/qshared", null));
     }
 
     private static Map<String, Object> bi(Object... more)

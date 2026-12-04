@@ -518,21 +518,27 @@ public class UqpAnalyticConfigStore
                 && b.allRowsLoaded("uqp_tenant_member", tenantMembers.size())
                 && b.allRowsLoaded("uqp_service_account", serviceAccounts.size());
         Map<TenantAccount, ConcurrencyGrant> grants = new HashMap<>();
+        Map<TenantEngine, ConcurrencyGrant> sharedGrants = new HashMap<>();
         List<QuotaOverrideMeta> quotaOverrides = b.table("uqp_quota_override", rows -> {
             List<QuotaOverrideMeta> out = new ArrayList<>();
             Set<TenantAccount> seen = new HashSet<>();
+            Set<TenantEngine> seenShared = new HashSet<>();
             for (Map<String, Object> row : rows) {
                 b.row("uqp_quota_override", row.get("id"), () -> {
                     if (row.get("resource_group") == null) {
-                        TenantAccount key = new TenantAccount(tenantEngine(row, "grant_tenant"), required(row, "account"));
-                        if (!seen.add(key)) {
-                            grants.remove(key);
-                            throw new IllegalArgumentException("multiple active grants for one tenant, engine and account");
-                        }
-                        if (!protectedScopes.contains(key.scope())) {
+                        TenantEngine scope = tenantEngine(row, "grant_tenant");
+                        if (!protectedScopes.contains(scope)) {
                             throw new IllegalArgumentException("grant has no matching tenant quota protection");
                         }
-                        grants.put(key, new ConcurrencyGrant(positive(row, "extra_concurrency"), overrideExpiry(row)));
+                        if (!row.containsKey("account")) {
+                            throw new IllegalArgumentException("grant is missing its account column");
+                        }
+                        if (row.get("account") == null) {
+                            putGrant(sharedGrants, seenShared, scope, row);
+                        }
+                        else {
+                            putGrant(grants, seen, new TenantAccount(scope, required(row, "account")), row);
+                        }
                         return;
                     }
                     out.add(new QuotaOverrideMeta(
@@ -625,8 +631,18 @@ public class UqpAnalyticConfigStore
                 tenants,
                 tenantMembers,
                 queryCeiling,
-                new TenantConcurrencyPolicy(grantsAvailable ? Map.copyOf(grants) : Map.of(), protectedScopes, protectionLoaded));
+                new TenantConcurrencyPolicy(grantsAvailable ? Map.copyOf(grants) : Map.of(), grantsAvailable ? Map.copyOf(sharedGrants) : Map.of(),
+                        protectedScopes, protectionLoaded));
         return new LoadResult(snapshot, List.copyOf(b.failedTables), List.copyOf(b.problems));
+    }
+
+    private static <K> void putGrant(Map<K, ConcurrencyGrant> grants, Set<K> seen, K key, Map<String, Object> row)
+    {
+        if (!seen.add(key)) {
+            grants.remove(key);
+            throw new IllegalArgumentException("multiple active grants for one scope");
+        }
+        grants.put(key, new ConcurrencyGrant(positive(row, "extra_concurrency"), overrideExpiry(row)));
     }
 
     private static TenantEngine tenantEngine(Map<String, Object> row, String tenantColumn)

@@ -109,6 +109,8 @@ class TestUqpAnalyticConfigStoreOnPostgres
             assertThat(snap.tenantConcurrency().protectionLoaded()).isTrue();
             assertThat(snap.tenantConcurrency().grants()).containsOnly(entry(
                     new TenantAccount(trino, "alice"), new ConcurrencyGrant(2, Instant.parse("2099-01-05T12:00:00.123Z"))));
+            assertThat(snap.tenantConcurrency().sharedGrants()).containsOnly(entry(
+                    trino, new ConcurrencyGrant(5, Instant.parse("2099-02-06T08:12:34.789Z"))));
             assertThat(snap.revokedJtis()).containsExactly("j2");
 
             // The pooled connection is writable again after the read-only reload
@@ -117,6 +119,10 @@ class TestUqpAnalyticConfigStoreOnPostgres
             store.reloadQuietly();
             assertThat(store.getSnapshot().tenantMembers()).containsEntry(new TenantMember(TenantMemberKind.PERSON, "zed"), "bi");
             assertThat(store.getSnapshot().tenantConcurrency().grants()).isEmpty();
+            assertThat(store.getSnapshot().tenantConcurrency().sharedGrants()).isEqualTo(snap.tenantConcurrency().sharedGrants());
+            jdbi.useHandle(h -> h.execute("DELETE FROM uqp_quota_override WHERE grant_tenant = 'bi' AND account IS NULL"));
+            store.reloadQuietly();
+            assertThat(store.getSnapshot().tenantConcurrency().sharedGrants()).isEmpty();
             assertThat(store.getSnapshot().tenantConcurrency().protectedScopes()).containsExactly(trino);
 
             // Verify UqpAuthService's PostgreSQL upsert SQL and UTC TIMESTAMP(3) round-trip
@@ -196,6 +202,7 @@ class TestUqpAnalyticConfigStoreOnPostgres
         h.execute("""
                 INSERT INTO uqp_quota_override (grant_tenant, engine, account, extra_concurrency, expires_at) VALUES
                 ('bi', 'trino', 'alice', 2, TIMESTAMP '2099-01-05 12:00:00.123'),
+                ('bi', 'trino', NULL, 5, TIMESTAMP '2099-02-06 08:12:34.789'),
                 ('bi', 'trino', 'bob', 2, (CURRENT_TIMESTAMP(3) AT TIME ZONE 'UTC') - INTERVAL '1 second')
                 """);
         h.execute("INSERT INTO uqp_tenant_allow (tenant, kind, target) VALUES ('bi', 'TRINO', 'adhoc')");

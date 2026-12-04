@@ -927,25 +927,39 @@ class TestUqpProxyInterceptor
     {
         tenancy(Map.of(new TenantMember(TenantMemberKind.PERSON, "alice"), "bi"), Map.of());
         Instant expiry = Instant.now().plusSeconds(600);
+        Instant sharedExpiry = expiry.minusSeconds(60);
         TenantEngine trino = new TenantEngine("bi", EngineType.TRINO);
         AnalyticSnapshot snap = store.getSnapshot().withTenantConcurrency(new TenantConcurrencyPolicy(
-                Map.of(new TenantAccount(trino, "alice"), new ConcurrencyGrant(3, expiry)), Set.of(trino), true));
+                Map.of(new TenantAccount(trino, "alice"), new ConcurrencyGrant(3, expiry)),
+                Map.of(trino, new ConcurrencyGrant(2, sharedExpiry)), Set.of(trino), true));
         when(store.getSnapshot()).thenReturn(snap);
         interceptor.beforeRoute(submit("SELECT * FROM tpch.tiny.nation", Map.of("X-Trino-Client-Tags", List.of("uqp.tenant=ops,uqp.account=other"))));
-        verify(quota).acquireSlot(anyString(), eq(BI_DEFAULT), eq("alice"), eq(new TenantQuota("bi", "trino", 4, 3, expiry.toEpochMilli(), true)), isNull(), anyInt(), eq("cpu"));
+        verify(quota).acquireSlot(anyString(), eq(BI_DEFAULT), eq("alice"),
+                eq(new TenantQuota("bi", "trino", 4, 3, expiry.toEpochMilli(), true, 2, sharedExpiry.toEpochMilli())), isNull(), anyInt(), eq("cpu"));
+        assertThat(UqpProxyInterceptor.tenantQuota(snap, "bi", EngineType.TRINO, "bob", sharedExpiry.minusSeconds(1)))
+                .isEqualTo(new TenantQuota("bi", "trino", 4, 0, 0, true, 2, sharedExpiry.toEpochMilli()));
+        assertThat(UqpProxyInterceptor.tenantQuota(snap, "bi", EngineType.TRINO, "alice", sharedExpiry))
+                .isEqualTo(new TenantQuota("bi", "trino", 4, 3, expiry.toEpochMilli(), true));
         assertThat(UqpProxyInterceptor.tenantQuota(snap, "bi", EngineType.TRINO, "alice", expiry)).isEqualTo(new TenantQuota("bi", "trino", 4, 0, 0, true));
         assertThat(UqpProxyInterceptor.tenantQuota(snap, "bi", EngineType.TRINO, "bob", expiry.minusSeconds(1))).isEqualTo(new TenantQuota("bi", "trino", 4, 0, 0, true));
-        assertThat(UqpProxyInterceptor.tenantQuota(snap, "bi", EngineType.SPARK, "alice", expiry.minusSeconds(1))).isEqualTo(new TenantQuota("bi", "spark", 0));
-        assertThat(UqpProxyInterceptor.tenantQuota(snap, "ops", EngineType.TRINO, "alice", expiry.minusSeconds(1))).isEqualTo(new TenantQuota("ops", "trino", 5));
+        assertThat(UqpProxyInterceptor.tenantQuota(snap, "bi", EngineType.SPARK, "alice", sharedExpiry.minusSeconds(1))).isEqualTo(new TenantQuota("bi", "spark", 0));
+        assertThat(UqpProxyInterceptor.tenantQuota(snap, "ops", EngineType.TRINO, "alice", sharedExpiry.minusSeconds(1))).isEqualTo(new TenantQuota("ops", "trino", 5));
 
         when(quota.acquireSlot(anyString(), any(), eq("alice"), any(), isNull(), anyInt(), eq("cpu")))
-                .thenReturn(new AcquireResult(false, false, RedisQuotaManager.TENANT_QUOTA_FULL, 7, 7, 0));
+                .thenReturn(new AcquireResult(false, false, RedisQuotaManager.TENANT_QUOTA_FULL, 9, 9, 0, 6L),
+                        new AcquireResult(false, false, RedisQuotaManager.TENANT_QUOTA_FULL, 6, 4, 0, 4L));
         assertThatThrownBy(() -> interceptor.beforeRoute(submit("SELECT * FROM tpch.tiny.nation", Map.of())))
                 .isInstanceOfSatisfying(WebApplicationException.class, e -> assertThat(body(e))
-                        .containsEntry("message", "租户 bi 的 Trino 共享名额和你的临时名额已用满（7/7），请稍后重试"));
+                        .containsEntry("sharedLimit", 6L).containsEntry("accountExtraLimit", 3L)
+                        .containsEntry("message", "租户 bi 的 Trino 并发名额已用满（当前占用 9 个，共享上限 6 个，你的额外名额 3 个），请稍后重试"));
+        assertThatThrownBy(() -> interceptor.beforeRoute(submit("SELECT * FROM tpch.tiny.nation", Map.of())))
+                .isInstanceOfSatisfying(WebApplicationException.class, e -> assertThat(body(e))
+                        .containsEntry("sharedLimit", 4L).containsEntry("accountExtraLimit", 0L)
+                        .containsEntry("message", "租户 bi 的 Trino 并发名额已用满（当前占用 6 个，共享上限 4 个），请稍后重试"));
 
-        AnalyticSnapshot unknown = snap.withTenantConcurrency(new TenantConcurrencyPolicy(snap.tenantConcurrency().grants(), Set.of(), false));
-        assertThat(UqpProxyInterceptor.tenantQuota(unknown, "bi", EngineType.TRINO, "alice", expiry.minusSeconds(1)))
+        AnalyticSnapshot unknown = snap.withTenantConcurrency(new TenantConcurrencyPolicy(
+                snap.tenantConcurrency().grants(), snap.tenantConcurrency().sharedGrants(), Set.of(trino), false));
+        assertThat(UqpProxyInterceptor.tenantQuota(unknown, "bi", EngineType.TRINO, "alice", sharedExpiry.minusSeconds(1)))
                 .isEqualTo(new TenantQuota("bi", "trino", 4, 0, 0, true));
         assertThat(UqpProxyInterceptor.tenantQuota(unknown, "ops", EngineType.SPARK, "bob", expiry.minusSeconds(1)).requireSlot()).isTrue();
     }

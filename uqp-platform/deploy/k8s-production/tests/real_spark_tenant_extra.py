@@ -1,4 +1,4 @@
-"""Hold two real Spark jobs across private tenant admission through the analytic Gateway."""
+"""Verify private and tenant-wide grants against held Spark jobs through the analytic Gateway."""
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from pathlib import Path
@@ -24,14 +24,14 @@ def serve():
         # The worker signals it is executing, then waits until the test releases this specific query.
         path = Path("/tmp/uqp-spark-grant")
         (path / f"started-{value}").touch()
-        until = time.monotonic() + 150
+        until = time.monotonic() + 180
         while not (path / f"release-{value}").exists():
             if time.monotonic() >= until:
                 raise TimeoutError("Spark test task was not released")
             time.sleep(.2)
         return value
 
-    for n in (1, 2):
+    for n in range(1, 6):
         spark.range(n, n + 1, numPartitions=1).select(hold("id").alias("value")).createOrReplaceGlobalTempView("grant_hold_" + str(n))
     context = spark.sparkContext
     context._jvm.org.apache.spark.sql.connect.service.SparkConnectService.start(context._jsc.sc())
@@ -44,6 +44,7 @@ def verify(f):
     from real_tenant_extra import eventually
     a = f.args
     f.launch(with_trino=False)
+    f.api("spark-pools", {"name": "pool-a", "maxConcurrency": 2}, method="PUT")
     token = secrets.token_hex(24)
     (f.tmp / "sc-token").write_text(token, encoding="ascii")
     f.start("parser", a.parser_image, ["--network-alias", "uqp-sql-parser.uqp.svc.cluster.local"])
@@ -85,9 +86,11 @@ def verify(f):
         assert not r["body"].get("error"), r
         return r
 
-    def reject(account):
+    def reject(account, reason="TENANT_QUOTA_FULL", counts=None):
         r = submit(account, "SELECT value FROM global_temp.grant_hold_1")
-        assert r["status"] == 429 and "TENANT_QUOTA_FULL" in str(r["body"]), r
+        assert r["status"] == 429 and r["body"].get("code") == reason, r
+        if counts is not None:
+            assert (r["body"]["current"], r["body"]["limit"]) == counts, r
         return r["status"]
 
     def active(n, result):
@@ -100,14 +103,67 @@ def verify(f):
     def members(key):
         return f.docker("exec", f.prefix + "-redis", "redis-cli", "--raw", "ZRANGE", "uqp:conc:" + key, "0", "-1").splitlines()
 
+    def tenant_wide(pool):
+        # Both accounts must be able to use the second shared slot. The independent Spark pool caps us at two.
+        def start(account, n, transition=False):
+            response = admission(account, n, transition)
+            result = pool.submit(f.finish, account, response)
+            active(n, result)
+            return response["body"]["id"], result
+
+        def complete(n, result):
+            spark("touch", CONTROL + f"/release-{n}")
+            rows = result.result(timeout=35)
+            assert rows == [[n]], rows
+            return rows
+
+        def assert_shared(*ids):
+            assert set(members("tenant_z:{quota_e2e}:spark")) == set(ids)
+            assert set(members("pool_z:{pool-a}")) == set(ids)
+            assert not members("tenant_extra_z:{quota_e2e}:spark")
+
+        base, first = start("bob", 3)
+        reject("bob", counts=(1, 1))
+        ttl = 75
+        grant = f.api("quota-overrides", {"tenant": "quota_e2e", "engine": "spark", "extraConcurrency": 2,
+                                         "ttlSeconds": ttl, "reason": "Verify shared Spark executor admission"})
+        grant_id = int(grant["id"])
+        assert f.sql(f"SELECT account IS NULL FROM uqp_quota_override WHERE id={grant_id}", "uqp_gateway") == "t"
+        # Bob never had a private grant, so his second admission proves the shared grant snapshot is active.
+        bob, second = start("bob", 4, transition=True)
+        assert_shared(base, bob)
+        pool_status = reject("alice", reason="POOL_FULL", counts=(2, 2))
+        assert_shared(base, bob)
+        bob_rows = complete(4, second)
+        alice, third = start("alice", 5)
+        assert_shared(base, alice)
+
+        eventually(lambda: f.sql(f"SELECT expires_at <= (clock_timestamp() AT TIME ZONE 'UTC') "
+                                 f"FROM uqp_quota_override WHERE id={grant_id}", "uqp_gateway") == "t",
+                   "natural shared Spark grant expiry", ttl + 10)
+        assert not first.done() and not third.done()
+        expiry_full = reject("alice", counts=(2, 1))
+        assert_shared(base, alice)
+        alice_rows = complete(5, third)
+        expiry_base = reject("bob", counts=(1, 1))
+        base_rows = complete(3, first)
+        fresh_rows = f.finish("alice", admission("alice", 4))
+        assert fresh_rows == [[4]], fresh_rows
+        assert_shared()
+        return {"grantId": grant_id, "ttlSeconds": ttl, "baseQuota": 1, "extraConcurrency": 2, "sparkPoolLimit": 2,
+                "baseBobQueryId": base, "sharedAliceQueryId": alice, "sharedBobQueryId": bob,
+                "poolFullStatus": pool_status, "twoRunningAtExpiryStatus": expiry_full,
+                "oneRunningAfterExpiryStatus": expiry_base, "onlySharedMembership": True,
+                "rows": {"baseBob": base_rows, "sharedAlice": alice_rows, "sharedBob": bob_rows, "afterExpiry": fresh_rows}}
+
     with ThreadPoolExecutor(max_workers=2) as pool:
         try:
             shared = admission("bob", 1)
             first = pool.submit(f.finish, "bob", shared)
             active(1, first)
             before = reject("alice")
-            f.api("quota-overrides", {"tenant": "quota_e2e", "engine": "spark", "account": "alice", "extraConcurrency": 1,
-                                      "ttlSeconds": 120, "reason": "Verify Spark executor admission"})
+            grant = f.api("quota-overrides", {"tenant": "quota_e2e", "engine": "spark", "account": "alice", "extraConcurrency": 1,
+                                             "ttlSeconds": 120, "reason": "Verify Spark executor admission"})
             personal = admission("alice", 2, transition=True)
             second = pool.submit(f.finish, "alice", personal)
             active(2, second)
@@ -120,11 +176,13 @@ def verify(f):
             spark("touch", CONTROL + "/release-1", CONTROL + "/release-2")
             rows = [first.result(timeout=35), second.result(timeout=35)]
             assert rows == [[[1]], [[2]]], rows
+            f.api("quota-overrides/" + str(grant["id"]), {}, method="DELETE")
             return {"sparkVersion": version, "sharedBobQueryId": shared_id, "exclusiveAliceQueryId": extra_id,
                     "bothObservedInExecutor": True, "sparkRedisMembershipChecked": True, "trinoExtraIndexEmpty": True,
-                    "deniedBeforeGrant": before, "deniedOtherAccount": other, "deniedOverExtra": exhausted, "rows": rows}
+                    "deniedBeforeGrant": before, "deniedOtherAccount": other, "deniedOverExtra": exhausted, "rows": rows,
+                    "tenantWide": tenant_wide(pool)}
         finally:
-            spark("touch", CONTROL + "/release-1", CONTROL + "/release-2")
+            spark("touch", *(CONTROL + f"/release-{n}" for n in range(1, 6)))
 
 
 def main():

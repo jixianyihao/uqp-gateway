@@ -144,8 +144,7 @@ class TestRedisQuotaManager
             var group = group(0, 0, null);
             var grant = new TenantQuota("bi", "spark", 1, 1, Long.MAX_VALUE, true);
             var ordinary = new TenantQuota("bi", "spark", 1, 0, 0, true);
-            List<String> redisTime = redis.time();
-            long boundary = Long.parseLong(redisTime.get(0)) * 1000 + Long.parseLong(redisTime.get(1)) / 1000;
+            long boundary = redisMillis(redis);
             var expired = new TenantQuota("bi", "spark", 1, 1, boundary, true);
             var zero = new TenantQuota("bi", "spark", 0, 1, Long.MAX_VALUE, true);
             String shared = tenantSetKey("bi", "spark");
@@ -188,6 +187,84 @@ class TestRedisQuotaManager
             assertThat(redis.exists(alice)).isFalse();
             assertThat(redis.zrange(total, 0, -1)).containsExactly("p7");
         });
+    }
+
+    @Test
+    void temporarySharedCapacityExpiresWithoutEvictingRunningQueries()
+    {
+        withRedis(Clock.systemUTC(), redis -> {
+            var group = group(0, 0, null);
+            var base = new TenantQuota("bi", "spark", 1);
+            assertThat(manager.acquireSlot("base", group, "bob", base, null, 0, "none").admitted()).isTrue();
+            long expires = redisMillis(redis) + 4_000;
+            var shared = new TenantQuota("bi", "spark", 1, 0, 0, true, 1, expires);
+            var both = new TenantQuota("bi", "spark", 1, 1, Long.MAX_VALUE, true, 1, expires);
+            assertThat(manager.acquireSlot("extra-shared", group, "alice", both, null, 0, "none").admitted()).isTrue();
+            assertThat(redis.zrange(tenantSetKey("bi", "spark"), 0, -1)).containsExactlyInAnyOrder("base", "extra-shared");
+            manager.bindSlot("extra-shared", "running");
+            assertThat(redis.hexists(slotKey("running", false), "tenantExtra")).isFalse();
+            assertThat(manager.acquireSlot("personal", group, "alice", both, null, 0, "none").admitted()).isTrue();
+            AcquireResult allBusy = manager.acquireSlot("busy", group, "alice", both, null, 0, "none");
+            assertThat(allBusy.reason()).isEqualTo(TENANT_QUOTA_FULL);
+            assertThat(allBusy.limit()).isEqualTo(3);
+            assertThat(allBusy.sharedLimit()).isEqualTo(2L);
+            AcquireResult ordinary = manager.acquireSlot("no-personal", group, "carol", shared, null, 0, "none");
+            assertThat(ordinary.limit()).isEqualTo(2);
+            assertThat(ordinary.sharedLimit()).isEqualTo(2L);
+            var personalExpired = new TenantQuota("bi", "spark", 1, 1, 1, true, 1, expires);
+            AcquireResult sharedOnly = manager.acquireSlot("personal-expired", group, "alice", personalExpired, null, 0, "none");
+            assertThat(sharedOnly.limit()).isEqualTo(2);
+            assertThat(sharedOnly.sharedLimit()).isEqualTo(2L);
+
+            // Reuse the identical cached grant. Redis passes its deadline while this bound query is still running.
+            try {
+                Thread.sleep(Math.max(1, expires - redisMillis(redis) + 5));
+            }
+            catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new AssertionError(e);
+            }
+            assertThat(redisMillis(redis)).isGreaterThanOrEqualTo(expires);
+            AcquireResult expired = manager.acquireSlot("past", group, "carol", shared, null, 0, "none");
+            assertThat(expired.reason()).isEqualTo(TENANT_QUOTA_FULL);
+            assertThat(expired.current()).isEqualTo(2);
+            assertThat(expired.sharedLimit()).isEqualTo(1L);
+            assertThat(expired.limit()).isEqualTo(1L);
+            AcquireResult personalStillActive = manager.acquireSlot("both-busy", group, "alice", both, null, 0, "none");
+            assertThat(personalStillActive.limit()).isEqualTo(2);
+            assertThat(personalStillActive.sharedLimit()).isEqualTo(1L);
+            manager.renewSlotDebounced("running");
+            assertThat(redis.zscore(tenantSetKey("bi", "spark"), "running")).isGreaterThan((double) Instant.now().getEpochSecond());
+            assertThat(manager.releaseSlot("base", true)).isTrue();
+            assertThat(manager.acquireSlot("at-base", group, "carol", shared, null, 0, "none").admitted()).isFalse();
+            assertThat(manager.releaseSlot("running", false)).isTrue();
+            assertThat(manager.releaseSlot("running", false)).isFalse();
+            assertThat(manager.acquireSlot("below-base", group, "carol", shared, null, 0, "none").admitted()).isTrue();
+            assertThat(manager.tenantUsage("bi")).containsEntry("sparkConcurrency", 2L);
+        });
+    }
+
+    @Test
+    void sharedCapacitySupportsLargePositiveGrantsAndKeepsZeroBaseClosed()
+    {
+        withRedis(redis -> {
+            var group = group(0, 0, null);
+            var zero = new TenantQuota("bi", "trino", 0, 1, Long.MAX_VALUE, true, Integer.MAX_VALUE, Long.MAX_VALUE);
+            AcquireResult denied = manager.acquireSlot("zero", group, "alice", zero, null, 0, "none");
+            assertThat(denied.reason()).isEqualTo(TENANT_QUOTA_FULL);
+            assertThat(denied.sharedLimit()).isEqualTo(0L);
+            var shared = new TenantQuota("bi", "trino", 1, 0, 0, true, Integer.MAX_VALUE, Long.MAX_VALUE);
+            assertThat(manager.acquireSlot("first", group, "alice", shared, null, 0, "none").admitted()).isTrue();
+            assertThat(manager.acquireSlot("second", group, "bob", shared, null, 0, "none").admitted()).isTrue();
+            assertThat(redis.zrange(tenantSetKey("bi", "trino"), 0, -1)).containsExactlyInAnyOrder("first", "second");
+            assertThat(redis.exists(tenantExtraSetKey("bi", "trino"))).isFalse();
+        });
+    }
+
+    private static long redisMillis(Jedis redis)
+    {
+        List<String> time = redis.time();
+        return Long.parseLong(time.get(0)) * 1000 + Long.parseLong(time.get(1)) / 1000;
     }
 
     @Test
@@ -815,12 +892,17 @@ class TestRedisQuotaManager
     // A real Redis when UQP_TEST_REDIS is set, else an in-process one, so the scripts are checked in every build
     private void withRedis(Consumer<Jedis> test)
     {
+        withRedis(Clock.fixed(Instant.now(), ZoneOffset.UTC), test);
+    }
+
+    private void withRedis(Clock clock, Consumer<Jedis> test)
+    {
         String address = System.getenv("UQP_TEST_REDIS");
         if (address != null && !address.isBlank()) {
             runAgainst(URI.create("redis://" + address + "/0"), test);
             return;
         }
-        RedisServer server = RedisServer.newRedisServer().setClock(Clock.fixed(Instant.now(), ZoneOffset.UTC));
+        RedisServer server = RedisServer.newRedisServer().setClock(clock);
         try {
             server.start();
             runAgainst(URI.create("redis://127.0.0.1:" + server.getBindPort() + "/0"), test);

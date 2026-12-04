@@ -817,10 +817,21 @@ public class UqpProxyInterceptor
         TenantEngine scope = new TenantEngine(tenant, engine);
         TenantConcurrencyPolicy policy = snap.tenantConcurrency();
         boolean requireSlot = !policy.protectionLoaded() || policy.protectedScopes().contains(scope);
-        ConcurrencyGrant grant = policy.grants().get(new TenantAccount(scope, account));
-        boolean eligible = meta != null && policy.protectionLoaded() && requireSlot && grant != null && grant.expiresAt().isAfter(now);
-        return new TenantQuota(tenant, engine.name().toLowerCase(Locale.ENGLISH), base, eligible ? grant.extraSlots() : 0,
-                eligible ? grant.expiresAt().toEpochMilli() : 0, requireSlot);
+        String engineName = engine.name().toLowerCase(Locale.ENGLISH);
+        if (base == 0 || !policy.protectionLoaded() || !requireSlot) {
+            return new TenantQuota(tenant, engineName, base, 0, 0, requireSlot);
+        }
+        ConcurrencyGrant personal = activeGrant(policy.grants().get(new TenantAccount(scope, account)), now);
+        ConcurrencyGrant shared = activeGrant(policy.sharedGrants().get(scope), now);
+        return new TenantQuota(tenant, engineName, base, personal == null ? 0 : personal.extraSlots(),
+                personal == null ? 0 : personal.expiresAt().toEpochMilli(), true,
+                shared == null ? 0 : shared.extraSlots(), shared == null ? 0 : shared.expiresAt().toEpochMilli());
+    }
+
+    @Nullable
+    private static ConcurrencyGrant activeGrant(@Nullable ConcurrencyGrant grant, Instant now)
+    {
+        return grant != null && grant.expiresAt().isAfter(now) ? grant : null;
     }
 
     private static WebApplicationException tenantQuotaUnavailable(Submission s)
@@ -841,6 +852,10 @@ public class UqpProxyInterceptor
         body.put("code", reason);
         body.put("current", acq.current());
         body.put("limit", acq.limit());
+        if (acq.sharedLimit() != null) {
+            body.put("sharedLimit", acq.sharedLimit());
+            body.put("accountExtraLimit", acq.limit() - acq.sharedLimit());
+        }
         String resetAt = null;
         if (!concurrency && acq.daysUntilFree() > 0) {
             // HLD 4.1 item 3: a usage refusal says when quota comes back (local midnight of the day it frees enough)
@@ -886,8 +901,12 @@ public class UqpProxyInterceptor
             return "租户 " + tenant + " 的 " + engine + " 配额是 0，不能在 " + engine + " 上查表，请联系平台管理员";
         }
         if (tenantQuota != null && tenantQuota.requireSlot()) {
-            String slots = acq.limit() > tenantQuota.quota() ? "共享名额和你的临时名额" : "共享名额";
-            return "租户 " + tenant + " 的 " + engine + " " + slots + "已用满（" + acq.current() + "/" + acq.limit() + "），请稍后重试";
+            if (acq.sharedLimit() != null) {
+                long personal = acq.limit() - acq.sharedLimit();
+                String limits = "共享上限 " + acq.sharedLimit() + " 个" + (personal > 0 ? "，你的额外名额 " + personal + " 个" : "");
+                return "租户 " + tenant + " 的 " + engine + " 并发名额已用满（当前占用 " + acq.current() + " 个，" + limits + "），请稍后重试";
+            }
+            return "租户 " + tenant + " 的 " + engine + " 并发名额已用满（当前占用 " + acq.current() + " 个，上限 " + acq.limit() + " 个），请稍后重试";
         }
         return "租户 " + tenant + " 的 " + engine + " 配额已用满（同时在跑 " + acq.current() + " 个查询，上限 " + acq.limit() + " 个），请稍后重试";
     }

@@ -134,36 +134,44 @@ public class RedisQuotaManager
             """);
 
     // {tenant} KEYS: shared set [, extra total, this account's extra set]. ARGV: now, member, quota, lease,
-    // extra slots, grant expiry (epoch ms), orphan cleanup TTL. Only a new overflow admission checks the grant.
+    // account extra slots, account grant expiry (epoch ms), orphan cleanup TTL, shared extra slots, shared expiry (epoch ms).
     private static final Script ACQUIRE_TENANT = new Script("""
             local now = tonumber(ARGV[1])
             redis.call('ZREMRANGEBYSCORE', KEYS[1], '-inf', now)
             local quota = tonumber(ARGV[3])
             local n = redis.call('ZCARD', KEYS[1])
+            if quota <= 0 then
+              return {'REJECT', 'TENANT_QUOTA_FULL', tostring(n), tostring(quota), '0', tostring(quota)}
+            end
+            local sharedExtra = tonumber(ARGV[8])
+            local nowMs
+            if n >= quota and (sharedExtra > 0 or KEYS[2]) then
+              local t = redis.call('TIME')
+              nowMs = tonumber(t[1]) * 1000 + math.floor(tonumber(t[2]) / 1000)
+              if sharedExtra > 0 and nowMs < tonumber(ARGV[9]) then
+                quota = quota + sharedExtra
+              end
+            end
             local score = now + tonumber(ARGV[4])
-            if quota > 0 and n < quota then
+            if n < quota then
               redis.call('ZADD', KEYS[1], score, ARGV[2])
               return {'OK'}
             end
-            if quota > 0 and KEYS[2] then
-              local t = redis.call('TIME')
-              local nowMs = tonumber(t[1]) * 1000 + math.floor(tonumber(t[2]) / 1000)
-              if nowMs < tonumber(ARGV[6]) then
-                redis.call('ZREMRANGEBYSCORE', KEYS[2], '-inf', now)
-                redis.call('ZREMRANGEBYSCORE', KEYS[3], '-inf', now)
-                local used = redis.call('ZCARD', KEYS[3])
-                local extra = tonumber(ARGV[5])
-                if used < extra then
-                  for i = 2, 3 do
-                    redis.call('ZADD', KEYS[i], score, ARGV[2])
-                    redis.call('EXPIRE', KEYS[i], ARGV[7])
-                  end
-                  return {'EXTRA'}
+            if KEYS[2] and nowMs < tonumber(ARGV[6]) then
+              redis.call('ZREMRANGEBYSCORE', KEYS[2], '-inf', now)
+              redis.call('ZREMRANGEBYSCORE', KEYS[3], '-inf', now)
+              local used = redis.call('ZCARD', KEYS[3])
+              local extra = tonumber(ARGV[5])
+              if used < extra then
+                for i = 2, 3 do
+                  redis.call('ZADD', KEYS[i], score, ARGV[2])
+                  redis.call('EXPIRE', KEYS[i], ARGV[7])
                 end
-                return {'REJECT', 'TENANT_QUOTA_FULL', tostring(n + used), tostring(quota + extra), '0'}
+                return {'EXTRA'}
               end
+              return {'REJECT', 'TENANT_QUOTA_FULL', tostring(n + used), tostring(quota + extra), '0', tostring(quota)}
             end
-            return {'REJECT', 'TENANT_QUOTA_FULL', tostring(n), tostring(quota), '0'}
+            return {'REJECT', 'TENANT_QUOTA_FULL', tostring(n), tostring(quota), '0', tostring(quota)}
             """);
 
     // {pool} KEYS: pool set. ARGV: now, member, maxPoolConc, ttl.
@@ -320,9 +328,16 @@ public class RedisQuotaManager
     /**
      * {@code daysUntilFree}: for a usage rejection, the days until usage still counted falls below the limit
      * (1 is tomorrow), assuming no new usage; 0 when waiting does not help.
+     * A tenant rejection also carries the shared limit at the instant Redis decided; the remainder of
+     * {@code limit} is the caller's active account-specific capacity.
      */
-    public record AcquireResult(boolean admitted, boolean bypassed, String reason, long current, long limit, int daysUntilFree)
+    public record AcquireResult(boolean admitted, boolean bypassed, String reason, long current, long limit, int daysUntilFree, @Nullable Long sharedLimit)
     {
+        public AcquireResult(boolean admitted, boolean bypassed, String reason, long current, long limit, int daysUntilFree)
+        {
+            this(admitted, bypassed, reason, current, limit, daysUntilFree, null);
+        }
+
         static AcquireResult admittedResult()
         {
             return new AcquireResult(true, false, null, 0, 0, 0);
@@ -337,12 +352,20 @@ public class RedisQuotaManager
     /**
      * A tenant's quota on the engine of a query (LLD 3.3): {@code engine} is {@code trino} or {@code spark}, the suffix
      * of the tenant's set and the slot record's {@code engine} field.
+     * Account and shared grants expire independently. Only new admissions check their expiry.
      */
-    public record TenantQuota(String tenant, String engine, int quota, int extraSlots, long extraExpiresAtEpochMillis, boolean requireSlot)
+    public record TenantQuota(
+            String tenant, String engine, int quota, int extraSlots, long extraExpiresAtEpochMillis, boolean requireSlot,
+            int sharedExtraSlots, long sharedExtraExpiresAtEpochMillis)
     {
         public TenantQuota(String tenant, String engine, int quota)
         {
             this(tenant, engine, quota, 0, 0, false);
+        }
+
+        public TenantQuota(String tenant, String engine, int quota, int extraSlots, long extraExpiresAtEpochMillis, boolean requireSlot)
+        {
+            this(tenant, engine, quota, extraSlots, extraExpiresAtEpochMillis, requireSlot, 0, 0);
         }
 
         public TenantQuota
@@ -509,7 +532,8 @@ public class RedisQuotaManager
                 }
                 List<?> tenantReply = (List<?>) eval(jedis, ACQUIRE_TENANT, keys,
                         List.of(now, pendingId, String.valueOf(tenantQuota.quota()), ttl, String.valueOf(tenantQuota.extraSlots()),
-                                String.valueOf(tenantQuota.extraExpiresAtEpochMillis()), EXTRA_SET_TTL));
+                                String.valueOf(tenantQuota.extraExpiresAtEpochMillis()), EXTRA_SET_TTL,
+                                String.valueOf(tenantQuota.sharedExtraSlots()), String.valueOf(tenantQuota.sharedExtraExpiresAtEpochMillis())));
                 if (isRejection(tenantReply)) {
                     eval(jedis, REMOVE_MEMBER, groupKeys(rg.name(), account), List.of(pendingId));
                     return rejection(tenantReply);
@@ -982,7 +1006,8 @@ public class RedisQuotaManager
                 String.valueOf(reply.get(1)),
                 parseLong(String.valueOf(reply.get(2))),
                 parseLong(String.valueOf(reply.get(3))),
-                (int) parseLong(String.valueOf(reply.get(4))));
+                (int) parseLong(String.valueOf(reply.get(4))),
+                reply.size() > 5 ? parseLong(String.valueOf(reply.get(5))) : null);
     }
 
     // Legacy records have no tenantExtra marker and continue to name the shared tenant set.

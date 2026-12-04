@@ -14,6 +14,10 @@ export const SERVICE_WORKLOAD_OPTIONS = ['ETL', 'AGENT', 'SERVING'].map((v) => (
 export const ENGINE_LABEL = { TRINO: 'Trino', SPARK: 'Spark', MYSQL: 'MySQL', CLICKHOUSE: 'ClickHouse', DORIS: 'Doris' };
 export const ENGINE_OPTIONS = Object.entries(ENGINE_LABEL).map(([value, label]) => ({ value, label }));
 export const isTenantConcurrency = (override) => override?.resourceGroup == null && override?.extraConcurrency != null;
+export function overrideAudience(override) {
+  if (override.account) return `账号 ${override.account}`;
+  return isTenantConcurrency(override) ? '全租户共享' : '全组';
+}
 /** 经 Adapter 接入、受护库规则约束的扩展库引擎。 */
 export const DB_ENGINES = ['MYSQL', 'CLICKHOUSE', 'DORIS'];
 

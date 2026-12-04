@@ -1,7 +1,8 @@
-"""Verify an expiring personal concurrency grant through Console, Gateway and Trino.
+"""Verify tenant-wide and personal concurrency grants through Console, Gateway and Trino.
 
 Runs local Docker images on a private network. Real Trino reads lock-controlled PG
 views so each admitted query can be observed in database execution across expiry.
+The scenarios cover overlapping grants, shared-slot priority and return to base quota.
 """
 import argparse
 import base64
@@ -152,7 +153,7 @@ class Fixture:
         eventually(lambda: self.sql("SELECT 1") == "1", "PostgreSQL ready")
         for db in ("uqp_gateway", "trino_rg"):
             self.sql("CREATE DATABASE " + db)
-        for i in range(1, 6):
+        for i in range(1, 12):
             self.sql(f"CREATE VIEW grant_hold_{i} AS SELECT {i}::bigint AS value "
                      f"FROM (SELECT pg_advisory_xact_lock_shared({i})) hold")
         trino_opts = [*shared, "--network-alias", "uqp-trino.uqp.svc.cluster.local",
@@ -225,83 +226,148 @@ class Fixture:
         def smoke():
             return self.finish("bob", self.submit("bob", "SELECT count(*) FROM tpch.tiny.nation")) == [[25]]
         eventually(smoke, "Trino TPCH via analytic admission", 120)
-        for n in range(1, 5):
-            self.hold(n)
-        results = {"queries": {}, "denials": {}, "engine": "Trino", "shared_quota": 1,
-                   "extra_concurrency": 2, "ttl_seconds": self.args.ttl}
-        def start(pool, n, account, await_grant=False):
-            response = self.submit(account, f"SELECT value FROM memory.public.grant_hold_{n}")
-            deadline = time.monotonic() + 20
-            while (await_grant and time.monotonic() < deadline and response["status"] == 429
-                   and "TENANT_QUOTA_FULL" in json.dumps(response["body"])):
-                time.sleep(0.5)
-                response = self.submit(account, f"SELECT value FROM memory.public.grant_hold_{n}")
-            assert response["status"] == 200, response
-            result = pool.submit(self.finish, account, response)
-            def running():
-                if result.done():
-                    raise RuntimeError(f"query completed before lock released: {result.result()}")
-                return self.sql(f"SELECT count(*) FROM pg_locks WHERE locktype='advisory' AND objid={n} AND NOT granted") == "1"
-            eventually(running, f"Trino query {n} executing", 45)
-            results["queries"][str(n)] = {"account": account, "queryId": response["body"]["id"], "pg_observed_wait": True}
-            return result
-        def reject(label, account):
-            r = self.submit(account, "SELECT count(*) FROM tpch.tiny.nation")
-            body = r["body"]
-            assert r["status"] == 429 and body.get("code") == "TENANT_QUOTA_FULL", (label, r)
-            expected = 3 if label == "overflow_person_full" else 1
-            assert (body["current"], body["limit"]) == (expected, expected), (label, r)
-            if label != "before_grant":
-                wording = "共享名额和你的临时名额已用满" if expected == 3 else "共享名额已用满"
-                assert wording in body["message"], (label, r)
-            results["denials"][label] = {"account": account, "status": r["status"], **body}
-        def complete(n, future):
-            self.release(n)
-            rows = future.result(timeout=45)
-            assert rows == [[n]], (n, rows)
-            results["queries"][str(n)]["rows"] = rows
         with ThreadPoolExecutor(max_workers=4) as pool:
             try:
-                shared = start(pool, 1, "bob")
-                reject("before_grant", "alice")
-                grant = self.api("quota-overrides", dict(tenant="quota_e2e", engine="trino", account="alice",
-                    extraConcurrency=2, ttlSeconds=self.args.ttl, reason="private E2E two temporary slots"))
-                results["grant"] = grant
-                first = start(pool, 2, "alice", await_grant=True)
-                reject("other_account_with_spare_extra", "bob")
-                second = start(pool, 3, "alice")
-                reject("overflow_person_full", "alice")
-                reject("other_account", "bob")
-                complete(1, shared)
-                replacement = start(pool, 4, "bob")
-                results["both_extra_running_when_shared_reused"] = self.sql(
-                    "SELECT count(*) FROM pg_locks WHERE locktype='advisory' AND objid IN (2,3) AND NOT granted") == "2"
-                assert results["both_extra_running_when_shared_reused"]
-                def expired():
-                    return self.sql("SELECT count(*) FROM uqp_quota_override WHERE grant_tenant='quota_e2e' "
-                                    "AND account='alice' AND expires_at <= now()", "uqp_gateway") == "1"
-                eventually(expired, "natural PostgreSQL grant expiry", self.args.ttl + 10)
-                results["expired_observed_at_database_utc"] = self.sql("SELECT clock_timestamp() AT TIME ZONE 'UTC'")
-                results["extra_queries_in_engine_at_expiry"] = int(self.sql(
-                    "SELECT count(*) FROM pg_locks WHERE locktype='advisory' AND objid IN (2,3) AND NOT granted"))
-                assert results["extra_queries_in_engine_at_expiry"] == 2
-                complete(2, first)
-                reject("after_expiry_with_spare_extra", "alice")
-                complete(3, second)
-                complete(4, replacement)
-                assert smoke()
-                self.hold(5)
-                old = start(pool, 5, "bob")
-                self.docker("stop", "-t", "1", self.prefix + "-redis")
-                for account in ("alice", "bob"):
-                    response = self.submit(account, "SELECT count(*) FROM tpch.tiny.nation")
-                    assert response["status"] == 503 and "TENANT_QUOTA_UNAVAILABLE" in json.dumps(response["body"]), response
-                    results["denials"]["redis_offline_" + account] = {
-                        "account": account, "status": response["status"], "code": response["body"]["code"]}
-                complete(5, old)
-                return results
+                print("Verify tenant-wide +2, overlapping personal grant and natural expiry", flush=True)
+                tenant_wide = self.tenant_wide_scenario(pool)
+                print("Verify personal +2 in isolation, natural expiry and Redis outage", flush=True)
+                personal = self.personal_scenario(pool)
+                return {**personal, "tenant_wide": tenant_wide}
             finally:
                 self.sql("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE application_name LIKE 'fixture_hold_%'")
+
+    def grant(self, account=None):
+        body = dict(tenant="quota_e2e", engine="trino", extraConcurrency=2,
+                    ttlSeconds=self.args.ttl, reason="isolated Trino concurrency acceptance")
+        if account is not None:
+            body["account"] = account
+        response = self.api("quota-overrides", body)
+        return {"id": response["id"], "request": body}
+
+    def tenant_wide_scenario(self, pool):
+        q = LockedQueries(self, pool)
+        q.start(6, "bob")
+        q.reject("before_shared_grant", "alice", 1, 1)
+        shared = self.grant()
+        q.start(7, "alice", await_grant=True)
+        q.start(8, "bob")
+        q.reject("fourth_account_alice", "alice", 3, 3)
+        q.reject("fourth_account_bob", "bob", 3, 3)
+
+        # Fill one of Alice's private slots while the three shared slots are occupied.
+        personal = self.grant("alice")
+        q.start(9, "alice", await_grant=True)
+        q.reject("cannot_borrow_alice_private", "bob", 3, 3)
+        # Release a shared slot while Alice still has one free private slot. Her
+        # next arrival must take the shared slot, leaving Bob with no capacity.
+        q.complete(7)
+        q.start(10, "alice")
+        q.reject("shared_consumed_before_private", "bob", 3, 3)
+        q.complete(9)
+        self.api("quota-overrides/" + str(personal["id"]), {}, method="DELETE")
+
+        expired = q.observe_expiry(shared["id"], (6, 8, 10))
+        q.reject("expired_with_three_active", "bob", 3, 1)
+        q.complete(8)
+        q.reject("expired_with_two_active", "alice", 2, 1)
+        q.complete(10)
+        q.reject("expired_with_one_active", "bob", 1, 1)
+        q.complete(6)
+        q.start(11, "alice")
+        q.reject("restored_baseline_second", "bob", 1, 1)
+        q.complete(11)
+        return {**q.report, "grant": shared, "revoked_personal_grant": personal,
+                "expiry": expired, "shared_quota": 1}
+
+    def personal_scenario(self, pool):
+        q = LockedQueries(self, pool)
+        q.start(1, "bob")
+        q.reject("before_grant", "alice", 1, 1)
+        grant = self.grant("alice")
+        q.start(2, "alice", await_grant=True)
+        q.reject("other_account_with_spare_extra", "bob", 1, 1, "共享上限 1 个")
+        q.start(3, "alice")
+        q.reject("overflow_person_full", "alice", 3, 3, "共享上限 1 个，你的额外名额 2 个")
+        q.reject("other_account", "bob", 1, 1)
+        q.complete(1)
+        q.start(4, "bob")
+        assert q.engine_count((2, 3)) == 2
+        expiry = q.observe_expiry(grant["id"], (2, 3))
+        q.complete(2)
+        q.reject("after_expiry_with_spare_extra", "alice", 1, 1)
+        q.complete(3)
+        q.complete(4)
+        q.start(5, "bob")
+        self.docker("stop", "-t", "1", self.prefix + "-redis")
+        for account in ("alice", "bob"):
+            response = self.submit(account, "SELECT count(*) FROM tpch.tiny.nation")
+            assert response["status"] == 503 and response["body"]["code"] == "TENANT_QUOTA_UNAVAILABLE", response
+            q.report["denials"]["redis_offline_" + account] = {
+                "account": account, "status": response["status"], "code": response["body"]["code"]}
+        q.complete(5)
+        return {**q.report, "grant": grant, "engine": "Trino", "shared_quota": 1, "extra_concurrency": 2,
+                "ttl_seconds": self.args.ttl, "both_extra_running_when_shared_reused": True,
+                "extra_queries_in_engine_at_expiry": expiry["in_engine"],
+                "expired_observed_at_database_utc": expiry["database_utc"]}
+
+
+class LockedQueries:
+    """One scenario's queries. Every admitted statement reads a view with its own advisory lock."""
+
+    def __init__(self, fixture, pool):
+        self.fixture, self.pool = fixture, pool
+        self.futures = {}
+        self.report = {"queries": {}, "denials": {}}
+
+    def engine_count(self, numbers):
+        ids = ",".join(str(int(n)) for n in numbers)
+        return int(self.fixture.sql("SELECT count(*) FROM pg_locks WHERE locktype='advisory' "
+                                    f"AND objid IN ({ids}) AND NOT granted"))
+
+    def start(self, n, account, await_grant=False):
+        f = self.fixture
+        f.hold(n)
+        sql = f"SELECT value FROM memory.public.grant_hold_{n}"
+        response = f.submit(account, sql)
+        deadline = time.monotonic() + 20
+        while (await_grant and time.monotonic() < deadline and response["status"] == 429
+               and response["body"].get("code") == "TENANT_QUOTA_FULL"):
+            time.sleep(0.5)
+            response = f.submit(account, sql)
+        assert response["status"] == 200, response
+        future = self.pool.submit(f.finish, account, response)
+        self.futures[n] = future
+        def running():
+            if future.done():
+                raise RuntimeError(f"query completed before lock released: {future.result()}")
+            return self.engine_count((n,)) == 1
+        eventually(running, f"Trino query {n} executing", 45)
+        self.report["queries"][str(n)] = {"account": account, "queryId": response["body"]["id"], "pg_observed_wait": True}
+
+    def complete(self, n):
+        self.fixture.release(n)
+        rows = self.futures.pop(n).result(timeout=45)
+        assert rows == [[n]], (n, rows)
+        self.report["queries"][str(n)]["rows"] = rows
+
+    def reject(self, label, account, current, limit, wording=None):
+        response = self.fixture.submit(account, "SELECT count(*) FROM tpch.tiny.nation")
+        body = response["body"]
+        assert response["status"] == 429 and body.get("code") == "TENANT_QUOTA_FULL", (label, response)
+        assert (body["current"], body["limit"]) == (current, limit), (label, response)
+        if wording:
+            assert wording in body["message"], (label, response)
+        self.report["denials"][label] = {"account": account, "status": response["status"], **body}
+
+    def observe_expiry(self, grant_id, expected_queries):
+        def expired():
+            return self.fixture.sql(f"SELECT expires_at <= now() FROM uqp_quota_override WHERE id={int(grant_id)}",
+                                    "uqp_gateway") == "t"
+        eventually(expired, "natural PostgreSQL grant expiry", self.fixture.args.ttl + 10)
+        count = self.engine_count(expected_queries)
+        assert count == len(expected_queries), (count, expected_queries)
+        return {"in_engine": count, "held_queries": list(expected_queries),
+                "database_utc": self.fixture.sql("SELECT clock_timestamp() AT TIME ZONE 'UTC'")}
 
 
 def main():

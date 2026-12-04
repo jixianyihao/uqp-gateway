@@ -11,7 +11,7 @@ import os
 from pathlib import Path
 from threading import Thread
 import unittest
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 from playwright.sync_api import expect, sync_playwright
 
@@ -23,6 +23,8 @@ OLD = {"id": 1, "resourceGroup": "sales-rg", "tenant": "sales", "account": None,
        "active": True, "expiresAt": EXPIRES}
 EXTRA = {"id": 2, "resourceGroup": None, "tenant": "sales", "account": "alice", "engine": "spark",
          "extraConcurrency": 3, "active": True, "expiresAt": EXPIRES}
+SHARED = {"id": 3, "resourceGroup": None, "tenant": "sales", "account": None, "engine": "trino",
+          "extraConcurrency": 5, "active": True, "expiresAt": EXPIRES}
 
 
 class Assets(SimpleHTTPRequestHandler):
@@ -51,7 +53,9 @@ class OverridesPageTest(unittest.TestCase):
 
         def respond(route):
             request = route.request
-            path = urlsplit(request.url).path.removeprefix("/api/v1/")
+            url = urlsplit(request.url)
+            path = url.path.removeprefix("/api/v1/")
+            tenant = parse_qs(url.query).get("tenant", [None])[0]
             if request.method != "GET":
                 self.writes.append((request.method, path, request.post_data_json if request.post_data else None))
                 data = {"status": "ok"}
@@ -63,13 +67,14 @@ class OverridesPageTest(unittest.TestCase):
             elif path == "resource-groups":
                 data = {"resourceGroups": [{"name": "sales-rg", "tenant": "sales", "isDefault": True, "maxConcurrency": 6}]}
             elif path == "quota-overrides":
-                data = {"overrides": [OLD, EXTRA]}
+                data = {"overrides": [row for row in (OLD, EXTRA, SHARED) if tenant in (None, row["tenant"])]}
             elif path == "changes":
                 data = {"entries": [{"id": i, "operator": "admin", "tenant": "sales", "targetType": "quota-override",
                                      "targetId": row["id"], "action": action, "createdAt": EXPIRES, "restorable": True,
                                      "detail": {"before": row if action == "DELETE" else None,
                                                 "after": row if action == "CREATE" else None}}
-                                    for i, (row, action) in enumerate(((OLD, "CREATE"), (EXTRA, "DELETE")), start=100)]}
+                                    for i, (row, action) in enumerate(((OLD, "CREATE"), (EXTRA, "DELETE"), (SHARED, "DELETE")), start=100)
+                                    if tenant in (None, row["tenant"])]}
             else:
                 route.fulfill(status=404)
                 return
@@ -89,18 +94,21 @@ class OverridesPageTest(unittest.TestCase):
 
     def test_platform_creation_validation_and_payload_for_each_engine(self):
         page = self.open()
-        for engine in ("trino", "spark"):
-            with self.subTest(engine=engine):
+        for engine, account in (("trino", None), ("spark", "alice"), ("spark", None), ("trino", "alice")):
+            with self.subTest(engine=engine, account=account):
                 page.get_by_role("button", name="新建临时提额").click()
                 panel = page.get_by_role("dialog")
                 # A stale invalid resource-group value must neither block nor contaminate a tenant grant.
                 panel.locator('[data-field="maxConcurrency"] input').fill("x")
-                panel.get_by_role("radio", name="租户专属并发").check()
+                panel.get_by_role("radio", name="租户并发").check()
                 expect(panel.get_by_label("资源组", exact=True)).to_be_hidden()
                 panel.get_by_label("租户", exact=True).select_option("sales")
                 panel.get_by_label("引擎", exact=True).select_option(engine)
-                panel.get_by_label("账号", exact=True).fill("alice")
-                extra = panel.get_by_label("增加的专属并发", exact=True)
+                account_input = panel.get_by_label("账号", exact=True)
+                expect(account_input).to_have_attribute("aria-required", "false")
+                expect(panel.get_by_text("选填。留空时全租户共享新增并发，填写后仅该账号能使用。")).to_be_visible()
+                account_input.fill(account or "  ")
+                extra = panel.get_by_label("增加的并发数", exact=True)
                 extra.fill("0")
                 panel.get_by_label("原因", exact=True).fill("月报")
                 panel.get_by_role("button", name="保存", exact=True).click()
@@ -109,14 +117,14 @@ class OverridesPageTest(unittest.TestCase):
                 panel.get_by_role("button", name="保存", exact=True).click()
                 expect(panel).to_have_count(0)
                 self.assertEqual(self.writes[-1], ("POST", "quota-overrides", {
-                    "tenant": "sales", "engine": engine, "account": "alice", "extraConcurrency": 3,
+                    "tenant": "sales", "engine": engine, "account": account, "extraConcurrency": 3,
                     "ttlSeconds": 3600, "reason": "月报",
                 }))
-        self.assertEqual(len(self.writes), 2)
+        self.assertEqual(len(self.writes), 4)
 
     def test_platform_early_end_and_restore(self):
         page = self.open()
-        grant = page.get_by_role("row").filter(has_text="租户专属并发")
+        grant = page.get_by_role("row").filter(has_text="alice")
         expect(grant).to_contain_text("销售部")
         expect(grant).to_contain_text("增加 3 个专属并发")
         grant.get_by_role("button").click()
@@ -128,24 +136,56 @@ class OverridesPageTest(unittest.TestCase):
         row = page.get_by_role("row").filter(has_text="alice")
         expect(row).to_contain_text("销售部 · Spark · 账号 alice")
         row.locator("summary").click()
-        expect(row.get_by_text("增加的专属并发", exact=True)).to_be_visible()
+        expect(row.get_by_text("增加的并发数", exact=True)).to_be_visible()
         expect(row.get_by_text("3 个", exact=True)).to_be_visible()
         row.get_by_role("button").click()
         dialog.get_by_role("button", name="恢复", exact=True).click()
         expect(dialog).to_have_count(0)
         self.assertEqual(self.writes, [("DELETE", "quota-overrides/2", None), ("POST", "changes/101/restore", None)])
 
+    def test_shared_grant_filter_end_and_restore(self):
+        page = self.open()
+        tenant_filter = page.locator("#tenant-filter")
+        tenant_filter.select_option("ops")
+        expect(page.get_by_text("现在没有生效中的临时提额。")).to_be_visible()
+        tenant_filter.select_option("sales")
+        grant = page.get_by_role("row").filter(has_text="全租户共享")
+        expect(grant).to_contain_text("Trino")
+        expect(grant).to_contain_text("增加 5 个共享并发")
+        expect(grant).not_to_contain_text("全组")
+        expect(grant).not_to_contain_text("null")
+        grant.get_by_role("button").click()
+        dialog = page.get_by_role("alertdialog")
+        expect(dialog).to_contain_text("销售部 · Trino · 全租户共享")
+        expect(dialog).to_contain_text("5 个")
+        dialog.get_by_role("button", name="提前结束", exact=True).click()
+        page.get_by_role("link", name="变更记录").click()
+        row = page.get_by_role("row").filter(has_text="销售部 · Trino · 全租户共享")
+        row.locator("summary").click()
+        expect(row.get_by_text("适用账号", exact=True)).to_be_visible()
+        expect(row.get_by_text("全租户共享", exact=True)).to_be_visible()
+        row.get_by_role("button").click()
+        expect(dialog).to_contain_text("销售部 · Trino · 全租户共享")
+        dialog.get_by_role("button", name="恢复", exact=True).click()
+        expect(dialog).to_have_count(0)
+        self.assertEqual(self.writes, [("DELETE", "quota-overrides/3", None), ("POST", "changes/102/restore", None)])
+
     def test_tenant_admin_can_manage_legacy_overrides_only(self):
         page = self.open(platform=False)
-        extra_row = page.get_by_role("row").filter(has_text="租户专属并发")
+        extra_row = page.get_by_role("row").filter(has_text="租户并发")
+        expect(extra_row).to_have_count(2)
         expect(extra_row.get_by_role("button")).to_have_count(0)
         for per_account in (False, True):
             page.get_by_role("button", name="新建临时提额").click()
             panel = page.get_by_role("dialog")
-            expect(panel.get_by_role("radio", name="租户专属并发")).to_have_count(0)
+            expect(panel.get_by_role("radio", name="租户并发")).to_have_count(0)
             if per_account:
                 panel.get_by_role("radio", name="一个账号").check()
-                panel.get_by_label("账号", exact=True).fill("bob")
+                account = panel.get_by_label("账号", exact=True)
+                expect(account).to_have_attribute("aria-required", "true")
+                panel.get_by_role("button", name="保存", exact=True).click()
+                expect(account).to_have_attribute("aria-invalid", "true")
+                account.fill("bob")
             panel.locator('[data-field="maxConcurrencyPerAccount"] input').fill("6")
             panel.get_by_label("原因", exact=True).fill("回归")
             panel.get_by_role("button", name="保存", exact=True).click()
@@ -159,6 +199,7 @@ class OverridesPageTest(unittest.TestCase):
         page.get_by_role("link", name="变更记录").click()
         old_row = page.get_by_role("row").filter(has_text="sales-rg")
         expect(page.get_by_role("row").filter(has_text="alice").get_by_role("button")).to_have_count(0)
+        expect(page.get_by_role("row").filter(has_text="全租户共享").get_by_role("button")).to_have_count(0)
         old_row.get_by_role("button").click()
         dialog = page.get_by_role("alertdialog")
         dialog.get_by_role("button", name="恢复", exact=True).click()

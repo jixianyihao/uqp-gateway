@@ -181,9 +181,15 @@ public final class UqpModels
     /** The protection survives grant expiry while already admitted queries may still hold overflow slots. */
     public record TenantConcurrencyPolicy(
             Map<TenantAccount, ConcurrencyGrant> grants,
+            Map<TenantEngine, ConcurrencyGrant> sharedGrants,
             Set<TenantEngine> protectedScopes,
             boolean protectionLoaded)
     {
+        public TenantConcurrencyPolicy(Map<TenantAccount, ConcurrencyGrant> grants, Set<TenantEngine> protectedScopes, boolean protectionLoaded)
+        {
+            this(grants, Map.of(), protectedScopes, protectionLoaded);
+        }
+
         public static final TenantConcurrencyPolicy EMPTY = new TenantConcurrencyPolicy(Map.of(), Set.of(), true);
     }
 

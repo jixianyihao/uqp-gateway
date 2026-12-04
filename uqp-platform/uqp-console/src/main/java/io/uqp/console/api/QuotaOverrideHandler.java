@@ -41,14 +41,21 @@ public final class QuotaOverrideHandler
     private static final long DEFAULT_TTL_SECONDS = 3600;
     private static final Set<String> GROUP_FIELDS = Set.of("resourceGroup", "maxConcurrency", "maxConcurrencyPerAccount",
             "cpu1dSec", "cpu7dSec", "spark1dSec", "spark7dSec");
+    private static final Set<String> TENANT_EXTRA_FIELDS = Set.of("tenant", "engine", "account", "extraConcurrency", "ttlSeconds", "reason");
 
     private record TenantExtraInput(
             @NotBlank @Size(max = 32) String tenant,
             @NotBlank @Pattern(regexp = "trino|spark", message = "请选择 trino 或 spark") String engine,
-            @NotBlank @Size(max = 128) String account,
+            @Size(max = 128) String account,
             @NotNull @Min(1) Integer extraConcurrency,
             @NotNull @Min(MIN_TTL_SECONDS) @Max(MAX_TTL_SECONDS) Long ttlSeconds,
-            @NotBlank @Size(max = 255) String reason) {}
+            @NotBlank @Size(max = 255) String reason)
+    {
+        private TenantExtraInput
+        {
+            account = account == null || account.isBlank() ? null : account.strip();
+        }
+    }
 
     /** A null cap leaves the group's own value in force. */
     private record CreateInput(
@@ -169,11 +176,18 @@ public final class QuotaOverrideHandler
     long create(Handle h, ConsoleUser user, JsonNode body)
     {
         if (body.hasNonNull("engine") || body.hasNonNull("extraConcurrency") || (body.hasNonNull("tenant") && !body.hasNonNull("resourceGroup"))) {
-            user.requirePlatformAdmin("授予账号租户额外并发");
+            user.requirePlatformAdmin("授予租户额外并发");
             if (GROUP_FIELDS.stream().anyMatch(body::hasNonNull)) {
                 throw ApiException.invalid("resourceGroup", "租户额外并发和资源组提额必须分别申请");
             }
             TenantExtraInput grant = Validation.bind(body, TenantExtraInput.class);
+            if (grant.account() == null) {
+                for (var field : body.properties()) {
+                    if (!field.getValue().isNull() && !TENANT_EXTRA_FIELDS.contains(field.getKey())) {
+                        throw ApiException.invalid(field.getKey(), "共享提额中有无法识别的字段，请核对字段名");
+                    }
+                }
+            }
             return saveTenantExtra(h, user, null, grant.tenant(), grant.engine(), grant.account(), grant.extraConcurrency(),
                     grant.ttlSeconds(), null, grant.reason());
         }
@@ -233,7 +247,7 @@ public final class QuotaOverrideHandler
             if (expiry == null) {
                 throw ApiException.conflict("NOT_RESTORABLE", "授权记录缺少到期时间，不能恢复");
             }
-            saveTenantExtra(h, user, id, value.path("tenant").asText(), value.path("engine").asText(), value.path("account").asText(),
+            saveTenantExtra(h, user, id, value.path("tenant").asText(), value.path("engine").asText(), text(value, "account"),
                     value.path("extraConcurrency").intValue(), 0L, expiry, value.path("reason").asText());
             return;
         }
@@ -292,11 +306,12 @@ public final class QuotaOverrideHandler
         boolean overlaps = h.createQuery("""
                         SELECT EXISTS(SELECT 1 FROM uqp_quota_override WHERE extra_concurrency IS NOT NULL
                           AND grant_tenant = :tenant AND engine = :engine
-                          AND account = :account AND expires_at > :now)
+                          AND account IS NOT DISTINCT FROM :account AND expires_at > :now)
                         """)
                 .bind("tenant", tenant).bind("engine", engine).bind("account", account).bind("now", now).mapTo(Boolean.class).one();
         if (overlaps) {
-            throw ApiException.conflict("ACTIVE_TENANT_EXTRA", "该账号在此租户及引擎上已有有效授权，请先撤销或等待到期");
+            throw ApiException.conflict("ACTIVE_TENANT_EXTRA", (account == null ? "此租户及引擎已有有效的共享授权" : "该账号在此租户及引擎上已有有效授权")
+                    + "，请先撤销或等待到期");
         }
         h.createUpdate("INSERT INTO uqp_tenant_quota_protection (tenant, engine) VALUES (:tenant, :engine) ON CONFLICT DO NOTHING")
                 .bind("tenant", tenant).bind("engine", engine).execute();

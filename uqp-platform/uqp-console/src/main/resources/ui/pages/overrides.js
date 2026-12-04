@@ -6,7 +6,7 @@ import { dataTable, loadingBlock, errorBlock, emptyContent, toolbar } from '../c
 import { tip } from '../components/tip.js';
 import { Form, numberInput, selectInput, radioGroup, segmented, textInput, textArea, withSuffix } from '../components/form.js';
 import { durationInput } from '../components/duration-input.js';
-import { fmtLeft, fmtClock, fmtDateTime, fmtFull, fmtLimitSec, fmtConcLimit, fmtNum, isTenantConcurrency, label, ENGINE_LABEL } from '../lib/format.js';
+import { fmtLeft, fmtClock, fmtDateTime, fmtFull, fmtLimitSec, fmtConcLimit, fmtNum, isTenantConcurrency, overrideAudience, label, ENGINE_LABEL } from '../lib/format.js';
 
 const MAX_TTL = 30 * 86400;
 
@@ -31,7 +31,7 @@ export async function render(root) {
   const addBtn = btn('新建临时提额', () => openCreatePanel(groups, load), { kind: 'primary', disabled: true });
   const page = pageHeader(root, {
     title: '临时提额',
-    desc: '查看临时调整的资源组上限和租户专属并发，到期自动恢复。',
+    desc: '临时调整资源组上限，或为租户增加指定引擎的并发数，到期自动恢复。',
     actions: [addBtn],
   });
   const view = segmented({
@@ -66,7 +66,7 @@ export async function render(root) {
 
 /** “全组并发：10 个 改为 15 个” */
 function changes(o, groupsByName) {
-  if (isTenantConcurrency(o)) return `增加 ${fmtNum(o.extraConcurrency)} 个专属并发`;
+  if (isTenantConcurrency(o)) return `增加 ${fmtNum(o.extraConcurrency)} 个${o.account ? '专属' : '共享'}并发`;
   const g = isActive(o) ? groupsByName[o.resourceGroup] : null;
   const parts = [];
   for (const f of FIELDS) {
@@ -88,9 +88,9 @@ function overridesTable(list, groups, reload, showExpired) {
     empty: emptyContent(showExpired ? '最近 7 天没有临时提额。' : '现在没有生效中的临时提额。'),
     columns: [
       { label: '适用范围', render: (o) => isTenantConcurrency(o)
-        ? [h('span', { class: 'strong' }, tenantName(o.tenant)), sub(`${label(ENGINE_LABEL, o.engine)} · 租户专属并发`)]
+        ? [h('span', { class: 'strong' }, tenantName(o.tenant)), sub(`${label(ENGINE_LABEL, o.engine)} · 租户并发`)]
         : [h('span', { class: 'strong' }, o.resourceGroup), showTenantColumn() ? sub(tenantName(o.tenant)) : null] },
-      { label: '对谁', render: (o) => (o.account ? `账号 ${o.account}` : '全组') },
+      { label: '对谁', render: overrideAudience },
       { label: '调整', render: (o) => changes(o, byName) },
       {
         label: '时间',
@@ -107,7 +107,7 @@ function overridesTable(list, groups, reload, showExpired) {
 }
 
 function overrideTarget(o) {
-  if (isTenantConcurrency(o)) return `${tenantName(o.tenant)} · ${label(ENGINE_LABEL, o.engine)} · 账号 ${o.account}`;
+  if (isTenantConcurrency(o)) return `${tenantName(o.tenant)} · ${label(ENGINE_LABEL, o.engine)} · ${overrideAudience(o)}`;
   return o.account ? `${o.resourceGroup} 的账号 ${o.account}` : `${o.resourceGroup} 全组`;
 }
 
@@ -116,7 +116,7 @@ async function endEarly(o, reload) {
   const ok = await confirmAction({
     title: '提前结束这条临时提额？',
     message: isTenantConcurrency(o)
-      ? `${who} 将失去本次增加的 ${fmtNum(o.extraConcurrency)} 个专属并发。已运行的查询继续执行。`
+      ? `${who} 的额外并发将减少 ${fmtNum(o.extraConcurrency)} 个。已运行的查询继续执行。`
       : `${who}的上限回到原来的值；用量已经超过原上限时，新查询会马上被拒绝。`,
     confirmText: '提前结束',
   });
@@ -135,7 +135,7 @@ function openCreatePanel(groups, reload) {
   const def = groups.find((g) => g.isDefault);
   const form = new Form();
   const scopes = [{ value: 'group', label: '全组' }, { value: 'account', label: '一个账号' }];
-  if (state.platformAdmin) scopes.push({ value: 'tenant', label: '租户专属并发' });
+  if (state.platformAdmin) scopes.push({ value: 'tenant', label: '租户并发' });
   form.add('scope', radioGroup({ options: scopes, value: 'group' }), { label: '对谁提额' });
   form.add('resourceGroup', selectInput({
     options: [{ value: '', label: '请选择' }, ...groups.map((g) => ({ value: g.name, label: g.isDefault ? `${g.name}（默认）` : g.name }))],
@@ -152,15 +152,15 @@ function openCreatePanel(groups, reload) {
       options: [{ value: '', label: '请选择' }, { value: 'trino', label: 'Trino' }, { value: 'spark', label: 'Spark' }],
     }), { label: '引擎', required: true, showIf: tenantOnly });
   }
-  form.add('account', textInput({ placeholder: '账号名', maxLength: 128 }), {
+  const account = form.add('account', textInput({ placeholder: '账号名', maxLength: 128 }), {
     label: '账号',
     required: true,
     showIf: (v) => v.scope !== 'group',
+    hintIf: (v) => v.scope === 'tenant' ? '选填。留空时全租户共享新增并发，填写后仅该账号能使用。' : '',
   });
   if (state.platformAdmin) {
     form.add('extraConcurrency', withSuffix(numberInput({ min: 1, max: 2147483647, placeholder: '正整数' }), '个'), {
-      label: '增加的专属并发', required: true, showIf: (v) => v.scope === 'tenant',
-      hint: '仅供这个账号在所选租户和引擎使用。',
+      label: '增加的并发数', required: true, showIf: (v) => v.scope === 'tenant',
     });
   }
 
@@ -208,8 +208,12 @@ function openCreatePanel(groups, reload) {
 
   // 名字和“现在是多少”随资源组、对谁提额变化。
   let lastScope = null;
+  const accountRequired = account.el.querySelector('.req');
   const refreshRows = () => {
     const v = form.rawValues();
+    account.required = v.scope === 'account';
+    accountRequired.hidden = !account.required;
+    account.control.input.setAttribute('aria-required', String(account.required));
     caps.hidden = v.scope === 'tenant';
     const g = byName[v.resourceGroup];
     const perAccount = v.scope === 'account';
@@ -238,7 +242,7 @@ function openCreatePanel(groups, reload) {
     onSubmit: async (v) => {
       const body = { ttlSeconds: v.ttlSeconds, reason: v.reason };
       if (v.scope === 'tenant') {
-        Object.assign(body, { tenant: v.tenant, engine: v.engine, account: v.account, extraConcurrency: v.extraConcurrency });
+        Object.assign(body, { tenant: v.tenant, engine: v.engine, account: v.account || null, extraConcurrency: v.extraConcurrency });
       } else {
         Object.assign(body, { resourceGroup: v.resourceGroup, account: v.scope === 'account' ? v.account : null });
         for (const f of FIELDS) body[f.key] = isNil(v[f.key]) ? null : v[f.key];

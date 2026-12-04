@@ -6,7 +6,7 @@ import { h, sub, query, btn, enc } from '../lib/dom.js';
 import { dataTable, loadingBlock, errorBlock, emptyContent, toolbar } from '../components/table.js';
 import { selectInput } from '../components/form.js';
 import {
-  fmtDateTime, fmtFull, fmtSec, fmtMs, fmtBytes, fmtNum, fmtLimitSec, fmtConcLimit, fmtQuota, fmtOperator, label, isTenantConcurrency,
+  fmtDateTime, fmtFull, fmtSec, fmtMs, fmtBytes, fmtNum, fmtLimitSec, fmtConcLimit, fmtQuota, fmtOperator, label, isTenantConcurrency, overrideAudience,
   WORKLOAD_LABEL, ENGINE_LABEL, ENTRY_LABEL, LEVEL_LABEL, STATUS_LABEL, STRATEGY_LABEL, OWNER_TYPE_LABEL, METER_LABEL,
 } from '../lib/format.js';
 
@@ -57,7 +57,7 @@ const actionLabel = (a) => ACTION_LABEL[a] || a || '—';
 
 const FIELD_LABEL = {
   id: '编号', name: '名称', tenant: '租户', isDefault: '默认资源组',
-  maxConcurrency: '全组并发', maxConcurrencyPerAccount: '每账号并发', extraConcurrency: '增加的专属并发',
+  maxConcurrency: '全组并发', maxConcurrencyPerAccount: '每账号并发', extraConcurrency: '增加的并发数',
   cpu1dSec: '今天 Trino CPU', cpu7dSec: '近 7 天 Trino CPU', accountCpu1dSec: '每账号今天 Trino CPU', accountCpu7dSec: '每账号近 7 天 Trino CPU',
   spark1dSec: '今天 Spark', spark7dSec: '近 7 天 Spark', accountSpark1dSec: '每账号今天 Spark', accountSpark7dSec: '每账号近 7 天 Spark',
   trinoMaxRunTimeSec: 'Trino 最长运行', trinoMaxCpuTimeSec: 'Trino 最多用 CPU', trinoMaxScanBytes: 'Trino 最多扫描',
@@ -204,9 +204,13 @@ function detailView(detail, type) {
     if (!changed.length && !others.length) return h('span', { class: 'muted' }, '内容没变');
     return detailBlock(changed.length ? `改了 ${changed.length} 项` : '查看内容', [...changed, ...others]);
   }
-  const shown = Object.entries(after || before)
+  const record = after || before;
+  const shown = Object.entries(record)
     .filter(([, v]) => v !== null && v !== undefined && !(Array.isArray(v) && !v.length))
     .map(([k, v]) => [fieldName(k, type), showValue(k, v, type)]);
+  if (type === 'quota-override' && isTenantConcurrency(record) && !record.account) {
+    shown.unshift(['适用账号', overrideAudience(record)]);
+  }
   return detailBlock(after ? '新建的内容' : '删除前的内容', [...shown, ...others]);
 }
 
@@ -231,7 +235,7 @@ function objectName(e) {
   const ds = (cid) => (cid === '*' ? '其余数据源' : `数据源 ${cid}`);
   switch (e.targetType) {
     case 'quota-override':
-      if (isTenantConcurrency(x)) return `${tenantName(x.tenant || e.tenant)} · ${label(ENGINE_LABEL, x.engine)} · 账号 ${x.account}`;
+      if (isTenantConcurrency(x)) return `${tenantName(x.tenant || e.tenant)} · ${label(ENGINE_LABEL, x.engine)} · ${overrideAudience(x)}`;
       if (isObj(x) && x.resourceGroup) return `${x.resourceGroup}${x.account ? ` · 账号 ${x.account}` : ' · 全组'}`;
       return id;
     case 'rule':

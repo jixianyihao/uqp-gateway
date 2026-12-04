@@ -9,7 +9,8 @@ sql -c "CREATE SCHEMA $schema"
 trap 'sql -c "DROP SCHEMA $schema CASCADE" >/dev/null' EXIT
 export PGOPTIONS="-c search_path=$schema"
 migrations="$here/../../uqp-console/src/main/resources/db/migration"
-sql -f "$migrations/V1__console_tables.sql" -f "$migrations/V2__older_databases.sql" -f "$migrations/V3__tenant_extra_concurrency.sql"
+sql -f "$migrations/V1__console_tables.sql" -f "$migrations/V2__older_databases.sql" \
+    -f "$migrations/V3__tenant_extra_concurrency.sql" -f "$migrations/V4__tenant_shared_extra_concurrency.sql"
 
 bootstrap() {
     sql -v namespace=test-namespace -v cluster_domain=kube.test -v spark_pool=team_pool -v initial_pool_concurrency=9 \
