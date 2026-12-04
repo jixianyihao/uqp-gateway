@@ -73,6 +73,8 @@ Helm 连集群发布时需要在此命名空间读取 StatefulSet；发现旧控
 
 2026-12-04 在独立 Kubernetes 1.36.1 集群用 Helm 4.3.2 验证了全新安装、升级、回滚和 0.1.0 ↔ 0.2.0 迁移。三个旧控制器有副本或有残留 Pod 时，升级按预期被拒绝。两个命名空间共检查九个 revision，每次都用真实 Parser 的 HTTP 接口解析出 `sales.orders`。其余七个工作负载在该集群验证了资源规格；生产连通性由放量前的五引擎探针覆盖。Helm 3.22.1 与 4.3.2 均通过本地打包和渲染回归。
 
+另一次运行时验收使用三个真实 Gateway、两个池共三个 DB Adapter、MySQL 8.4 和 Redis 7。Redis 停机后，冷启动的 Gateway 仍能完成 320 行、7 页、约 5 MiB 的既有查询。拒绝的新查询返回 `503 ADAPTER_OWNER_UNAVAILABLE`，MySQL 日志中执行次数为 0。替换原 Adapter 后，该查询返回 `410 ADAPTER_OWNER_GONE`，另一池继续取页。四条已接纳 SQL 各只执行一次，同页、末页重取以及跨 Gateway 取消也通过。该测试用隔离 Docker DNS 模拟 Headless Service，现场需另验托管 Redis 主从切换。[复现脚本](tests/real_adapter_owner.py)
+
 ## 从源码构建
 
 在干净的工作目录构建，构建脚本会使用该目录的 `target/image-context` 和本地镜像标签文件。Windows 工作站需要 PowerShell 和 Docker。以下命令从项目根目录生成供两组 Gateway、三组 Adapter、Console、解析器和计量器使用的五个镜像。
@@ -139,6 +141,16 @@ python verify_engines.py engine-probes.json --cli /opt/uqp/bd-cli.jar
 ```
 
 已安装 `bd-cli` 时可省略 `--cli`。脚本只需要 Python 标准库；凭据由 CLI 从运行环境读取。它向同一网关执行一次 `SHOW CATALOGS`，核对每个目录的 `Engine`，再用只读 Agent 模式查询五个真实后端。标准输出是一份 JSON 报告，包含各引擎的目录、查询 ID 和结果。任何目录缺失、类型错误、查询失败、超时、截断或结果不符都会返回非零退出码，其他可用引擎仍会接受检查。目录查询失败则整次验收失败。运行不需要 kubectl 或集群管理权限。
+
+2026-12-04 在隔离的本地环境用发布构建分别连接了以下五种引擎。现场验收应使用上面的脚本覆盖生产入口、租户授权和实际目录。
+
+| 引擎 | 已验证的行为 |
+| --- | --- |
+| Doris 4.1.3 | 两台 Gateway 交替取页，9 个数据页返回 0 到 999999 共 100 万个整数。逐行连续，总和为 499999500000。Redis 7 中该查询的一条归属记录占 208 字节。另用 320 行、每行 16 KiB 的结果验证了末页重试。 |
+| MySQL 8.4 | Redis 停机后，新启动的 Gateway 取完原查询的 7 页。新查询被拒绝，数据库执行次数为 0。原 Adapter 被替换后，旧查询返回 410。[故障验收与复现](#adapter-迁移) |
+| ClickHouse 26.8.52.10 | 两台 Gateway 交替取回 320 行、约 5 MiB 的结果，共 6 页。逐页校验内容哈希，并重复取回末页。 |
+| Spark Connect 4.3.0 | 扫描和 shuffle 查询的 Redis 归属均与执行 Adapter 的 `/livez` 一致。Connect 在线时，Kafka 和 Iceberg 中的 executor CPU 分别为 552 ms 和 750 ms，与原生任务事件汇总按毫秒取整后相符。[测试条件与采集延迟](../usage-archive/README.md) |
+| Trino 484 | 网站入口的原生 Trino 查询返回 1536 行。关闭 Redis 后，冷启动的 Gateway 取完剩余 1409 行；随后新提交的 `SELECT 73` 也跨 Gateway 取回了 73。使用原生查询 ID，归属 Redis 的读取次数为 0。 |
 
 ## 离线渲染
 
