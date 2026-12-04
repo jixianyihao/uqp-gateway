@@ -2,7 +2,13 @@
 
 基于开源 `trino-gateway` 构建的企业级统一多引擎查询网关与治理平台：人工、调度作业、AI Agent 与网站应用通过标准 Trino 协议（及自研 `bd-cli`）统一查询 **Trino**、**Spark（Spark Connect）** 及扩展库（**MySQL / ClickHouse / Doris**）。认证、表级权限、租户配额、资源组限流、路由选路与审计全部收口在网关与控制台，底层引擎只信任网关签名并专注执行。
 
-Spark Connect 的 executor CPU 可通过外置 Driver listener 在线采集。每条查询结束后异步发 Kafka，下一轮归档即可从 Iceberg 查询，Connect 服务继续运行。生产 Connect 目标为 4.3.0，各版本的验收结果分别记录。[生产部署](docs/production-deployment.md#5-租户-spark-connect-池) · [采集配置与本地实测](uqp-platform/deploy/usage-archive/README.md#spark-connect-在线-stage-cpu)
+## Kubernetes 生产部署
+
+1. 准备公共 PostgreSQL、Redis、Kafka、HMS、对象存储和企业权限服务，按租户配置 Spark Connect 池。[生产部署与企业接入手册](docs/production-deployment.md)
+2. 在已有命名空间准备 ConfigMap 和 Secret，用五个发布镜像的 digest 填写 `release.json`，生成工作负载、Service、网络策略和中断预算。[K8s 安装目录与发布参数](uqp-platform/deploy/k8s-production/README.md#离线渲染)
+3. 用目标集群的 server-side dry run 审核清单，再通过 GitOps 或 kubectl 发布，初始化拓扑并运行五引擎探针。[首次上线、验收与放量](docs/production-deployment.md#6-首次上线与放量)
+
+Spark Connect 的 executor CPU 可通过外置 Driver listener 在线采集。每条查询结束后异步发 Kafka，下一轮归档即可从 Iceberg 查询，Connect 服务继续运行。生产 Connect 目标为 4.3.0。[采集配置与本地实测](uqp-platform/deploy/usage-archive/README.md#spark-connect-在线-stage-cpu)
 
 ---
 
@@ -172,6 +178,7 @@ sequenceDiagram
 | [概要设计（HLD）](docs/unified-query-gateway-hld-v2.md) | 术语表、分层架构、身份认证、查询链路、租户与资源组治理、网站模式、审计与 SPI 边界 |
 | [详细设计（LLD）](docs/unified-query-gateway-lld-v2.md) | 内核扩展点、双模式配置、Redis Lua 占位与计量、Adapter / Console / Parser / `bd-cli` 实现规约 |
 | [开发与运维指南](uqp-platform/README.md) | 模块职责、构建部署、单元测试与 E2E、控制台登录、日常运维与排障 |
+| [Kubernetes 生产部署](docs/production-deployment.md) | 公共中间件、权限与租户对接、Spark 池安装、灰度、扩缩容和回滚 |
 | [本机 K8s 部署与安全手册](uqp-platform/deploy/k8s-local/README.md) | `docker-desktop` 部署顺序、证书与密钥轮换、NetworkPolicy、指标告警与演示租户初始化 |
 
 ---
@@ -187,6 +194,7 @@ sequenceDiagram
 | `uqp-platform/uqp-sql-parser/` | 非 Trino SQL 解析服务（Python + sqlglot） |
 | `uqp-platform/bd-cli/` | 基于官方 `trino-cli` 484 的增强命令行（支持 `--cid` 与 `--agent`） |
 | `uqp-platform/deploy/k8s-local/` | 本机 Kubernetes（`docker-desktop`）清单、Dockerfile、构建部署与端到端测试脚本 |
+| `uqp-platform/deploy/k8s-production/` | 生产清单渲染、拓扑初始化、镜像移交及五引擎上线验收 |
 | `docs/` | 概要设计（HLD）与详细设计（LLD） |
 | `.agents/skills/` | 面向 Agent 的 CLI + Skill 工作流定义 |
 

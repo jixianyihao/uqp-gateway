@@ -13,7 +13,7 @@
 | 企业身份与权限团队 | SSO 校验地址和 audience、HR 组织接口、账号角色和表授权接口、联调账号、允许和拒绝样例 | 分析 Gateway、Console |
 | 数据与对象存储团队 | Trino 协调器及其转发验签、完成事件 listener；MySQL、Doris、ClickHouse 地址和业务账号；Hive Metastore URI、自建 S3 endpoint、region、bucket/prefix、租户 AK/SK 或等价身份 | Trino 转发组、DB Adapter、Spark 租户池 |
 
-基础清单含 5 个 Deployment（两个 Gateway、Console、SQL Parser、Usage Meter）及 3 个 StatefulSet（分析 DB、网站 DB、Spark Adapter）。示例每个 2 副本，合计 16 个应用 Pod，租户的 Spark Driver/Executor 另计。PG 保存配置，Redis 保存在线配额，分页结果依附处理查询的 Adapter Pod。需要长期查询和对账时，另部署用量归档 CronJob 及收据接收器，复用公共 Kafka、HMS 和 S3。历史明细、补录收据和归档位点均可保存在集群外，无须 K8s 持久卷。[基础渲染器](../uqp-platform/deploy/k8s-production/render.py) · [历史用量部署与恢复](../uqp-platform/deploy/usage-archive/README.md)
+基础清单含 5 个 Deployment（两个 Gateway、Console、SQL Parser、Usage Meter）及 3 个 StatefulSet（分析 DB、网站 DB、Spark Adapter）。示例每个 2 副本，合计 16 个应用 Pod，租户的 Spark Driver/Executor 另计。PG 保存配置，Redis 保存在线配额，分页结果依附处理查询的 Adapter Pod。长期用量按 Kafka → 归档 CronJob → Iceberg 部署，复用公共 Kafka、HMS 和 S3。集群外存放明细和归档位点。当前 CronJob 示例附带收据目录参数；采用 Kafka 单源时移除 `--reconcile-dir` 及其值即可。若旧作业启用了双源，应先排空旧收据，再按归档说明切换 checkpoint。额外的收据接收器适用于需要独立补账的部署。[基础渲染器](../uqp-platform/deploy/k8s-production/render.py) · [历史用量部署与恢复](../uqp-platform/deploy/usage-archive/README.md#查询与恢复)
 
 ## 2. 公共 Redis 选型
 
@@ -169,7 +169,7 @@ python verify_engines.py engine-probes.json --cli /opt/uqp/bd-cli.jar > verifica
 |---|---|
 | 五引擎和两入口 | 分析验收脚本退出 0，五条业务探针均有真实返回和后端 query ID。网站用独立 SERVING 账号和授权 CID 查已知记录、跟随下一页，并验证未授权 CID 被拒。 |
 | 租户与权限 | 通过第 4 节正反例、Spark 跨池拒绝和本池成功查询，目标 K8s CNI 的隔离实际生效。核对转岗、账号吊销及表授权撤回后的生效时间。 |
-| 用量与依赖故障 | 用同一 query ID 对齐引擎终态、Redis 近期计数和 Iceberg 明细。受控环境中断 Kafka，验证已有 S3 收据能补入历史，再重复回放并核对用量。Redis 切主另测在途分页、重新准入和计数。若两个事件出口均未成功持久化，需查引擎的独立终态证据。[故障验收与在线补录](../uqp-platform/deploy/usage-archive/README.md#查询与恢复) |
+| 用量与依赖故障 | 用同一 query ID 对齐引擎终态、Kafka 事件和 Iceberg 明细，对计入在线配额的查询核对 Redis。重启归档并回放同一事件，验证按查询去重。Redis 切主另测在途分页、重新准入和计数。单源部署接受生产者在 Kafka 确认前异常退出时的尾部缺失；启用独立收据的环境另验 Kafka 漏投后的补录。[恢复说明](../uqp-platform/deploy/usage-archive/README.md#查询与恢复) |
 | 容量 | 按真实业务行宽测试 Doris 百万行和慢拉取，观察 Gateway 延迟、Adapter RSS/GC、缓存门槛、429、末页重试和连接回收。已有百万行基线为单列整数直达 Adapter，正式网关的小样本不能用作生产并发上限。 |
 
 ## 7. 扩缩容、监控和回滚
