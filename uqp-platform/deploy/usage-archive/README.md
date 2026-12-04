@@ -49,11 +49,20 @@ clickhouse-client --config-file /run/secrets/clickhouse-readonly.xml \
 
 ### Spark Connect 在线 stage CPU
 
-有真实计算 stage 的平台查询可以在 Connect 服务仍运行时得到 executor CPU。把 `uqp-spark-stage-listener.jar` 和 Kafka 客户端放入 Spark 4.0.5 Driver 的 classpath，在租户池启用 `io.uqp.spark.StageCpuListener`。实际 SQL 请求已包含 `uqp-<queryId>` 标签。Driver 按实际执行的 stage 汇总 executor CPU 纳秒，每个查询最多异步发送一条毫秒总值。归档查询把这项测量与 Adapter 的完成记录关联；Spark 占用毫秒仍由 Adapter 提供。[租户池配置](../../../docs/production-deployment.md#5-租户-spark-connect-池)
+有真实计算 stage 的平台查询可以在 Connect 服务仍运行时得到 executor CPU。生产目标池使用 Spark 4.3.0，对应的 Driver classpath 包含用 4.3.0 编译的 `uqp-spark-stage-listener.jar` 和 Kafka clients 3.9.2。在租户池启用 `io.uqp.spark.StageCpuListener`。实际 SQL 请求已包含 `uqp-<queryId>` 标签。Driver 累加实际执行的 stage CPU 纳秒，每个查询最多异步发送一条毫秒总值。归档将它与 Adapter 的完成记录关联，Spark 占用毫秒继续由 Adapter 提供。[租户池配置](../../../docs/production-deployment.md#5-租户-spark-connect-池) · [listener 构建说明](../../uqp-spark-stage-listener/README.md)
 
-首次启用需要滚动重启 Driver 一次。之后单条 SQL 成功完成、相关 stage 结束时即可发送 Kafka，Driver 可以继续服务。报表在归档成功消费 CPU 和完成事件后可见；默认调度间隔是五分钟，Kafka 积压和作业耗时会增加可见延迟。在本地验收中，两条 SQL 的 Kafka 及 Iceberg 读数分别是 255 ms、436 ms。读回两条记录时 Connect 服务仍在运行，随后才关闭测试服务，用 task 日志对照这两个数。[端到端验收脚本](tests/real_stage_cpu_e2e.py)
+首次启用时排空并重启 Driver。之后单条 SQL 成功完成、相关 stage 结束即可发送 Kafka。报表在归档消费 CPU 和完成事件后可见，默认调度间隔五分钟，积压和作业耗时会增加可见延迟。本地验收采用真实 Spark Connect 4.3.0、Kafka broker 3.9.0、Spark 4.0.5 归档作业和 Iceberg 1.10.2。扫描查询的 2 个 stage、7 个 task 合计 245,597,800 ns，shuffle 查询的 3 个 stage、10 个 task 合计 432,207,182 ns；换算后 **246 ms 和 432 ms** 均与 Kafka 及 Iceberg 读数相符。两条查询的 Adapter 占用时长分别为 2,508 ms 和 1,836 ms。验收在 Connect 运行期间读回两条记录，并覆盖 CPU 先到、后到、重复和错误账号。保留的 4.0.5 Connect 对照值为 255 ms、436 ms。[端到端验收脚本](tests/real_stage_cpu_e2e.py)
 
-Spark 4.0.5 性能对照采用本地 standalone 独立 Driver 和 Executor JVM、单客户端、25 万行分组聚合。两轮按关/开/开/关及其反向顺序共启动 8 个 Driver，每块预热 24 次、计时 60 次，各模式共 240 条。开启前后 P95 为 **423.82 → 425.56 ms**（+0.41%），Driver CPU 为 **387.21 → 363.38 CPU ms/查询**，平均使用 **1.245 → 1.226 核**。4 对区块的 P95 差值从 −20.54% 到 +11.67%，本机数据不足以判断性能变化的方向。开启组 240 条查询都产生了 Kafka 指标。归档作业未与基准争用 CPU。[复现脚本](tests/benchmark_stage_listener.py)
+本地性能对照使用 Spark standalone 的独立 Driver 和 Executor JVM，单客户端串行查询 25 万行并分组聚合。每个 Spark 版本分别按「关/开/开/关」和反向顺序启动 8 个 Driver，每块预热 24 次、计时 60 次，每种模式各 240 条。P95 取客户端从发起执行到读完结果的墙钟时长；CPU ms/查询用计时区间内 Driver 进程的用户态和内核态 CPU 时间除以查询数。该区间含逐查询会话释放，排除启动、预热和 Kafka 检查。平均核数用同一段累计 CPU 秒除以墙钟秒，各版本的归档作业在性能实验之外运行。[复现脚本](tests/benchmark_stage_listener.py)
+
+| Connect 版本 | 客户端 P95，关 → 开 | Driver CPU ms/查询，关 → 开 | Driver 平均核数，关 → 开 | 开启组有 CPU 指标的查询 |
+| --- | ---: | ---: | ---: | ---: |
+| **4.3.0，生产目标** | **385.00 → 379.32 ms（−1.48%）** | **351.46 → 353.58（+0.60%）** | **1.145 → 1.174** | 240/240 |
+| 4.0.5，历史对照 | 423.82 → 425.56 ms（+0.41%） | 387.21 → 363.38（−6.16%） | 1.245 → 1.226 | 240/240 |
+
+4.3.0 的 4 对相邻区块中，P95 差值从 −13.13% 到 +1.18%，Driver CPU ms/查询从 −4.79% 到 +6.74%。关停组 240 条查询均未产生监听器消息。单机串行数据说明这次负载上总体差值较小；生产峰值并发和 stage 完成速率需在目标池观测。
+
+在本目录复现 4.3.0 时，端到端脚本的 `--connect-image` 使用目标 Connect 镜像，`--expect-connect-version 4.3.0` 核对原生事件里的版本，`--spark-image` 使用带 Iceberg 和 Kafka connector 的归档镜像。性能脚本的 `--spark-image` 则使用 Connect 镜像，Driver 和 standalone Executor 将采用同一发行包。两个脚本均以 `--jar` 指向本次 4.3.0 编译件，以 `--output` 指向新的证据目录。依次运行端到端、性能对照，避免两个作业同时争用同一台机器。
 
 启用前先创建仅供该来源使用的 Kafka 主题，授予可信 Driver 写权限以及归档角色读权限。在 `uqp-usage-archive-settings` 中配置下列变量，由现有归档 CronJob 消费。为每个输入保留独立的持久 checkpoint。共享主题的所有写者必须处于同一信任边界；单池独立授权可配专用主题和 `UQP_STAGE_CPU_POOL`。
 
@@ -137,7 +146,7 @@ WHERE h.engine = 'SPARK' AND h.ended_at >= TIMESTAMP '2026-12-01 00:00:00'
 
 ## 部署归档作业
 
-在本目录构建归档镜像，推送到现场镜像仓库并将 [CronJob](cronjob.yaml) 的 image 换成该仓库的摘要。构建脚本校验依赖摘要，已有完整 JAR 缓存和基础镜像时可加 `--offline`。同时部署包含租户标签和 Spark 收据发送逻辑的当次 Gateway、Adapter 构建。
+在本目录构建归档镜像，推送到现场镜像仓库并在 CronJob 中使用镜像摘要。已验证的归档运行时为 Spark 4.0.5、Scala 2.13、Iceberg 1.10.2；Connect 4.3.0 Driver 通过 Kafka 与此作业交互。构建脚本校验依赖摘要，已有完整 JAR 缓存和基础镜像时可加 `--offline`。同时部署包含租户标签和 Spark 收据发送逻辑的当次 Gateway、Adapter 构建。[归档 CronJob](cronjob.yaml)
 
 ```sh
 python build_image.py --tag uqp-usage-archive:site --cache /var/cache/uqp-archive-jars

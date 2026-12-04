@@ -73,7 +73,7 @@ SELECT current_database(), current_schema(), current_user;
 
 ## 5. 租户 Spark Connect 池
 
-生产 Connect 版本目标为 **Apache Spark 4.3.0**。本节原有镜像、Iceberg 依赖组合与文中本地端到端及性能数据的验收基线是 **4.0.5**。发布 4.3 时应使用与目标 Spark/Scala 版本匹配的 Connect、Iceberg 运行包和 listener，并在这一组合上验收查询、CPU 事件及归档。Driver 采集与读取 Iceberg 的归档作业可以各自升级。[Spark 4.3.0 发布说明](https://spark.apache.org/releases/spark-release-4-3-0.html)
+生产 Connect 池使用 **Apache Spark 4.3.0、Scala 2.13**。本地用官方发行包验证了真实查询经 Kafka 进入 Iceberg：4.3.0 Driver 上报 CPU，独立归档作业使用 **Spark 4.0.5 和 Iceberg 1.10.2**。两条查询在 Driver 运行期间读出的 executor CPU 为 246 ms、432 ms，均与原生 task 事件逐项求和一致。Driver 首次启用 listener 时需要重启；之后每条查询完成即可发送。[Spark 4.3.0 发布说明](https://spark.apache.org/releases/spark-release-4-3-0.html) · [验收与性能口径](../uqp-platform/deploy/usage-archive/README.md#spark-connect-在线-stage-cpu)
 
 每个隔离租户使用一个常驻 Connect Driver、一个专属 Spark Adapter 组和一把独立 token。Driver/Executor 由 UQP 计算平台团队部署；Hive Metastore 和 S3 只提供连接。首版用一个 Driver 和固定 Executor 数量。当前 UQP 渲染器只创建首组 Adapter，以下池部署参数由现场 GitOps 管理。
 
@@ -84,7 +84,7 @@ SELECT current_database(), current_schema(), current_user;
 | 网络 | Connect 客户端端口只允许本池 Adapter。按端口分开放行池内 Driver RPC、BlockManager、Executor 间 shuffle、DNS、K8s API、HMS 和 S3。验证实际 CNI 阻断普通 Pod 和其他租户访问，同时允许本池 Executor 回连 Driver。 |
 | S3 权限 | 由数据团队为每租户分配 bucket/prefix 权限，查询账号按需授予 LIST/GET，承担写入的身份另约写权限。在 Driver 和 Executor 注入同一租户的 AWS 身份；S3 凭据、Connect token 和企业用户 token 各自独立。 |
 
-以下为 Driver 容器前台入口。由 Pod 注入 `POD_NAME`、`POD_NAMESPACE`（Downward API）、`DRIVER_DNS`（本池 Headless Service DNS）、`SPARK_IMAGE`（执行镜像 digest）；池参数文件只存非敏感配置。Driver 和 Executor 都使用固定依赖的内部镜像，包内包含 Spark 4.0.5、Scala 2.13、`iceberg-spark-runtime-4.0_2.13` 与 `iceberg-aws-bundle` 1.10.2。[Spark 官方启动脚本](https://github.com/apache/spark/blob/v4.0.5/sbin/start-connect-server.sh) · [Kubernetes client mode](https://spark.apache.org/docs/4.0.5/running-on-kubernetes.html#client-mode-networking)
+以下为 Driver 容器前台入口。由 Pod 注入 `POD_NAME`、`POD_NAMESPACE`（Downward API）、`DRIVER_DNS`（本池 Headless Service DNS）和 `SPARK_IMAGE`（执行镜像 digest）。池参数文件只存非敏感配置。Driver 和 Executor 采用相同 Spark 4.3.0 发行版本。首参数 `--wait` 使启动脚本在前台运行，便于 K8s 管理进程生命周期。[Spark 4.3.0 启动脚本](https://github.com/apache/spark/blob/v4.3.0/sbin/start-connect-server.sh) · [Kubernetes client mode](https://spark.apache.org/docs/4.3.0/running-on-kubernetes.html#client-mode-networking)
 
 ```bash
 exec /opt/spark/sbin/start-connect-server.sh --wait \
@@ -96,7 +96,7 @@ exec /opt/spark/sbin/start-connect-server.sh --wait \
   --conf "spark.kubernetes.container.image=${SPARK_IMAGE:?}"
 ```
 
-示例池参数如下，HMS、S3 地址、region 及寻址方式以提供方确认为准。Driver Pod 用 `secretKeyRef` 把租户 S3 Secret 注入 `AWS_ACCESS_KEY_ID`、`AWS_SECRET_ACCESS_KEY`；下列配置使 Executor 从同命名空间同一 Secret 获取对应值。私有 HTTPS CA 同时加入访问 S3 的 Driver 和 Executor 信任库。S3 兼容性验收要从已登记的 Iceberg 小表读取已知值；有写权限的测试前缀可另做写入后逐字节读回。
+基础池参数如下。
 
 ```properties
 spark.driver.bindAddress                          0.0.0.0
@@ -108,6 +108,13 @@ spark.connect.session.manager.defaultSessionTimeout 4h
 spark.ui.enabled                                  false
 spark.executor.instances                          1
 spark.kubernetes.authenticate.executor.serviceAccountName spark-executor
+```
+
+**租户池直接查询 Iceberg 表**需要与 Spark 4.3 匹配的 Iceberg 运行包。截至 2026-12-04，Apache Iceberg 在 Maven Central 发布的 Spark 4.x 运行包覆盖 4.0 和 4.1；本次生产目标池直读 HMS/S3 的组合尚待验收。已有适配 4.3 的现场运行包时，固定其版本与镜像摘要，在同一镜像读出已登记小表的已知值后，再启用下面的默认 catalog。历史用量归档继续使用它自己已验证的 4.0 运行包。[Iceberg 兼容矩阵](https://iceberg.apache.org/multi-engine-support/) · [Apache Iceberg 发行目录](https://repo.maven.apache.org/maven2/org/apache/iceberg/)
+
+HMS、S3 地址、region 及寻址方式以提供方为准。Driver Pod 通过 `secretKeyRef` 注入租户的 `AWS_ACCESS_KEY_ID`、`AWS_SECRET_ACCESS_KEY`，Executor 从同命名空间的租户 Secret 获取相应值。使用私有 HTTPS 端点时，Driver 和 Executor 均须信任其 CA。
+
+```properties
 spark.sql.defaultCatalog                          ice
 spark.sql.catalog.ice                             org.apache.iceberg.spark.SparkCatalog
 spark.sql.catalog.ice.type                        hive
@@ -121,11 +128,11 @@ spark.kubernetes.executor.secretKeyRef.AWS_ACCESS_KEY_ID     pool-s3:access-key
 spark.kubernetes.executor.secretKeyRef.AWS_SECRET_ACCESS_KEY pool-s3:secret-key
 ```
 
-此示例的 TLS 边车在 Pod 内转发至 `127.0.0.1:15002`，健康检查须走实际可达的入口。根据池预算设置 Driver/Executor 的 CPU、堆、堆外内存和临时磁盘。需要弹性时可启用 Executor 动态分配，显式设置 min/initial/max、shuffle tracking 并压测；Driver 重建后原会话与在途查询需要按失败处理。多个 Driver 并排挂在一个轮询 Service 后面不能保证会话连续。[Iceberg catalog 配置](https://iceberg.apache.org/docs/1.10.2/spark-configuration/) · [Iceberg S3 配置](https://iceberg.apache.org/docs/1.10.2/aws/) · [Spark 动态分配](https://spark.apache.org/docs/4.0.5/job-scheduling.html#dynamic-resource-allocation)
+此示例的 TLS 边车在 Pod 内转发至 `127.0.0.1:15002`，健康检查须走实际可达的入口。根据池预算设置 Driver/Executor 的 CPU、堆、堆外内存和临时磁盘。需要弹性时可启用 Executor 动态分配，显式设置 min/initial/max、shuffle tracking 并压测。Driver 重建后原会话与在途查询需要按失败处理，多个 Driver 共用轮询 Service 时仍需解决会话路由。[Iceberg catalog 配置](https://iceberg.apache.org/docs/latest/spark-configuration/) · [Iceberg S3 配置](https://iceberg.apache.org/docs/latest/aws/) · [Spark 4.3 动态分配](https://spark.apache.org/docs/4.3.0/job-scheduling.html#dynamic-resource-allocation)
 
 增加第二个池时，为新 Adapter 组分配独立 StatefulSet、Headless Service、selector、网络策略、池 URL、Secret、组名和全局唯一的小写字母数字 slug。在 Console 建池，通过元数据发布登记 `uqp_adapter_group` 中池名、StatefulSet、Headless DNS、端口 8080 和策略，再将租户允许池、默认资源组或匹配规则、Spark 数据源 CID 关联起来。首装 SQL 固定首组三个工作负载名；新增池使用单独的元数据变更。上线用 A 租户凭据访问 B 池应失败，用 A 的企业身份经 Gateway 访问自己池的 Iceberg 表应成功。
 
-**按查询采集 executor CPU（可选）**。随租户 Connect Driver 镜像装入匹配 Spark 4.0.5 的 listener JAR 和 Kafka 客户端。以下设置加入该池的 `spark-defaults.conf`，已有 `spark.extraListeners` 时把类名追加到列表。池名取平台配置中随 Adapter 完成事件上报的 `spark_pool`，来源标识与该环境的用量归档一致。Kafka 客户端的 TLS/SASL 属性文件通过 Driver 的只读 Secret 挂载。由平台维护的 Driver 身份写专用主题，历史归档身份具有读取权限。池间需要独立授权时给各池分配各自的主题。
+**按查询采集 executor CPU（可选）**。在租户 Driver 镜像装入用 Spark 4.3.0 编译的 listener JAR，以及 `kafka-clients-3.9.2.jar` 和它的运行时依赖。以下设置加入该池的 `spark-defaults.conf`，已有 `spark.extraListeners` 时把类名追加到列表。池名取 Adapter 完成事件上报的 `spark_pool`，来源标识与该环境的用量归档一致。Kafka 客户端 TLS/SASL 属性文件通过 Driver 的只读 Secret 挂载。Driver 身份写专用主题，归档身份只读。池间需要独立授权时给各池分配各自的主题。[构建与加载](../uqp-platform/uqp-spark-stage-listener/README.md)
 
 ```properties
 spark.extraListeners                 io.uqp.spark.StageCpuListener

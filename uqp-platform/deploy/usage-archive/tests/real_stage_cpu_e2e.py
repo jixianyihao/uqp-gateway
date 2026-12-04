@@ -7,6 +7,7 @@ Uses an internal Docker network and private, temporary container filesystems.
 import argparse
 from collections import defaultdict
 from contextlib import ExitStack
+import hashlib
 import json
 from pathlib import Path
 import sys
@@ -29,6 +30,7 @@ def inspect_warehouse(action):
     try:
         if action == "init":
             spark.sql("CREATE NAMESPACE ice.proof")
+            print("STAGE_CPU_ARCHIVE_VERSION=" + spark.version)
             return
         data = spark.sql(stage_cpu_history_sql(BASE, CPU))
         rows = data.select("query_id", "account", "tenant", "cid", "spark_pool", "state", "usage_ms",
@@ -193,7 +195,9 @@ def run(args):
                            "--from-beginning", "--max-messages", str(count), "--timeout-ms", "20000", timeout=30)
             return [json.loads(s) for s in data.splitlines() if s.strip()]
 
-        archive_job("Create isolated Iceberg namespace", check_script, "--inspect", "init")
+        setup_log = archive_job("Create isolated Iceberg namespace", check_script, "--inspect", "init")
+        archive_version = next(s.partition("=")[2] for s in setup_log.splitlines()
+                               if s.startswith("STAGE_CPU_ARCHIVE_VERSION="))
         queries["scan"] = first = query("scan")
         first_cpu = messages(CPU_TOPIC, 1)
         assert len(first_cpu) == 1 and first_cpu[0]["queryId"] == first
@@ -240,7 +244,8 @@ def run(args):
         for q in reference:
             assert reference[q]["cpu_ms"] == by_query[q]["sparkExecutorCpuMs"], (q, reference, sent)
         result = {"versions": {"spark": spark_version, "connect_image": connect_image, "broker_image": args.kafka_image,
-                               "archive_image": args.spark_image}, "queries": queries, "kafka": sent,
+                               "archive_spark": archive_version, "archive_image": args.spark_image,
+                               "listener_sha256": hashlib.sha256(jar.read_bytes()).hexdigest()}, "queries": queries, "kafka": sent,
                   "task_reference": reference, "iceberg_before_second_cpu": list(interim.values()),
                   "enriched_iceberg_before_connect_shutdown": final, "duplicate_and_wrong_account_checked": True}
         (evidence / "evidence.json").write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")

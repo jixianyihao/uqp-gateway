@@ -20,7 +20,7 @@ import org.slf4j.LoggerFactory;
 
 import java.util.Properties;
 
-/** Optional Spark 4.0.5 Driver listener. No network or per-task processing on this event thread. */
+/** Optional Spark Connect Driver listener. No network or per-task processing on this event thread. */
 public final class StageCpuListener extends SparkListener {
     private static final Logger LOG = LoggerFactory.getLogger(StageCpuListener.class);
     private final StageCpuPublisher publisher;
