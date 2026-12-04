@@ -1,0 +1,49 @@
+{{/* Runtime validation also protects installations that skip JSON schema validation. */}}
+{{- define "uqp.image" -}}
+{{- if not (regexMatch `^([a-z0-9-]+(\.[a-z0-9-]+)+(:[0-9]+)?|[a-z0-9-]+:[0-9]+)/[a-z0-9]+([._/-][a-z0-9]+)*@sha256:[0-9a-f]{64}$` .) -}}
+  {{- fail "an explicit registry/repository@sha256 digest is required for every enabled image" -}}
+{{- end -}}
+{{- . -}}
+{{- end -}}
+
+{{/* Validate a specific IPv4 or IPv6 network. Host bits in a prefix would widen
+     forwarding-header trust beyond the address the operator entered. */}}
+{{- define "uqp.checkProxyNetwork" -}}
+{{- $parts := splitList "/" . -}}
+{{- $addr := first $parts -}}
+{{- $error := printf "invalid or overly broad trusted proxy CIDR %q" . -}}
+{{- $bits := "" -}}
+{{- if contains ":" $addr -}}
+  {{- $v6 := splitList "::" $addr -}}
+  {{- if gt (len $v6) 2 -}}{{ fail $error }}{{- end -}}
+  {{- $left := compact (splitList ":" (first $v6)) -}}
+  {{- $right := list -}}
+  {{- if eq (len $v6) 2 -}}{{- $right = compact (splitList ":" (last $v6)) -}}{{- end -}}
+  {{- $groups := concat $left $right -}}
+  {{- $zeros := int (sub 8 (len $groups)) -}}
+  {{- if or (contains ":::" $addr) (and (hasPrefix ":" $addr) (not (hasPrefix "::" $addr))) (and (hasSuffix ":" $addr) (not (hasSuffix "::" $addr))) (and (eq (len $v6) 1) (ne $zeros 0)) (and (eq (len $v6) 2) (le $zeros 0)) -}}
+    {{- fail $error -}}
+  {{- end -}}
+  {{- range $halfIndex, $half := list $left $right -}}
+    {{- if eq $halfIndex 1 -}}{{- $bits = printf "%s%s" $bits (repeat (int (mul 16 $zeros)) "0") -}}{{- end -}}
+    {{- range $half -}}
+      {{- if not (regexMatch "^[0-9a-fA-F]{1,4}$" .) -}}{{ fail $error }}{{- end -}}
+      {{- $bits = printf "%s%016b" $bits (int64 (printf "0x%s" .)) -}}
+    {{- end -}}
+  {{- end -}}
+  {{- if hasPrefix (printf "%s%s" (repeat 80 "0") (repeat 16 "1")) $bits -}}{{ fail $error }}{{- end -}}
+{{- else -}}
+  {{- $v4 := splitList "." $addr -}}
+  {{- if ne (len $v4) 4 -}}{{ fail $error }}{{- end -}}
+  {{- range $v4 -}}
+    {{- if or (not (regexMatch "^(0|[1-9][0-9]{0,2})$" .)) (gt (atoi .) 255) -}}{{ fail $error }}{{- end -}}
+    {{- $bits = printf "%s%08b" $bits (atoi .) -}}
+  {{- end -}}
+{{- end -}}
+{{- if gt (len $parts) 2 -}}{{ fail $error }}{{- end -}}
+{{- if eq (len $parts) 2 -}}
+  {{- $prefix := last $parts -}}
+  {{- if or (not (regexMatch "^[1-9][0-9]{0,2}$" $prefix)) (gt (atoi $prefix) (len $bits)) -}}{{ fail $error }}{{- end -}}
+  {{- if contains "1" (substr (atoi $prefix) -1 $bits) -}}{{ fail $error }}{{- end -}}
+{{- end -}}
+{{- end -}}

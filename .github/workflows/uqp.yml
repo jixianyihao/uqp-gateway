@@ -86,7 +86,9 @@ jobs:
       - name: Validate production manifests and release tooling
         working-directory: uqp-platform/deploy/k8s-production
         run: |
+          helm version --short
           python -m pip install 'PyYAML>=6,<7'
+          python chart/generate_core.py --check
           python -m unittest discover -p 'test_*.py'
       - name: Verify local deployment and initialization
         working-directory: uqp-platform/deploy/k8s-local

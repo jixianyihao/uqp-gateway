@@ -1,0 +1,114 @@
+{{- if .Values.archive.enabled }}
+{{- $archive := .Values.archive }}
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: uqp-usage-archive
+  namespace: {{ .Release.Namespace | quote }}
+  labels:
+    app.kubernetes.io/name: uqp-usage-archive
+    app.kubernetes.io/instance: {{ .Release.Name | quote }}
+spec:
+  schedule: {{ $archive.schedule | quote }}
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 2
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 2
+      template:
+        metadata:
+          labels:
+            app: uqp-usage-archive
+            app.kubernetes.io/name: uqp-usage-archive
+            app.kubernetes.io/instance: {{ .Release.Name | quote }}
+        spec:
+          restartPolicy: Never
+          automountServiceAccountToken: false
+          {{- with .Values.imagePullSecrets }}
+          imagePullSecrets:
+            {{- range . }}
+            - name: {{ . | quote }}
+            {{- end }}
+          {{- end }}
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 185
+            runAsGroup: 185
+            fsGroup: 185
+            seccompProfile: {type: RuntimeDefault}
+          containers:
+            - name: archive
+              image: {{ include "uqp.image" $archive.image | quote }}
+              workingDir: /tmp
+              command: ["/opt/spark/bin/spark-submit"]
+              args:
+                - --master
+                - local[2]
+                - --driver-memory
+                - 1536m
+                - --properties-file
+                - /etc/uqp/archive/spark-defaults.conf
+                - --conf
+                - spark.sql.streaming.checkpointFileManagerClass=org.apache.spark.internal.io.cloud.AbortableStreamBasedCheckpointFileManager
+                - --py-files
+                - /opt/uqp/usage-archive/usage_events.py
+                - /opt/uqp/usage-archive/usage_archive.py
+                - kafka
+                - --source-id
+                - $(ARCHIVE_SOURCE_ID)
+                - --table
+                - $(ARCHIVE_TABLE)
+                - --bootstrap-servers
+                - $(ARCHIVE_BROKERS)
+                - --kafka-options
+                - /etc/uqp/archive/kafka-security.json
+                - --checkpoint
+                - $(ARCHIVE_CHECKPOINT)
+              env:
+                - name: HOME
+                  value: /tmp
+                {{- range $key := list "ARCHIVE_SOURCE_ID" "ARCHIVE_TABLE" "ARCHIVE_BROKERS" "ARCHIVE_CHECKPOINT" }}
+                - name: {{ $key }}
+                  valueFrom:
+                    configMapKeyRef: {name: {{ $archive.settingsConfigMap | quote }}, key: {{ $key }}}
+                {{- end }}
+                - name: UQP_ARCHIVE_PROFILE_PLAN
+                  valueFrom:
+                    configMapKeyRef: {name: {{ $archive.settingsConfigMap | quote }}, key: UQP_ARCHIVE_PROFILE_PLAN, optional: true}
+                {{- if $archive.stageCPU.enabled }}
+                {{- range $key := list "UQP_STAGE_CPU_TABLE" "UQP_STAGE_CPU_CHECKPOINT" "UQP_STAGE_CPU_TOPIC" "UQP_STAGE_CPU_POOL" }}
+                - name: {{ $key }}
+                  valueFrom:
+                    configMapKeyRef:
+                      name: {{ $archive.settingsConfigMap | quote }}
+                      key: {{ $key }}
+                      {{- if has $key (list "UQP_STAGE_CPU_TOPIC" "UQP_STAGE_CPU_POOL") }}
+                      optional: true
+                      {{- end }}
+                {{- end }}
+                {{- end }}
+                - name: AWS_ACCESS_KEY_ID
+                  valueFrom:
+                    secretKeyRef: {name: {{ $archive.s3Secret | quote }}, key: access-key}
+                - name: AWS_SECRET_ACCESS_KEY
+                  valueFrom:
+                    secretKeyRef: {name: {{ $archive.s3Secret | quote }}, key: secret-key}
+              resources:
+                requests: {cpu: "1", memory: 2Gi}
+                limits: {cpu: "2", memory: 3Gi}
+              securityContext:
+                readOnlyRootFilesystem: true
+                allowPrivilegeEscalation: false
+                capabilities: {drop: [ALL]}
+              volumeMounts:
+                - {name: settings, mountPath: /etc/uqp/archive, readOnly: true}
+                - {name: scratch, mountPath: /tmp}
+          volumes:
+            - name: settings
+              secret:
+                secretName: {{ $archive.configSecret | quote }}
+                defaultMode: 0440
+            - name: scratch
+              emptyDir: {}
+{{- end }}

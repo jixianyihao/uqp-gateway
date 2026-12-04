@@ -1,0 +1,50 @@
+{{- if or (gt (len .Release.Namespace) 63) (not (regexMatch "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$" .Release.Namespace)) -}}
+  {{- fail "the Helm release namespace must be a Kubernetes DNS label" -}}
+{{- end -}}
+{{- if and .Values.namespace (ne .Values.namespace .Release.Namespace) -}}
+  {{- fail "values.namespace must match the Helm release namespace (--namespace)" -}}
+{{- end -}}
+{{- $core := .Files.Get "files/core.yaml" | replace "uqp-helm-namespace" .Release.Namespace | fromYaml -}}
+{{- $objects := required "the chart is missing its generated core resources" $core.resources -}}
+{{- $configs := dict -}}
+{{- range $obj := $objects -}}
+  {{- if eq $obj.kind "ConfigMap" -}}
+    {{- $mode := trimSuffix "-config" (trimPrefix "uqp-gateway-" $obj.metadata.name) -}}
+    {{- $proxies := get $.Values.trustedProxyCidrs $mode | default (list) -}}
+    {{- range $proxies -}}{{ include "uqp.checkProxyNetwork" . }}{{- end -}}
+    {{- $line := "" -}}
+    {{- if $proxies -}}
+      {{- $line = printf "  uqp.access.trusted-proxy-cidrs: %s\n" (toYaml (join "," $proxies)) -}}
+    {{- end -}}
+    {{- $config := get $obj.data "config.yaml" | replace "@@UQP_TRUSTED_PROXIES@@\n" $line -}}
+    {{- $_ := set $obj.data "config.yaml" $config -}}
+    {{- $gateway := ternary "uqp-gateway-serving" "uqp-gateway" (eq $mode "serving") -}}
+    {{- $_ = set $configs $gateway (sha256sum $config) -}}
+  {{- end -}}
+{{- end -}}
+{{- range $obj := $objects -}}
+  {{- $name := $obj.metadata.name -}}
+  {{- if or (ne $obj.kind "PodDisruptionBudget") (ge (int (index $.Values.replicas $name)) 2) -}}
+    {{- $_ := set $obj.metadata "namespace" $.Release.Namespace -}}
+    {{- if has $obj.kind (list "StatefulSet" "Deployment") -}}
+      {{- $_ = set $obj.spec "replicas" (index $.Values.replicas $name) -}}
+      {{- $pod := $obj.spec.template.spec -}}
+      {{- $container := first $pod.containers -}}
+      {{- $_ = set $container "image" (include "uqp.image" (index $.Values.images $container.image)) -}}
+      {{- with index $.Values.resources $name -}}
+        {{- $_ = set $container "resources" (mergeOverwrite (deepCopy $container.resources) .) -}}
+      {{- end -}}
+      {{- if hasKey $configs $name -}}
+        {{- $meta := $obj.spec.template.metadata -}}
+        {{- $_ = set $meta "annotations" (merge (dict "checksum/uqp-gateway-config" (index $configs $name)) ($meta.annotations | default dict)) -}}
+      {{- end -}}
+      {{- with $.Values.imagePullSecrets -}}
+        {{- $refs := list -}}
+        {{- range . -}}{{- $refs = append $refs (dict "name" .) -}}{{- end -}}
+        {{- $_ = set $pod "imagePullSecrets" $refs -}}
+      {{- end -}}
+    {{- end }}
+---
+{{ toYaml $obj }}
+  {{- end }}
+{{- end }}

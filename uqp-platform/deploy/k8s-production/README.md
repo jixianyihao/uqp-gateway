@@ -4,6 +4,49 @@
 
 从 `k8s-local/apps` 读取工作负载和 Service，渲染两个网关、Console、两个 DB Adapter、一个 Spark Adapter、解析器、计量器以及相应的入站 NetworkPolicy。PostgreSQL、Redis、Kafka、Trino、Spark Connect、企业身份服务和生产命名空间均由环境提供。
 
+## Helm 发布
+
+从本目录使用 [UQP Chart](chart) 将 5 个 Deployment 和 3 个 StatefulSet 装进已有命名空间。默认每个工作负载 2 个副本。Service 和 Adapter 的稳定 DNS 名已与平台拓扑约定，每个命名空间部署一份 UQP release。发布前由运维团队准备好[配置、证书和凭据](#配置输入)，将私库拉取权限交给工作负载，并为实际入口和监控设置[允许访问的命名空间标签](#网络与缓存)。
+
+复制 `release.example.json` 为 `release.json`，填入目标命名空间和五个镜像在生产 registry 中的真实 digest。该 JSON 可直接作为 Helm values 使用。以下示例将完整配置保存在这一个文件中。如果将环境覆盖项放在第二份文件，每次 lint、template、安装和升级都传入同一套有序参数，例如 `-f release.json -f site.yaml`。漏传第二份文件会使其中的归档开关等设置回到默认值。命令中的 `CTX` 是目标 Kubernetes context，`NS` 与发布文件的 `namespace` 一致。首次安装期间保持业务入口关闭。
+
+```bash
+: "${CTX:?目标集群 context}" "${NS:?目标命名空间}"
+helm lint ./chart -n "$NS" -f release.json
+helm template uqp ./chart -n "$NS" -f release.json |
+  kubectl --context "$CTX" -n "$NS" apply --dry-run=server -f -
+helm upgrade --install uqp ./chart --kube-context "$CTX" -n "$NS" -f release.json
+kubectl --context "$CTX" -n "$NS" rollout status deployment/uqp-console --timeout=10m
+```
+
+Console 完成迁移后，执行[首次拓扑初始化](#首次接入的元数据)，登记租户、凭据和数据源。逐个确认 Deployment 和 StatefulSet 的 rollout，再运行[五引擎探针](#五种引擎的端到端验收)。首次发布命令返回只表示 Kubernetes 接受了此次 release。
+
+| 现场配置 | Helm values |
+|---|---|
+| 副本及容器资源 | `replicas.<工作负载名>`、`resources.<工作负载名>.requests` 和 `limits`。副本数至少为 1；2 个及以上副本生成 PDB。 |
+| 私有仓库和上游代理 | `imagePullSecrets` 填同命名空间的 Secret 名称列表。`trustedProxyCidrs.analytic` 和 `.serving` 各自只填实际可信代理网段。 |
+| 历史用量 | 默认关闭。设置 `archive.enabled: true` 和 `archive.image` 的完整 digest，启用 UQP 归档 CronJob。默认每五分钟消费公共 Kafka，批量提交 Iceberg；归档使用独立的持久 checkpoint。 |
+| 可选的 Spark executor CPU | 在已启用的归档作业上设置 `archive.stageCPU.enabled: true`。租户 Driver 启用 listener，归档设置中提供 `UQP_STAGE_CPU_TABLE` 及独立的 `UQP_STAGE_CPU_CHECKPOINT`。[Driver 和归档接入](../usage-archive/README.md#spark-connect-在线-stage-cpu) |
+
+归档默认引用已有的 ConfigMap `uqp-usage-archive-settings` 和 Secret `uqp-usage-archive-config`、`uqp-usage-archive-s3`。ConfigMap 提供 `ARCHIVE_SOURCE_ID`、`ARCHIVE_TABLE`、`ARCHIVE_BROKERS`、`ARCHIVE_CHECKPOINT`。两个 Secret 分别提供 Spark/Kafka 客户端配置和 S3 凭据。归档表和 checkpoint 使用环境自己的 HMS 与 S3。[归档镜像、权限与存储设置](../usage-archive/README.md)
+
+从曾同时消费 Kafka 和 S3 收据的旧 CronJob 切换时，先停止新增收据，让旧作业处理完积压，暂停调度并等活动 Job 退出。保留旧 checkpoint，在原 `ARCHIVE_SOURCE_ID` 和历史表上为 Kafka 单源任务分配新的 `ARCHIVE_CHECKPOINT`。新作业从 Kafka 仍保留的记录重放，Iceberg 按查询键去重；切换前核对主题保留期覆盖尚未归档的记录。沿用旧双源 checkpoint 会触发来源校验并使作业退出。使用引擎原生指标补录的部署可继续在归档 ConfigMap 指定 `UQP_ARCHIVE_PROFILE_PLAN`。
+
+升级前保留上一版的完整 values，按生产手册排空将被替换的 Adapter，确认旧版二进制兼容已执行的 PG 迁移。以下命令使用同一 release 和命名空间。超时按现场排空和拉镜像的时间调整。回滚前通过 history 选取已验收的 revision；外部 Secret、PG 数据和 Kafka/Iceberg checkpoint 由各自的发布或恢复流程管理。
+
+```bash
+helm upgrade uqp ./chart --kube-context "$CTX" -n "$NS" -f release.json --wait --timeout 40m
+helm history uqp --kube-context "$CTX" -n "$NS"
+# 需要回退时，将 REV 设为已验收的 revision
+helm rollback uqp "${REV:?已验收的 revision}" --kube-context "$CTX" -n "$NS" --wait --timeout 40m
+```
+
+离线交付可在发布机执行 `helm package ./chart`，将生成的 `.tgz` 与实际镜像摘要一起移交。安装和升级命令中的 `./chart` 可直接换成该归档路径。
+
+Chart 包中已包含基础对象，安装现场只需 Helm 和集群访问权限。维护方修改原有生产清单后，在本目录执行 `python chart/generate_core.py` 更新随包对象。CI 会重新生成并比对清单，同时检查 Helm 打包后的渲染结果。
+
+已通过 kubectl 或 GitOps 管理同名资源的环境，应先确定由哪个工具负责发布。迁移演练可在独立命名空间部署，使用隔离的配置库、Redis、Kafka 主题和归档 checkpoint 验证。生产切换前排空旧查询，保留可回退的入口和路由。采用 Argo CD 渲染 Chart 的环境，通过 Git 回退 values 和 Chart 版本、由 Argo CD 同步。现有清单发布流程见[离线渲染](#离线渲染)。
+
 ## 从源码构建
 
 在干净的工作目录构建，构建脚本会使用该目录的 `target/image-context` 和本地镜像标签文件。Windows 工作站需要 PowerShell 和 Docker。以下命令从项目根目录生成供两组 Gateway、三组 Adapter、Console、解析器和计量器使用的五个镜像。

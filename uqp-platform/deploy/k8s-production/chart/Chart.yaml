@@ -1,0 +1,6 @@
+apiVersion: v2
+name: uqp
+description: Unified Query Platform gateways, adapters, console, parser, and usage meter
+type: application
+version: 0.1.0
+kubeVersion: ">=1.23.0-0"

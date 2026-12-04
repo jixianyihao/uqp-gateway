@@ -1,0 +1,66 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["namespace", "images", "replicas", "resources", "imagePullSecrets", "trustedProxyCidrs", "archive"],
+  "properties": {
+    "namespace": {"type": "string", "maxLength": 63, "pattern": "^(|[a-z0-9]([-a-z0-9]*[a-z0-9])?)$"},
+    "images": {
+      "type": "object",
+      "propertyNames": {"enum": ["uqp-gateway", "uqp-console", "uqp-adapter", "uqp-sql-parser", "uqp-usage-meter"]},
+      "required": ["uqp-gateway", "uqp-console", "uqp-adapter", "uqp-sql-parser", "uqp-usage-meter"],
+      "additionalProperties": {"$ref": "#/definitions/image"}
+    },
+    "replicas": {
+      "type": "object", "propertyNames": {"$ref": "#/definitions/workload"},
+      "required": ["uqp-gateway", "uqp-gateway-serving", "uqp-console", "uqp-db-adapter-analytic", "uqp-db-adapter-serving", "uqp-spark-adapter", "uqp-sql-parser", "uqp-usage-meter"],
+      "additionalProperties": {"type": "integer", "minimum": 1, "maximum": 2147483647}
+    },
+    "resources": {
+      "type": "object", "propertyNames": {"$ref": "#/definitions/workload"},
+      "additionalProperties": {
+        "type": "object", "additionalProperties": false,
+        "properties": {"requests": {"$ref": "#/definitions/quantities"}, "limits": {"$ref": "#/definitions/quantities"}}
+      }
+    },
+    "imagePullSecrets": {"type": "array", "uniqueItems": true, "items": {"$ref": "#/definitions/resourceName"}},
+    "trustedProxyCidrs": {
+      "type": "object", "additionalProperties": false,
+      "properties": {"analytic": {"$ref": "#/definitions/networks"}, "serving": {"$ref": "#/definitions/networks"}}
+    },
+    "archive": {
+      "type": "object", "additionalProperties": false,
+      "required": ["enabled", "image", "schedule", "settingsConfigMap", "configSecret", "s3Secret", "stageCPU"],
+      "properties": {
+        "enabled": {"type": "boolean"},
+        "image": {"oneOf": [{"const": ""}, {"$ref": "#/definitions/image"}]},
+        "schedule": {"type": "string", "minLength": 1},
+        "settingsConfigMap": {"$ref": "#/definitions/resourceName"},
+        "configSecret": {"$ref": "#/definitions/resourceName"},
+        "s3Secret": {"$ref": "#/definitions/resourceName"},
+        "stageCPU": {
+          "type": "object", "required": ["enabled"], "additionalProperties": false,
+          "properties": {"enabled": {"type": "boolean"}}
+        }
+      },
+      "allOf": [
+        {"if": {"properties": {"enabled": {"const": true}}}, "then": {"properties": {"image": {"$ref": "#/definitions/image"}}}},
+        {"if": {"properties": {"enabled": {"const": false}}}, "then": {"properties": {"stageCPU": {"properties": {"enabled": {"const": false}}}}}}
+      ]
+    }
+  },
+  "definitions": {
+    "image": {
+      "type": "string",
+      "pattern": "^([a-z0-9-]+(\\.[a-z0-9-]+)+(:[0-9]+)?|[a-z0-9-]+:[0-9]+)/[a-z0-9]+([._/-][a-z0-9]+)*@sha256:[0-9a-f]{64}$"
+    },
+    "workload": {"enum": ["uqp-gateway", "uqp-gateway-serving", "uqp-console", "uqp-db-adapter-analytic", "uqp-db-adapter-serving", "uqp-spark-adapter", "uqp-sql-parser", "uqp-usage-meter"]},
+    "resourceName": {"type": "string", "maxLength": 253, "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$"},
+    "networks": {"type": "array", "uniqueItems": true, "items": {"type": "string", "maxLength": 49, "pattern": "^[a-fA-F0-9:.]+(/[1-9][0-9]{0,2})?$"}},
+    "quantities": {
+      "type": "object", "additionalProperties": false,
+      "properties": {"cpu": {"$ref": "#/definitions/quantity"}, "memory": {"$ref": "#/definitions/quantity"}, "ephemeral-storage": {"$ref": "#/definitions/quantity"}}
+    },
+    "quantity": {"oneOf": [{"type": "string", "pattern": "^([0-9]+(\\.[0-9]+)?|\\.[0-9]+)([numkMGTPE]|[KMGTPE]i|[eE][+-]?[0-9]+)?$"}, {"type": "number", "minimum": 0}]}
+  }
+}

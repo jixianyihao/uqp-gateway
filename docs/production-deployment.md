@@ -13,7 +13,7 @@
 | 企业身份与权限团队 | SSO 校验地址和 audience、HR 组织接口、账号角色和表授权接口、联调账号、允许和拒绝样例 | 分析 Gateway、Console |
 | 数据与对象存储团队 | Trino 协调器及其转发验签、完成事件 listener；MySQL、Doris、ClickHouse 地址和业务账号；Hive Metastore URI、自建 S3 endpoint、region、bucket/prefix、租户 AK/SK 或等价身份 | Trino 转发组、DB Adapter、Spark 租户池 |
 
-基础清单含 5 个 Deployment（两个 Gateway、Console、SQL Parser、Usage Meter）及 3 个 StatefulSet（分析 DB、网站 DB、Spark Adapter）。示例每个 2 副本，合计 16 个应用 Pod，租户的 Spark Driver/Executor 另计。PG 保存配置，Redis 保存在线配额，分页结果依附处理查询的 Adapter Pod。长期用量按 Kafka → 归档 CronJob → Iceberg 部署，复用公共 Kafka、HMS 和 S3。集群外存放明细和归档位点。当前 CronJob 示例附带收据目录参数；采用 Kafka 单源时移除 `--reconcile-dir` 及其值即可。若旧作业启用了双源，应先排空旧收据，再按归档说明切换 checkpoint。额外的收据接收器适用于需要独立补账的部署。[基础渲染器](../uqp-platform/deploy/k8s-production/render.py) · [历史用量部署与恢复](../uqp-platform/deploy/usage-archive/README.md#查询与恢复)
+基础清单包含 5 个 Deployment（两个 Gateway、Console、SQL Parser、Usage Meter）及 3 个 StatefulSet（分析 DB、网站 DB、Spark Adapter）。默认每个 2 副本，合计 16 个应用 Pod，租户的 Spark Driver 和 Executor 另计。PG 保存配置，Redis 保存在线配额，分页结果保存在处理查询的 Adapter Pod。启用 Helm 的归档 CronJob 后，用量从公共 Kafka 批量写入 Iceberg，明细和消费 checkpoint 都保存在公共对象存储。若从同时消费 Kafka 和 S3 收据的旧作业切换，先排空旧收据，再按归档手册迁移 checkpoint。[Helm 发布](../uqp-platform/deploy/k8s-production/README.md#helm-发布) · [历史用量部署与恢复](../uqp-platform/deploy/usage-archive/README.md#查询与恢复)
 
 ## 2. 公共 Redis 选型
 
@@ -149,16 +149,15 @@ spark.uqp.stageCpu.kafkaProperties   /etc/spark/secrets/stage-cpu-producer.prope
 
 1. **准备发行物。** 五个服务镜像推入目标 registry，以实际推送返回的 digest 填配置。采用本次离线交付时，基础 `uqp-20261203.4` 提供五个镜像与 CLI；再以五引擎验收包的整幅 Gateway 镜像更新 `images.uqp-gateway`，对应两个入口，配套领取 `verify_engines.py`。上线验收的版本应支持 `SHOW CATALOGS` 返回 `Catalog`、`Engine` 两列。
 2. **注入现场参数。** 准备 `uqp-production-settings`、CA、Gateway/Console TLS 证书、转发和 Console 签名密钥、Console 加密主密钥、内部账号及三个 Kafka 客户端 Secret。私库拉取权限配到工作负载所用 ServiceAccount。Kafka 主题为 `uqp-audit-gateway`、`uqp-audit-trino`、`uqp-audit-adapter`；Trino 验证网关签名并由其 listener 上报完成事件。为两入口和管理入口配置不同来源网段、生产 DNS 与证书 SAN。完整对象名、key 和挂载位置以[配置输入清单](../uqp-platform/deploy/k8s-production/README.md#配置输入)为准。
-3. **渲染和应用。** 在仓库根目录打开下面的发布目录，使用 Python 3.10+、PyYAML 6、kubectl。从 `release.example.json` 复制出现场的 `release.json`，填命名空间、镜像和副本数；仅在经过可信上游代理时配置其确切 CIDR。保持外部业务流量关闭。通过 GitOps 发布的环境将同一份清单交其同步。
+3. **安装 UQP。** 在已有命名空间使用项目自带的 Helm Chart。从 `release.example.json` 复制出 `release.json`，填写命名空间、五个镜像 digest 和副本数。有可信上游代理时填写其确切 CIDR。Chart 默认创建 8 个常驻工作负载，历史用量归档 CronJob 按需开启。租户 Spark Connect 池按第 5 节单独发布。安装期间关闭外部业务流量。[Chart 与生产参数](../uqp-platform/deploy/k8s-production/README.md#helm-发布)
 
 ```bash
 cd uqp-platform/deploy/k8s-production
 : "${CTX:?目标集群 context}" "${NS:?与 release.json 相同的命名空间}"
-python -B render.py release.json --output manifests.yaml
-kubectl --context "$CTX" -n "$NS" apply --dry-run=server -f manifests.yaml
-kubectl --context "$CTX" -n "$NS" diff -f manifests.yaml
-# diff 返回 1 表示存在差异。审核差异后执行下一行。
-kubectl --context "$CTX" -n "$NS" apply -f manifests.yaml
+helm lint ./chart -n "$NS" -f release.json
+helm template uqp ./chart -n "$NS" -f release.json |
+  kubectl --context "$CTX" -n "$NS" apply --dry-run=server -f -
+helm upgrade --install uqp ./chart --kube-context "$CTX" -n "$NS" -f release.json
 kubectl --context "$CTX" -n "$NS" rollout status deployment/uqp-console --timeout=10m
 ```
 

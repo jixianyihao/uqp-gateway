@@ -1,0 +1,3 @@
+generate_core.py
+__pycache__/
+*.tgz

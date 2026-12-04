@@ -1,0 +1,37 @@
+# Empty uses the Helm release namespace. Set namespace when reusing release.json.
+namespace: ""
+
+# Supply immutable registry/repository@sha256 references from your release.
+images:
+  uqp-gateway: ""
+  uqp-console: ""
+  uqp-adapter: ""
+  uqp-sql-parser: ""
+  uqp-usage-meter: ""
+
+replicas:
+  uqp-gateway: 2
+  uqp-gateway-serving: 2
+  uqp-console: 2
+  uqp-db-adapter-analytic: 2
+  uqp-db-adapter-serving: 2
+  uqp-spark-adapter: 2
+  uqp-sql-parser: 2
+  uqp-usage-meter: 2
+
+# Override individual requests or limits by workload. Other defaults stay in effect.
+resources: {}
+imagePullSecrets: []
+trustedProxyCidrs:
+  analytic: []
+  serving: []
+
+archive:
+  enabled: false
+  image: ""
+  schedule: "*/5 * * * *"
+  settingsConfigMap: uqp-usage-archive-settings
+  configSecret: uqp-usage-archive-config
+  s3Secret: uqp-usage-archive-s3
+  stageCPU:
+    enabled: false
