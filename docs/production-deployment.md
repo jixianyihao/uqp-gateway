@@ -26,7 +26,7 @@
 | 用途和内存 | 保存配额占位、用量窗口、去重标记及短期查询归属。一条 Adapter 查询只增加一条带 TTL 的字符串，值为执行进程的启动标识；百万行结果也只有这一条归属记录。按峰值查询速率、保留窗口以及计量事件量估算内存，申请 `noeviction` 并监控内存余量、拒写及副本延迟。 |
 | 权限和切主验收 | 网站角色仅对 `~uqp:adapter-owner:*` 读取 `GET`；Adapter 角色在该前缀登记、读取、续期，需要 `SET`、`GET` 和续期脚本 `EVAL` 所需权限。分析 Gateway 还需读归属；配额和计量角色沿用既有 Lua、哈希、有序集合和过期命令，Meter 另需 `PING`。上线用真实角色分别演练登记、续租、分页、占位、释放及计量。 |
 
-**Redis 故障时按引擎验收。** 分析和网站入口的新 Adapter 查询，必须先登记执行实例才能启动引擎。登记失败返回 503。已接纳的查询继续执行，Gateway 可通过组内实例发现找到原进程，后续页和取消仍由该进程处理。若执行 Pod 已退出，该查询失效，由调用方决定是否重新提交。直接转发给 Trino 的查询沿用原有行为，分析 Gateway 在配额占位异常时可放行并累计 `uqp_slot_bypassed_total`。公共 Redis 与 UQP 团队应分别演练切主期间的分页、配额与计量恢复。
+**Redis 故障时按引擎验收。** 分析和网站入口的新 Adapter 查询，必须先登记执行实例才能启动引擎。登记失败返回 503。已接纳的查询继续执行，Gateway 可通过组内实例发现找到原进程，后续页和取消仍由该进程处理。若执行 Pod 已退出，该查询失效，由调用方决定是否重新提交。启用过租户专属并发的租户和引擎，所有需要占位的新查询在无法确认占位时返回 503。其余分析查询沿用原降级规则，配额占位异常可放行并计入 `uqp_slot_bypassed_total`。公共 Redis 与 UQP 团队应分别演练切主期间的分页、配额与计量恢复。
 
 本地 Redis 7 的 `MEMORY USAGE` 实测一条查询归属键为 **208 字节**。按每天 400 万条均匀到达、均在 10 分钟内结束且没有续租的短查询估算，约同时保留 2.78 万个键，对应约 **5.5 MiB**。实际容量还要按峰值、长查询续租、过期键索引、分配器、复制、配额及计量去重键单独计入。结果行数影响 Adapter 内存与网络，对归属键的大小没有影响。[多实例与故障验收脚本](../uqp-platform/deploy/k8s-production/tests/real_adapter_owner.py)
 
@@ -72,6 +72,27 @@ SELECT current_database(), current_schema(), current_user;
 4. 用真实企业身份验证四种结果：本租户允许表可读，另一张未授权表被拒，未归属账号落入预期的 `public` 策略，网站账号访问未授权 CID 被拒。分别以账号和查询 ID 核对租户、资源组及审计。若第三方已有自己的租户目录，维护其成员/部门到 UQP 的映射并演练转岗和离职；当前默认 HR 接口只提供组织路径。
 
 第三方租户目录接入可先由平台管理员在 Console 同步。自动化对接使用同一组管理接口。`POST /api/v1/tenants` 建租户，`POST /api/v1/tenants/{id}/members` 登记成员，例如 `{"kind":"DEPT","value":"D12"}`。已归属其他租户时 POST 返回 409。已批准的转移用同一路径的 PUT。服务账号通过 `/api/v1/service-accounts` 登记，`POST /api/v1/service-accounts/{account}/tokens` 签发。成员变更要求 Console 平台管理员身份，第三方应用日常查询使用自己的查询凭据。数据角色用于表授权，也可用于资源组匹配；Console 管理权限单独授予。[租户管理 API](../uqp-platform/uqp-console/src/main/java/io/uqp/console/api/TenantHandler.java) · [服务账号 API](../uqp-platform/uqp-console/src/main/java/io/uqp/console/api/ServiceAccountHandler.java)
+
+### 租户满额时给指定账号临时加并发
+
+在 Console 的“临时提额”中选择租户专属并发，填写租户、引擎、账号、额外并发数和有效期。平台管理员也可以用同一个 `POST /api/v1/quota-overrides` 接口提交，例如：
+
+```json
+{"tenant":"bi","engine":"trino","account":"alice","extraConcurrency":2,"ttlSeconds":3600,"reason":"月结报表"}
+```
+
+同一租户、引擎、账号的有效授权只能有一条。分析 Gateway 先占租户共享名额，共享已满时才检查已认证账号的专属授权。一个共享查询完成后，其他账号就能使用释放的共享名额。每条查询按最初取得的类别续租和释放。授权到期或被提前撤销后，已接纳的查询可继续运行。创建和提前撤销经配置刷新传播，自然到期按授权截止时刻执行。引擎仅支持 Trino 和 Spark；租户基础配额为 0、资源组并发、组内个人并发、日周用量或 Spark 池上限仍可阻止提交。
+
+首次启用前，先完成 Console 的 PG 迁移，再升级所有分析 Gateway 和 Usage Meter，确认配置已刷新后创建授权。Redis 的分析 Gateway 角色需要在租户 Lua 中使用 `TIME` 核对到期时刻，并对 `uqp:conc:tenant_extra_z:*` 和 `uqp:conc:tenant_extra_acct_z:*` 执行现有有序集合及过期操作。Meter 角色需要能从这两个前缀的集合中释放成员。第一次启用后，该租户和引擎持续要求 Redis 确认新占位，授权到期后仍然如此。网关暂时无法读到完整保护配置时，分析入口的 Trino、Spark 业务查询也需成功取得共享占位才可提交。
+
+租户、成员或服务账号配置有一项未完整加载时，网关暂停发放新的专属名额，已有查询继续执行。回滚旧程序前，撤销有效授权，等全部专属查询完成并核对占位已释放，再切换旧版本。Redis 数据丢失、从较早备份恢复、提交绑定失败或失联超过占位租期，都可能使计数低于引擎实际在跑数；这时先暂停相关新提交，排空或核对实际查询和占位，再恢复准入。
+
+本地用真实 Console、分析 Gateway、PostgreSQL 和 Redis 做了两组验收，企业身份服务使用隔离测试账号。
+
+| 后端与授权 | 实际结果 |
+| --- | --- |
+| Trino 484，共享 1，Alice 专属 2，有效期 90 秒 | Bob 占共享名额后，Alice 的两条 SQL 进入引擎；专属还有一个空位时，Bob 收到 429。Alice 的第三条也收到 429。Bob 的共享查询完成后，他的新 SQL 在两条专属 SQL 都还运行时进入引擎。两条专属 SQL 跨过授权截止时刻，分别返回 2 和 3。到期后即使空出专属名额，Alice 的新请求也收到 429。停掉 Redis 后，两个账号的新请求均返回 503，已接纳的 SQL 仍返回 5。[Trino 验收脚本](../uqp-platform/deploy/k8s-production/tests/real_tenant_extra.py) |
+| Spark Connect 4.3.0，共享 1，Alice 专属 1 | 在 Executor 中同时观察到 Bob 的共享查询和 Alice 的专属查询。Redis 中两个查询分别占用各自的名额。Bob 和 Alice 再提交时都收到 429，释放测试任务后两条 SQL 分别返回 1 和 2。[Spark 验收脚本](../uqp-platform/deploy/k8s-production/tests/real_spark_tenant_extra.py) |
 
 ## 5. 租户 Spark Connect 池
 

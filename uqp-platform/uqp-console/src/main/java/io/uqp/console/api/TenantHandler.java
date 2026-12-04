@@ -406,19 +406,23 @@ public final class TenantHandler
                         AuditLog.change(Governance.ruleJson(Governance.rule(rule)), null));
                 ruleIds.add(ruleId);
             }
-            for (Map<String, Object> raise : h.createQuery("SELECT *, expires_at > (CURRENT_TIMESTAMP(3) AT TIME ZONE 'UTC') AS active FROM uqp_quota_override WHERE resource_group IN (<g>) ORDER BY id FOR UPDATE")
-                    .bindList("g", groupNames).mapToMap().list()) {
-                long raiseId = Rows.longOrNull(raise.get("id"));
-                h.createUpdate("DELETE FROM uqp_quota_override WHERE id = :id").bind("id", raiseId).execute();
-                audit.recordFor(h, id, user.account(), "DELETE", QuotaOverrideHandler.TARGET, String.valueOf(raiseId),
-                        AuditLog.change(QuotaOverrideHandler.json(raise), null));
-                overrideIds.add(raiseId);
-            }
-            for (Map<String, Object> group : groupRows) {
-                h.createUpdate("DELETE FROM uqp_resource_group WHERE name = :n").bind("n", group.get("name")).execute();
-                audit.recordFor(h, id, user.account(), "DELETE", ResourceGroupHandler.TARGET, String.valueOf(group.get("name")),
-                        AuditLog.change(Governance.groupJson(Governance.group(group)), null));
-            }
+        }
+        for (Map<String, Object> raise : h.createQuery("""
+                        SELECT *, expires_at > (CURRENT_TIMESTAMP(3) AT TIME ZONE 'UTC') AS active
+                        FROM uqp_quota_override WHERE grant_tenant = :t
+                           OR resource_group IN (SELECT name FROM uqp_resource_group WHERE tenant = :t)
+                        ORDER BY id FOR UPDATE
+                        """).bind("t", id).mapToMap().list()) {
+            long raiseId = Rows.longOrNull(raise.get("id"));
+            h.createUpdate("DELETE FROM uqp_quota_override WHERE id = :id").bind("id", raiseId).execute();
+            audit.recordFor(h, id, user.account(), "DELETE", QuotaOverrideHandler.TARGET, String.valueOf(raiseId),
+                    AuditLog.change(QuotaOverrideHandler.json(raise), null));
+            overrideIds.add(raiseId);
+        }
+        for (Map<String, Object> group : groupRows) {
+            h.createUpdate("DELETE FROM uqp_resource_group WHERE name = :n").bind("n", group.get("name")).execute();
+            audit.recordFor(h, id, user.account(), "DELETE", ResourceGroupHandler.TARGET, String.valueOf(group.get("name")),
+                    AuditLog.change(Governance.groupJson(Governance.group(group)), null));
         }
         h.createUpdate("DELETE FROM uqp_tenant_allow WHERE tenant = :t").bind("t", id).execute();
         h.createUpdate("DELETE FROM uqp_tenant_admin WHERE tenant = :t").bind("t", id).execute();

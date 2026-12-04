@@ -16,9 +16,13 @@ package io.trino.gateway.uqp.config;
 import io.trino.gateway.uqp.config.UqpAnalyticConfigStore.LoadResult;
 import io.trino.gateway.uqp.config.UqpModels.AnalyticSnapshot;
 import io.trino.gateway.uqp.config.UqpModels.CatalogMeta;
+import io.trino.gateway.uqp.config.UqpModels.ConcurrencyGrant;
+import io.trino.gateway.uqp.config.UqpModels.EngineType;
 import io.trino.gateway.uqp.config.UqpModels.GuardRuleMeta;
 import io.trino.gateway.uqp.config.UqpModels.QueryCeiling;
 import io.trino.gateway.uqp.config.UqpModels.SelectionStrategy;
+import io.trino.gateway.uqp.config.UqpModels.TenantAccount;
+import io.trino.gateway.uqp.config.UqpModels.TenantEngine;
 import io.trino.gateway.uqp.config.UqpModels.TenantMember;
 import io.trino.gateway.uqp.config.UqpModels.TenantMemberKind;
 import io.trino.gateway.uqp.config.UqpModels.TenantMeta;
@@ -138,6 +142,79 @@ class TestUqpAnalyticConfigStore
         assertThat(snap.serviceAccounts().get("svc_a").tenant()).isEqualTo(TenantMeta.PUBLIC);
         assertThat(snap.serviceAccounts().get("svc_b").tenant()).isEqualTo(TenantMeta.PUBLIC);
         assertThat(snap.resourceGroups().get("rg_default").tenant()).isEqualTo(TenantMeta.PUBLIC);
+    }
+
+    @Test
+    void loadsTenantAccountGrantsApartFromResourceGroupOverrides()
+    {
+        Map<String, List<Map<String, Object>>> rows = goodRows();
+        LocalDateTime end = LocalDateTime.parse("2027-01-05T12:00:00.123");
+        TenantEngine trino = new TenantEngine("bi", EngineType.TRINO);
+        Map<String, Object> grant = row("grant_tenant", "bi", "engine", "trino", "account", "alice", "extra_concurrency", 2, "expires_at", end);
+        Map<String, Object> legacy = row("resource_group", "bi_default", "account", "alice", "max_concurrency_per_account", 9, "expires_at", end);
+        rows.put("uqp_tenant_quota_protection", List.of(row("tenant", "bi", "engine", "TRINO")));
+        rows.put("uqp_quota_override", List.of(grant, legacy));
+        AnalyticSnapshot snap = UqpAnalyticConfigStore.build(rows, AnalyticSnapshot.EMPTY).snapshot();
+        assertThat(snap.quotaOverrides()).extracting(UqpModels.QuotaOverrideMeta::resourceGroup).containsExactly("bi_default");
+        assertThat(snap.tenantConcurrency().protectedScopes()).containsExactly(trino);
+        assertThat(snap.tenantConcurrency().grants()).containsOnly(entry(
+                new TenantAccount(trino, "alice"), new ConcurrencyGrant(2, Instant.parse("2027-01-05T12:00:00.123Z"))));
+
+        for (String table : List.of("uqp_tenant", "uqp_tenant_member", "uqp_service_account")) {
+            Map<String, List<Map<String, Object>>> incomplete = new HashMap<>(rows);
+            incomplete.remove(table);
+            AnalyticSnapshot staleIdentity = UqpAnalyticConfigStore.build(incomplete, snap).snapshot();
+            assertThat(staleIdentity.tenantConcurrency().grants()).as(table).isEmpty();
+            assertThat(staleIdentity.tenantConcurrency().protectedScopes()).as(table).containsExactly(trino);
+            incomplete.put(table, List.of(Map.of()));
+            AnalyticSnapshot skippedIdentity = UqpAnalyticConfigStore.build(incomplete, snap).snapshot();
+            assertThat(skippedIdentity.tenantConcurrency().grants()).as(table).isEmpty();
+        }
+
+        rows.put("uqp_quota_override", List.of(grant, legacy, grant));
+        LoadResult duplicates = UqpAnalyticConfigStore.build(rows, snap);
+        assertThat(duplicates.snapshot().tenantConcurrency().grants()).isEmpty();
+        assertThat(duplicates.problems()).anyMatch(problem -> problem.contains("multiple active grants"));
+
+        rows.put("uqp_quota_override", List.of());
+        AnalyticSnapshot revoked = UqpAnalyticConfigStore.build(rows, snap).snapshot();
+        assertThat(revoked.tenantConcurrency().grants()).isEmpty();
+        assertThat(revoked.tenantConcurrency().protectedScopes()).containsExactly(trino);
+
+        rows.remove("uqp_tenant_quota_protection");
+        rows.put("uqp_quota_override", List.of(grant, legacy));
+        LoadResult unavailable = UqpAnalyticConfigStore.build(rows, snap);
+        assertThat(unavailable.failedTables()).contains("uqp_tenant_quota_protection");
+        assertThat(unavailable.snapshot().tenantConcurrency().protectionLoaded()).isFalse();
+        assertThat(unavailable.snapshot().tenantConcurrency().protectedScopes()).containsExactly(trino);
+        assertThat(unavailable.snapshot().tenantConcurrency().grants()).isEmpty();
+    }
+
+    @Test
+    void failedReloadDisablesOldGrantsAndRequiresPositiveAdmissionUntilRecovery()
+    {
+        Map<String, List<Map<String, Object>>> rows = goodRows();
+        TenantEngine trino = new TenantEngine("bi", EngineType.TRINO);
+        rows.put("uqp_tenant_quota_protection", List.of(row("tenant", "bi", "engine", "trino")));
+        rows.put("uqp_quota_override", List.of(row("grant_tenant", "bi", "engine", "trino", "account", "alice",
+                "extra_concurrency", 2, "expires_at", LocalDateTime.parse("2099-01-05T12:00:00"))));
+        Jdbi jdbi = mock(Jdbi.class);
+        when(jdbi.withHandle(any())).thenThrow(new IllegalStateException("configuration database unavailable"));
+        UqpAnalyticConfigStore store = new UqpAnalyticConfigStore(jdbi, UqpConfig.fromProperties(Map.of()));
+        assertThat(store.getSnapshot().tenantConcurrency().protectionLoaded()).isFalse();
+        store.apply(UqpAnalyticConfigStore.build(rows, store.getSnapshot()), Map.of());
+        assertThat(store.getSnapshot().tenantConcurrency().grants()).containsKey(new TenantAccount(trino, "alice"));
+
+        store.reloadQuietly();
+        assertThat(store.getSnapshot().tenantConcurrency().protectionLoaded()).isFalse();
+        assertThat(store.getSnapshot().tenantConcurrency().protectedScopes()).containsExactly(trino);
+        assertThat(store.getSnapshot().tenantConcurrency().grants()).isEmpty();
+
+        rows.put("uqp_quota_override", List.of());
+        store.apply(UqpAnalyticConfigStore.build(rows, store.getSnapshot()), Map.of());
+        assertThat(store.getSnapshot().tenantConcurrency().protectionLoaded()).isTrue();
+        assertThat(store.getSnapshot().tenantConcurrency().protectedScopes()).containsExactly(trino);
+        assertThat(store.getSnapshot().tenantConcurrency().grants()).isEmpty();
     }
 
     @Test

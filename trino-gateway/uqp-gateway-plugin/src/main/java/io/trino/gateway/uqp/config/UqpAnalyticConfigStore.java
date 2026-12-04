@@ -21,6 +21,7 @@ import io.trino.gateway.uqp.auth.CidrMatcher;
 import io.trino.gateway.uqp.config.UqpModels.AdapterGroupMeta;
 import io.trino.gateway.uqp.config.UqpModels.AnalyticSnapshot;
 import io.trino.gateway.uqp.config.UqpModels.CatalogMeta;
+import io.trino.gateway.uqp.config.UqpModels.ConcurrencyGrant;
 import io.trino.gateway.uqp.config.UqpModels.DataSourceMeta;
 import io.trino.gateway.uqp.config.UqpModels.EngineType;
 import io.trino.gateway.uqp.config.UqpModels.GuardRuleMeta;
@@ -30,6 +31,9 @@ import io.trino.gateway.uqp.config.UqpModels.ResourceGroupMeta;
 import io.trino.gateway.uqp.config.UqpModels.RgRuleMeta;
 import io.trino.gateway.uqp.config.UqpModels.SelectionStrategy;
 import io.trino.gateway.uqp.config.UqpModels.ServiceAccountMeta;
+import io.trino.gateway.uqp.config.UqpModels.TenantAccount;
+import io.trino.gateway.uqp.config.UqpModels.TenantConcurrencyPolicy;
+import io.trino.gateway.uqp.config.UqpModels.TenantEngine;
 import io.trino.gateway.uqp.config.UqpModels.TenantMember;
 import io.trino.gateway.uqp.config.UqpModels.TenantMemberKind;
 import io.trino.gateway.uqp.config.UqpModels.TenantMeta;
@@ -101,6 +105,7 @@ public class UqpAnalyticConfigStore
         queries.put("uqp_resource_group", "SELECT * FROM uqp_resource_group ORDER BY name");
         queries.put("uqp_rg_rule", "SELECT * FROM uqp_rg_rule ORDER BY priority ASC, id ASC");
         queries.put("uqp_quota_override", "SELECT * FROM uqp_quota_override WHERE expires_at > (CURRENT_TIMESTAMP(3) AT TIME ZONE 'UTC') ORDER BY id");
+        queries.put("uqp_tenant_quota_protection", "SELECT tenant, engine FROM uqp_tenant_quota_protection");
         queries.put("uqp_query_ceiling", "SELECT trino_max_run_time_sec, spark_max_run_time_sec FROM uqp_query_ceiling WHERE id = 1");
         queries.put("uqp_spark_pool", "SELECT name, max_concurrency FROM uqp_spark_pool");
         queries.put("uqp_adapter_cap", "SELECT adapter_group, data_source, max_concurrency_per_instance FROM uqp_adapter_cap");
@@ -222,9 +227,11 @@ public class UqpAnalyticConfigStore
         }
         catch (Throwable e) {
             // Catch everything: an escaped Error would silently cancel the reload schedule
+            snapshotRef.updateAndGet(previous -> previous.withTenantConcurrency(
+                    new TenantConcurrencyPolicy(Map.of(), previous.tenantConcurrency().protectedScopes(), false)));
             reloadFailures.incrementAndGet();
             if (consecutiveFailures.getAndIncrement() % 30 == 0) {
-                log.warn(e, "Failed reloading UQP analytic config; keeping the previous snapshot");
+                log.warn(e, "Failed reloading UQP analytic config; tenant concurrency grants are unavailable until the next successful read");
             }
         }
     }
@@ -497,13 +504,36 @@ public class UqpAnalyticConfigStore
             return List.copyOf(out);
         }, previous::rgRules);
 
+        Set<TenantEngine> protectedScopes = b.table("uqp_tenant_quota_protection", rows -> {
+            Set<TenantEngine> out = new HashSet<>();
+            for (Map<String, Object> row : rows) {
+                b.row("uqp_tenant_quota_protection", row.get("tenant"), () -> out.add(tenantEngine(row, "tenant")));
+            }
+            return Set.copyOf(out);
+        }, previous.tenantConcurrency()::protectedScopes);
+        boolean protectionLoaded = b.allRowsLoaded("uqp_tenant_quota_protection", protectedScopes.size());
+        // A previous or partial membership map can resolve an account to a tenant it has already left.
+        boolean grantsAvailable = protectionLoaded
+                && b.allRowsLoaded("uqp_tenant", tenants.size())
+                && b.allRowsLoaded("uqp_tenant_member", tenantMembers.size())
+                && b.allRowsLoaded("uqp_service_account", serviceAccounts.size());
+        Map<TenantAccount, ConcurrencyGrant> grants = new HashMap<>();
         List<QuotaOverrideMeta> quotaOverrides = b.table("uqp_quota_override", rows -> {
             List<QuotaOverrideMeta> out = new ArrayList<>();
+            Set<TenantAccount> seen = new HashSet<>();
             for (Map<String, Object> row : rows) {
                 b.row("uqp_quota_override", row.get("id"), () -> {
-                    Instant expiresAt = toInstant(row.get("expires_at"));
-                    if (expiresAt == null) {
-                        throw new IllegalArgumentException("expires_at is not a timestamp");
+                    if (row.get("resource_group") == null) {
+                        TenantAccount key = new TenantAccount(tenantEngine(row, "grant_tenant"), required(row, "account"));
+                        if (!seen.add(key)) {
+                            grants.remove(key);
+                            throw new IllegalArgumentException("multiple active grants for one tenant, engine and account");
+                        }
+                        if (!protectedScopes.contains(key.scope())) {
+                            throw new IllegalArgumentException("grant has no matching tenant quota protection");
+                        }
+                        grants.put(key, new ConcurrencyGrant(positive(row, "extra_concurrency"), overrideExpiry(row)));
+                        return;
                     }
                     out.add(new QuotaOverrideMeta(
                             required(row, "resource_group"),
@@ -514,7 +544,7 @@ public class UqpAnalyticConfigStore
                             secToMs(row.get("cpu_7d_sec")),
                             secToMs(row.get("spark_1d_sec")),
                             secToMs(row.get("spark_7d_sec")),
-                            expiresAt));
+                            overrideExpiry(row)));
                 });
             }
             return List.copyOf(out);
@@ -594,8 +624,27 @@ public class UqpAnalyticConfigStore
                 allowedNetworks,
                 tenants,
                 tenantMembers,
-                queryCeiling);
+                queryCeiling,
+                new TenantConcurrencyPolicy(grantsAvailable ? Map.copyOf(grants) : Map.of(), protectedScopes, protectionLoaded));
         return new LoadResult(snapshot, List.copyOf(b.failedTables), List.copyOf(b.problems));
+    }
+
+    private static TenantEngine tenantEngine(Map<String, Object> row, String tenantColumn)
+    {
+        EngineType engine = EngineType.valueOf(required(row, "engine").toUpperCase(Locale.ENGLISH));
+        if (engine != EngineType.TRINO && engine != EngineType.SPARK) {
+            throw new IllegalArgumentException("tenant concurrency only applies to Trino or Spark");
+        }
+        return new TenantEngine(required(row, tenantColumn), engine);
+    }
+
+    private static Instant overrideExpiry(Map<String, Object> row)
+    {
+        Instant expiry = toInstant(row.get("expires_at"));
+        if (expiry == null) {
+            throw new IllegalArgumentException("expires_at is not a timestamp");
+        }
+        return expiry;
     }
 
     // Collects failed tables and skipped rows while one snapshot is built
@@ -608,6 +657,12 @@ public class UqpAnalyticConfigStore
         Builder(Map<String, List<Map<String, Object>>> rowsByTable)
         {
             this.rowsByTable = rowsByTable;
+        }
+
+        boolean allRowsLoaded(String table, int count)
+        {
+            List<Map<String, Object>> rows = rowsByTable.get(table);
+            return rows != null && rows.size() == count;
         }
 
         <T> T table(String table, Function<List<Map<String, Object>>, T> parse, Supplier<T> previous)

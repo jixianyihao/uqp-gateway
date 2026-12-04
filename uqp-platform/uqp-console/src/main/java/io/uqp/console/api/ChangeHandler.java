@@ -111,7 +111,7 @@ public final class ChangeHandler
         Restorers.Entry entry = restorers.forType(type).orElse(null);
         return entry != null
                 && entry.actions().contains(action)
-                && (!entry.platformOnly() || user.platformAdmin())
+                && (!platformOnly(entry, type, detail) || user.platformAdmin())
                 && detail != null && detail.has("before") && detail.has("after")
                 && !containsMask(detail.get("before"));
     }
@@ -142,7 +142,7 @@ public final class ChangeHandler
             String targetId = Rows.text(row.get("target_id"));
             JsonNode detail = row.get("detail_json") == null ? null : Json.tryParse(row.get("detail_json").toString());
             Restorers.Entry entry = restorers.forType(type).orElse(null);
-            if (entry != null && entry.platformOnly() && !user.platformAdmin()) {
+            if (entry != null && platformOnly(entry, type, detail) && !user.platformAdmin()) {
                 throw ApiException.forbidden("PLATFORM_ADMIN_ONLY", "这类内容只有平台管理员能改，所以也只有平台管理员能恢复");
             }
             if (targetId == null || !restorable(user, action, type, detail)) {
@@ -164,6 +164,12 @@ public final class ChangeHandler
             out.put("removed", before.isNull());
             return out;
         });
+    }
+
+    private static boolean platformOnly(Restorers.Entry entry, String type, JsonNode detail)
+    {
+        return entry.platformOnly() || (QuotaOverrideHandler.TARGET.equals(type) && detail != null
+                && (detail.path("before").hasNonNull("extraConcurrency") || detail.path("after").hasNonNull("extraConcurrency")));
     }
 
     static boolean containsMask(JsonNode node)

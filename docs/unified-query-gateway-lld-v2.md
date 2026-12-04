@@ -226,7 +226,7 @@ modules:
    - Trino：取资源组的 `trino_group`（每个资源组都有，Trino 系统表探测也发往它）；Spark：取资源组的 `spark_pool` 对应的 `uqp_adapter_group`；分析扩展库：取 `uqp_datasource.adapter_group_analytic`。
    - **组内选后端**：Trino 转发组内由 `trino-gateway` 自带的路由策略选集群（全局一个，不按组配策略或权重）；Adapter 组按 `uqp_adapter_group.strategy` 选 Pod，只有 `ROUND_ROBIN`（默认）和 `RANDOM`，在 `console` 改，约 30 秒热生效、不重启；
    - **Headless Adapter 实例发现（零 `console` 编排）**：`HeadlessAdapterDiscovery` 每 5 秒对已登记 `uqp_adapter_group` 的 `headless_service` 执行 DNS 解析（Headless Service 设置 `publishNotReadyAddresses: true`）。`/readyz` 决定可接新查询的实例，`/livez` 标识仍能取页的进程。按组的 `strategy` 选出目标 `http://<Pod IP>:<port>`；无健康实例直接回 `503`。
-3. **并发占位与用量检查**：查业务表时按 §3.3 占位，检查资源组与账号并发、租户配额、Spark 池总并发及 1 天/7 天用量；超限回 `429`（并发或配额满带 `Retry-After: 5`，用量超限不带并写明恢复时刻）；Redis 占位异常会放行配额检查并计 `uqp_slot_bypassed_total`。Adapter 登记归属是后续独立步骤，失败时返回 503，原生 Trino 的提交路径维持原行为。
+3. **并发占位与用量检查**：查业务表时按 §3.3 占位，检查资源组与账号并发、租户配额、Spark 池总并发及 1 天/7 天用量。超限回 `429`（并发或配额满带 `Retry-After: 5`，用量超限写明恢复时刻）。启用过租户专属并发的租户和引擎无法确认占位时回 `503 TENANT_QUOTA_UNAVAILABLE`，其他租户引擎保留原配额故障降级策略。Adapter 登记归属是后续独立步骤，失败时返回 503。
 4. **注入头与转发签名**：整行改写 `X-Trino-Client-Tags`（Trino 只读第一行）：剥离客户端自带的 `uqp.*` 标签，追加 `uqp.rg=<rg>,uqp.wl=<wl>,uqp.ds=<cid>`（Spark 另附 `uqp.pool=<sparkPool>`）；写入单查询上限头与护库会话设置，其中运行时长取资源组的值和平台单查询上限（`uqp_query_ceiling`）中较小的，资源组没填就用平台单查询上限；`UqpForwardJwtSigner` 签发转发 JWT。
 
 ### 2.6 分析模式：翻页流式零拷贝透传与 4KB 流头窥探
@@ -367,7 +367,9 @@ HR 系统   GET <uqp.identity.hr.url>/employees/{account}
 | `uqp:done:{queryId}` | String | 60s | 已结束标记：完成事件早于绑定到达时写 |
 | `uqp:conc:rg_z:{rg}` | ZSET | 无 | 资源组在跑查询 |
 | `uqp:conc:acct_z:{rg}:<acct>` | ZSET | 无 | 组内该账号在跑查询 |
-| `uqp:conc:tenant_z:{tenant}:<engine>` | ZSET | 无 | 租户在该引擎上的在跑查询，`engine` 为 `trino` 或 `spark` |
+| `uqp:conc:tenant_z:{tenant}:<engine>` | ZSET | 无 | 使用该租户共享名额的查询，`engine` 为 `trino` 或 `spark` |
+| `uqp:conc:tenant_extra_acct_z:{tenant}:<engine>:<account>` | ZSET | 420s | 该账号占用的专属名额。新占位、绑定和续租会刷新键的 TTL |
+| `uqp:conc:tenant_extra_z:{tenant}:<engine>` | ZSET | 420s | 租户在该引擎上的专属查询汇总，用于计入租户在跑总数 |
 | `uqp:conc:pool_z:{pool}` | ZSET | 无 | Spark 池在跑查询 |
 | `uqp:usage:rg:{rg}:<meter>:<yyyyMMdd>` | String | 9d | 资源组单日用量（毫秒），`meter` 为 `cpu` 或 `spark` |
 | `uqp:usage:acct:{rg}:<meter>:<yyyyMMdd>` | Hash | 9d | 单日各账号用量（账号 → 毫秒） |
@@ -380,7 +382,7 @@ HR 系统   GET <uqp.identity.hr.url>/employees/{account}
 每段 Lua 只碰一个槽位。跨槽位的步骤按下面的顺序执行，后一步失败就撤回前一步：
 1. **占位（提交前）**：只有业务表查询占位；`SHOW`、`DESCRIBE`、`USE`、`SET`、表结构探测和不读表的语句（如 `SELECT 1`）不占位，也不占配额。
    - `{rg}` 脚本清理过期成员，检查资源组并发、账号并发、1 天/7 天组级与账号级用量（读 7 个日键），都通过就把 `pendingId` 加进两个 ZSET；
-   - Trino、Spark 查询再跑 `{tenant}` 脚本：`uqp:conc:tenant_z:{tenant}:<engine>` 的成员数已到这个租户在该引擎上的配额（`uqp_tenant.trino_quota` 或 `spark_quota`）就拒绝，否则登记。配额为 0 就一律拒绝，不当作不限（资源组并发的 0 才表示不限）；
+   - Trino、Spark 查询在 `{tenant}` 脚本中优先占共享名额，容量取 `uqp_tenant.trino_quota` 或 `spark_quota`。共享已满时，只有匹配租户、引擎、账号且尚未过期的专属授权可以使用额外名额。租户基础配额为 0 时拒绝。占位记录保存类别，Gateway 和 Meter 据此操作原有名额，授权到期后仍可续租或释放已有占位。
    - Spark 查询最后跑 `{pool}` 脚本，检查池总并发并登记；
    - 都通过后写 `uqp:slot:p:{pendingId}`。
    - 超限返回 `CONCURRENCY_GROUP`、`CONCURRENCY_ACCOUNT`、`TENANT_QUOTA_FULL`、`POOL_FULL`，或 `CPU_1D`、`CPU_7D`、`SPARK_1D`、`SPARK_7D`；网关回 `429`，原因用中文写明哪一项满了、当前数和上限，`TENANT_QUOTA_FULL` 还写明租户和引擎。
@@ -555,7 +557,7 @@ public interface QueryEngineDriver {
   - 保存前校验：护库兜底 `*` 行必存在；租户相关的校验见 §11.1；
   - 每次保存在同一事务里往变更记录 `uqp_console_audit` 写一行：操作人、对象、改前和改后的值；
   - 回滚按对象做：在变更记录里选一条，把这个对象改前的值按普通保存写回，照常跑全部保存校验；能编辑这个对象的人就能恢复它，租户管理员能看到本租户的变更记录（§11.3）。
-- **临时提额**：对指定资源组/账号设置带过期时刻（`expires_at`）的临时提额，到期由网关自动失效、恢复原限额，也可在 `console` 随时手动提前撤销。
+- **临时提额**：资源组和组内账号可使用原有临时提额。平台管理员可通过同一入口授予租户内指定账号的 Trino 或 Spark 专属并发。两种授权均有截止时间并可提前撤销。[租户专属并发的授权和发布](production-deployment.md#租户满额时给指定账号临时加并发)
 - **平台单查询上限**：`uqp_query_ceiling` 只有一行，只管运行时长（Trino、Spark 各一个，Spark 默认 3 小时），由平台管理员在「保护上限」页面改，和 Spark 池总并发同页；网关怎么用它见 §2.5。
 - **用量运维**：用量查询（`GET /uqp/v1/usage`）、用量清零（`POST /uqp/v1/usage/reset`）和手动释放占位（`POST /uqp/v1/slots/release`，只有平台管理员）都经 `console` 操作并留痕；预留 `console.approval.url` / `console.notify.url` 对接企业审批流与告警消息。
 

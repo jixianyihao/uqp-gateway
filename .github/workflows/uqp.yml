@@ -49,6 +49,7 @@ jobs:
           UQP_TEST_PG_URL: jdbc:postgresql://127.0.0.1:5432/
           UQP_TEST_PG_USER: postgres
           UQP_TEST_PG_PASSWORD: uqp_ci
+          UQP_TEST_METER_REDIS_URI: redis://127.0.0.1:6379/0
           UQP_TEST_MYSQL_URL: "jdbc:mysql://127.0.0.1:3306/uqp_ci?sslMode=DISABLED&allowPublicKeyRetrieval=true"
           UQP_TEST_MYSQL_USER: uqp_ci
           UQP_TEST_MYSQL_PASSWORD: uqp_ci

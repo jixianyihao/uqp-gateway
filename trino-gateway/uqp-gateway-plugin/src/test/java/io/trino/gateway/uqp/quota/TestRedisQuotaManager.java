@@ -33,6 +33,7 @@ import java.time.Clock;
 import java.time.Instant;
 import java.time.LocalDate;
 import java.time.ZoneOffset;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
@@ -43,6 +44,7 @@ import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Consumer;
 
 import static io.trino.gateway.uqp.quota.RedisQuotaManager.TENANT_QUOTA_FULL;
+import static io.trino.gateway.uqp.quota.RedisQuotaManager.TENANT_QUOTA_UNAVAILABLE;
 import static io.trino.gateway.uqp.quota.RedisQuotaManager.accountSetKey;
 import static io.trino.gateway.uqp.quota.RedisQuotaManager.accountUsageKey;
 import static io.trino.gateway.uqp.quota.RedisQuotaManager.acquireKeys;
@@ -52,6 +54,8 @@ import static io.trino.gateway.uqp.quota.RedisQuotaManager.rgSetKey;
 import static io.trino.gateway.uqp.quota.RedisQuotaManager.rgUsageKey;
 import static io.trino.gateway.uqp.quota.RedisQuotaManager.setKeys;
 import static io.trino.gateway.uqp.quota.RedisQuotaManager.slotKey;
+import static io.trino.gateway.uqp.quota.RedisQuotaManager.tenantExtraAccountKey;
+import static io.trino.gateway.uqp.quota.RedisQuotaManager.tenantExtraSetKey;
 import static io.trino.gateway.uqp.quota.RedisQuotaManager.tenantSetKey;
 import static io.trino.gateway.uqp.quota.RedisQuotaManager.tombstoneKey;
 import static org.assertj.core.api.Assertions.assertThat;
@@ -126,6 +130,107 @@ class TestRedisQuotaManager
         assertThat(result.admitted()).isTrue();
         assertThat(result.bypassed()).isTrue();
         assertThat(manager.getSlotBypassed()).isEqualTo(1);
+        TenantQuota strict = new TenantQuota("bi", "trino", 1, 0, 0, true);
+        assertThat(manager.acquireSlot("p2", group(0, 0, null), "bob", strict, null, 0, "none").reason()).isEqualTo(TENANT_QUOTA_UNAVAILABLE);
+        assertThat(manager.getSlotBypassed()).isEqualTo(1);
+        RedisQuotaManager disabled = new RedisQuotaManager(UqpConfig.fromProperties(Map.of()));
+        assertThat(disabled.acquireSlot("p3", group(0, 0, null), "bob", strict, null, 0, "none").reason()).isEqualTo(TENANT_QUOTA_UNAVAILABLE);
+    }
+
+    @Test
+    void dedicatedSlotsFollowSharedCapacityAndAreScopedToAccountAndEngine()
+    {
+        withRedis(redis -> {
+            var group = group(0, 0, null);
+            var grant = new TenantQuota("bi", "spark", 1, 1, Long.MAX_VALUE, true);
+            var ordinary = new TenantQuota("bi", "spark", 1, 0, 0, true);
+            List<String> redisTime = redis.time();
+            long boundary = Long.parseLong(redisTime.get(0)) * 1000 + Long.parseLong(redisTime.get(1)) / 1000;
+            var expired = new TenantQuota("bi", "spark", 1, 1, boundary, true);
+            var zero = new TenantQuota("bi", "spark", 0, 1, Long.MAX_VALUE, true);
+            String shared = tenantSetKey("bi", "spark");
+            String total = tenantExtraSetKey("bi", "spark");
+            String alice = tenantExtraAccountKey("bi", "spark", "alice");
+            assertSameSlot(List.of(shared, total, alice));
+            assertThat(manager.acquireSlot("p1", group, "alice", grant, null, 0, "none").admitted()).isTrue();
+            assertThat(redis.exists(alice)).isFalse();
+            assertThat(manager.acquireSlot("p2", group, "alice", grant, null, 0, "none").admitted()).isTrue();
+            assertThat(manager.acquireSlot("p3", group, "bob", ordinary, null, 0, "none").reason()).isEqualTo(TENANT_QUOTA_FULL);
+            assertThat(manager.acquireSlot("p4", group, "bob", expired, null, 0, "none").reason()).isEqualTo(TENANT_QUOTA_FULL);
+            assertThat(manager.acquireSlot("p5", group, "bob", zero, null, 0, "none").reason()).isEqualTo(TENANT_QUOTA_FULL);
+            assertThat(manager.acquireSlot("p6", group, "alice", grant, null, 0, "none").reason()).isEqualTo(TENANT_QUOTA_FULL);
+            assertThat(manager.acquireSlot("p7", group, "bob", grant, null, 0, "none").admitted()).isTrue();
+            assertThat(manager.tenantUsage("bi")).containsEntry("sparkConcurrency", 3L).containsEntry("trinoConcurrency", 0L);
+
+            manager.bindSlot("p2", "q2");
+            assertThat(redis.hget(slotKey("q2", false), "tenantExtra")).isEqualTo("1");
+            assertThat(redis.zrange(alice, 0, -1)).containsExactly("q2");
+            assertThat(redis.zrange(total, 0, -1)).containsExactlyInAnyOrder("q2", "p7");
+            assertThat(redis.zrange(shared, 0, -1)).containsExactly("p1");
+            for (String key : List.of(alice, total)) {
+                redis.zadd(key, 1, "q2");
+            }
+            manager.renewSlotDebounced("q2");
+            for (String key : List.of(alice, total)) {
+                assertThat(redis.zscore(key, "q2")).isGreaterThan((double) Instant.now().getEpochSecond());
+                assertThat(redis.ttl(key)).isPositive();
+            }
+            assertThat(manager.releaseSlot("p1", true)).isTrue();
+            assertThat(manager.acquireSlot("p8", group, "carol", ordinary, null, 0, "none").admitted()).isTrue();
+            assertThat(manager.releaseSlot("q2", false)).isTrue();
+            assertThat(manager.releaseSlot("q2", false)).isFalse();
+            assertThat(redis.exists(alice)).isFalse();
+            assertThat(redis.zrange(total, 0, -1)).containsExactly("p7");
+            assertThat(manager.tenantUsage("bi")).containsEntry("sparkConcurrency", 2L);
+            assertThat(manager.acquireSlot("p9", group, "alice", grant, null, 0, "none").admitted()).isTrue();
+            redis.setex(tombstoneKey("done-before-bind"), 60, "1");
+            manager.bindSlot("p9", "done-before-bind");
+            assertThat(redis.exists(alice)).isFalse();
+            assertThat(redis.zrange(total, 0, -1)).containsExactly("p7");
+        });
+    }
+
+    @Test
+    void overflowAndEarlierDimensionsRollBackOnPoolDenialOrRedisFailure()
+    {
+        withRedis(redis -> {
+            var group = group(0, 0, null);
+            var grant = new TenantQuota("bi", "spark", 1, 1, Long.MAX_VALUE, true);
+            assertThat(manager.acquireSlot("shared", group, "bob", grant, "pool", 1, "none").admitted()).isTrue();
+            assertThat(manager.acquireSlot("denied", group, "alice", grant, "pool", 1, "none").reason()).isEqualTo(RedisQuotaManager.POOL_FULL);
+            redis.set(poolSetKey("broken"), "wrong-type");
+            assertThat(manager.acquireSlot("failed", group, "alice", grant, "broken", 1, "none").reason()).isEqualTo(TENANT_QUOTA_UNAVAILABLE);
+            assertThat(redis.zrange(rgSetKey(group.name()), 0, -1)).containsExactly("shared");
+            assertThat(redis.zrange(tenantSetKey("bi", "spark"), 0, -1)).containsExactly("shared");
+            assertThat(redis.exists(tenantExtraSetKey("bi", "spark"))).isFalse();
+            assertThat(redis.exists(tenantExtraAccountKey("bi", "spark", "alice"))).isFalse();
+            assertThat(redis.exists(slotKey("failed", true))).isFalse();
+            assertThat(manager.getSlotBypassed()).isZero();
+        });
+    }
+
+    @Test
+    void concurrentSubmitsShareOneAccountCeiling()
+    {
+        withRedis(redis -> {
+            var group = group(0, 0, null);
+            var grant = new TenantQuota("bi", "trino", 1, 2, Long.MAX_VALUE, true);
+            assertThat(manager.acquireSlot("base", group, "bob", grant, null, 0, "none").admitted()).isTrue();
+            try (var workers = Executors.newVirtualThreadPerTaskExecutor()) {
+                var start = new CompletableFuture<Void>();
+                var permits = new ArrayList<CompletableFuture<AcquireResult>>();
+                for (int i = 0; i < 8; i++) {
+                    String id = "p" + i;
+                    permits.add(start.thenApplyAsync(ignored -> manager.acquireSlot(id, group, "alice", grant, null, 0, "none"), workers));
+                }
+                start.complete(null);
+                List<AcquireResult> results = permits.stream().map(CompletableFuture::join).toList();
+                assertThat(results.stream().filter(AcquireResult::admitted).count()).isEqualTo(2);
+                assertThat(results.stream().filter(result -> TENANT_QUOTA_FULL.equals(result.reason())).count()).isEqualTo(6);
+            }
+            assertThat(redis.zcard(tenantExtraAccountKey("bi", "trino", "alice"))).isEqualTo(2);
+            assertThat(manager.tenantUsage("bi")).containsEntry("trinoConcurrency", 3L);
+        });
     }
 
     @Test

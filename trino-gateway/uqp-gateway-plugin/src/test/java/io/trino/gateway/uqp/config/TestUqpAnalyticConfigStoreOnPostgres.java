@@ -16,7 +16,11 @@ package io.trino.gateway.uqp.config;
 import com.zaxxer.hikari.HikariConfig;
 import com.zaxxer.hikari.HikariDataSource;
 import io.trino.gateway.uqp.config.UqpModels.AnalyticSnapshot;
+import io.trino.gateway.uqp.config.UqpModels.ConcurrencyGrant;
+import io.trino.gateway.uqp.config.UqpModels.EngineType;
 import io.trino.gateway.uqp.config.UqpModels.QueryCeiling;
+import io.trino.gateway.uqp.config.UqpModels.TenantAccount;
+import io.trino.gateway.uqp.config.UqpModels.TenantEngine;
 import io.trino.gateway.uqp.config.UqpModels.TenantMember;
 import io.trino.gateway.uqp.config.UqpModels.TenantMemberKind;
 import io.trino.gateway.uqp.config.UqpModels.TenantMeta;
@@ -101,12 +105,19 @@ class TestUqpAnalyticConfigStoreOnPostgres
             assertThat(snap.queryCeiling()).isEqualTo(new QueryCeiling(86_400, 10_800));
             // Only the override that has not expired, by the database's UTC clock
             assertThat(snap.quotaOverrides()).extracting(UqpModels.QuotaOverrideMeta::account).containsExactly("alice");
+            TenantEngine trino = new TenantEngine("bi", EngineType.TRINO);
+            assertThat(snap.tenantConcurrency().protectionLoaded()).isTrue();
+            assertThat(snap.tenantConcurrency().grants()).containsOnly(entry(
+                    new TenantAccount(trino, "alice"), new ConcurrencyGrant(2, Instant.parse("2099-01-05T12:00:00.123Z"))));
             assertThat(snap.revokedJtis()).containsExactly("j2");
 
             // The pooled connection is writable again after the read-only reload
             jdbi.useHandle(h -> h.execute("INSERT INTO uqp_tenant_member (kind, value, tenant) VALUES ('PERSON', 'zed', 'bi')"));
+            jdbi.useHandle(h -> h.execute("DELETE FROM uqp_quota_override WHERE grant_tenant = 'bi' AND account = 'alice'"));
             store.reloadQuietly();
             assertThat(store.getSnapshot().tenantMembers()).containsEntry(new TenantMember(TenantMemberKind.PERSON, "zed"), "bi");
+            assertThat(store.getSnapshot().tenantConcurrency().grants()).isEmpty();
+            assertThat(store.getSnapshot().tenantConcurrency().protectedScopes()).containsExactly(trino);
 
             // Verify UqpAuthService's PostgreSQL upsert SQL and UTC TIMESTAMP(3) round-trip
             String tokenHash = "a".repeat(64);
@@ -181,6 +192,12 @@ class TestUqpAnalyticConfigStoreOnPostgres
         h.execute("UPDATE uqp_tenant SET trino_quota = 50, spark_quota = 20 WHERE id = 'public'");
         h.execute("INSERT INTO uqp_tenant (id, name, trino_quota, spark_quota, updated_by, updated_at) VALUES ('bi', 'BI', 4, 0, 'uqp-console', CURRENT_TIMESTAMP(3) AT TIME ZONE 'UTC')");
         h.execute("INSERT INTO uqp_tenant_member (kind, value, tenant) VALUES ('DEPT', 'D12', 'bi'), ('PERSON', 'alice', 'bi')");
+        h.execute("INSERT INTO uqp_tenant_quota_protection (tenant, engine) VALUES ('bi', 'trino')");
+        h.execute("""
+                INSERT INTO uqp_quota_override (grant_tenant, engine, account, extra_concurrency, expires_at) VALUES
+                ('bi', 'trino', 'alice', 2, TIMESTAMP '2099-01-05 12:00:00.123'),
+                ('bi', 'trino', 'bob', 2, (CURRENT_TIMESTAMP(3) AT TIME ZONE 'UTC') - INTERVAL '1 second')
+                """);
         h.execute("INSERT INTO uqp_tenant_allow (tenant, kind, target) VALUES ('bi', 'TRINO', 'adhoc')");
         h.execute(
                 """

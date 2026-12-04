@@ -11,6 +11,8 @@ import io.uqp.console.validation.Validation;
 import jakarta.validation.constraints.Max;
 import jakarta.validation.constraints.Min;
 import jakarta.validation.constraints.NotBlank;
+import jakarta.validation.constraints.NotNull;
+import jakarta.validation.constraints.Pattern;
 import jakarta.validation.constraints.Size;
 import org.jdbi.v3.core.Handle;
 import org.jdbi.v3.core.Jdbi;
@@ -37,6 +39,16 @@ public final class QuotaOverrideHandler
     private static final long MIN_TTL_SECONDS = 60;
     private static final long MAX_TTL_SECONDS = 30L * 24 * 3600;
     private static final long DEFAULT_TTL_SECONDS = 3600;
+    private static final Set<String> GROUP_FIELDS = Set.of("resourceGroup", "maxConcurrency", "maxConcurrencyPerAccount",
+            "cpu1dSec", "cpu7dSec", "spark1dSec", "spark7dSec");
+
+    private record TenantExtraInput(
+            @NotBlank @Size(max = 32) String tenant,
+            @NotBlank @Pattern(regexp = "trino|spark", message = "请选择 trino 或 spark") String engine,
+            @NotBlank @Size(max = 128) String account,
+            @NotNull @Min(1) Integer extraConcurrency,
+            @NotNull @Min(MIN_TTL_SECONDS) @Max(MAX_TTL_SECONDS) Long ttlSeconds,
+            @NotBlank @Size(max = 255) String reason) {}
 
     /** A null cap leaves the group's own value in force. */
     private record CreateInput(
@@ -105,17 +117,18 @@ public final class QuotaOverrideHandler
         boolean includeExpired = "true".equalsIgnoreCase(req.query("includeExpired"));
         String since = includeExpired ? "(CURRENT_TIMESTAMP(3) AT TIME ZONE 'UTC') - INTERVAL '7 days'" : "(CURRENT_TIMESTAMP(3) AT TIME ZONE 'UTC')";
         return jdbi.withHandle(h -> Map.of("overrides", h.createQuery("""
-                        SELECT o.*, o.expires_at > (CURRENT_TIMESTAMP(3) AT TIME ZONE 'UTC') AS active, g.tenant AS tenant
+                        SELECT o.*, o.expires_at > (CURRENT_TIMESTAMP(3) AT TIME ZONE 'UTC') AS active,
+                               COALESCE(o.grant_tenant, g.tenant) AS owning_tenant
                         FROM uqp_quota_override o LEFT JOIN uqp_resource_group g ON g.name = o.resource_group
                         WHERE o.expires_at > %s ORDER BY o.id DESC
                         """.formatted(since))
                 .mapToMap()
                 .list()
                 .stream()
-                .filter(r -> user.canSee(Rows.text(r.get("tenant"))) && (only == null || only.equals(Rows.text(r.get("tenant")))))
+                .filter(r -> user.canSee(Rows.text(r.get("owning_tenant"))) && (only == null || only.equals(Rows.text(r.get("owning_tenant")))))
                 .map(r -> {
                     Map<String, Object> m = json(r);
-                    m.put("tenant", Rows.text(r.get("tenant")));
+                    m.put("tenant", Rows.text(r.get("owning_tenant")));
                     return m;
                 })
                 .toList()));
@@ -137,6 +150,11 @@ public final class QuotaOverrideHandler
         m.put("reason", row.get("reason"));
         m.put("createdAt", Rows.instant(row.get("created_at")));
         m.put("active", Rows.bool(row.get("active")));
+        if (row.get("extra_concurrency") != null) {
+            m.put("tenant", row.get("grant_tenant"));
+            m.put("engine", row.get("engine"));
+            m.put("extraConcurrency", Rows.intOrNull(row.get("extra_concurrency")));
+        }
         return m;
     }
 
@@ -150,6 +168,15 @@ public final class QuotaOverrideHandler
 
     long create(Handle h, ConsoleUser user, JsonNode body)
     {
+        if (body.hasNonNull("engine") || body.hasNonNull("extraConcurrency") || (body.hasNonNull("tenant") && !body.hasNonNull("resourceGroup"))) {
+            user.requirePlatformAdmin("授予账号租户额外并发");
+            if (GROUP_FIELDS.stream().anyMatch(body::hasNonNull)) {
+                throw ApiException.invalid("resourceGroup", "租户额外并发和资源组提额必须分别申请");
+            }
+            TenantExtraInput grant = Validation.bind(body, TenantExtraInput.class);
+            return saveTenantExtra(h, user, null, grant.tenant(), grant.engine(), grant.account(), grant.extraConcurrency(),
+                    grant.ttlSeconds(), null, grant.reason());
+        }
         CreateInput in = Validation.bind(body, CreateInput.class);
         if (!in.hasAnyCap()) {
             throw ApiException.invalid("maxConcurrency", "至少填一个要临时调整的上限");
@@ -184,7 +211,14 @@ public final class QuotaOverrideHandler
     void end(Handle h, ConsoleUser user, long id)
     {
         Map<String, Object> current = load(h, id).orElseThrow(() -> ApiException.notFound("没有这个临时提额，可能已经恢复过了"));
-        String tenant = tenantOf(h, user, Objects.toString(current.get("resource_group"), ""));
+        String tenant;
+        if (current.get("extra_concurrency") != null) {
+            user.requirePlatformAdmin("撤销租户额外并发");
+            tenant = Rows.text(current.get("grant_tenant"));
+        }
+        else {
+            tenant = tenantOf(h, user, Objects.toString(current.get("resource_group"), ""));
+        }
         h.createUpdate("DELETE FROM uqp_quota_override WHERE id = :id").bind("id", id).execute();
         audit.recordFor(h, tenant, user.account(), "DELETE", TARGET, String.valueOf(id), AuditLog.change(json(current), null));
     }
@@ -193,6 +227,16 @@ public final class QuotaOverrideHandler
     void restore(Handle h, ConsoleUser user, String targetId, JsonNode value)
     {
         long id = overrideId(targetId);
+        if (value != null && value.hasNonNull("extraConcurrency")) {
+            user.requirePlatformAdmin("恢复租户额外并发");
+            Instant expiry = parseInstant(value.path("expiresAt").asText(""));
+            if (expiry == null) {
+                throw ApiException.conflict("NOT_RESTORABLE", "授权记录缺少到期时间，不能恢复");
+            }
+            saveTenantExtra(h, user, id, value.path("tenant").asText(), value.path("engine").asText(), value.path("account").asText(),
+                    value.path("extraConcurrency").intValue(), 0L, expiry, value.path("reason").asText());
+            return;
+        }
         Optional<Map<String, Object>> current = load(h, id);
         if (value == null) {
             if (current.isPresent()) {
@@ -228,6 +272,46 @@ public final class QuotaOverrideHandler
                 .bind("reason", Objects.toString(text(value, "reason"), ""))
                 .execute();
         audit.recordFor(h, tenant, user.account(), "CREATE", TARGET, String.valueOf(id), AuditLog.change(null, json(load(h, id).orElseThrow())));
+    }
+
+    private long saveTenantExtra(Handle h, ConsoleUser user, Long restoredId, String tenant, String engine, String account,
+            int extra, long ttlSeconds, Instant expiry, String reason)
+    {
+        // Serializes admin writes across Console replicas, including a first grant and a concurrent tenant deletion.
+        if (!Tenants.lock(h, tenant)) {
+            throw ApiException.invalid("tenant", "租户 " + tenant + " 不存在");
+        }
+        LocalDateTime now = h.createQuery("SELECT clock_timestamp() AT TIME ZONE 'UTC'").mapTo(LocalDateTime.class).one();
+        LocalDateTime until = expiry == null ? now.plusSeconds(ttlSeconds) : LocalDateTime.ofInstant(expiry, ZoneOffset.UTC);
+        if (!until.isAfter(now)) {
+            throw ApiException.conflict("NOT_RESTORABLE", "该授权已经到期，如有需要请新建授权");
+        }
+        if (restoredId != null && load(h, restoredId).isPresent()) {
+            return restoredId;
+        }
+        boolean overlaps = h.createQuery("""
+                        SELECT EXISTS(SELECT 1 FROM uqp_quota_override WHERE extra_concurrency IS NOT NULL
+                          AND grant_tenant = :tenant AND engine = :engine
+                          AND account = :account AND expires_at > :now)
+                        """)
+                .bind("tenant", tenant).bind("engine", engine).bind("account", account).bind("now", now).mapTo(Boolean.class).one();
+        if (overlaps) {
+            throw ApiException.conflict("ACTIVE_TENANT_EXTRA", "该账号在此租户及引擎上已有有效授权，请先撤销或等待到期");
+        }
+        h.createUpdate("INSERT INTO uqp_tenant_quota_protection (tenant, engine) VALUES (:tenant, :engine) ON CONFLICT DO NOTHING")
+                .bind("tenant", tenant).bind("engine", engine).execute();
+        var insert = h.createUpdate("""
+                        INSERT INTO uqp_quota_override (id, grant_tenant, engine, account, extra_concurrency, expires_at, reason)
+                        VALUES (%s, :tenant, :engine, :account, :extra, :expires, :reason)
+                        """.formatted(restoredId == null ? "DEFAULT" : ":id"))
+                .bind("tenant", tenant).bind("engine", engine).bind("account", account).bind("extra", extra)
+                .bind("expires", until).bind("reason", reason);
+        if (restoredId != null) {
+            insert.bind("id", restoredId);
+        }
+        long id = insert.executeAndReturnGeneratedKeys("id").mapTo(Long.class).one();
+        audit.recordFor(h, tenant, user.account(), "CREATE", TARGET, String.valueOf(id), AuditLog.change(null, json(load(h, id).orElseThrow())));
+        return id;
     }
 
     private static Optional<Map<String, Object>> load(Handle h, long id)

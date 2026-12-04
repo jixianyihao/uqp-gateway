@@ -1,12 +1,12 @@
 // 临时提额：生效中的列表（剩余时间）、新建、提前结束、看最近 7 天已结束的。
 
-import { api, pageHeader, formPanel, confirmAction, toast, reportError, effect, tenantQuery, tenantName, showTenantColumn } from '../app.js';
+import { api, pageHeader, formPanel, confirmAction, toast, reportError, effect, state, tenantQuery, tenantName, tenantChoices, showTenantColumn } from '../app.js';
 import { h, btn, status, sub, enc, query } from '../lib/dom.js';
 import { dataTable, loadingBlock, errorBlock, emptyContent, toolbar } from '../components/table.js';
 import { tip } from '../components/tip.js';
 import { Form, numberInput, selectInput, radioGroup, segmented, textInput, textArea, withSuffix } from '../components/form.js';
 import { durationInput } from '../components/duration-input.js';
-import { fmtLeft, fmtClock, fmtDateTime, fmtFull, fmtLimitSec, fmtConcLimit } from '../lib/format.js';
+import { fmtLeft, fmtClock, fmtDateTime, fmtFull, fmtLimitSec, fmtConcLimit, fmtNum, isTenantConcurrency, label, ENGINE_LABEL } from '../lib/format.js';
 
 const MAX_TTL = 30 * 86400;
 
@@ -31,7 +31,7 @@ export async function render(root) {
   const addBtn = btn('新建临时提额', () => openCreatePanel(groups, load), { kind: 'primary', disabled: true });
   const page = pageHeader(root, {
     title: '临时提额',
-    desc: '临时调高资源组或账号的上限，到期自动恢复。',
+    desc: '查看临时调整的资源组上限和租户专属并发，到期自动恢复。',
     actions: [addBtn],
   });
   const view = segmented({
@@ -66,6 +66,7 @@ export async function render(root) {
 
 /** “全组并发：10 个 改为 15 个” */
 function changes(o, groupsByName) {
+  if (isTenantConcurrency(o)) return `增加 ${fmtNum(o.extraConcurrency)} 个专属并发`;
   const g = isActive(o) ? groupsByName[o.resourceGroup] : null;
   const parts = [];
   for (const f of FIELDS) {
@@ -86,7 +87,9 @@ function overridesTable(list, groups, reload, showExpired) {
     rowClass: (o) => (isActive(o) ? null : 'is-ended'),
     empty: emptyContent(showExpired ? '最近 7 天没有临时提额。' : '现在没有生效中的临时提额。'),
     columns: [
-      { label: '资源组', render: (o) => [h('span', { class: 'strong' }, o.resourceGroup), showTenantColumn() ? sub(tenantName(o.tenant)) : null] },
+      { label: '适用范围', render: (o) => isTenantConcurrency(o)
+        ? [h('span', { class: 'strong' }, tenantName(o.tenant)), sub(`${label(ENGINE_LABEL, o.engine)} · 租户专属并发`)]
+        : [h('span', { class: 'strong' }, o.resourceGroup), showTenantColumn() ? sub(tenantName(o.tenant)) : null] },
       { label: '对谁', render: (o) => (o.account ? `账号 ${o.account}` : '全组') },
       { label: '调整', render: (o) => changes(o, byName) },
       {
@@ -97,17 +100,24 @@ function overridesTable(list, groups, reload, showExpired) {
       },
       { label: '原因', priority: 2, render: (o) => [o.reason || '—', o.createdAt ? sub(`${fmtDateTime(o.createdAt)} 创建`) : null] },
     ],
-    actions: (o) => (isActive(o)
-      ? btn('提前结束', () => endEarly(o, reload), { kind: 'text', ariaLabel: `提前结束 ${o.resourceGroup} 的这条临时提额` })
+    actions: (o) => (isActive(o) && (!isTenantConcurrency(o) || state.platformAdmin)
+      ? btn('提前结束', () => endEarly(o, reload), { kind: 'text', ariaLabel: `提前结束${overrideTarget(o)}的临时提额` })
       : null),
   });
 }
 
+function overrideTarget(o) {
+  if (isTenantConcurrency(o)) return `${tenantName(o.tenant)} · ${label(ENGINE_LABEL, o.engine)} · 账号 ${o.account}`;
+  return o.account ? `${o.resourceGroup} 的账号 ${o.account}` : `${o.resourceGroup} 全组`;
+}
+
 async function endEarly(o, reload) {
-  const who = o.account ? `账号 ${o.account} 在 ${o.resourceGroup} ` : `${o.resourceGroup} 全组`;
+  const who = overrideTarget(o);
   const ok = await confirmAction({
     title: '提前结束这条临时提额？',
-    message: `${who}的上限回到原来的值；用量已经超过原上限时，新查询会马上被拒绝。`,
+    message: isTenantConcurrency(o)
+      ? `${who} 将失去本次增加的 ${fmtNum(o.extraConcurrency)} 个专属并发。已运行的查询继续执行。`
+      : `${who}的上限回到原来的值；用量已经超过原上限时，新查询会马上被拒绝。`,
     confirmText: '提前结束',
   });
   if (!ok) return;
@@ -124,22 +134,38 @@ function openCreatePanel(groups, reload) {
   const byName = Object.fromEntries(groups.map((g) => [g.name, g]));
   const def = groups.find((g) => g.isDefault);
   const form = new Form();
+  const scopes = [{ value: 'group', label: '全组' }, { value: 'account', label: '一个账号' }];
+  if (state.platformAdmin) scopes.push({ value: 'tenant', label: '租户专属并发' });
+  form.add('scope', radioGroup({ options: scopes, value: 'group' }), { label: '对谁提额' });
   form.add('resourceGroup', selectInput({
     options: [{ value: '', label: '请选择' }, ...groups.map((g) => ({ value: g.name, label: g.isDefault ? `${g.name}（默认）` : g.name }))],
     value: def ? def.name : '',
-  }), { label: '资源组', required: true });
-  form.add('scope', radioGroup({
-    options: [{ value: 'group', label: '全组' }, { value: 'account', label: '一个账号' }],
-    value: 'group',
-  }), { label: '对谁提额' });
+  }), { label: '资源组', required: true, showIf: (v) => v.scope !== 'tenant' });
+  if (state.platformAdmin) {
+    const tenantOnly = (v) => v.scope === 'tenant';
+    const tenants = tenantChoices();
+    form.add('tenant', selectInput({
+      options: [{ value: '', label: '请选择' }, ...tenants],
+      value: state.tenant || (tenants.length === 1 ? tenants[0].value : ''),
+    }), { label: '租户', required: true, showIf: tenantOnly });
+    form.add('engine', selectInput({
+      options: [{ value: '', label: '请选择' }, { value: 'trino', label: 'Trino' }, { value: 'spark', label: 'Spark' }],
+    }), { label: '引擎', required: true, showIf: tenantOnly });
+  }
   form.add('account', textInput({ placeholder: '账号名', maxLength: 128 }), {
     label: '账号',
     required: true,
-    showIf: (v) => v.scope === 'account',
+    showIf: (v) => v.scope !== 'group',
   });
+  if (state.platformAdmin) {
+    form.add('extraConcurrency', withSuffix(numberInput({ min: 1, max: 2147483647, placeholder: '正整数' }), '个'), {
+      label: '增加的专属并发', required: true, showIf: (v) => v.scope === 'tenant',
+      hint: '仅供这个账号在所选租户和引擎使用。',
+    });
+  }
 
   // 新的上限：行是项目，列是“现在”和“改为”。
-  form.section('新的上限', { tip: 'raiseValues' });
+  const caps = form.section('新的上限', { tip: 'raiseValues' });
   const grid = h('div', { class: 'grid-form', style: { '--cols': 2 } },
     h('span', { class: 'gf-head', 'aria-hidden': 'true' }),
     h('span', { class: 'gf-head', 'aria-hidden': 'true' }, '现在'),
@@ -154,7 +180,7 @@ function openCreatePanel(groups, reload) {
     const control = f.kind === 'conc'
       ? withSuffix(numberInput({ placeholder: '不改' }), '个')
       : durationInput({ units: ['m', 'h'], defaultUnit: 'h', placeholder: '不改' });
-    const fld = form.add(f.key, control, { label: '改为', labelPrefix: f.group, labelClass: 'gf-cell-label', into: grid });
+    const fld = form.add(f.key, control, { label: '改为', labelPrefix: f.group, labelClass: 'gf-cell-label', into: grid, showIf: (v) => v.scope !== 'tenant' });
     rows[f.key] = { f, fld, labelEl, tipSlot, nowEl };
   }
   const zeroHint = h('p', { class: 'field-hint', hidden: true, 'aria-live': 'polite' }, '并发填 0 表示不限；用量填 0 会拒绝新查询');
@@ -184,6 +210,7 @@ function openCreatePanel(groups, reload) {
   let lastScope = null;
   const refreshRows = () => {
     const v = form.rawValues();
+    caps.hidden = v.scope === 'tenant';
     const g = byName[v.resourceGroup];
     const perAccount = v.scope === 'account';
     for (const r of Object.values(rows)) {
@@ -203,19 +230,19 @@ function openCreatePanel(groups, reload) {
   form.el.addEventListener('input', refreshRows);
   refreshRows();
 
-  form.check((v) => (FIELDS.some((f) => !isNil(v[f.key])) ? null : '至少填一项新的上限。'));
+  form.check((v) => (v.scope === 'tenant' || FIELDS.some((f) => !isNil(v[f.key])) ? null : '至少填一项新的上限。'));
 
   formPanel({
     title: '新建临时提额',
     form,
     onSubmit: async (v) => {
-      const body = {
-        resourceGroup: v.resourceGroup,
-        account: v.scope === 'account' ? v.account : null,
-        ttlSeconds: v.ttlSeconds,
-        reason: v.reason,
-      };
-      for (const f of FIELDS) body[f.key] = isNil(v[f.key]) ? null : v[f.key];
+      const body = { ttlSeconds: v.ttlSeconds, reason: v.reason };
+      if (v.scope === 'tenant') {
+        Object.assign(body, { tenant: v.tenant, engine: v.engine, account: v.account, extraConcurrency: v.extraConcurrency });
+      } else {
+        Object.assign(body, { resourceGroup: v.resourceGroup, account: v.scope === 'account' ? v.account : null });
+        for (const f of FIELDS) body[f.key] = isNil(v[f.key]) ? null : v[f.key];
+      }
       await api.post('/api/v1/quota-overrides', body);
       reload();
       return { until: new Date(Date.now() + v.ttlSeconds * 1000) };

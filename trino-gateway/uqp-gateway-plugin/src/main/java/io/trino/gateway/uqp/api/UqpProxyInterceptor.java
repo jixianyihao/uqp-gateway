@@ -31,6 +31,7 @@ import io.trino.gateway.uqp.config.UqpModels.AnalyticSnapshot;
 import io.trino.gateway.uqp.config.UqpModels.AuthenticatedIdentity;
 import io.trino.gateway.uqp.config.UqpModels.AuthzDecision;
 import io.trino.gateway.uqp.config.UqpModels.CatalogMeta;
+import io.trino.gateway.uqp.config.UqpModels.ConcurrencyGrant;
 import io.trino.gateway.uqp.config.UqpModels.DataSourceMeta;
 import io.trino.gateway.uqp.config.UqpModels.EngineType;
 import io.trino.gateway.uqp.config.UqpModels.EnterpriseIdentity;
@@ -40,6 +41,9 @@ import io.trino.gateway.uqp.config.UqpModels.ServingDataSource;
 import io.trino.gateway.uqp.config.UqpModels.ServingSnapshot;
 import io.trino.gateway.uqp.config.UqpModels.TableAccess;
 import io.trino.gateway.uqp.config.UqpModels.TableGrantResult;
+import io.trino.gateway.uqp.config.UqpModels.TenantAccount;
+import io.trino.gateway.uqp.config.UqpModels.TenantConcurrencyPolicy;
+import io.trino.gateway.uqp.config.UqpModels.TenantEngine;
 import io.trino.gateway.uqp.config.UqpModels.TenantMeta;
 import io.trino.gateway.uqp.policy.ExternalSqlParserClient;
 import io.trino.gateway.uqp.policy.ExternalSqlParserClient.ExternalParseResult;
@@ -732,10 +736,13 @@ public class UqpProxyInterceptor
         // SHOW, DESCRIBE, schema probes and statements that read no table (SELECT 1) take none
         String meter = ds.engine() == EngineType.TRINO ? "cpu" : (ds.engine() == EngineType.SPARK ? "spark" : "none");
         boolean takesSlot = !tableAccesses.isEmpty() && !METADATA_STATEMENTS.contains(statementType);
+        TenantQuota tenantQuota = takesSlot ? tenantQuota(snap, tenant, ds.engine(), auth.account(), Instant.now()) : null;
+        if (tenantQuota != null && tenantQuota.requireSlot() && quotaManager == null) {
+            throw tenantQuotaUnavailable(s);
+        }
         if (takesSlot && quotaManager != null) {
             String pendingId = "p_" + UUID.randomUUID().toString().replace("-", "");
             int maxPoolConc = sparkPool != null ? snap.sparkPoolMaxConcurrency().getOrDefault(sparkPool, DEFAULT_SPARK_POOL_CAP) : 0;
-            TenantQuota tenantQuota = tenantQuota(snap, tenant, ds.engine());
             AcquireResult acq = quotaManager.acquireSlot(pendingId, rg, auth.account(), tenantQuota, sparkPool, maxPoolConc, meter);
             if (!acq.admitted()) {
                 throw rejectLimit(s, acq, rg, tenantQuota, sparkPool);
@@ -800,19 +807,34 @@ public class UqpProxyInterceptor
      * A tenant missing from the snapshot has no quota, which is 0 and refuses every business-table query.
      */
     @Nullable
-    static TenantQuota tenantQuota(AnalyticSnapshot snap, String tenant, EngineType engine)
+    static TenantQuota tenantQuota(AnalyticSnapshot snap, String tenant, EngineType engine, String account, Instant now)
     {
+        if (engine != EngineType.TRINO && engine != EngineType.SPARK) {
+            return null;
+        }
         TenantMeta meta = snap.tenants().get(tenant);
-        return switch (engine) {
-            case TRINO -> new TenantQuota(tenant, "trino", meta == null ? 0 : meta.trinoQuota());
-            case SPARK -> new TenantQuota(tenant, "spark", meta == null ? 0 : meta.sparkQuota());
-            case MYSQL, CLICKHOUSE, DORIS -> null;
-        };
+        int base = meta == null ? 0 : (engine == EngineType.TRINO ? meta.trinoQuota() : meta.sparkQuota());
+        TenantEngine scope = new TenantEngine(tenant, engine);
+        TenantConcurrencyPolicy policy = snap.tenantConcurrency();
+        boolean requireSlot = !policy.protectionLoaded() || policy.protectedScopes().contains(scope);
+        ConcurrencyGrant grant = policy.grants().get(new TenantAccount(scope, account));
+        boolean eligible = meta != null && policy.protectionLoaded() && requireSlot && grant != null && grant.expiresAt().isAfter(now);
+        return new TenantQuota(tenant, engine.name().toLowerCase(Locale.ENGLISH), base, eligible ? grant.extraSlots() : 0,
+                eligible ? grant.expiresAt().toEpochMilli() : 0, requireSlot);
+    }
+
+    private static WebApplicationException tenantQuotaUnavailable(Submission s)
+    {
+        String reason = RedisQuotaManager.TENANT_QUOTA_UNAVAILABLE;
+        return s.reject("LIMIT", reason, jsonError(503, reason, "租户并发配额暂时无法校验，请稍后重试"), null);
     }
 
     private WebApplicationException rejectLimit(Submission s, AcquireResult acq, ResourceGroupMeta rg, @Nullable TenantQuota tenantQuota, String sparkPool)
     {
         String reason = acq.reason() == null ? "LIMIT" : acq.reason();
+        if (reason.equals(RedisQuotaManager.TENANT_QUOTA_UNAVAILABLE)) {
+            return tenantQuotaUnavailable(s);
+        }
         // HLD 5.2: a full count is worth retrying shortly, a used-up 1-day / 7-day budget is not
         boolean concurrency = reason.startsWith("CONCURRENCY") || RedisQuotaManager.POOL_FULL.equals(reason) || RedisQuotaManager.TENANT_QUOTA_FULL.equals(reason);
         Map<String, Object> body = new LinkedHashMap<>();
@@ -862,6 +884,10 @@ public class UqpProxyInterceptor
         String engine = tenantQuota != null && "spark".equals(tenantQuota.engine()) ? "Spark" : "Trino";
         if (acq.limit() <= 0) {
             return "租户 " + tenant + " 的 " + engine + " 配额是 0，不能在 " + engine + " 上查表，请联系平台管理员";
+        }
+        if (tenantQuota != null && tenantQuota.requireSlot()) {
+            String slots = acq.limit() > tenantQuota.quota() ? "共享名额和你的临时名额" : "共享名额";
+            return "租户 " + tenant + " 的 " + engine + " " + slots + "已用满（" + acq.current() + "/" + acq.limit() + "），请稍后重试";
         }
         return "租户 " + tenant + " 的 " + engine + " 配额已用满（同时在跑 " + acq.current() + " 个查询，上限 " + acq.limit() + " 个），请稍后重试";
     }

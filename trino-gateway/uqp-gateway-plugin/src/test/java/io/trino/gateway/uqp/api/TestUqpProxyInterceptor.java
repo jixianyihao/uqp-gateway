@@ -29,6 +29,7 @@ import io.trino.gateway.uqp.config.UqpModels.AnalyticSnapshot;
 import io.trino.gateway.uqp.config.UqpModels.AuthenticatedIdentity;
 import io.trino.gateway.uqp.config.UqpModels.AuthzDecision;
 import io.trino.gateway.uqp.config.UqpModels.CatalogMeta;
+import io.trino.gateway.uqp.config.UqpModels.ConcurrencyGrant;
 import io.trino.gateway.uqp.config.UqpModels.DataSourceMeta;
 import io.trino.gateway.uqp.config.UqpModels.EngineType;
 import io.trino.gateway.uqp.config.UqpModels.EnterpriseIdentity;
@@ -39,6 +40,9 @@ import io.trino.gateway.uqp.config.UqpModels.SelectionStrategy;
 import io.trino.gateway.uqp.config.UqpModels.ServiceAccountMeta;
 import io.trino.gateway.uqp.config.UqpModels.TableAccess;
 import io.trino.gateway.uqp.config.UqpModels.TableGrantResult;
+import io.trino.gateway.uqp.config.UqpModels.TenantAccount;
+import io.trino.gateway.uqp.config.UqpModels.TenantConcurrencyPolicy;
+import io.trino.gateway.uqp.config.UqpModels.TenantEngine;
 import io.trino.gateway.uqp.config.UqpModels.TenantMember;
 import io.trino.gateway.uqp.config.UqpModels.TenantMemberKind;
 import io.trino.gateway.uqp.config.UqpModels.TenantMeta;
@@ -69,6 +73,7 @@ import java.sql.DriverManager;
 import java.sql.ResultSet;
 import java.sql.Statement;
 import java.sql.Types;
+import java.time.Instant;
 import java.time.LocalDate;
 import java.time.ZoneOffset;
 import java.util.ArrayList;
@@ -908,11 +913,56 @@ class TestUqpProxyInterceptor
     void theTenantQuotaFollowsTheEngine()
     {
         AnalyticSnapshot snap = snapshot(Map.of(), List.of(), Map.of(), Map.of("bi", new TenantMeta("bi", 4, 2)), Map.of(), Map.of(), CEILING);
-        assertThat(UqpProxyInterceptor.tenantQuota(snap, "bi", EngineType.TRINO)).isEqualTo(new TenantQuota("bi", "trino", 4));
-        assertThat(UqpProxyInterceptor.tenantQuota(snap, "bi", EngineType.SPARK)).isEqualTo(new TenantQuota("bi", "spark", 2));
+        Instant now = Instant.now();
+        assertThat(UqpProxyInterceptor.tenantQuota(snap, "bi", EngineType.TRINO, "alice", now)).isEqualTo(new TenantQuota("bi", "trino", 4));
+        assertThat(UqpProxyInterceptor.tenantQuota(snap, "bi", EngineType.SPARK, "alice", now)).isEqualTo(new TenantQuota("bi", "spark", 2));
         // Extension databases have no tenant quota; a tenant missing from uqp_tenant has 0
-        assertThat(UqpProxyInterceptor.tenantQuota(snap, "bi", EngineType.MYSQL)).isNull();
-        assertThat(UqpProxyInterceptor.tenantQuota(snap, "ghost", EngineType.TRINO)).isEqualTo(new TenantQuota("ghost", "trino", 0));
+        assertThat(UqpProxyInterceptor.tenantQuota(snap, "bi", EngineType.MYSQL, "alice", now)).isNull();
+        assertThat(UqpProxyInterceptor.tenantQuota(snap, "ghost", EngineType.TRINO, "alice", now)).isEqualTo(new TenantQuota("ghost", "trino", 0));
+    }
+
+    @Test
+    void tenantGrantUsesTheAuthenticatedAccountAndExpiresEvenWithoutAnotherConfigReload()
+            throws Exception
+    {
+        tenancy(Map.of(new TenantMember(TenantMemberKind.PERSON, "alice"), "bi"), Map.of());
+        Instant expiry = Instant.now().plusSeconds(600);
+        TenantEngine trino = new TenantEngine("bi", EngineType.TRINO);
+        AnalyticSnapshot snap = store.getSnapshot().withTenantConcurrency(new TenantConcurrencyPolicy(
+                Map.of(new TenantAccount(trino, "alice"), new ConcurrencyGrant(3, expiry)), Set.of(trino), true));
+        when(store.getSnapshot()).thenReturn(snap);
+        interceptor.beforeRoute(submit("SELECT * FROM tpch.tiny.nation", Map.of("X-Trino-Client-Tags", List.of("uqp.tenant=ops,uqp.account=other"))));
+        verify(quota).acquireSlot(anyString(), eq(BI_DEFAULT), eq("alice"), eq(new TenantQuota("bi", "trino", 4, 3, expiry.toEpochMilli(), true)), isNull(), anyInt(), eq("cpu"));
+        assertThat(UqpProxyInterceptor.tenantQuota(snap, "bi", EngineType.TRINO, "alice", expiry)).isEqualTo(new TenantQuota("bi", "trino", 4, 0, 0, true));
+        assertThat(UqpProxyInterceptor.tenantQuota(snap, "bi", EngineType.TRINO, "bob", expiry.minusSeconds(1))).isEqualTo(new TenantQuota("bi", "trino", 4, 0, 0, true));
+        assertThat(UqpProxyInterceptor.tenantQuota(snap, "bi", EngineType.SPARK, "alice", expiry.minusSeconds(1))).isEqualTo(new TenantQuota("bi", "spark", 0));
+        assertThat(UqpProxyInterceptor.tenantQuota(snap, "ops", EngineType.TRINO, "alice", expiry.minusSeconds(1))).isEqualTo(new TenantQuota("ops", "trino", 5));
+
+        when(quota.acquireSlot(anyString(), any(), eq("alice"), any(), isNull(), anyInt(), eq("cpu")))
+                .thenReturn(new AcquireResult(false, false, RedisQuotaManager.TENANT_QUOTA_FULL, 7, 7, 0));
+        assertThatThrownBy(() -> interceptor.beforeRoute(submit("SELECT * FROM tpch.tiny.nation", Map.of())))
+                .isInstanceOfSatisfying(WebApplicationException.class, e -> assertThat(body(e))
+                        .containsEntry("message", "租户 bi 的 Trino 共享名额和你的临时名额已用满（7/7），请稍后重试"));
+
+        AnalyticSnapshot unknown = snap.withTenantConcurrency(new TenantConcurrencyPolicy(snap.tenantConcurrency().grants(), Set.of(), false));
+        assertThat(UqpProxyInterceptor.tenantQuota(unknown, "bi", EngineType.TRINO, "alice", expiry.minusSeconds(1)))
+                .isEqualTo(new TenantQuota("bi", "trino", 4, 0, 0, true));
+        assertThat(UqpProxyInterceptor.tenantQuota(unknown, "ops", EngineType.SPARK, "bob", expiry.minusSeconds(1)).requireSlot()).isTrue();
+    }
+
+    @Test
+    void aProtectedQuotaThatCannotBeCheckedReturns503()
+    {
+        TenantEngine scope = new TenantEngine(PUBLIC, EngineType.TRINO);
+        AnalyticSnapshot snap = store.getSnapshot().withTenantConcurrency(new TenantConcurrencyPolicy(Map.of(), Set.of(scope), true));
+        when(store.getSnapshot()).thenReturn(snap);
+        when(quota.acquireSlot(anyString(), any(), anyString(), any(), isNull(), anyInt(), eq("cpu")))
+                .thenReturn(new AcquireResult(false, false, RedisQuotaManager.TENANT_QUOTA_UNAVAILABLE, 0, 0, 0));
+        assertThatThrownBy(() -> interceptor.beforeRoute(submit("SELECT * FROM tpch.tiny.nation", Map.of())))
+                .isInstanceOfSatisfying(WebApplicationException.class, e -> {
+                    assertThat(e.getResponse().getStatus()).isEqualTo(503);
+                    assertThat(body(e)).containsEntry("code", RedisQuotaManager.TENANT_QUOTA_UNAVAILABLE).doesNotContainKey("usage");
+                });
     }
 
     @Test

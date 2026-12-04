@@ -372,6 +372,92 @@ class TenancyPostgresTest
                 .bind("t", type).bind("i", id).bind("a", action).mapTo(Long.class).one());
     }
 
+    @Test
+    @Order(22)
+    void tenantExtraGrantsAreScopedSerializedAndAudited()
+            throws Exception
+    {
+        String path = "/api/v1/quota-overrides";
+        jdbi.useTransaction(h -> {
+            for (String tenant : List.of("qextra", "qextraother")) {
+                h.execute("INSERT INTO uqp_tenant (id, name, updated_by, updated_at) VALUES (?, ?, 'root', CURRENT_TIMESTAMP)", tenant, tenant);
+            }
+            h.execute("INSERT INTO uqp_tenant_admin (tenant, account) VALUES ('qextra', ?)", LI);
+        });
+        Map<String, Object> grant = Map.of("tenant", "qextra", "engine", "trino", "account", "alice",
+                "extraConcurrency", 2, "ttlSeconds", 3600, "reason", "backfill");
+        refused(li("POST", path, grant), 403, "PLATFORM_ADMIN_ONLY");
+        for (Map<String, Object> changes : List.<Map<String, Object>>of(Map.of("extraConcurrency", 0),
+                Map.of("engine", "mysql"), Map.of("account", " "), Map.of("ttlSeconds", 1),
+                Map.of("reason", ""), Map.of("resourceGroup", "rg_default"), Map.of("maxConcurrency", 8))) {
+            var invalid = new LinkedHashMap<>(grant);
+            invalid.putAll(changes);
+            refused(root("POST", path, invalid), 400, "VALIDATION_FAILED");
+        }
+
+        long id;
+        try (var workers = Executors.newVirtualThreadPerTaskExecutor()) {
+            CountDownLatch start = new CountDownLatch(1);
+            var first = workers.submit(() -> { start.await(); return root("POST", path, grant); });
+            var second = workers.submit(() -> { start.await(); return root("POST", path, grant); });
+            start.countDown();
+            Answer a = first.get(30, TimeUnit.SECONDS);
+            Answer b = second.get(30, TimeUnit.SECONDS);
+            Answer winner = a.status() == 409 ? b : a;
+            ok(winner);
+            refused(a.status() == 409 ? a : b, 409, "ACTIVE_TENANT_EXTRA");
+            id = winner.json().path("id").asLong();
+        }
+        assertTrue(id > 0);
+        Answer visible = li("GET", path + "?tenant=qextra", null);
+        ok(visible);
+        JsonNode row = visible.json().path("overrides").get(0);
+        assertEquals(id, row.path("id").asLong());
+        assertEquals("trino", row.path("engine").asText());
+        assertEquals("qextra", row.path("tenant").asText());
+        assertEquals(2, row.path("extraConcurrency").asInt());
+        var other = new LinkedHashMap<>(grant);
+        other.put("tenant", "qextraother");
+        ok(root("POST", path, other));
+        refused(li("GET", path + "?tenant=qextraother", null), 403, "NOT_YOUR_TENANT");
+        assertFalse(names(li("GET", path, null).json().get("overrides"), "tenant").contains("qextraother"));
+        Answer overview = li("GET", "/api/v1/overview?tenant=qextra", null);
+        ok(overview);
+        assertEquals(1, overview.json().path("counts").path("activeOverrides").asInt());
+        refused(li("DELETE", path + "/" + id, null), 403, "PLATFORM_ADMIN_ONLY");
+        long created = lastChange("quota-override", Long.toString(id), "CREATE");
+        refused(li("POST", "/api/v1/changes/" + created + "/restore", null), 403, "PLATFORM_ADMIN_ONLY");
+        ok(root("DELETE", path + "/" + id, null));
+        long deleted = lastChange("quota-override", Long.toString(id), "DELETE");
+        String restore = "/api/v1/changes/" + deleted + "/restore";
+        refused(li("POST", restore, null), 403, "PLATFORM_ADMIN_ONLY");
+        assertEquals(1, count("SELECT count(*) FROM uqp_tenant_quota_protection WHERE tenant='qextra' AND engine='trino'"));
+
+        try (var workers = Executors.newVirtualThreadPerTaskExecutor()) {
+            CountDownLatch start = new CountDownLatch(1);
+            var restoring = workers.submit(() -> { start.await(); return root("POST", restore, null); });
+            var creating = workers.submit(() -> { start.await(); return root("POST", path, grant); });
+            start.countDown();
+            Answer restored = restoring.get(30, TimeUnit.SECONDS);
+            Answer fresh = creating.get(30, TimeUnit.SECONDS);
+            ok(restored.status() == 409 ? fresh : restored);
+            refused(restored.status() == 409 ? restored : fresh, 409, "ACTIVE_TENANT_EXTRA");
+        }
+        long activeId = Long.parseLong(text("SELECT id FROM uqp_quota_override WHERE grant_tenant='qextra'"));
+        jdbi.useHandle(h -> h.execute("UPDATE uqp_quota_override SET expires_at=(CURRENT_TIMESTAMP AT TIME ZONE 'UTC') - INTERVAL '1 minute' WHERE id=?", activeId));
+        assertEquals(0, li("GET", path + "?tenant=qextra", null).json().path("overrides").size());
+        ok(root("POST", path, grant));
+        assertEquals(1, count("SELECT count(*) FROM uqp_tenant_quota_protection WHERE tenant='qextra' AND engine='trino'"));
+        Answer legacy = root("POST", path, Map.of("resourceGroup", "rg_default", "maxConcurrency", 9, "ttlSeconds", 60));
+        ok(legacy);
+        ok(root("DELETE", path + "/" + legacy.json().path("id").asLong(), null));
+        Answer removed = root("DELETE", "/api/v1/tenants/qextra", null);
+        ok(removed);
+        assertEquals(2, removed.json().path("deletedOverrides").size());
+        assertEquals(0, count("SELECT count(*) FROM uqp_tenant_quota_protection WHERE tenant='qextra'"));
+        assertEquals(1, count("SELECT count(*) FROM uqp_tenant_quota_protection WHERE tenant='qextraother'"));
+    }
+
     private static Map<String, Object> bi(Object... more)
     {
         Map<String, Object> m = new LinkedHashMap<>();

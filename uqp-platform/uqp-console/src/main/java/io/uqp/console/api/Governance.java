@@ -148,7 +148,7 @@ final class Governance
     /** Raises that have not expired yet, in id order. */
     static List<QuotaOverride> activeOverrides(Handle h)
     {
-        return h.createQuery("SELECT * FROM uqp_quota_override WHERE expires_at > (CURRENT_TIMESTAMP(3) AT TIME ZONE 'UTC') ORDER BY id")
+        return h.createQuery("SELECT * FROM uqp_quota_override WHERE resource_group IS NOT NULL AND expires_at > (CURRENT_TIMESTAMP(3) AT TIME ZONE 'UTC') ORDER BY id")
                 .mapToMap()
                 .map(Governance::override)
                 .list()

@@ -172,6 +172,21 @@ public final class UqpModels
             Long spark7dMs,
             Instant expiresAt) {}
 
+    public record TenantEngine(String tenant, EngineType engine) {}
+
+    public record TenantAccount(TenantEngine scope, String account) {}
+
+    public record ConcurrencyGrant(int extraSlots, Instant expiresAt) {}
+
+    /** The protection survives grant expiry while already admitted queries may still hold overflow slots. */
+    public record TenantConcurrencyPolicy(
+            Map<TenantAccount, ConcurrencyGrant> grants,
+            Set<TenantEngine> protectedScopes,
+            boolean protectionLoaded)
+    {
+        public static final TenantConcurrencyPolicy EMPTY = new TenantConcurrencyPolicy(Map.of(), Set.of(), true);
+    }
+
     public record GuardRuleMeta(
             String cid,
             String workload,
@@ -204,12 +219,48 @@ public final class UqpModels
             List<String> allowedNetworksAnalytic,
             Map<String, TenantMeta> tenants,
             Map<TenantMember, String> tenantMembers,
-            QueryCeiling queryCeiling)
+            QueryCeiling queryCeiling,
+            TenantConcurrencyPolicy tenantConcurrency)
     {
+        public AnalyticSnapshot(
+                Map<String, DataSourceMeta> dataSourcesByCid,
+                Map<String, DataSourceMeta> dataSourcesByCatalog,
+                Map<String, AdapterGroupMeta> adapterGroupsByName,
+                Map<String, AdapterGroupMeta> adapterGroupsBySlug,
+                Map<String, AdapterGroupMeta> adapterGroupsBySparkPool,
+                Map<String, ServiceAccountMeta> serviceAccounts,
+                Set<String> revokedJtis,
+                Map<String, String> tokenLevelsByJti,
+                Map<String, Instant> personRevokedBefore,
+                Map<String, ResourceGroupMeta> resourceGroups,
+                List<RgRuleMeta> rgRules,
+                List<QuotaOverrideMeta> quotaOverrides,
+                Map<String, Integer> sparkPoolMaxConcurrency,
+                Map<String, Integer> adapterCaps,
+                List<GuardRuleMeta> guardRules,
+                List<String> allowedNetworksAnalytic,
+                Map<String, TenantMeta> tenants,
+                Map<TenantMember, String> tenantMembers,
+                QueryCeiling queryCeiling)
+        {
+            this(dataSourcesByCid, dataSourcesByCatalog, adapterGroupsByName, adapterGroupsBySlug, adapterGroupsBySparkPool,
+                    serviceAccounts, revokedJtis, tokenLevelsByJti, personRevokedBefore, resourceGroups, rgRules, quotaOverrides,
+                    sparkPoolMaxConcurrency, adapterCaps, guardRules, allowedNetworksAnalytic, tenants, tenantMembers, queryCeiling,
+                    TenantConcurrencyPolicy.EMPTY);
+        }
+
         public static final AnalyticSnapshot EMPTY = new AnalyticSnapshot(
                 Map.of(), Map.of(), Map.of(), Map.of(), Map.of(), Map.of(),
                 Set.of(), Map.of(), Map.of(), Map.of(), List.of(), List.of(),
-                Map.of(), Map.of(), List.of(), List.of(), Map.of(), Map.of(), QueryCeiling.NONE);
+                Map.of(), Map.of(), List.of(), List.of(), Map.of(), Map.of(), QueryCeiling.NONE,
+                new TenantConcurrencyPolicy(Map.of(), Set.of(), false));
+
+        public AnalyticSnapshot withTenantConcurrency(TenantConcurrencyPolicy policy)
+        {
+            return new AnalyticSnapshot(dataSourcesByCid, dataSourcesByCatalog, adapterGroupsByName, adapterGroupsBySlug, adapterGroupsBySparkPool,
+                    serviceAccounts, revokedJtis, tokenLevelsByJti, personRevokedBefore, resourceGroups, rgRules, quotaOverrides,
+                    sparkPoolMaxConcurrency, adapterCaps, guardRules, allowedNetworksAnalytic, tenants, tenantMembers, queryCeiling, policy);
+        }
     }
 
     /**

@@ -4,6 +4,7 @@ import com.github.fppt.jedismock.RedisServer;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 import redis.clients.jedis.JedisPooled;
@@ -15,6 +16,7 @@ import redis.clients.jedis.exceptions.JedisException;
 import redis.clients.jedis.util.JedisClusterCRC16;
 
 import java.io.IOException;
+import java.net.URI;
 import java.time.Instant;
 import java.time.LocalDate;
 import java.time.ZoneOffset;
@@ -22,6 +24,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.NoSuchElementException;
 import java.util.Set;
+import java.util.UUID;
 
 import static io.uqp.meter.UsageStore.accountSetKey;
 import static io.uqp.meter.UsageStore.accountUsageKey;
@@ -118,6 +121,54 @@ class TestUsageStore
         assertEquals(ttl, redis.ttl(rgUsageKey("rg_default", "cpu", yesterday)));
         assertEquals(ttl, redis.ttl(accountUsageKey("rg_default", "cpu", yesterday)));
         assertEquals(ttl, redis.ttl(meteredKey("rg_default", "q1")));
+    }
+
+    @Test
+    void completionReleasesOnlyItsDedicatedSlotAndCanBeReplayed()
+    {
+        verifyDedicatedRelease(redis, NOW);
+    }
+
+    @Test
+    @EnabledIfEnvironmentVariable(named = "UQP_TEST_METER_REDIS_URI", matches = ".+")
+    void dedicatedReleaseOnRealRedis()
+    {
+        try (JedisPooled real = new JedisPooled(URI.create(System.getenv("UQP_TEST_METER_REDIS_URI")))) {
+            verifyDedicatedRelease(real, Instant.now());
+        }
+    }
+
+    private static void verifyDedicatedRelease(JedisPooled client, Instant now)
+    {
+        String tenant = "quota-proof-" + UUID.randomUUID();
+        String qid = tenant + "-query";
+        String shared = tenantSetKey(tenant, "spark");
+        String extra = UsageStore.tenantExtraSetKey(tenant, "spark");
+        String account = UsageStore.tenantExtraAccountKey(tenant, "spark", "alice");
+        long lease = now.getEpochSecond() + 360;
+        LocalDate day = LocalDate.ofInstant(now, CST);
+        long expiry = expireAt(day, CST);
+        MeterEvent event = new MeterEvent(qid, MeterEvent.SPARK, tenant, "alice", "", 7, now);
+        UsageStore store = new UsageStore(client);
+        client.hset(slotKey(qid), Map.of("rg", tenant, "acct", "alice", "tenant", tenant, "engine", "spark", "tenantExtra", "1"));
+        client.zadd(shared, lease, "ordinary");
+        client.zadd(extra, lease, qid);
+        client.zadd(extra, lease, "another");
+        client.zadd(account, lease, qid);
+        try {
+            assertEquals(new UsageStore.Result(UsageStore.Status.METERED, true), store.apply(event, day, expiry));
+            assertEquals(new UsageStore.Result(UsageStore.Status.DUPLICATE, false), store.apply(event, day, expiry));
+            assertEquals(List.of("ordinary"), client.zrange(shared, 0, -1));
+            assertEquals(List.of("another"), client.zrange(extra, 0, -1));
+            assertFalse(client.exists(account));
+            assertEquals("7", client.get(rgUsageKey(tenant, "spark", day)));
+        }
+        finally {
+            for (String key : List.of(shared, extra, account, slotKey(qid), tombstoneKey(qid),
+                    meteredKey(tenant, qid), rgUsageKey(tenant, "spark", day), accountUsageKey(tenant, "spark", day))) {
+                client.del(key);
+            }
+        }
     }
 
     @Test

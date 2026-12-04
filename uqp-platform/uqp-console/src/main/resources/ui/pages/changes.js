@@ -1,12 +1,12 @@
 // 变更记录：谁在什么时候改了什么（改前、改后的值用页面上同样的名字和写法），可按类型筛选；
 // 能改这个对象的人可以把它恢复到某次改动前的值。平台管理员看全部；租户管理员看自己租户的记录。
 
-import { api, pageHeader, confirmAction, toast, reportError, effect, tenantQuery, tenantName, showTenantColumn } from '../app.js';
+import { api, pageHeader, confirmAction, toast, reportError, effect, state, tenantQuery, tenantName, showTenantColumn } from '../app.js';
 import { h, sub, query, btn, enc } from '../lib/dom.js';
 import { dataTable, loadingBlock, errorBlock, emptyContent, toolbar } from '../components/table.js';
 import { selectInput } from '../components/form.js';
 import {
-  fmtDateTime, fmtFull, fmtSec, fmtMs, fmtBytes, fmtNum, fmtLimitSec, fmtConcLimit, fmtQuota, fmtOperator, label,
+  fmtDateTime, fmtFull, fmtSec, fmtMs, fmtBytes, fmtNum, fmtLimitSec, fmtConcLimit, fmtQuota, fmtOperator, label, isTenantConcurrency,
   WORKLOAD_LABEL, ENGINE_LABEL, ENTRY_LABEL, LEVEL_LABEL, STATUS_LABEL, STRATEGY_LABEL, OWNER_TYPE_LABEL, METER_LABEL,
 } from '../lib/format.js';
 
@@ -57,7 +57,7 @@ const actionLabel = (a) => ACTION_LABEL[a] || a || '—';
 
 const FIELD_LABEL = {
   id: '编号', name: '名称', tenant: '租户', isDefault: '默认资源组',
-  maxConcurrency: '全组并发', maxConcurrencyPerAccount: '每账号并发',
+  maxConcurrency: '全组并发', maxConcurrencyPerAccount: '每账号并发', extraConcurrency: '增加的专属并发',
   cpu1dSec: '今天 Trino CPU', cpu7dSec: '近 7 天 Trino CPU', accountCpu1dSec: '每账号今天 Trino CPU', accountCpu7dSec: '每账号近 7 天 Trino CPU',
   spark1dSec: '今天 Spark', spark7dSec: '近 7 天 Spark', accountSpark1dSec: '每账号今天 Spark', accountSpark7dSec: '每账号近 7 天 Spark',
   trinoMaxRunTimeSec: 'Trino 最长运行', trinoMaxCpuTimeSec: 'Trino 最多用 CPU', trinoMaxScanBytes: 'Trino 最多扫描',
@@ -141,7 +141,7 @@ function showValue(k, v, type) {
   if (TIME_KEYS.has(k)) return fmtDateTime(v);
   if (k === 'clearedMs') return fmtMs(v);
   if (k === 'maxRows') return `${fmtNum(v)} 行`;
-  if (k === 'maxConcurrencyPerInstance') return `${fmtNum(v)} 个`;
+  if (k === 'maxConcurrencyPerInstance' || k === 'extraConcurrency') return `${fmtNum(v)} 个`;
   if (k === 'memoryMb') return `${fmtNum(v)} MB`;
   if (k === 'active') return type === 'quota-override' ? (v ? '生效中' : '已结束') : (v ? '启用' : '停用');
   if (k === 'tenant') return tenantName(v);
@@ -214,9 +214,16 @@ function detailView(detail, type) {
  * 对象的名字：比编号好认的那个（资源组名、优先级、账号……），没有就用编号。
  * 由两部分组成的编号（资源组/账号、Adapter 组/数据源……）写成“前者 · 后者”，和页面上一样。
  */
+function changeObject(e) {
+  let d = e.detail;
+  if (typeof d === 'string') {
+    try { d = JSON.parse(d); } catch { return null; }
+  }
+  return isObj(d) ? (d.after || d.before || d) : null;
+}
+
 function objectName(e) {
-  const d = isObj(e.detail) ? e.detail : null;
-  const x = d ? (d.after || d.before || d) : null;
+  const x = changeObject(e);
   const id = e.targetId ? String(e.targetId) : '';
   const cut = id.indexOf('/');
   const head = cut < 0 ? id : id.slice(0, cut);
@@ -224,6 +231,7 @@ function objectName(e) {
   const ds = (cid) => (cid === '*' ? '其余数据源' : `数据源 ${cid}`);
   switch (e.targetType) {
     case 'quota-override':
+      if (isTenantConcurrency(x)) return `${tenantName(x.tenant || e.tenant)} · ${label(ENGINE_LABEL, x.engine)} · 账号 ${x.account}`;
       if (isObj(x) && x.resourceGroup) return `${x.resourceGroup}${x.account ? ` · 账号 ${x.account}` : ' · 全组'}`;
       return id;
     case 'rule':
@@ -325,7 +333,7 @@ function table(entries, type, reload, footer) {
       // 窄一些的窗口先藏“内容”，保证“恢复到改前”不被挤出表格；卡片模式下又会显示。
       { label: '内容', priority: 3, render: (e) => detailView(e.detail, e.targetType) },
     ],
-    actions: (e) => (e.restorable
+    actions: (e) => (e.restorable && (state.platformAdmin || e.targetType !== 'quota-override' || !isTenantConcurrency(changeObject(e)))
       ? btn('恢复到改前', () => restore(e, reload), { kind: 'text', ariaLabel: `把${targetLabel(e.targetType)} ${objectName(e)} 恢复到这次改动前` })
       : null),
   });

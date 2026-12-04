@@ -36,12 +36,12 @@ final class UsageStore
 
     // KEYS: slot record, tombstone. Mark the record so renewals stop but retries can still read its sets.
     // The tombstone prevents a bind racing with the final deletion from recreating the slot.
-    // Returns rg, acct, pool, tenant, engine; '' for a field the record lacks (records from before tenants).
+    // Returns rg, acct, pool, tenant, engine, tenantExtra; missing legacy fields are empty.
     // One HGET per field: jedis-mock, used by the tests, misreads an HMGET reply after an empty value.
     private static final Script CLAIM_SLOT = new Script("""
             local v = {}
             if redis.call('EXISTS', KEYS[1]) == 1 then
-              for i, f in ipairs({'rg', 'acct', 'pool', 'tenant', 'engine'}) do
+              for i, f in ipairs({'rg', 'acct', 'pool', 'tenant', 'engine', 'tenantExtra'}) do
                 v[i] = redis.call('HGET', KEYS[1], f) or ''
               end
               redis.call('HSET', KEYS[1], 'releasing', '1')
@@ -100,15 +100,20 @@ final class UsageStore
     record Result(Status status, boolean slotReleased) {}
 
     /** The gateway's slot record (LLD §3.2): {@code engine} is {@code trino} or {@code spark}; '' when absent. */
-    record Slot(String rg, String account, String pool, String tenant, String engine)
+    record Slot(String rg, String account, String pool, String tenant, String engine, boolean tenantExtra)
     {
+        Slot(String rg, String account, String pool, String tenant, String engine)
+        {
+            this(rg, account, pool, tenant, engine, false);
+        }
+
         // null for CLAIM_SLOT's empty reply: there was no record.
         static Slot of(List<?> reply)
         {
             if (reply == null || reply.isEmpty()) {
                 return null;
             }
-            return new Slot(field(reply, 0), field(reply, 1), field(reply, 2), field(reply, 3), field(reply, 4));
+            return new Slot(field(reply, 0), field(reply, 1), field(reply, 2), field(reply, 3), field(reply, 4), "1".equals(field(reply, 5)));
         }
 
         private static String field(List<?> reply, int i)
@@ -163,7 +168,7 @@ final class UsageStore
     }
 
     /**
-     * The sets a slot record names, each freed with one ZREM: the tenant's set first, then the Spark pool, then
+     * The sets a slot record names, each freed with one ZREM: the tenant's shared or extra sets, then the Spark pool, then
      * the record's group and account when they differ from the event's (record_usage frees the event's).
      * A record without {@code tenant} or {@code engine} frees no tenant set.
      */
@@ -171,7 +176,13 @@ final class UsageStore
     {
         List<String> sets = new ArrayList<>(4);
         if (!slot.tenant().isEmpty() && !slot.engine().isEmpty()) {
-            sets.add(tenantSetKey(slot.tenant(), slot.engine()));
+            if (slot.tenantExtra()) {
+                sets.add(tenantExtraSetKey(slot.tenant(), slot.engine()));
+                sets.add(tenantExtraAccountKey(slot.tenant(), slot.engine(), slot.account()));
+            }
+            else {
+                sets.add(tenantSetKey(slot.tenant(), slot.engine()));
+            }
         }
         if (!slot.pool().isEmpty()) {
             sets.add(poolSetKey(slot.pool()));
@@ -237,6 +248,16 @@ final class UsageStore
     static String tenantSetKey(String tenant, String engine)
     {
         return "uqp:conc:tenant_z:{" + tenant + "}:" + engine;
+    }
+
+    static String tenantExtraSetKey(String tenant, String engine)
+    {
+        return "uqp:conc:tenant_extra_z:{" + tenant + "}:" + engine;
+    }
+
+    static String tenantExtraAccountKey(String tenant, String engine, String account)
+    {
+        return "uqp:conc:tenant_extra_acct_z:{" + tenant + "}:" + engine + ":" + account;
     }
 
     static String rgUsageKey(String rg, String meter, LocalDate day)

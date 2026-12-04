@@ -38,7 +38,7 @@ class SchemaMigrationTest
 {
     private static final Set<String> CONSOLE_TABLES = Set.of(
             "uqp_datasource", "uqp_datasource_secret", "uqp_serving_grant", "uqp_adapter_group", "uqp_token_map", "uqp_service_account",
-            "uqp_sa_token", "uqp_person_revocation", "uqp_resource_group", "uqp_rg_rule", "uqp_quota_override", "uqp_spark_pool",
+            "uqp_sa_token", "uqp_person_revocation", "uqp_resource_group", "uqp_rg_rule", "uqp_quota_override", "uqp_tenant_quota_protection", "uqp_spark_pool",
             "uqp_adapter_cap", "uqp_guard_rule", "uqp_allowed_network", "uqp_usage_reset_log", "uqp_console_audit",
             "uqp_tenant", "uqp_tenant_admin", "uqp_tenant_member", "uqp_tenant_allow", "uqp_query_ceiling", "uqp_trino_backstop");
 
@@ -65,13 +65,13 @@ class SchemaMigrationTest
     void anEmptyDatabaseIsMigratedFromZero()
     {
         PGSimpleDataSource db = pg.newDatabase();
-        assertEquals(2, SchemaMigration.migrate(db, crypto, false).migrationsExecuted);
+        assertEquals(3, SchemaMigration.migrate(db, crypto, false).migrationsExecuted);
         Jdbi jdbi = Jdbi.create(db);
 
         Set<String> tables = new TreeSet<>(CONSOLE_TABLES);
         tables.add("uqp_schema_history");
         assertEquals(tables, tables(jdbi), "the console's tables and its own history, nothing of trino-gateway's");
-        assertEquals(List.of("1 console tables", "2 older databases"), history(jdbi));
+        assertEquals(List.of("1 console tables", "2 older databases", "3 tenant extra concurrency"), history(jdbi));
 
         assertEquals(1, count(jdbi, "SELECT COUNT(*) FROM uqp_service_account WHERE account = 'svc_uqp_console' AND tenant = 'public' AND workload = 'CONSOLE'"));
         assertEquals(1, count(jdbi, "SELECT COUNT(*) FROM uqp_tenant WHERE id = 'public' AND name = '公共租户' AND trino_quota = 1000 AND spark_quota = 1000"));
@@ -97,9 +97,14 @@ class SchemaMigrationTest
         });
         Snapshot before = snapshot(jdbi);
 
-        assertEquals(2, SchemaMigration.migrate(db, crypto, false).migrationsExecuted);
-        assertEquals(before, snapshot(jdbi), "columns, indexes and rows stay as they were, trino-gateway's history included");
-        assertEquals(List.of("0 << Flyway Baseline >>", "1 console tables", "2 older databases"), history(jdbi));
+        assertEquals(3, SchemaMigration.migrate(db, crypto, false).migrationsExecuted);
+        Snapshot after = snapshot(jdbi);
+        assertTrue(after.checksums().entrySet().containsAll(before.checksums().entrySet()), "existing rows, including gateway history");
+        assertTrue(after.indexes().containsAll(before.indexes()));
+        assertTrue(after.columns().containsAll(before.columns().stream()
+                .filter(column -> !column.startsWith("uqp_quota_override 2 resource_group ")).toList()),
+                "only the resource_group column becomes nullable");
+        assertEquals(List.of("0 << Flyway Baseline >>", "1 console tables", "2 older databases", "3 tenant extra concurrency"), history(jdbi));
     }
 
     @Test
@@ -158,8 +163,8 @@ class SchemaMigrationTest
         }
         pool.shutdown();
 
-        assertEquals(4, executed, "V1, V2, the demo records and their secrets, each by one replica");
-        assertEquals(List.of("0 << Flyway Baseline >>", "1 console tables", "2 older databases", "R demo records", "R demo secrets"), history(jdbi));
+        assertEquals(5, executed, "V1, V2, V3, the demo records and their secrets, each by one replica");
+        assertEquals(List.of("0 << Flyway Baseline >>", "1 console tables", "2 older databases", "3 tenant extra concurrency", "R demo records", "R demo secrets"), history(jdbi));
         assertEquals(1, count(jdbi, "SELECT COUNT(*) FROM uqp_rg_rule"));
         assertEquals(3, count(jdbi, "SELECT COUNT(*) FROM uqp_datasource_secret"));
         assertEquals(List.of("trino-local-1"), backends(jdbi), "the local Trino cluster registered once");
@@ -170,7 +175,7 @@ class SchemaMigrationTest
     {
         PGSimpleDataSource db = pg.newDatabase();
         Jdbi jdbi = Jdbi.create(db);
-        assertEquals(4, SchemaMigration.migrate(db, crypto, true).migrationsExecuted);
+        assertEquals(5, SchemaMigration.migrate(db, crypto, true).migrationsExecuted);
 
         Map<String, Integer> expected = new TreeMap<>(Map.of("uqp_adapter_group", 3, "uqp_datasource", 3, "uqp_datasource_secret", 3, "uqp_service_account", 4,
                 "uqp_serving_grant", 2, "uqp_resource_group", 2, "uqp_rg_rule", 1, "uqp_spark_pool", 1, "uqp_guard_rule", 3, "uqp_allowed_network", 2));

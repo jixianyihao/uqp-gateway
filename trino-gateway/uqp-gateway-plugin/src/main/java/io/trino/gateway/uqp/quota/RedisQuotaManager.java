@@ -28,6 +28,7 @@ import org.weakref.jmx.Managed;
 import redis.clients.jedis.Jedis;
 import redis.clients.jedis.JedisPool;
 import redis.clients.jedis.JedisPoolConfig;
+import redis.clients.jedis.exceptions.JedisDataException;
 import redis.clients.jedis.exceptions.JedisNoScriptException;
 
 import java.net.URI;
@@ -65,9 +66,11 @@ public class RedisQuotaManager
     private static final DateTimeFormatter DAY_FMT = DateTimeFormatter.BASIC_ISO_DATE;
     static final int PENDING_TTL_SECONDS = 60;
     static final int QUERY_TTL_SECONDS = 360;
+    private static final String EXTRA_SET_TTL = String.valueOf(QUERY_TTL_SECONDS + PENDING_TTL_SECONDS);
     private static final int TOMBSTONE_TTL_SECONDS = 60;
     private static final long WARN_INTERVAL_MS = 30_000;
     public static final String TENANT_QUOTA_FULL = "TENANT_QUOTA_FULL";
+    public static final String TENANT_QUOTA_UNAVAILABLE = "TENANT_QUOTA_UNAVAILABLE";
     public static final String POOL_FULL = "POOL_FULL";
 
     // {rg} KEYS: group set, account set, 7 group day totals (today first), 7 account day totals.
@@ -130,18 +133,37 @@ public class RedisQuotaManager
             return {'OK'}
             """);
 
-    // {tenant} KEYS: the tenant's set on one engine. ARGV: now, member, quota, ttl.
-    // A quota of 0 refuses every query; it never means "no limit" (that is only so for resource-group concurrency).
+    // {tenant} KEYS: shared set [, extra total, this account's extra set]. ARGV: now, member, quota, lease,
+    // extra slots, grant expiry (epoch ms), orphan cleanup TTL. Only a new overflow admission checks the grant.
     private static final Script ACQUIRE_TENANT = new Script("""
             local now = tonumber(ARGV[1])
             redis.call('ZREMRANGEBYSCORE', KEYS[1], '-inf', now)
             local quota = tonumber(ARGV[3])
             local n = redis.call('ZCARD', KEYS[1])
-            if quota <= 0 or n >= quota then
-              return {'REJECT', 'TENANT_QUOTA_FULL', tostring(n), tostring(quota), '0'}
+            local score = now + tonumber(ARGV[4])
+            if quota > 0 and n < quota then
+              redis.call('ZADD', KEYS[1], score, ARGV[2])
+              return {'OK'}
             end
-            redis.call('ZADD', KEYS[1], now + tonumber(ARGV[4]), ARGV[2])
-            return {'OK'}
+            if quota > 0 and KEYS[2] then
+              local t = redis.call('TIME')
+              local nowMs = tonumber(t[1]) * 1000 + math.floor(tonumber(t[2]) / 1000)
+              if nowMs < tonumber(ARGV[6]) then
+                redis.call('ZREMRANGEBYSCORE', KEYS[2], '-inf', now)
+                redis.call('ZREMRANGEBYSCORE', KEYS[3], '-inf', now)
+                local used = redis.call('ZCARD', KEYS[3])
+                local extra = tonumber(ARGV[5])
+                if used < extra then
+                  for i = 2, 3 do
+                    redis.call('ZADD', KEYS[i], score, ARGV[2])
+                    redis.call('EXPIRE', KEYS[i], ARGV[7])
+                  end
+                  return {'EXTRA'}
+                end
+                return {'REJECT', 'TENANT_QUOTA_FULL', tostring(n + used), tostring(quota + extra), '0'}
+              end
+            end
+            return {'REJECT', 'TENANT_QUOTA_FULL', tostring(n), tostring(quota), '0'}
             """);
 
     // {pool} KEYS: pool set. ARGV: now, member, maxPoolConc, ttl.
@@ -155,6 +177,12 @@ public class RedisQuotaManager
             end
             redis.call('ZADD', KEYS[1], now + tonumber(ARGV[4]), ARGV[2])
             return {'OK'}
+            """);
+
+    // All four keys share {tenant}; totals are read together across both engine quota types.
+    private static final Script TENANT_USAGE = new Script("""
+            local function active(key) return redis.call('ZCOUNT', key, ARGV[1], '+inf') end
+            return {active(KEYS[1]) + active(KEYS[2]), active(KEYS[3]) + active(KEYS[4])}
             """);
 
     // {id} KEYS: slot record. ARGV: field, value pairs, then ttl. Only the fields that apply are written (LLD 3.2).
@@ -177,7 +205,7 @@ public class RedisQuotaManager
     private static final String READ_FIELDS = """
             if redis.call('EXISTS', KEYS[1]) == 0 then return {} end
             local v = {}
-            for i, f in ipairs({'rg', 'acct', 'tenant', 'engine', 'pool'}) do v[i] = redis.call('HGET', KEYS[1], f) or '' end
+            for i, f in ipairs({'rg', 'acct', 'tenant', 'engine', 'pool', 'tenantExtra'}) do v[i] = redis.call('HGET', KEYS[1], f) or '' end
             """;
 
     // Bind consumes the pending record, unless a releaser already owns its cleanup.
@@ -212,6 +240,7 @@ public class RedisQuotaManager
             for i = 1, #KEYS do
               redis.call('ZREM', KEYS[i], ARGV[1])
               redis.call('ZADD', KEYS[i], ARGV[3], ARGV[2])
+              if ARGV[4] then redis.call('EXPIRE', KEYS[i], ARGV[4]) end
             end
             return 'OK'
             """);
@@ -224,7 +253,10 @@ public class RedisQuotaManager
 
     // KEYS: sets of one slot. ARGV: new score, member. XX: a slot released meanwhile is not brought back.
     private static final Script RENEW_MEMBER = new Script("""
-            for i = 1, #KEYS do redis.call('ZADD', KEYS[i], 'XX', ARGV[1], ARGV[2]) end
+            for i = 1, #KEYS do
+              redis.call('ZADD', KEYS[i], 'XX', ARGV[1], ARGV[2])
+              if ARGV[3] then redis.call('EXPIRE', KEYS[i], ARGV[3]) end
+            end
             return 'OK'
             """);
 
@@ -306,8 +338,13 @@ public class RedisQuotaManager
      * A tenant's quota on the engine of a query (LLD 3.3): {@code engine} is {@code trino} or {@code spark}, the suffix
      * of the tenant's set and the slot record's {@code engine} field.
      */
-    public record TenantQuota(String tenant, String engine, int quota)
+    public record TenantQuota(String tenant, String engine, int quota, int extraSlots, long extraExpiresAtEpochMillis, boolean requireSlot)
     {
+        public TenantQuota(String tenant, String engine, int quota)
+        {
+            this(tenant, engine, quota, 0, 0, false);
+        }
+
         public TenantQuota
         {
             requireNonNull(tenant, "tenant is null");
@@ -316,8 +353,13 @@ public class RedisQuotaManager
     }
 
     // What a slot is counted in: its resource group and account, its tenant on an engine and its Spark pool ('' for none)
-    record SlotRef(String rg, String account, String tenant, String engine, String pool)
+    record SlotRef(String rg, String account, String tenant, String engine, String pool, boolean tenantExtra)
     {
+        SlotRef(String rg, String account, String tenant, String engine, String pool)
+        {
+            this(rg, account, tenant, engine, pool, false);
+        }
+
         boolean hasTenant()
         {
             return !tenant.isEmpty() && !engine.isEmpty();
@@ -329,6 +371,9 @@ public class RedisQuotaManager
             List<String> fields = new ArrayList<>(List.of("rg", rg, "acct", account));
             if (hasTenant()) {
                 fields.addAll(List.of("tenant", tenant, "engine", engine));
+                if (tenantExtra) {
+                    fields.addAll(List.of("tenantExtra", "1"));
+                }
             }
             if (!pool.isEmpty()) {
                 fields.addAll(List.of("pool", pool));
@@ -423,8 +468,9 @@ public class RedisQuotaManager
             String meter)
     {
         JedisPool pool = jedisPool;
+        boolean protectedTenant = tenantQuota != null && tenantQuota.requireSlot();
         if (pool == null) {
-            return AcquireResult.bypassedResult();
+            return protectedTenant ? unavailable() : AcquireResult.bypassedResult();
         }
         long rg1d = "cpu".equals(meter) ? nullToNeg(rg.cpu1dMs()) : ("spark".equals(meter) ? nullToNeg(rg.spark1dMs()) : -1L);
         long rg7d = "cpu".equals(meter) ? nullToNeg(rg.cpu7dMs()) : ("spark".equals(meter) ? nullToNeg(rg.spark7dMs()) : -1L);
@@ -438,7 +484,9 @@ public class RedisQuotaManager
                 sparkPool == null ? "" : sparkPool);
         String now = String.valueOf(Instant.now().getEpochSecond());
         String ttl = String.valueOf(PENDING_TTL_SECONDS);
+        boolean attempted = false;
         try (Jedis jedis = pool.getResource()) {
+            attempted = true;
             List<?> reply = (List<?>) eval(jedis, ACQUIRE, acquireKeys(rg.name(), account, meter, today()), List.of(
                     now,
                     pendingId,
@@ -455,11 +503,19 @@ public class RedisQuotaManager
                 return rejection(reply);
             }
             if (tenantQuota != null) {
-                List<?> tenantReply = (List<?>) eval(jedis, ACQUIRE_TENANT, List.of(tenantSetKey(slot.tenant(), slot.engine())),
-                        List.of(now, pendingId, String.valueOf(tenantQuota.quota()), ttl));
+                List<String> keys = new ArrayList<>(List.of(tenantSetKey(slot.tenant(), slot.engine())));
+                if (tenantQuota.extraSlots() > 0) {
+                    keys.addAll(extraKeys(slot));
+                }
+                List<?> tenantReply = (List<?>) eval(jedis, ACQUIRE_TENANT, keys,
+                        List.of(now, pendingId, String.valueOf(tenantQuota.quota()), ttl, String.valueOf(tenantQuota.extraSlots()),
+                                String.valueOf(tenantQuota.extraExpiresAtEpochMillis()), EXTRA_SET_TTL));
                 if (isRejection(tenantReply)) {
                     eval(jedis, REMOVE_MEMBER, groupKeys(rg.name(), account), List.of(pendingId));
                     return rejection(tenantReply);
+                }
+                if ("EXTRA".equals(tenantReply.getFirst())) {
+                    slot = new SlotRef(slot.rg(), slot.account(), slot.tenant(), slot.engine(), slot.pool(), true);
                 }
             }
             if (!slot.pool().isEmpty()) {
@@ -467,7 +523,7 @@ public class RedisQuotaManager
                         List.of(now, pendingId, String.valueOf(maxPoolConc), ttl));
                 if (isRejection(poolReply)) {
                     // Takes back {rg} and {tenant}
-                    removeMembers(jedis, new SlotRef(slot.rg(), slot.account(), slot.tenant(), slot.engine(), ""), pendingId);
+                    removeMembers(jedis, new SlotRef(slot.rg(), slot.account(), slot.tenant(), slot.engine(), "", slot.tenantExtra()), pendingId);
                     return rejection(poolReply);
                 }
             }
@@ -475,10 +531,51 @@ public class RedisQuotaManager
             return AcquireResult.admittedResult();
         }
         catch (RuntimeException e) {
-            // LLD 2.5: Redis trouble never blocks queries; the bypass is counted and exported instead
+            if (protectedTenant) {
+                if (attempted) {
+                    cleanupUnconfirmed(pool, slot, pendingId, tenantQuota.extraSlots() > 0);
+                }
+                warnRateLimited("Redis could not confirm a protected tenant slot; refusing admission");
+                return unavailable();
+            }
+            // Preserve the existing fail-open policy for tenants without protected capacity.
             bypassedCounter.incrementAndGet();
             warnRateLimited("Redis acquire_slot failed (" + e.getMessage() + "); admitting without a slot");
             return AcquireResult.bypassedResult();
+        }
+    }
+
+    private static AcquireResult unavailable()
+    {
+        return new AcquireResult(false, false, TENANT_QUOTA_UNAVAILABLE, 0, 0, 0);
+    }
+
+    private static void cleanupUnconfirmed(JedisPool pool, SlotRef slot, String pendingId, boolean extraPossible)
+    {
+        // A lost write reply can mean either bucket was selected. The pending id is unique to this submit and
+        // has never been forwarded. Attempt each dimension independently; unreachable writes expire with the lease.
+        try (Jedis jedis = pool.getResource()) {
+            List<List<String>> dimensions = new ArrayList<>();
+            dimensions.add(groupKeys(slot.rg(), slot.account()));
+            dimensions.add(List.of(tenantSetKey(slot.tenant(), slot.engine())));
+            if (extraPossible) {
+                dimensions.add(extraKeys(slot));
+            }
+            if (!slot.pool().isEmpty()) {
+                dimensions.add(List.of(poolSetKey(slot.pool())));
+            }
+            for (List<String> keys : dimensions) {
+                try {
+                    eval(jedis, REMOVE_MEMBER, keys, List.of(pendingId));
+                }
+                catch (JedisDataException ignored) {
+                    // For example, one malformed pool key must not hide successful cleanup of the other dimensions.
+                }
+            }
+            jedis.del(slotKey(pendingId, true));
+        }
+        catch (RuntimeException ignored) {
+            // With Redis unreachable, the pending record and scores are bounded by PENDING_TTL_SECONDS.
         }
     }
 
@@ -500,7 +597,7 @@ public class RedisQuotaManager
             // Sets first, record last: a meter release racing with this bind either finds the record or leaves the tombstone
             String score = String.valueOf(Instant.now().getEpochSecond() + QUERY_TTL_SECONDS);
             for (List<String> sets : setKeys(slot)) {
-                eval(jedis, REPLACE_MEMBER, sets, List.of(pendingId, queryId, score));
+                eval(jedis, REPLACE_MEMBER, sets, leaseArgs(slot, sets, List.of(pendingId, queryId, score)));
             }
             Object bound = eval(jedis, BIND_RECORD, List.of(slotKey(queryId, false), tombstoneKey(queryId)), recordArgs(slot, QUERY_TTL_SECONDS));
             if ("ALREADY_DONE".equals(String.valueOf(bound))) {
@@ -535,7 +632,7 @@ public class RedisQuotaManager
                 if (slot != null) {
                     String score = String.valueOf(Instant.now().getEpochSecond() + QUERY_TTL_SECONDS);
                     for (List<String> sets : setKeys(slot)) {
-                        eval(jedis, RENEW_MEMBER, sets, List.of(score, queryId));
+                        eval(jedis, RENEW_MEMBER, sets, leaseArgs(slot, sets, List.of(score, queryId)));
                     }
                 }
             }
@@ -634,8 +731,7 @@ public class RedisQuotaManager
     }
 
     /**
-     * The tenant's queries running now on Trino and on Spark, counted from its two sets (LLD 2.8): members whose expiry
-     * has passed are not counted.
+     * The tenant's active shared and account-specific queries on each engine, excluding expired leases.
      */
     public Map<String, Object> tenantUsage(String tenant)
     {
@@ -647,8 +743,11 @@ public class RedisQuotaManager
         try (Jedis jedis = pool.getResource()) {
             Map<String, Object> out = new LinkedHashMap<>();
             out.put("tenant", tenant);
-            out.put("trinoConcurrency", jedis.zcount(tenantSetKey(tenant, "trino"), notExpired, "+inf"));
-            out.put("sparkConcurrency", jedis.zcount(tenantSetKey(tenant, "spark"), notExpired, "+inf"));
+            List<?> totals = (List<?>) eval(jedis, TENANT_USAGE,
+                    List.of(tenantSetKey(tenant, "trino"), tenantExtraSetKey(tenant, "trino"),
+                            tenantSetKey(tenant, "spark"), tenantExtraSetKey(tenant, "spark")), List.of(notExpired));
+            out.put("trinoConcurrency", totals.get(0));
+            out.put("sparkConcurrency", totals.get(1));
             return out;
         }
     }
@@ -794,13 +893,38 @@ public class RedisQuotaManager
         return "uqp:conc:tenant_z:{" + tenant + "}:" + engine;
     }
 
+    static String tenantExtraSetKey(String tenant, String engine)
+    {
+        return "uqp:conc:tenant_extra_z:{" + tenant + "}:" + engine;
+    }
+
+    static String tenantExtraAccountKey(String tenant, String engine, String account)
+    {
+        return "uqp:conc:tenant_extra_acct_z:{" + tenant + "}:" + engine + ":" + account;
+    }
+
+    private static List<String> extraKeys(SlotRef slot)
+    {
+        return List.of(tenantExtraSetKey(slot.tenant(), slot.engine()), tenantExtraAccountKey(slot.tenant(), slot.engine(), slot.account()));
+    }
+
+    private static List<String> leaseArgs(SlotRef slot, List<String> keys, List<String> args)
+    {
+        if (!slot.tenantExtra() || !keys.getFirst().equals(tenantExtraSetKey(slot.tenant(), slot.engine()))) {
+            return args;
+        }
+        List<String> result = new ArrayList<>(args);
+        result.add(EXTRA_SET_TTL);
+        return result;
+    }
+
     // The sets a slot counts in, one list per Cluster slot, in step order: {rg}, {tenant}, {pool}
     static List<List<String>> setKeys(SlotRef slot)
     {
         List<List<String>> sets = new ArrayList<>(3);
         sets.add(groupKeys(slot.rg(), slot.account()));
         if (slot.hasTenant()) {
-            sets.add(List.of(tenantSetKey(slot.tenant(), slot.engine())));
+            sets.add(slot.tenantExtra() ? extraKeys(slot) : List.of(tenantSetKey(slot.tenant(), slot.engine())));
         }
         if (!slot.pool().isEmpty()) {
             sets.add(List.of(poolSetKey(slot.pool())));
@@ -861,13 +985,14 @@ public class RedisQuotaManager
                 (int) parseLong(String.valueOf(reply.get(4))));
     }
 
-    // The slot-reading scripts return rg, acct, tenant, engine and pool.
+    // Legacy records have no tenantExtra marker and continue to name the shared tenant set.
     private static SlotRef slotRef(Object reply)
     {
         if (!(reply instanceof List<?> values) || values.size() < 5) {
             return null;
         }
-        return new SlotRef(text(values.get(0)), text(values.get(1)), text(values.get(2)), text(values.get(3)), text(values.get(4)));
+        return new SlotRef(text(values.get(0)), text(values.get(1)), text(values.get(2)), text(values.get(3)), text(values.get(4)),
+                values.size() > 5 && "1".equals(text(values.get(5))));
     }
 
     private static String text(Object value)
