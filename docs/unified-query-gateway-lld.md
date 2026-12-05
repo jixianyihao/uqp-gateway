@@ -2,7 +2,7 @@
 
 ## 0 文档说明
 
-对应 [概要设计（HLD）](unified-query-gateway-hld-v2.md)，给出各组件的实现规约、接口契约、数据结构、脚本与部署参数。
+对应 [概要设计（HLD）](unified-query-gateway-hld.md) 与 [需求说明](requirements.md)，给出各组件的实现规约、接口契约、数据结构、脚本与部署参数。
 
 **代码与运行基线**：
 - 网关：基于开源 `trino-gateway`（基线 commit `878b2a4`，`pom.xml` 目标 **JDK 25**）按高内聚、低耦合原则开放清晰扩展点（§1.1），平台业务收拢于独立 Maven 模块 `uqp-gateway-plugin`；同一份镜像按 `uqp.mode` 分别以 **分析模式（`analytic`）** 与 **网站独立模式（`serving`，使用快照授权，共用 Adapter 归属读取）** 运行；JDK 25。
@@ -109,6 +109,7 @@ proxyResponseConfiguration:
   responseSize: 16MB
 
 modules:
+  - io.trino.gateway.ha.module.QueryCountBasedRouterProvider
   - io.trino.gateway.uqp.UqpGatewayModule
 ```
 
@@ -152,6 +153,7 @@ requestAnalyzerConfig:
   analyzeRequest: false
 
 modules:
+  - io.trino.gateway.ha.module.QueryCountBasedRouterProvider
   - io.trino.gateway.uqp.UqpGatewayModule
 ```
 
@@ -223,11 +225,12 @@ modules:
 
 1. **定租户与资源组**：先定租户（§11.2），再只按本租户的分组规则定资源组（§3.1）。
 2. **定目标转发组与组内调度策略**：
-   - Trino：取资源组的 `trino_group`（每个资源组都有，Trino 系统表探测也发往它）；Spark：取资源组的 `spark_pool` 对应的 `uqp_adapter_group`；分析扩展库：取 `uqp_datasource.adapter_group_analytic`。
-   - **组内选后端**：Trino 转发组内由 `trino-gateway` 自带的路由策略选集群（全局一个，不按组配策略或权重）；Adapter 组按 `uqp_adapter_group.strategy` 选 Pod，只有 `ROUND_ROBIN`（默认）和 `RANDOM`，在 `console` 改，约 30 秒热生效、不重启；
+   - Trino：先取资源组的静态 `trino_group`（每个资源组都有，Trino 系统表探测也发往它），再经 `TrinoRoutingPolicyAdapter` 复用上游 `trino-gateway` 原生 `RoutingGroupSelector`（`FILE` MVEL 规则或 `EXTERNAL` 外部路由服务）；配置由配置库 `uqp_trino_routing_policy`（`mode` ∈ `{OFF, SHADOW, CANARY, ACTIVE}`、`canary_percent`、`external_url`、`timeout_ms`）热重载；调用前剥离客户端敏感头并注入验真上下文（`X-Uqp-Tenant`、`X-Uqp-Resource-Group`、`X-Uqp-Workload`、`X-Uqp-Vip-Tier`、`X-Uqp-Allowed-Groups`），返回后强校验目标组必须位于租户允许清单、`X-Trino-Session` 仅允许收紧单查询上限、禁止注入 `uqp.*` 保留标签，超时或越界自动回退静态转发组。
+   - Spark：取资源组的 `spark_pool` 对应的 `uqp_adapter_group`；分析扩展库：取 `uqp_datasource.adapter_group_analytic`。
+   - **组内选后端**：Trino 转发组内启用上游 `QueryCountBasedRouterProvider`（按集群运行/排队查询数动态选集群）；Adapter 组按 `uqp_adapter_group.strategy` 选 Pod，只有 `ROUND_ROBIN`（默认）和 `RANDOM`，在 `console` 改，约 10–30 秒热生效、不重启；
    - **Headless Adapter 实例发现（零 `console` 编排）**：`HeadlessAdapterDiscovery` 每 5 秒对已登记 `uqp_adapter_group` 的 `headless_service` 执行 DNS 解析（Headless Service 设置 `publishNotReadyAddresses: true`）。`/readyz` 决定可接新查询的实例，`/livez` 标识仍能取页的进程。按组的 `strategy` 选出目标 `http://<Pod IP>:<port>`；无健康实例直接回 `503`。
 3. **并发占位与用量检查**：查业务表时按 §3.3 占位，检查资源组与账号并发、租户配额、Spark 池总并发及 1 天/7 天用量。超限回 `429`（并发或配额满带 `Retry-After: 5`，用量超限写明恢复时刻）。启用过租户临时并发的租户和引擎无法确认占位时回 `503 TENANT_QUOTA_UNAVAILABLE`，其他租户引擎保留原配额故障降级策略。Adapter 登记归属是后续独立步骤，失败时返回 503。
-4. **注入头与转发签名**：整行改写 `X-Trino-Client-Tags`（Trino 只读第一行）：剥离客户端自带的 `uqp.*` 标签，追加 `uqp.rg=<rg>,uqp.wl=<wl>,uqp.ds=<cid>`（Spark 另附 `uqp.pool=<sparkPool>`）；写入单查询上限头与护库会话设置，其中运行时长取资源组的值和平台单查询上限（`uqp_query_ceiling`）中较小的，资源组没填就用平台单查询上限；`UqpForwardJwtSigner` 签发转发 JWT。
+4. **注入头与转发签名**：整行改写 `X-Trino-Client-Tags`（Trino 只读第一行）：剥离客户端自带的 `uqp.*` 标签，追加 `uqp.rg=<rg>,uqp.wl=<wl>,uqp.ds=<cid>`（租户 `vip_tier != NONE` 时附加 `uqp.vip=<P0|P1|P2>`，Spark 另附 `uqp.pool=<sparkPool>`）；写入单查询上限头与护库会话设置，其中运行时长取资源组的值和平台单查询上限（`uqp_query_ceiling`）中较小的，资源组没填就用平台单查询上限；`UqpForwardJwtSigner` 签发转发 JWT。
 
 ### 2.6 分析模式：翻页流式零拷贝透传与 4KB 流头窥探
 
@@ -303,6 +306,7 @@ modules:
 | `uqp.redis.uri`、`uqp.redis.timeout`（默认 200ms） | 两组 | 通过 `UQP_REDIS_URI` 配置公共 Redis。两个网关只读 Adapter 归属，分析网关另使用配额键。 |
 | `uqp.usage.day-offset=+08:00` | 仅分析 | 近期配额的自然日时区。 |
 | `uqp.default-trino-datasource` | 仅分析 | 未设 catalog 时的默认 Trino `cid` |
+| `uqp.trino.routing-selector.mode=OFF`、`uqp.trino.routing-selector.canary-percent=0` | 仅分析 | 原生 `RoutingGroupSelector` 初始运行模式与灰度比例（配置库 `uqp_trino_routing_policy` 存在时以库内热更新配置为准） |
 | `uqp.forward-sign.key-dir=/etc/uqp/sign`、`uqp.forward-sign.active-kid` | 两组 | 网关到后端转发 JWT 私钥目录与当前 `kid` |
 | `uqp.kafka.bootstrap-servers`、`uqp.kafka.client-config-file` | 两组 | 审计 Kafka 连接与客户端参数 |
 
@@ -470,10 +474,9 @@ public interface QueryEngineDriver {
 ### 5.2 Trino 协议、查询号与 Adapter 归属
 
 - 新 ID 为 `yyyyMMdd_HHmmss_nnnnn_uqpa<boot32hex><nonce32hex>z<groupSlug>z`。两段 32 位十六进制数分别标识进程本次启动和单次查询。`groupSlug` 须匹配已为当前入口登记的组。客户端原样使用响应中的 `nextUri` 及其随机令牌。
-- 接受新查询的 Adapter 先通过 `UQP_REDIS_URI` 执行 `SET uqp:adapter-owner:<queryId> <bootId> NX EX 600`，再启动 Spark 或 JDBC 执行。登记失败返回 `503 ADAPTER_OWNER_UNAVAILABLE`。目录仅保存进程启动标识。执行进程每 60 秒为仍需执行或取页的本地查询续租，Redis 恢复后可按本地状态补建缺失条目。可重试末页到期后停止续租，由 Redis 的 TTL 回收。 [Adapter 写入与续期](../uqp-platform/uqp-adapter/src/main/java/io/uqp/adapter/QueryOwnerStore.java) · [Gateway 归属读取](../trino-gateway/uqp-gateway-plugin/src/main/java/io/trino/gateway/uqp/routing/AdapterOwnerReader.java)
-- 分析和网站网关均可读取 `uqp:adapter-owner:<queryId>`。每个网关实例最多缓存 50,000 个已核实的归属 30 秒。键缺失或 Redis 故障时可根据查询号查存活进程。从当前入口已登记组的 Headless DNS 和实例 `/livez` 确认 bootId、组、用途与引擎类型。`/readyz` 用于选接新查询的进程，排空中的实例仍可供原查询取页。每次取页仍由对应 Adapter 校验随机令牌，取消也发往原进程。
-- 如果实例目录暂时不可用，返回 `503 ADAPTER_OWNER_UNAVAILABLE`，客户端可重试相同取页请求。确认原启动实例消失或归属冲突，返回 `410 ADAPTER_OWNER_GONE`。同一进程上的会话已过期或取页令牌有误可返回 `404 QUERY_NOT_FOUND`。JDBC 连接和结果集、Spark Connect 结果迭代器、已缓冲的行及末页都不能跨 Adapter 进程恢复。平台不自动重跑 SQL，调用方决定何时安全地重新提交。
-- **历史 ID 和迁移。** 旧版使用 `yyyyMMdd_HHmmss_nnnnn_<groupSlug>x<ordinal>`。生产清单为全部 Adapter 注入 `UQP_REDIS_URI`。兼容旧部署时，未设置该环境变量的进程仍签发旧 ID。已配置的 Redis 暂时失联只会令新提交返回 503，不会切换签发格式。新版网关可按登记的组和 StatefulSet 序号取旧查询页。切换控制器前先暂停新提交并排空旧执行进程。新版两个 Gateway 及三个 Adapter 池就绪后再开流量。回退至旧版前，同样先排空新版 Adapter 查询。[迁移与回退](../uqp-platform/deploy/k8s-production/README.md#adapter-迁移)
+- Adapter 签发查询号时直接将当前进程启动标识 `bootId`（128 位随机 hex）与 `groupSlug` 编入 `queryId`，不依赖 Redis。分析和网站网关凭 `queryId` 内的 `bootId` 与 `groupSlug`，从当前入口已登记组的 Headless DNS 和实例 `/livez` 确认 `bootId`、组、用途与引擎类型，无需任何外部状态存储。`/readyz` 用于选接新查询的进程，排空中的实例仍可供原查询取页。每次取页仍由对应 Adapter 校验随机令牌，取消也发往原进程。
+- 如果实例目录暂时不可用，或该 `bootId` 从未被本网关观测到且仍处于 8 秒 DNS 传播宽限期内（覆盖 JVM 3 秒 DNS 缓存与 CoreDNS 同步窗口，避免 `maxSurge` 新 Pod 误判），返回 `503 ADAPTER_OWNER_UNAVAILABLE`，客户端可重试相同取页请求。超过宽限期或已观测过的 `bootId` 在完整扫描后确认消失，返回 `410 ADAPTER_OWNER_GONE`。同一进程上的会话已过期或取页令牌有误可返回 `404 QUERY_NOT_FOUND`。JDBC 连接和结果集、Spark Connect 结果迭代器、已缓冲的行及末页都不能跨 Adapter 进程恢复。平台不自动重跑 SQL，调用方决定何时安全地重新提交。
+- **历史 ID 和迁移。** 旧版 StatefulSet 使用 `yyyyMMdd_HHmmss_nnnnn_<groupSlug>x<ordinal>`；新版 Adapter 一律签发上述 `uqpa<boot32hex><nonce32hex>z<groupSlug>z` 格式，不再需要 `UQP_REDIS_URI`。新版网关仍兼容按登记的组和 StatefulSet 序号取旧查询页。切换控制器前先暂停新提交并排空旧执行进程，新版两个 Gateway 及三个 Adapter 池就绪后再开流量。回退至旧版前，同样先排空新版 Adapter 查询。[迁移与回退](../uqp-platform/deploy/k8s-production/README.md#adapter-迁移)
 - 响应体直接复用 Trino 官方客户端数据结构（`QueryResults`、`Column`、`StatementStats`、`QueryError`），并保证顶层字段按 `id → infoUri → partialCancelUri → nextUri → columns → data → stats` 输出，确保网关 4KB 流头窥探 100% 命中。
 
 ### 5.3 转发 JWT 验签、护库限制、小结果直返与排空
@@ -486,8 +489,9 @@ public interface QueryEngineDriver {
   - 5 分钟无翻页且无心跳自动取消并标 `ABANDONED_QUERY`。
 - **小结果一次直返**：提交后等待 `min(uqp_sync_wait_ms, 200ms)`，若查询已完成且结果 ≤ 1MB，在初始 `POST` 响应里直接带回全部列与行（无 `nextUri`），网站快查只需 1 次后端 RTT。
 - **优雅排空（Deployment 与 Headless Service）**：
-  - `GET /readyz` 正常回 200；收到 `SIGTERM` 立即置 `draining=true` 使 `/readyz` 回 `503`；
-  - 网关 10 秒健康检查摘除该 Pod（停止派发新查询），因 Headless Service 设 `publishNotReadyAddresses: true`，Pod DNS 在排空期间持续可达，在跑查询正常翻页直至完成；
+  - 所有 Adapter Deployment 采用 `maxSurge: 1, maxUnavailable: 0`（先起新 Pod 就绪，再缩旧 Pod，滚动期间短暂预留 `N+1` 副本连接余量）；
+  - 两阶段排空：`GET /readyz` 正常回 200；收到 `SIGTERM` 立即置 `unready=true` 使 `/readyz` 回 `503`，但在 `UQP_PRE_DRAIN_GRACE_SEC`（默认 10s）宽限期内仍继续接纳尚未刷新路由的 Gateway 发来的 `POST /v1/statement`，等各 Gateway 5s/10s 健康探测全部摘除该 Pod 后再置 `draining=true` 停止接新查询；
+  - 因 Headless Service 设 `publishNotReadyAddresses: true`，Pod DNS 在排空期间持续可达，在跑查询正常翻页直至完成；
   - 最长等待 `drain_timeout_sec`（`spark-adapter` 默认 1800s、`db-adapter` 默认 120s），到期取消残余查询（`INSTANCE_STOPPING`）并退出。
 
 ### 5.4 Spark 驱动（SCS）
@@ -543,7 +547,7 @@ public interface QueryEngineDriver {
        "guardRules": {"48": {"maxRunTimeSec": 5, "maxRows": 10000, "maxBytes": 16777216, "maxConcurrencyPerInstance": 20}}
      }
      ```
-  2. **给 `db-adapter`**：`GET /internal/v1/datasources/{cid}/connection?usage=analytic|serving`（只认 `adapter` 令牌）：返回解密后的连接凭据 `{jdbcUrl, username, password}` 加 `cid`、`usage`、`engine`、`version`（即 `secret_version`），带 `ETag`，`If-None-Match` 命中回 `304`（不解密），`Cache-Control: no-store`；数据源停用或没有该 `usage` 的凭据回 `404`。
+  2. **给 `db-adapter`**：`GET /internal/v1/datasources/{cid}/connection?usage=analytic|serving`（认 `adapter` 共享令牌或 `adapter-<poolName>` 池级独立令牌；`db-adapter` 请求同时携带 `X-Uqp-Adapter-Pool: <adapterGroup>`）：当目标池配置了 `uqp_adapter_group.owner_tenant` 且 `uqp_datasource_tenant_grant` 存在该 `cid` 的租户授权记录时，仅当 `owner_tenant` 在授权列表内才放行，否则返回 `403 POOL_DATASOURCE_DENIED`；通过校验后返回解密后的连接凭据 `{jdbcUrl, username, password}` 加 `cid`、`usage`、`engine`、`version`（即 `secret_version`），带 `ETag`，`If-None-Match` 命中回 `304`（不解密），`Cache-Control: no-store`；数据源停用或没有该 `usage` 的凭据回 `404`。
 
 ### 6.3 服务账号、Token 签发/吊销与网站 `cid` 白名单
 
@@ -606,10 +610,43 @@ CREATE TABLE uqp_adapter_group (
   stateful_set     VARCHAR(128) NOT NULL,
   headless_service VARCHAR(256) NOT NULL,
   port             INT          NOT NULL DEFAULT 8080,
-  strategy         VARCHAR(32)  NOT NULL DEFAULT 'ROUND_ROBIN' -- ROUND_ROBIN / RANDOM
+  strategy         VARCHAR(32)  NOT NULL DEFAULT 'ROUND_ROBIN', -- ROUND_ROBIN / RANDOM
+  owner_tenant     VARCHAR(32)  NULL             -- 独占池归属租户（NULL 表示共享池）
 );
 
--- 5. 其余分析侧认证与治理表
+-- 5. V5 治理增强表：数据源租户授权、Trino 路由热更新策略、租户审批申请
+CREATE TABLE uqp_datasource_tenant_grant (
+  cid        VARCHAR(64)  NOT NULL,
+  tenant     VARCHAR(32)  NOT NULL,
+  created_at TIMESTAMP(3) NOT NULL DEFAULT (CURRENT_TIMESTAMP(3) AT TIME ZONE 'UTC'),
+  PRIMARY KEY (cid, tenant)
+);
+
+CREATE TABLE uqp_trino_routing_policy (
+  id             SMALLINT     PRIMARY KEY CHECK (id = 1),
+  mode           VARCHAR(16)  NOT NULL DEFAULT 'OFF' CHECK (mode IN ('OFF', 'SHADOW', 'CANARY', 'ACTIVE')),
+  canary_percent INT          NOT NULL DEFAULT 0 CHECK (canary_percent BETWEEN 0 AND 100),
+  external_url   VARCHAR(512) NOT NULL DEFAULT '',
+  timeout_ms     INT          NOT NULL DEFAULT 150 CHECK (timeout_ms BETWEEN 10 AND 10000),
+  updated_by     VARCHAR(128) NOT NULL DEFAULT 'uqp-console',
+  updated_at     TIMESTAMP(3) NOT NULL DEFAULT (CURRENT_TIMESTAMP(3) AT TIME ZONE 'UTC')
+);
+
+CREATE TABLE uqp_approval_request (
+  id           BIGINT       GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
+  tenant       VARCHAR(32)  NOT NULL,
+  kind         VARCHAR(32)  NOT NULL CHECK (kind IN ('TENANT_QUOTA', 'TENANT_EXTRA_CONCURRENCY', 'RESOURCE_ISOLATION', 'RESOURCE_SCALE')),
+  requester    VARCHAR(128) NOT NULL,
+  payload_json TEXT         NOT NULL,
+  reason       VARCHAR(255) NOT NULL,
+  status       VARCHAR(16)  NOT NULL DEFAULT 'PENDING' CHECK (status IN ('PENDING', 'APPROVED', 'REJECTED', 'CANCELED')),
+  reviewer     VARCHAR(128) NULL,
+  review_note  VARCHAR(255) NULL,
+  created_at   TIMESTAMP(3) NOT NULL DEFAULT (CURRENT_TIMESTAMP(3) AT TIME ZONE 'UTC'),
+  reviewed_at  TIMESTAMP(3) NULL
+);
+
+-- 6. 其余分析侧认证与治理表
 -- uqp_token_map(token_hash PK, account, first_verified_at, valid_until)
 -- uqp_service_account(account PK, tenant, owner_type, owner_id, dept_id, dept_path, workload, status, ...)
 -- uqp_resource_group(name PK, tenant, is_default, 并发与用量限额, 单查询上限, trino_group（必填）, spark_pool)；租户相关表见 §11.1
@@ -859,14 +896,16 @@ CREATE TABLE IF NOT EXISTS saved_query (
 ### 11.1 数据结构与保存校验
 
 ```sql
--- 租户；公共租户 id='public' 始终存在，不能删
+-- 租户；公共租户 id='public' 始终存在，不能删，也不能指派租户管理员
 CREATE TABLE uqp_tenant (
-  id           VARCHAR(32)  PRIMARY KEY,         -- ^[a-z][a-z0-9_]{1,31}$，用于 Redis 键
-  name         VARCHAR(128) NOT NULL,            -- 显示名
-  trino_quota  INT          NOT NULL DEFAULT 0,  -- Trino 配额：最多同时跑几个业务表查询，0 表示不能跑
-  spark_quota  INT          NOT NULL DEFAULT 0,  -- Spark 配额，同上
-  updated_by   VARCHAR(128) NOT NULL,
-  updated_at   TIMESTAMP(3) NOT NULL
+  id             VARCHAR(32)  PRIMARY KEY,         -- ^[a-z][a-z0-9_]{1,31}$，用于 Redis 键
+  name           VARCHAR(128) NOT NULL,            -- 显示名
+  trino_quota    INT          NOT NULL DEFAULT 0,  -- Trino 配额：最多同时跑几个业务表查询，0 表示不能跑
+  spark_quota    INT          NOT NULL DEFAULT 0,  -- Spark 配额，同上
+  vip_tier       VARCHAR(8)   NOT NULL DEFAULT 'NONE' CHECK (vip_tier IN ('NONE', 'P0', 'P1', 'P2')),
+  isolation_json TEXT         NOT NULL DEFAULT '{}', -- 6 维隔离模式 JSON（SHARED / VIP_ELASTIC / DEDICATED）
+  updated_by     VARCHAR(128) NOT NULL,
+  updated_at     TIMESTAMP(3) NOT NULL
 );
 
 -- 租户管理员；一个账号可管多个租户
@@ -930,9 +969,11 @@ CREATE TABLE uqp_tenant_allow (
 | 数据源 | 全部 | 只读 `cid`、名称、引擎（分组规则要选数据源） |
 | 网站账号能查的数据源、网段、护库规则、Spark 池总并发、平台单查询上限、Trino 集群及其自带资源组、按人吊销、手动释放占位 | 全部 | 不可见 |
 
-- **请求里的租户**：列表和新建在路径或参数里写明租户；修改和删除以库里那一行所属的租户为准（规则看它的资源组，token 看它的服务账号），改到别的租户时还要查新租户；服务端每次都查调用者是不是这个租户的管理员，越权回 `403` 并附中文说明。会话里不存「当前租户」，页面上切换租户只决定页面发什么。
-- **接口**：`/api/v1/tenants`（含管理员、归属、配额、允许清单）；资源组、规则、提额、用量、服务账号接口按上一条带租户；网关的用量接口见 §2.8。
-- **页面**：
-  - 「租户」页：列表和编辑（基本信息、管理员、归属、配额、允许清单）；
-  - 其余页面按租户筛选，租户管理员只看到自己管的租户；
-  - 总览显示各租户在 Trino、Spark 上的在跑数和配额。
+- **请求里的租户与边界**：列表和新建在路径或参数里写明租户；修改和删除以库里那一行所属的租户为准；非平台管理员永不可见 `public` 租户；租户默认资源组对租户管理员严格只读（`403 PLATFORM_ADMIN_ONLY`）；租户内临时提额不得突破租户总配额与默认资源组用量上限。
+- **管理接口**：
+  - 租户与 HR：`GET/POST/PUT/DELETE /api/v1/tenants`（含 `vipTier`、`isolation`）、`GET /api/v1/hr/lookup?account=`；
+  - Trino 路由：`GET/PUT /api/v1/trino-routing`、`POST /api/v1/trino-routing/dry-run`；
+  - 审批闭环：`GET/POST /api/v1/approvals`、`POST /api/v1/approvals/{id}/approve|reject|cancel`；
+  - 资源池与保护：Trino 转发组/兜底、Spark 池与 `POST /api/v1/spark-pools/probe`、Adapter 组（含 `ownerTenant`）、护库规则、单查询上限、数据源（含 `authorizedTenants`）；
+  - 用量与审计：用量查询/清零/占位释放、对象级变更记录与回退。
+- **控制台信息架构（9 菜单 / 5 菜单）**：平台管理员 9 项导航（概览、租户管理、资源池管理、Trino 路由、数据源管理、账号管理、用量审计、审批与变更记录、系统运维）；租户管理员 5 项导航（概览、我的资源、Trino 路由、账号管理、用量审计）；同时保留旧深链路由兼容。

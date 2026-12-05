@@ -7,28 +7,32 @@
 | 负责人 | 上线前交付 | 消费方 |
 |---|---|---|
 | K8s 平台 | 应用命名空间、租户池命名空间、可执行 NetworkPolicy 的 CNI、内部 DNS、镜像仓库、入口与证书、Secret 分发、监控采集 | UQP 应用与租户计算池 |
-| 公共 Redis | 单分片高可用主从、自动切主、固定可写域名、应用账号、TLS 信任链、内存和备份策略 | 两个 Gateway、三个 Adapter 池、Usage Meter |
+| 公共 Redis | 单分片高可用主从、自动切主、固定可写域名、应用账号、TLS 信任链、内存和备份策略 | 分析 Gateway、Usage Meter |
 | 公共 PG | 独立 UQP 配置库或专用 schema、应用角色、发布连接、备份恢复点；另提供 Trino 实际使用的资源组库连接 | 分析 Gateway、Console；资源组库只向需要的服务授权 |
 | 公共 Kafka | broker、TLS/SASL 资料、三个审计主题、保留期、环境独立的消费组及对应 ACL；启用在线补录时申请独立恢复主题 | Gateway、Adapter、Trino 写事件，在线 Meter 和历史归档各自消费 |
 | 企业身份与权限团队 | SSO 校验地址和 audience、HR 组织接口、账号角色和表授权接口、联调账号、允许和拒绝样例 | 分析 Gateway、Console |
 | 数据与对象存储团队 | Trino 协调器及其转发验签、完成事件 listener；MySQL、Doris、ClickHouse 地址和业务账号；Hive Metastore URI、自建 S3 endpoint、region、bucket/prefix、租户 AK/SK 或等价身份 | Trino 转发组、DB Adapter、Spark 租户池 |
 
-基础清单包含 8 个 Deployment，分别是两个 Gateway、Console、SQL Parser、Usage Meter 和三个 Adapter 池。默认每个 2 副本，合计 16 个应用 Pod，租户的 Spark Driver 和 Executor 另计。PG 保存配置。Redis 保存在线配额和查询归属，结果页及数据库游标保存在执行查询的 Adapter。启用 Helm 的归档 CronJob 后，用量从公共 Kafka 批量写入 Iceberg，明细和消费 checkpoint 都保存在公共对象存储。从同时消费 Kafka 和 S3 收据的旧作业切换时，先排空旧收据，再迁移 checkpoint。[Helm 发布](../uqp-platform/deploy/k8s-production/README.md#helm-发布) · [历史用量部署与恢复](../uqp-platform/deploy/usage-archive/README.md#查询与恢复)
+基础清单包含 8 个 Deployment，分别是两个 Gateway、Console、SQL Parser、Usage Meter 和三个 Adapter 池。默认每个 2 副本，合计 16 个应用 Pod，租户的 Spark Driver 和 Executor 另计。PG 保存配置。Redis 保存在线配额和 1 天/7 天用量计数（网站 Gateway 和三个 Adapter 池不依赖 Redis），结果页及数据库游标保存在执行查询的 Adapter。启用 Helm 的归档 CronJob 后，用量从公共 Kafka 批量写入 Iceberg，明细和消费 checkpoint 都保存在公共对象存储。从同时消费 Kafka 和 S3 收据的旧作业切换时，先排空旧收据，再迁移 checkpoint。[Helm 发布](../uqp-platform/deploy/k8s-production/README.md#helm-发布) · [历史用量部署与恢复](../uqp-platform/deploy/usage-archive/README.md#查询与恢复)
 
 ## 2. 公共 Redis 选型
 
-**申请单分片、一主至少一副本、跨故障域自动切主的托管规格。应用只拿一个始终指向可写主节点的域名。** 托管服务内部可用 Sentinel 管理切主。当前 Gateway 使用 `JedisPool`、Meter 使用 `JedisPooled`，共同读取一个 Redis URI。Sentinel 节点列表或要求客户端处理 `MOVED/ASK` 的原生 Redis Cluster 节点列表都不适配这套发布配置。仅当供应商提供透明代理且已验证 Lua、事务语义所需的命令和切主重连时，再评估代理分片规格。[Gateway 客户端](../trino-gateway/uqp-gateway-plugin/src/main/java/io/trino/gateway/uqp/quota/RedisQuotaManager.java) · [Meter 客户端](../uqp-platform/uqp-usage-meter/src/main/java/io/uqp/meter/UsageMeterApp.java) · [Redis Sentinel](https://redis.io/docs/latest/operate/oss_and_stack/management/sentinel/) · [Redis Cluster 协议](https://redis.io/docs/latest/operate/oss_and_stack/reference/cluster-spec/)
+生产支持两种单分片接入。托管服务提供跨故障域自动切主和固定可写域名；自管 Kubernetes 可部署零 PVC 的一主二从、三个 Sentinel，由分析 Gateway 和 Meter 通过三个 Sentinel 地址发现当前主库。自管环境的凭据、容量、Kafka 回放和切换步骤见[Redis Sentinel 生产部署与恢复](redis-sentinel-production.md)。原生 Redis Cluster 的分片路由与这两种接入方式不同，评估代理分片规格时需单独验证 Lua、事务语义和切主重连。[Gateway 客户端](../trino-gateway/uqp-gateway-plugin/src/main/java/io/trino/gateway/uqp/quota/RedisQuotaManager.java) · [Meter 客户端](../uqp-platform/uqp-usage-meter/src/main/java/io/uqp/meter/UsageMeterApp.java)
 
 | 申请项 | 交付约定 |
 |---|---|
 | 地址和环境隔离 | 首选每环境独立的托管实例。若共用实例，划出独占逻辑库并核对供应商对 `SELECT` 的支持。各角色在同一环境使用相同库号，配额与计量沿用一致的日期偏移。 |
-| 凭据 | `uqp-redis-secret` 中的 `uri` 给分析 Gateway 和 Meter；`owner-read-uri` 给网站 Gateway；`owner-write-uri` 给三个 Adapter。URI 形如 `rediss://<user>:<encoded-password>@<writer-fqdn>:<port>/0`。各 JVM 信任服务端 CA。有 SAN 校验要求时，需验证错误域名会被拒绝。[Jedis 5.2 TLS 实现](https://github.com/redis/jedis/blob/v5.2.0/src/main/java/redis/clients/jedis/DefaultJedisSocketFactory.java#L82-L97) |
-| 用途和内存 | 保存配额占位、用量窗口、去重标记及短期查询归属。一条 Adapter 查询只增加一条带 TTL 的字符串，值为执行进程的启动标识；百万行结果也只有这一条归属记录。按峰值查询速率、保留窗口以及计量事件量估算内存，申请 `noeviction` 并监控内存余量、拒写及副本延迟。 |
-| 权限和切主验收 | 网站角色仅对 `~uqp:adapter-owner:*` 读取 `GET`；Adapter 角色在该前缀登记、读取、续期，需要 `SET`、`GET` 和续期脚本 `EVAL` 所需权限。分析 Gateway 还需读归属；配额和计量角色沿用既有 Lua、哈希、有序集合和过期命令，Meter 另需 `PING`。上线用真实角色分别演练登记、续租、分页、占位、释放及计量。 |
+| 凭据 | `uqp-redis-secret` 中的 `uri` 给分析 Gateway 和 Meter 使用（网站 Gateway 与三个 Adapter 池不连接 Redis）。URI 形如 `rediss://<user>:<encoded-password>@<writer-fqdn>:<port>/0`。各 JVM 信任服务端 CA。有 SAN 校验要求时，需验证错误域名会被拒绝。[Jedis 5.2 TLS 实现](https://github.com/redis/jedis/blob/v5.2.0/src/main/java/redis/clients/jedis/DefaultJedisSocketFactory.java#L82-L97) |
+| 用途和内存 | 保存分析侧并发配额占位、1 天/7 天用量窗口及计量去重标记。按峰值查询速率和计量事件量估算内存，申请 `noeviction` 并监控内存余量、拒写及副本延迟。 |
+| 权限和切主验收 | 配额和计量角色使用既有 Lua、哈希、有序集合和过期命令，Meter 另需 `PING`；启用 `redisRequireReplicaAck` 时还需授予 `+wait`。上线用真实角色分别演练占位、续租、释放及计量。 |
 
-**Redis 故障时按引擎验收。** 分析和网站入口的新 Adapter 查询，必须先登记执行实例才能启动引擎。登记失败返回 503。已接纳的查询继续执行，Gateway 可通过组内实例发现找到原进程，后续页和取消仍由该进程处理。若执行 Pod 已退出，该查询失效，由调用方决定是否重新提交。启用过租户临时并发的租户和引擎，所有需要占位的新查询在无法确认占位时返回 503。其余分析查询沿用原降级规则，配额占位异常可放行并计入 `uqp_slot_bypassed_total`。公共 Redis 与 UQP 团队应分别演练切主期间的分页、配额与计量恢复。
+**Redis 故障时按入口验收。** 网站 Gateway 与三个 Adapter 池均不依赖 Redis：Adapter 查询归属直接编码在 `queryId`（`bootId` + `groupSlug`）中，由网关通过 Headless DNS 和 `/livez` 定位原执行进程，因此 Redis 故障不影响网站查询或 Adapter 取页/取消。若执行 Pod 已退出，该查询返回 `410 ADAPTER_OWNER_GONE`，由调用方决定是否重新提交。分析侧默认策略下，启用过租户临时并发的租户和引擎，在无法确认占位时返回 503；其余分析查询的配额占位异常可放行并计入 `uqp_slot_bypassed_total`。公共 Redis 与 UQP 团队应分别演练切主期间的配额与计量恢复。
 
-本地 Redis 7 的 `MEMORY USAGE` 实测一条查询归属键为 **208 字节**。按每天 400 万条均匀到达、均在 10 分钟内结束且没有续租的短查询估算，约同时保留 2.78 万个键，对应约 **5.5 MiB**。实际容量还要按峰值、长查询续租、过期键索引、分配器、复制、配额及计量去重键单独计入。结果行数影响 Adapter 内存与网络，对归属键的大小没有影响。[多实例与故障验收脚本](../uqp-platform/deploy/k8s-production/tests/real_adapter_owner.py)
+**无 PVC 的 Sentinel 部署。** 在 1 主 2 从部署中，可以在生产 Helm values 或独立渲染器的 release JSON 设 `redisRequireReplicaAck: true`（默认关闭）。它为分析 Gateway 设置 `uqp.redis.require-replica-ack=true`，为 Meter 设置 `UQP_REDIS_REQUIRE_REPLICA_ACK=true`。先给两者的 Redis 数据账号授予 `+wait`。每笔新查询的并发占位写入后，Gateway 在同一连接上等待一个副本确认，再转发查询。Gateway 的等待时长取有效 Redis 套接字超时的一半、最多 1 秒，默认 100 毫秒。确认不足时，需要占位的新分析请求返回 503。Meter 在提交已处理计量事件的 Kafka 位点前也要求一个 Redis 副本确认，确认不足时保留位点并重试。客户端发现多数侧新主并有一个健康副本后，可恢复准入和计量。
+
+启用时先暂停需要占位的新提交，排空此前按旧策略放行的查询并核对计量追平。部署支持该开关的 Gateway、Meter 镜像，确认所有实例都已重启加载新配置再恢复流量。直接应用独立渲染器的清单时，应显式滚动重启分析 Gateway；Meter 的 Pod 模板随开关变化，会自动滚动。副本确认覆盖新提交前的并发占位和 Meter 推进位点前的计量写入。日用量仍按查询完成事件异步累计，在途查询和消费积压期间可能超过日限额。后续故障如果提升了一份落后副本，仍可能丢失已确认写入。运行中查询的租约续期和三份内存同时丢失后的重建各有独立的恢复要求。[Redis WAIT 语义](https://redis.io/docs/latest/commands/wait/)
+
+多实例 Adapter 归属路由（无 Redis，基于 `queryId` 内的 `bootId` + Headless `/livez` 发现）与原 Pod 退出后的 `410` 行为验收见[多实例与故障验收脚本](../uqp-platform/deploy/k8s-production/tests/real_adapter_owner.py)。
 
 ## 3. 公共 PostgreSQL 与凭据权限
 

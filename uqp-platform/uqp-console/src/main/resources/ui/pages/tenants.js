@@ -18,6 +18,44 @@ const MEMBER_LABEL = { DEPT: '部门', PERSON: '人' };
 const MAX_QUOTA = 100000;
 const muted = (text) => h('span', { class: 'muted' }, text);
 
+const VIP_OPTIONS = [
+  { value: 'NONE', label: '普通（NONE）' },
+  { value: 'P0', label: '核心保障（P0）' },
+  { value: 'P1', label: '重点业务（P1）' },
+  { value: 'P2', label: '高优业务（P2）' },
+];
+const ISO_DIMS = [
+  ['gatewayAnalytic', '分析网关'],
+  ['gatewayServing', '网站网关'],
+  ['dbAnalytic', '分析 DB Adapter'],
+  ['dbServing', '网站 DB Adapter'],
+  ['spark', 'Spark 资源池'],
+  ['trino', 'Trino 集群'],
+];
+const ISO_MODES = [
+  { value: 'SHARED', label: '共享池' },
+  { value: 'VIP_ELASTIC', label: 'VIP 弹性优先' },
+  { value: 'DEDICATED', label: '独立独占' },
+];
+const ISO_MODE_LABEL = { SHARED: '共享', VIP_ELASTIC: 'VIP弹性', DEDICATED: '独占' };
+
+const DOMAIN_PRESETS = [
+  { id: 'power_thermal', name: '功耗热领域', vipTier: 'P1', trinoQuota: 30, sparkQuota: 10, isolation: { trino: 'VIP_ELASTIC' } },
+  { id: 'flagship', name: '旗舰', vipTier: 'P0', trinoQuota: 60, sparkQuota: 20, isolation: { trino: 'VIP_ELASTIC', dbAnalytic: 'DEDICATED', spark: 'VIP_ELASTIC' } },
+  { id: 'iot', name: 'IOT', vipTier: 'P1', trinoQuota: 40, sparkQuota: 15, isolation: { trino: 'VIP_ELASTIC' } },
+  { id: 'nova', name: 'Nova', vipTier: 'P1', trinoQuota: 35, sparkQuota: 10, isolation: {} },
+  { id: 'wearable', name: '穿戴', vipTier: 'P2', trinoQuota: 25, sparkQuota: 8, isolation: {} },
+  { id: 'audio', name: '音频', vipTier: 'P2', trinoQuota: 20, sparkQuota: 5, isolation: {} },
+  { id: 'tablet_pc', name: '平板PC', vipTier: 'P1', trinoQuota: 30, sparkQuota: 10, isolation: {} },
+];
+
+function summarizeIsolation(iso) {
+  const map = iso || {};
+  const special = ISO_DIMS.filter(([k]) => map[k] && map[k] !== 'SHARED')
+    .map(([k, lbl]) => `${lbl}:${ISO_MODE_LABEL[map[k]] || map[k]}`);
+  return special.length ? special.join(' · ') : '6 维默认共享';
+}
+
 export async function render(root) {
   let data = null;
   const addBtn = btn('新建租户', () => data && openCreatePanel(data, load), { kind: 'primary', disabled: true });
@@ -75,10 +113,15 @@ function tenantsView(data, reload) {
             onOpen: () => open(t),
             ariaLabel: `${canEdit ? '编辑' : '查看'}租户 ${t.name}`,
             sub: t.id,
-            tags: t.builtIn ? [tag('平台自带'), tip('builtInTenant', { label: '公共租户说明' })] : null,
+            tags: [
+              t.builtIn ? tag('平台自带') : null,
+              t.builtIn ? tip('builtInTenant', { label: '公共租户说明' }) : null,
+              t.vipTier && t.vipTier !== 'NONE' ? h('span', { class: 'badge-vip' }, `VIP ${t.vipTier}`) : null,
+            ].filter(Boolean),
           }),
         },
         { label: '配额', tip: 'quota', className: 'nowrap', render: (t) => lines([`Trino ${fmtQuota(t.trinoQuota)}`, `Spark ${fmtQuota(t.sparkQuota)}`]) },
+        { label: '隔离态势', priority: 2, render: (t) => h('span', { class: 'sub' }, summarizeIsolation(t.isolation)) },
         {
           label: '允许清单',
           tip: 'allowList',
@@ -143,6 +186,10 @@ function targetOptions(all, current) {
 
 function addTenantFields(form, t, targets) {
   form.add('name', textInput({ value: t ? t.name : '', maxLength: 128, placeholder: '比如 商业智能' }), { label: '名称', required: true });
+  form.add('vipTier', selectInput({ options: VIP_OPTIONS, value: (t && t.vipTier) || 'NONE', size: 'short' }), {
+    label: 'VIP 保障等级',
+    hint: '写入查询标签 uqp.vip，供 Trino 资源组和路由策略识别',
+  });
   form.section('配额', { tip: 'quota' });
   const row = h('div', { class: 'form-row' });
   form.append(row);
@@ -152,39 +199,81 @@ function addTenantFields(form, t, targets) {
   form.add('sparkQuota', withSuffix(numberInput({ value: t ? t.sparkQuota : 0, min: 0, max: MAX_QUOTA, placeholder: '' }), '个'), {
     label: 'Spark', required: true, into: row, hint: '0 = 不能用 Spark',
   });
+  form.section('6 维资源隔离策略');
+  const isoGrid = h('div', { class: 'iso-grid' });
+  form.append(isoGrid);
+  const currentIso = (t && t.isolation) || {};
+  for (const [dim, lbl] of ISO_DIMS) {
+    const item = h('div', { class: 'iso-item' });
+    isoGrid.append(item);
+    form.add(`iso_${dim}`, selectInput({ options: ISO_MODES, value: currentIso[dim] || 'SHARED' }), {
+      label: lbl,
+      into: item,
+    });
+  }
   form.section('允许清单', { tip: 'allowList' });
   const trino = targetOptions(targets.trinoGroups, t && t.trinoGroups);
   form.add('trinoGroups', trino.length ? checkboxGroup({ options: trino, values: (t && t.trinoGroups) || [] }) : tagInput({ value: [], placeholder: '转发组名，回车添加' }), {
     label: 'Trino 转发组',
     required: true,
-    hint: trino.length ? '至少选一个' : '还没有 Trino 集群，先到“Trino 转发组”添加',
+    hint: trino.length ? '至少选一个' : '还没有 Trino 集群，先到“资源池管理”添加',
   });
   const spark = targetOptions(targets.sparkPools, t && t.sparkPools);
   form.add('sparkPools', spark.length ? checkboxGroup({ options: spark, values: (t && t.sparkPools) || [] }) : tagInput({ value: [], placeholder: '池名，回车添加' }), {
     label: 'Spark 池',
-    hint: spark.length ? null : '还没有 Spark 池，要用时先到“保护上限”新建',
+    hint: spark.length ? null : '还没有 Spark 池，要用时先到“资源池管理”新建',
   });
   form.section('管理员', { tip: 'tenantAdmins' });
-  const admins = tagInput({ value: (t && t.admins) || [], placeholder: '人的账号，回车添加', validate: (s) => (NO_SPACE_RE.test(s) && !s.toLowerCase().startsWith('svc_') ? null : '要填人的账号（不带空格，不能是服务账号）。') });
-  admins.input.setAttribute('aria-label', '管理员账号');
-  form.add('admins', admins, {});
+  if (t && t.builtIn) {
+    form.append(h('p', { class: 'field-hint' }, '公共租户仅平台管理员可见与管理，不指派租户管理员。'));
+  } else {
+    const admins = tagInput({ value: (t && t.admins) || [], placeholder: '人的账号，回车添加', validate: (s) => (NO_SPACE_RE.test(s) && !s.toLowerCase().startsWith('svc_') ? null : '要填人的账号（不带空格，不能是服务账号）。') });
+    admins.input.setAttribute('aria-label', '管理员账号');
+    form.add('admins', admins, {});
+  }
 }
 
-function tenantBody(v) {
+function tenantBody(v, builtIn = false) {
+  const isolation = {};
+  for (const [dim] of ISO_DIMS) {
+    isolation[dim] = v[`iso_${dim}`] || 'SHARED';
+  }
   return {
     name: v.name,
+    vipTier: v.vipTier || 'NONE',
+    isolation,
     trinoQuota: v.trinoQuota,
     sparkQuota: v.sparkQuota,
     trinoGroups: v.trinoGroups || [],
     sparkPools: v.sparkPools || [],
-    admins: v.admins || [],
+    admins: builtIn ? [] : (v.admins || []),
   };
 }
 
 function openCreatePanel(data, reload) {
   const targets = data.targets || {};
   const form = new Form();
-  form.add('id', textInput({ placeholder: '比如 bi', maxLength: 32, size: 'short' }), {
+  const presetBar = h('div', { class: 'preset-bar' },
+    h('span', { class: 'preset-bar-label' }, '快速套用业务域模板（可继续微调）：'),
+    ...DOMAIN_PRESETS.map((p) => h('button', {
+      type: 'button',
+      class: 'preset-chip',
+      onClick: () => {
+        form.field('id').control.set(p.id);
+        form.field('name').control.set(p.name);
+        form.field('vipTier').control.set(p.vipTier);
+        form.field('trinoQuota').control.set(p.trinoQuota);
+        form.field('sparkQuota').control.set(p.sparkQuota);
+        for (const [dim] of ISO_DIMS) {
+          form.field(`iso_${dim}`).control.set((p.isolation && p.isolation[dim]) || 'SHARED');
+        }
+        if ((targets.trinoGroups || []).length) {
+          form.field('trinoGroups').control.set([targets.trinoGroups[0]]);
+        }
+      },
+    }, `${p.name} (${p.vipTier})`)));
+  form.append(presetBar);
+  form.add('id', textInput({ placeholder: '比如 flagship', maxLength: 32, size: 'short' }), {
     label: '租户编号',
     required: true,
     hint: '小写字母开头，2–32 位；建好后不能改',
@@ -303,8 +392,10 @@ function openTenantPanel(id, data, reload) {
     if (!canEdit) {
       basicPanel.replaceChildren(facts([
         ['名称', t.name],
+        ['VIP 等级', t.vipTier || 'NONE'],
         ['Trino 配额', fmtQuota(t.trinoQuota)],
         ['Spark 配额', fmtQuota(t.sparkQuota)],
+        ['6 维隔离态势', summarizeIsolation(t.isolation)],
         ['Trino 转发组', joinList(t.trinoGroups, '没有')],
         ['Spark 池', joinList(t.sparkPools, '没有')],
         ['管理员', joinList(t.admins, '没有')],
@@ -321,7 +412,7 @@ function openTenantPanel(id, data, reload) {
         onClick: () => removeTenant(t, reload, sheet),
       },
       onSubmit: async (v) => {
-        await api.put(`/api/v1/tenants/${enc(t.id)}`, tenantBody(v));
+        await api.put(`/api/v1/tenants/${enc(t.id)}`, tenantBody(v, t.builtIn));
         await refreshSession();
         reload();
       },

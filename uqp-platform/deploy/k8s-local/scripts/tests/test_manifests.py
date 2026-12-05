@@ -1,4 +1,4 @@
-"""Static checks of the manifests this track owns: the round-2 settings must not silently regress."""
+"""Static checks of the local Kubernetes manifests and security invariants."""
 import importlib.util
 import json
 import re
@@ -51,7 +51,7 @@ def test_no_manifest_uses_the_retired_internal_token():
         assert "uqp-internal-api-token" not in f.read_text(encoding="utf-8"), f.name
 
 
-def test_serving_gateway_follows_c3():
+def test_serving_gateway_uses_stateless_snapshot():
     cfg = server_config("apps/02-gateway-serving.yaml", "uqp-gateway-serving-config")["serverConfig"]
     assert cfg["http-server.process-forwarded"] == "false"
     assert "uqp.access.trusted-proxy-cidrs" not in cfg
@@ -59,9 +59,10 @@ def test_serving_gateway_follows_c3():
     assert cfg["uqp.serving.snapshot-cache-file"].startswith("/var/cache/uqp/")
     assert cfg["uqp.config.reload-interval"] == "30s"
     assert not any(k.startswith("uqp.parser") for k in cfg)
-    assert cfg["uqp.redis.uri"] == "${ENV:UQP_REDIS_URI}"
+    assert "uqp.redis.uri" not in cfg
     assert "dataStore" not in server_config("apps/02-gateway-serving.yaml", "uqp-gateway-serving-config")
     gw = one("apps/02-gateway-serving.yaml", "Deployment", "uqp-gateway-serving")
+    assert "UQP_REDIS_URI" not in env(container(gw)) and "UQP_REDIS_PASSWORD" not in env(container(gw))
     assert volume_by_mount(gw, "/var/cache/uqp")["persistentVolumeClaim"]["claimName"] == "uqp-gateway-serving-cache"
     one("apps/02-gateway-serving.yaml", "PersistentVolumeClaim", "uqp-gateway-serving-cache")
     token = volume_by_mount(gw, "/etc/uqp/internal-api")["secret"]
@@ -103,20 +104,40 @@ def test_redis_requires_a_password_and_never_evicts():
     assert secret_ref(env(c)["REDISCLI_AUTH"]) == ("uqp-redis-secret", "password")  # probes authenticate
 
 
-def test_gateways_adapters_and_meter_receive_the_redis_uri():
+def test_only_analytic_gateway_and_meter_receive_the_redis_uri():
     consumers = [
-        ("01-gateway-analytic", "uqp-gateway"), ("02-gateway-serving", "uqp-gateway-serving"),
+        ("01-gateway-analytic", "uqp-gateway"), ("07-usage-meter", "uqp-usage-meter"),
+    ]
+    non_consumers = [
+        ("02-gateway-serving", "uqp-gateway-serving"),
         ("04-db-adapters", "uqp-db-adapter-serving"), ("04-db-adapters", "uqp-db-adapter-analytic"),
-        ("05-spark-adapter", "uqp-spark-adapter"), ("07-usage-meter", "uqp-usage-meter"),
+        ("05-spark-adapter", "uqp-spark-adapter"),
     ]
     for manifest, name in consumers:
         values = env(container(one(f"apps/{manifest}.yaml", "Deployment", name)))
         assert secret_ref(values["UQP_REDIS_PASSWORD"]) == ("uqp-redis-secret", "password")
         assert list(values).index("UQP_REDIS_PASSWORD") < list(values).index("UQP_REDIS_URI")
         assert values["UQP_REDIS_URI"]["value"] == "redis://default:$(UQP_REDIS_PASSWORD)@uqp-redis.uqp.svc.cluster.local:6379/0"
-    for filename, mode in (("01-gateway-analytic", "analytic"), ("02-gateway-serving", "serving")):
-        cfg = server_config(f"apps/{filename}.yaml", f"uqp-gateway-{mode}-config")
-        assert cfg["serverConfig"]["uqp.redis.uri"] == "${ENV:UQP_REDIS_URI}"
+    for manifest, name in non_consumers:
+        values = env(container(one(f"apps/{manifest}.yaml", "Deployment", name)))
+        assert "UQP_REDIS_PASSWORD" not in values and "UQP_REDIS_URI" not in values
+    assert server_config("apps/01-gateway-analytic.yaml", "uqp-gateway-analytic-config")["serverConfig"]["uqp.redis.uri"] == "${ENV:UQP_REDIS_URI}"
+    assert "uqp.redis.uri" not in server_config("apps/02-gateway-serving.yaml", "uqp-gateway-serving-config")["serverConfig"]
+
+
+def test_adapters_roll_with_surge_and_pre_drain_grace():
+    for manifest, name in (
+        ("04-db-adapters", "uqp-db-adapter-serving"),
+        ("04-db-adapters", "uqp-db-adapter-analytic"),
+        ("05-spark-adapter", "uqp-spark-adapter"),
+    ):
+        d = one(f"apps/{manifest}.yaml", "Deployment", name)
+        assert d["spec"]["strategy"]["rollingUpdate"] == {"maxSurge": 1, "maxUnavailable": 0}
+        values = env(container(d))
+        grace = int(values["UQP_PRE_DRAIN_GRACE_SEC"]["value"])
+        drain = int(values["UQP_DRAIN_TIMEOUT_SEC"]["value"])
+        assert grace == 10
+        assert d["spec"]["template"]["spec"]["terminationGracePeriodSeconds"] > grace + drain
 
 
 def test_analytic_config_db_timeouts():
@@ -147,7 +168,7 @@ def test_gateway_proxy_client_limits(name, configmap):
     server = cfg["serverConfig"]
     # Airlift's default of 20 connections per backend would queue pages once 20 queries stream at a time
     assert int(server["proxy.http-client.max-connections-per-server"]) >= 64
-    # A page larger than the client's cap but below responseSize would end as a cut-off 200 (gateway pass 1, F4)
+    # A page larger than the client's cap but below responseSize would end as a cut-off 200
     assert _bytes(server["proxy.http-client.max-response-content-length"]) == _bytes(cfg["proxyResponseConfiguration"]["responseSize"])
 
 

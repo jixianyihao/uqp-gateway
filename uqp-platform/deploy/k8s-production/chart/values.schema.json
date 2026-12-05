@@ -4,6 +4,17 @@
   "additionalProperties": false,
   "required": ["namespace", "images", "replicas", "resources", "imagePullSecrets", "trustedProxyCidrs", "archive"],
   "properties": {
+    "redisRequireReplicaAck": {"type": "boolean"},
+    "redisSentinel": {
+      "type": "object", "additionalProperties": false,
+      "oneOf": [{"maxProperties": 0}, {"required": ["masterName", "nodes"]}],
+      "properties": {
+        "masterName": {"type": "string", "pattern": "^[A-Za-z0-9_.-]+$"},
+        "caConfigMap": {"$ref": "#/definitions/resourceName"},
+        "nodes": {"type": "array", "minItems": 3, "maxItems": 3, "uniqueItems": true,
+                  "items": {"type": "string", "pattern": "^([A-Za-z0-9.-]+|\\[[A-Fa-f0-9:.]+\\]):[1-9][0-9]{0,4}$"}}
+      }
+    },
     "namespace": {"type": "string", "maxLength": 63, "pattern": "^(|[a-z0-9]([-a-z0-9]*[a-z0-9])?)$"},
     "images": {
       "type": "object",

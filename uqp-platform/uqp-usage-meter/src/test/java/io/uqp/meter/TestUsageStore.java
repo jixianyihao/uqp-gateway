@@ -104,7 +104,7 @@ class TestUsageStore
         redis.zadd(tenantSetKey(tenant, engine), SLOT_EXPIRY, queryId);
     }
 
-    // F14: a query that ended at 23:59:59 yesterday (+08:00) counts yesterday, though it is processed today.
+    // a query that ended at 23:59:59 yesterday (+08:00) counts yesterday, though it is processed today.
     @Test
     void cpuIsChargedToTheDayTheQueryEnded()
     {
@@ -224,7 +224,7 @@ class TestUsageStore
         assertEquals(Long.toString(Long.MAX_VALUE), redis.get(group));
     }
 
-    // F15: release exactly what the gateway holds: slot record, group, account and the real Spark pool.
+    // release exactly what the gateway holds: slot record, group, account and the real Spark pool.
     @Test
     void releasesTheSlotTheGatewayHolds()
     {
@@ -247,7 +247,7 @@ class TestUsageStore
         assertEquals("7200000", redis.get(rgUsageKey("rg_default", "spark", TODAY)));
     }
 
-    // F15: completion before the gateway's bind leaves a tombstone, so the bind releases at once.
+    // completion before the gateway's bind leaves a tombstone, so the bind releases at once.
     @Test
     void completionBeforeBindLeavesATombstone()
     {
@@ -493,7 +493,7 @@ class TestUsageStore
         assertEquals("10", redis.get(rgUsageKey("rg_default", "cpu", TODAY)));
     }
 
-    // F16: the layout the gateway reads, and every call confined to one Redis Cluster slot.
+    // the layout the gateway reads, and every call confined to one Redis Cluster slot.
     @Test
     void keyLayoutMatchesTheGatewayAndEachCallStaysInOneClusterSlot()
     {

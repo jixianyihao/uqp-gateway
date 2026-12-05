@@ -171,7 +171,10 @@ export async function render(root, ctx) {
   const listId = uid('accounts');
 
   const refresh = () => { loadView(); loadLog(); };
+  let latestSnapshot = null;
+  const exportBtn = btn('导出 CSV', () => exportUsageCsv(latestSnapshot), { kind: 'secondary', disabled: true });
   page.setActions([
+    exportBtn,
     btn('清零', () => openResetDialog({ rg: rgName, account, groups: groups.map((g) => g.name), accounts, onDone: refresh })),
     state.platformAdmin ? btn('释放占位', () => openReleaseDialog(refresh)) : null,
   ]);
@@ -229,7 +232,7 @@ export async function render(root, ctx) {
     if ([u, eff, ovr, tu, tq].some((r) => r.status === 'rejected' && r.reason && r.reason.handled)) return;
     if (!ctx.isCurrent()) return;
     updated.textContent = `更新于 ${fmtTimeOfDay()}`;
-    fill(view, drawView({
+    latestSnapshot = {
       group,
       account,
       pools,
@@ -240,7 +243,9 @@ export async function render(root, ctx) {
       effective: eff.status === 'fulfilled' ? eff.value : null,
       effectiveError: eff.status === 'rejected' ? eff.reason : null,
       overrides: ovr.status === 'fulfilled' ? (ovr.value.overrides || []) : [],
-    }));
+    };
+    exportBtn.disabled = false;
+    fill(view, drawView(latestSnapshot));
   }
 
   async function loadLog() {
@@ -431,5 +436,53 @@ function logTable(entries) {
       { label: '结果', render: (e) => describeResult(e) },
     ],
   });
+}
+
+function csvCell(v) {
+  const s = v === null || v === undefined ? '' : String(v);
+  return /[",\r\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+}
+
+function exportUsageCsv(snap) {
+  if (!snap || !snap.group) return;
+  const U = snap.usage || {};
+  const L = (snap.effective && snap.effective.limits) || snap.group;
+  const rows = [
+    ['导出时间', '租户', '资源组', '维度', '当前并发', '并发上限', '今日TrinoCPU(ms)', '近7天TrinoCPU(ms)', '今日Spark(ms)', '近7天Spark(ms)'],
+    [
+      new Date().toISOString(),
+      snap.group.tenant,
+      snap.group.name,
+      '全组',
+      U.groupConcurrency ?? '',
+      L.maxConcurrency ?? '',
+      U.cpu1dMs ?? '',
+      U.cpu7dMs ?? '',
+      U.spark1dMs ?? '',
+      U.spark7dMs ?? '',
+    ],
+  ];
+  if (snap.account) {
+    rows.push([
+      new Date().toISOString(),
+      snap.group.tenant,
+      snap.group.name,
+      `账号:${snap.account}`,
+      U.accountConcurrency ?? '',
+      L.maxConcurrencyPerAccount ?? '',
+      U.account_cpu1dMs ?? U.accountCpu1dMs ?? '',
+      U.account_cpu7dMs ?? U.accountCpu7dMs ?? '',
+      U.account_spark1dMs ?? U.accountSpark1dMs ?? '',
+      U.account_spark7dMs ?? U.accountSpark7dMs ?? '',
+    ]);
+  }
+  const csv = `\uFEFF${rows.map((r) => r.map(csvCell).join(',')).join('\r\n')}\r\n`;
+  const blob = new Blob([csv], { type: 'text/csv;charset=utf-8' });
+  const url = URL.createObjectURL(blob);
+  const a = h('a', { href: url, download: `uqp-usage-${snap.group.name}.csv` });
+  document.body.append(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 

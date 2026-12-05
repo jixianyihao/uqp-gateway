@@ -1,11 +1,14 @@
 package io.uqp.console.tenant;
 
+import com.fasterxml.jackson.databind.JsonNode;
 import io.uqp.console.db.Rows;
 import io.uqp.console.db.Sql;
 import io.uqp.console.http.ApiException;
+import io.uqp.console.http.Json;
 import org.jdbi.v3.core.Handle;
 
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -35,18 +38,39 @@ public final class Tenants
     public static final String SPARK = "SPARK";
     public static final Set<String> KINDS = Set.of(TRINO, SPARK);
     public static final int MAX_QUOTA = 100_000;
+    public static final Set<String> VIP_TIERS = Set.of("NONE", "P0", "P1", "P2");
+    public static final List<String> ISOLATION_DIMENSIONS = List.of(
+            "gatewayAnalytic", "gatewayServing", "dbAnalytic", "dbServing", "spark", "trino");
+    public static final Set<String> ISOLATION_MODES = Set.of("SHARED", "VIP_ELASTIC", "DEDICATED");
 
     /**
      * One tenant: the API shape of a tenant and its value in the change log. Members (departments and people) are
      * separate objects; resource groups and service accounts point at the tenant.
      */
-    public record Tenant(String id, String name, int trinoQuota, int sparkQuota, List<String> trinoGroups, List<String> sparkPools, List<String> admins)
+    public record Tenant(
+            String id,
+            String name,
+            int trinoQuota,
+            int sparkQuota,
+            List<String> trinoGroups,
+            List<String> sparkPools,
+            List<String> admins,
+            String vipTier,
+            Map<String, String> isolation)
     {
+        public Tenant(String id, String name, int trinoQuota, int sparkQuota, List<String> trinoGroups, List<String> sparkPools, List<String> admins)
+        {
+            this(id, name, trinoQuota, sparkQuota, trinoGroups, sparkPools, admins, "NONE", defaultIsolation());
+        }
+
         public Tenant
         {
             trinoGroups = List.copyOf(trinoGroups);
             sparkPools = List.copyOf(sparkPools);
             admins = List.copyOf(admins);
+            String tier = vipTier == null || vipTier.isBlank() ? "NONE" : vipTier.trim().toUpperCase(Locale.ROOT);
+            vipTier = VIP_TIERS.contains(tier) ? tier : "NONE";
+            isolation = normalizeIsolation(isolation);
         }
 
         public List<String> allowed(String kind)
@@ -64,11 +88,57 @@ public final class Tenants
             m.put("trinoGroups", trinoGroups);
             m.put("sparkPools", sparkPools);
             m.put("admins", admins);
+            m.put("vipTier", vipTier);
+            m.put("isolation", isolation);
             return m;
         }
     }
 
     private Tenants() {}
+
+    public static Map<String, String> defaultIsolation()
+    {
+        Map<String, String> m = new LinkedHashMap<>();
+        for (String dim : ISOLATION_DIMENSIONS) {
+            m.put(dim, "SHARED");
+        }
+        return Collections.unmodifiableMap(m);
+    }
+
+    public static Map<String, String> normalizeIsolation(Map<String, String> raw)
+    {
+        Map<String, String> m = new LinkedHashMap<>();
+        for (String dim : ISOLATION_DIMENSIONS) {
+            String v = raw == null ? null : raw.get(dim);
+            String mode = v == null || v.isBlank() ? "SHARED" : v.trim().toUpperCase(Locale.ROOT);
+            m.put(dim, ISOLATION_MODES.contains(mode) ? mode : "SHARED");
+        }
+        return Collections.unmodifiableMap(m);
+    }
+
+    public static Map<String, String> parseIsolation(Object raw)
+    {
+        if (raw == null) {
+            return defaultIsolation();
+        }
+        JsonNode node = Json.tryParse(raw.toString());
+        if (node == null || !node.isObject()) {
+            return defaultIsolation();
+        }
+        Map<String, String> parsed = new LinkedHashMap<>();
+        for (String dim : ISOLATION_DIMENSIONS) {
+            JsonNode v = node.get(dim);
+            if (v != null && v.isTextual()) {
+                parsed.put(dim, v.asText());
+            }
+        }
+        return normalizeIsolation(parsed);
+    }
+
+    public static String encodeIsolation(Map<String, String> isolation)
+    {
+        return Json.write(normalizeIsolation(isolation));
+    }
 
     // ---------------------------------------------------------------- reads
 
@@ -85,12 +155,13 @@ public final class Tenants
         h.createQuery("SELECT tenant, account FROM uqp_tenant_admin ORDER BY tenant, account").mapToMap()
                 .forEach(r -> admins.computeIfAbsent(text(r.get("tenant")), _ -> new ArrayList<>()).add(text(r.get("account"))));
         List<Tenant> out = new ArrayList<>();
-        h.createQuery("SELECT id, name, trino_quota, spark_quota FROM uqp_tenant ORDER BY CASE WHEN id = 'public' THEN 0 ELSE 1 END, id")
+        h.createQuery("SELECT id, name, trino_quota, spark_quota, vip_tier, isolation_json FROM uqp_tenant ORDER BY CASE WHEN id = 'public' THEN 0 ELSE 1 END, id")
                 .mapToMap()
                 .forEach(r -> {
                     String id = text(r.get("id"));
                     out.add(new Tenant(id, text(r.get("name")), Rows.intOr(r.get("trino_quota"), 0), Rows.intOr(r.get("spark_quota"), 0),
-                            trino.getOrDefault(id, List.of()), spark.getOrDefault(id, List.of()), admins.getOrDefault(id, List.of())));
+                            trino.getOrDefault(id, List.of()), spark.getOrDefault(id, List.of()), admins.getOrDefault(id, List.of()),
+                            Rows.text(r.get("vip_tier")), parseIsolation(r.get("isolation_json"))));
                 });
         return out;
     }
@@ -100,12 +171,13 @@ public final class Tenants
         if (id == null) {
             return Optional.empty();
         }
-        return h.createQuery("SELECT id, name, trino_quota, spark_quota FROM uqp_tenant WHERE id = :id")
+        return h.createQuery("SELECT id, name, trino_quota, spark_quota, vip_tier, isolation_json FROM uqp_tenant WHERE id = :id")
                 .bind("id", id)
                 .mapToMap()
                 .findOne()
                 .map(r -> new Tenant(id, text(r.get("name")), Rows.intOr(r.get("trino_quota"), 0), Rows.intOr(r.get("spark_quota"), 0),
-                        allowed(h, id, TRINO), allowed(h, id, SPARK), admins(h, id)));
+                        allowed(h, id, TRINO), allowed(h, id, SPARK), admins(h, id),
+                        Rows.text(r.get("vip_tier")), parseIsolation(r.get("isolation_json"))));
     }
 
     public static boolean exists(Handle h, String id)

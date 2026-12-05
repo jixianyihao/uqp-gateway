@@ -87,18 +87,12 @@ final class TestAdapter
     TestAdapter(Path keyDir, AdapterServer.Settings settings, Producer<String, String> producer, SSLContext tls, QueryEngineDriver engine,
             UsageReceiptPublisher receipts, Function<String, ConnectionCache.ConnectionSpec> connections) throws Exception
     {
-        this(keyDir, settings, producer, tls, engine, receipts, connections, null);
-    }
-
-    TestAdapter(Path keyDir, AdapterServer.Settings settings, Producer<String, String> producer, SSLContext tls, QueryEngineDriver engine,
-            UsageReceiptPublisher receipts, Function<String, ConnectionCache.ConnectionSpec> connections, QueryOwnerStore owners) throws Exception
-    {
         keys = new TestKeys("k1");
         keys.writePublicKey(keyDir);
         GatewayKeyStore keyStore = new GatewayKeyStore(keyDir);
         keyStore.reload();
         audit = new AuditPublisher(producer != null ? producer : kafka, "uqp-audit-adapter", receipts);
-        adapter = new AdapterServer(settings, engine != null ? engine : driver, connections == null ? this::spec : connections, keyStore, audit, owners);
+        adapter = new AdapterServer(settings, engine != null ? engine : driver, connections == null ? this::spec : connections, keyStore, audit);
         server = adapter.httpServer(config -> {
             if (tls != null) {
                 httpsOnly(config, tls);
@@ -128,8 +122,13 @@ final class TestAdapter
 
     static AdapterServer.Settings settings(String usage, String kind, int maxConcurrency, long admissionWaitMs, long idleTimeoutMs, long drainTimeoutMs, long resultCacheMaxBytes)
     {
+        return settings(usage, kind, maxConcurrency, admissionWaitMs, idleTimeoutMs, drainTimeoutMs, resultCacheMaxBytes, 0L);
+    }
+
+    static AdapterServer.Settings settings(String usage, String kind, int maxConcurrency, long admissionWaitMs, long idleTimeoutMs, long drainTimeoutMs, long resultCacheMaxBytes, long preDrainGraceMs)
+    {
         return new AdapterServer.Settings("dbag1", 0, "db-analytic-g1", "uqp-db-adapter-analytic-0", usage, kind,
-                maxConcurrency, admissionWaitMs, idleTimeoutMs, drainTimeoutMs, 60_000, resultCacheMaxBytes);
+                maxConcurrency, admissionWaitMs, idleTimeoutMs, drainTimeoutMs, 60_000, resultCacheMaxBytes, preDrainGraceMs);
     }
 
     static AdapterServer.Settings defaults()

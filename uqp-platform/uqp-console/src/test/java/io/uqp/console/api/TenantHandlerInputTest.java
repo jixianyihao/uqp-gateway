@@ -95,4 +95,26 @@ class TenantHandlerInputTest
             assertEquals(false, Tenants.ID.matcher(bad).matches(), bad);
         }
     }
+
+    @Test
+    void vipTierAndSixDimensionIsolationMergeAndValidate()
+    {
+        TenantHandler.Input created = input("{\"name\":\"旗舰\",\"trinoQuota\":50,\"sparkQuota\":10,\"trinoGroups\":[\"adhoc\"],"
+                + "\"vipTier\":\"p0\",\"isolation\":{\"trino\":\"DEDICATED\",\"spark\":\"VIP_ELASTIC\"}}", null);
+        assertEquals("P0", created.vipTier());
+        assertEquals("DEDICATED", created.isolation().get("trino"));
+        assertEquals("VIP_ELASTIC", created.isolation().get("spark"));
+        assertEquals("SHARED", created.isolation().get("dbAnalytic"));
+
+        Tenant existing = new Tenant("flagship", "旗舰", 50, 10, List.of("adhoc"), List.of(), List.of(), "P0", created.isolation());
+        TenantHandler.Input updated = input("{\"isolation\":{\"dbAnalytic\":\"DEDICATED\"}}", existing);
+        assertEquals("P0", updated.vipTier());
+        assertEquals("DEDICATED", updated.isolation().get("trino"));
+        assertEquals("DEDICATED", updated.isolation().get("dbAnalytic"));
+        assertEquals("VIP_ELASTIC", updated.isolation().get("spark"));
+
+        assertEquals("vipTier", assertThrows(ApiException.class, () -> input("{\"vipTier\":\"P9\"}", existing)).field());
+        assertEquals("isolation", assertThrows(ApiException.class, () -> input("{\"isolation\":{\"unknown\":\"DEDICATED\"}}", existing)).field());
+        assertEquals("isolation", assertThrows(ApiException.class, () -> input("{\"isolation\":{\"trino\":\"INVALID\"}}", existing)).field());
+    }
 }

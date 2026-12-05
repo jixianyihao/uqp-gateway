@@ -20,6 +20,10 @@ import jakarta.validation.constraints.Size;
 import org.jdbi.v3.core.Handle;
 import org.jdbi.v3.core.Jdbi;
 
+import java.io.IOException;
+import java.net.InetSocketAddress;
+import java.net.Socket;
+import java.net.URI;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -75,6 +79,11 @@ public final class ProtectionHandler
             @Min(value = 1, message = "每个 Adapter 实例的并发上限不能小于 1")
             Integer maxConcurrencyPerInstance) {}
 
+    private record SparkProbeInput(
+            @NotBlank(message = "Spark Connect 地址不能为空")
+            @Size(max = 256, message = "地址最多 256 个字符")
+            String endpoint) {}
+
     private record AdapterGroupInput(
             @NotBlank(message = "Adapter 组不能为空")
             @Size(max = 64, message = "Adapter 组最多 64 个字符")
@@ -82,7 +91,9 @@ public final class ProtectionHandler
             @NotBlank(message = "分配方式不能为空")
             @Size(max = 32, message = "分配方式最多 32 个字符")
             @OneOf(value = {"ROUND_ROBIN", "RANDOM"}, message = "Adapter 组的分配方式只能是 ROUND_ROBIN（轮流分配）或 RANDOM（随机分配）")
-            String strategy) {}
+            String strategy,
+            @Size(max = 32, message = "独占归属租户最多 32 个字符")
+            String ownerTenant) {}
 
     private record StrategyOnly(
             @NotBlank(message = "Adapter 组的分配方式只能是 ROUND_ROBIN（轮流分配）或 RANDOM（随机分配）")
@@ -121,6 +132,7 @@ public final class ProtectionHandler
                     JsonNode body = req.json();
                     return jdbi.inTransaction(h -> saveSparkPool(h, req.user(), body));
                 })
+                .post("/api/v1/spark-pools/probe", PLATFORM_ADMIN, this::probeSparkPool)
                 .delete("/api/v1/spark-pools/{name}", PLATFORM_ADMIN, req -> jdbi.inTransaction(h -> deleteSparkPool(h, req.user(), req.path("name"))))
                 .get("/api/v1/query-ceiling", PLATFORM_ADMIN, _ -> jdbi.withHandle(h -> QueryCeiling.loadOrDefaults(h).json()))
                 .put("/api/v1/query-ceiling", PLATFORM_ADMIN, req -> {
@@ -279,6 +291,49 @@ public final class ProtectionHandler
         return Map.of("status", "ok", "name", name);
     }
 
+    /** TCP connectivity probe for a Spark Connect endpoint ({@code sc://host:port}); never touches Kubernetes. */
+    private Object probeSparkPool(Request req)
+            throws IOException
+    {
+        SparkProbeInput in = Validation.bind(req.json(), SparkProbeInput.class);
+        String raw = in.endpoint().trim();
+        if (!raw.startsWith("sc://")) {
+            throw ApiException.invalid("endpoint", "Spark Connect 地址必须以 sc:// 开头（例如 sc://spark-pool-a:15002）");
+        }
+        URI uri;
+        try {
+            uri = URI.create(raw);
+        }
+        catch (IllegalArgumentException e) {
+            throw ApiException.invalid("endpoint", "Spark Connect 地址格式不对：" + e.getMessage());
+        }
+        String host = uri.getHost();
+        int port = uri.getPort() > 0 ? uri.getPort() : 15002;
+        if (host == null || host.isBlank() || port < 1 || port > 65535) {
+            throw ApiException.invalid("endpoint", "地址缺少有效主机名或端口（1~65535）");
+        }
+        long started = System.nanoTime();
+        boolean reachable = false;
+        String message;
+        try (Socket socket = new Socket()) {
+            socket.connect(new InetSocketAddress(host, port), 2000);
+            reachable = true;
+            message = "TCP 连通正常";
+        }
+        catch (IOException e) {
+            message = "连接失败：" + e.getMessage();
+        }
+        long latencyMs = (System.nanoTime() - started) / 1_000_000L;
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("endpoint", raw);
+        out.put("host", host);
+        out.put("port", port);
+        out.put("reachable", reachable);
+        out.put("latencyMs", latencyMs);
+        out.put("message", message);
+        return out;
+    }
+
     // ------------------------------------------------------------------ 平台单查询上限
 
     /**
@@ -430,16 +485,15 @@ public final class ProtectionHandler
     private Object listAdapterGroups(Request req)
     {
         return jdbi.withHandle(h -> Map.of("adapterGroups",
-                h.createQuery("SELECT name, group_slug, kind, entry, spark_pool, stateful_set, headless_service, port, strategy FROM uqp_adapter_group ORDER BY name")
+                h.createQuery("SELECT name, group_slug, kind, entry, spark_pool, stateful_set, headless_service, port, strategy, owner_tenant FROM uqp_adapter_group ORDER BY name")
                         .mapToMap()
                         .map(Rows::camelize)
                         .list()));
     }
 
     /**
-     * Only the scheduling strategy of a group is set here: ROUND_ROBIN or RANDOM, the two the gateway implements (it
-     * refuses a group with any other). Trino forwarding groups have no per-group strategy: upstream trino-gateway routes
-     * all of them with one router.
+     * Scheduling strategy ({@code ROUND_ROBIN} or {@code RANDOM}) and optional dedicated {@code ownerTenant} (empty/null
+     * for shared pool; when set, pool-scoped adapter credentials can only read datasources granted to that tenant).
      */
     Map<String, Object> saveAdapterGroup(Handle h, ConsoleUser user, JsonNode body)
     {
@@ -447,18 +501,44 @@ public final class ProtectionHandler
         AdapterGroupInput in = Validation.bind(body, AdapterGroupInput.class);
         String name = in.name();
         String strategy = in.strategy().toUpperCase(Locale.ROOT);
-        Map<String, Object> current = h.createQuery("SELECT name, strategy FROM uqp_adapter_group WHERE name = :name FOR UPDATE")
+        Map<String, Object> current = h.createQuery("SELECT name, strategy, owner_tenant FROM uqp_adapter_group WHERE name = :name FOR UPDATE")
                 .bind("name", name)
                 .mapToMap()
                 .findOne()
                 .orElseThrow(() -> ApiException.notFound("Adapter 组 " + name + " 不存在；Adapter 组随部署登记"));
-        h.createUpdate("UPDATE uqp_adapter_group SET strategy = :s WHERE name = :name")
+        String prevOwner = Rows.text(current.get("owner_tenant"));
+        String ownerTenant = prevOwner;
+        if (body.has("ownerTenant")) {
+            String raw = in.ownerTenant();
+            if (raw == null || raw.isBlank()) {
+                ownerTenant = null;
+            }
+            else {
+                ownerTenant = raw.trim();
+                if (Tenants.PUBLIC.equals(ownerTenant)) {
+                    throw ApiException.invalid("ownerTenant", "共享池请留空归属租户，无需绑定 public");
+                }
+                Tenants.requireExists(h, ownerTenant, "ownerTenant");
+            }
+        }
+        h.createUpdate("UPDATE uqp_adapter_group SET strategy = :s, owner_tenant = :owner WHERE name = :name")
                 .bind("s", strategy)
+                .bind("owner", ownerTenant)
                 .bind("name", name)
                 .execute();
-        audit.record(h, user.account(), "UPDATE", "adapter-group", name,
-                AuditLog.change(Map.of("strategy", Objects.toString(current.get("strategy"), "")), Map.of("strategy", strategy)));
-        return Map.of("status", "ok", "name", name, "strategy", strategy);
+        Map<String, Object> beforeAudit = new LinkedHashMap<>();
+        beforeAudit.put("strategy", Objects.toString(current.get("strategy"), ""));
+        beforeAudit.put("ownerTenant", prevOwner);
+        Map<String, Object> afterAudit = new LinkedHashMap<>();
+        afterAudit.put("strategy", strategy);
+        afterAudit.put("ownerTenant", ownerTenant);
+        audit.record(h, user.account(), "UPDATE", "adapter-group", name, AuditLog.change(beforeAudit, afterAudit));
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("status", "ok");
+        out.put("name", name);
+        out.put("strategy", strategy);
+        out.put("ownerTenant", ownerTenant);
+        return out;
     }
 
     static String adapterStrategy(String value)

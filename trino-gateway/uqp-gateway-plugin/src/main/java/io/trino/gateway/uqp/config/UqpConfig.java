@@ -46,6 +46,7 @@ public record UqpConfig(
         Duration adapterDnsReloadInterval,
         String redisUri,
         Duration redisTimeout,
+        boolean redisRequireReplicaAck,
         ZoneOffset dayOffset,
         String defaultTrinoDatasource,
         String forwardSignKeyDir,
@@ -60,12 +61,22 @@ public record UqpConfig(
         String servingHmacKeyFile,
         boolean servingHttpApiEnabled,
         boolean servingTrinoSingleCoordinatorRequired,
+        TrinoRoutingSelectorMode trinoRoutingSelectorMode,
+        int trinoRoutingSelectorCanaryPercent,
         String gatewayInstanceId)
 {
     public enum Mode
     {
         ANALYTIC,
         SERVING
+    }
+
+    public enum TrinoRoutingSelectorMode
+    {
+        OFF,
+        SHADOW,
+        CANARY,
+        ACTIVE
     }
 
     public static UqpConfig from(UqpAirConfig c)
@@ -94,6 +105,7 @@ public record UqpConfig(
                 toJava(c.getAdapterDnsReloadInterval()),
                 c.getRedisUri().trim(),
                 toJava(c.getRedisTimeout()),
+                c.isRedisRequireReplicaAck(),
                 ZoneOffset.of(c.getDayOffset().trim()),
                 c.getDefaultTrinoDatasource().trim(),
                 c.getForwardSignKeyDir().trim(),
@@ -108,6 +120,8 @@ public record UqpConfig(
                 c.getServingHmacKeyFile().trim(),
                 c.isServingHttpApiEnabled(),
                 c.isServingTrinoSingleCoordinatorRequired(),
+                c.getTrinoRoutingSelectorMode(),
+                c.getTrinoRoutingSelectorCanaryPercent(),
                 podName == null || podName.isBlank() ? "uqp-gw-local" : podName);
     }
 

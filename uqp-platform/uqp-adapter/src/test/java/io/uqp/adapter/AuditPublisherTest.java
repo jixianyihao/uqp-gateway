@@ -317,7 +317,7 @@ class AuditPublisherTest
     void unreachableKafkaHoldsASendForAtMostMaxBlockMs()
             throws Exception
     {
-        // R21, the accepted cost of having no queue of our own: the send waits up to max.block.ms, then the record is dropped
+        // the accepted cost of having no queue of our own: the send waits up to max.block.ms, then the record is dropped
         AuditPublisher publisher = new AuditPublisher(TestAdapter.unreachableKafka(500), "uqp-audit-adapter");
         long start = System.nanoTime();
         publisher.publish("q1", Map.of("i", 1));

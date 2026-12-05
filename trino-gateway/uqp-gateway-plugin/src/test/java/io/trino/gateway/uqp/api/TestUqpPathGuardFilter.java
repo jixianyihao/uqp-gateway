@@ -168,7 +168,7 @@ class TestUqpPathGuardFilter
     @Test
     void theWebsitesOwnJsonApiIsClosedUnlessEnabled()
     {
-        // C3: the website uses the Trino protocol; /uqp/v1/query/** answers 403 PATH_DENIED by default
+        // The website uses the Trino protocol; /uqp/v1/query/** answers 403 PATH_DENIED by default
         for (boolean enabled : List.of(false, true)) {
             Access expected = enabled ? OPEN : DENIED;
             assertThat(access(SERVING, enabled, "POST", "/uqp/v1/query/sync")).isEqualTo(expected);

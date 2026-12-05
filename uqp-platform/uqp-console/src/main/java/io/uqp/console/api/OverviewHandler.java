@@ -46,7 +46,8 @@ public final class OverviewHandler
             Map<String, ResourceGroup> groups,
             List<QuotaOverride> overrides,
             List<Map<String, Object>> sparkPools,
-            Map<String, Object> counts) {}
+            Map<String, Object> counts,
+            String trinoRoutingMode) {}
 
     private record Answer(JsonNode json, String error) {}
 
@@ -84,9 +85,14 @@ public final class OverviewHandler
                     groups.put(name, g);
                 }
             });
+            String routingMode = h.createQuery("SELECT mode FROM uqp_trino_routing_policy WHERE id = 1")
+                    .mapTo(String.class)
+                    .findOne()
+                    .orElse("OFF");
             return new Data(tenants, groups, Governance.activeOverrides(h),
                     user.platformAdmin() && only == null ? h.createQuery("SELECT name, max_concurrency FROM uqp_spark_pool ORDER BY name").mapToMap().list() : List.of(),
-                    counts(h, user.platformAdmin() && only == null ? null : ids));
+                    counts(h, user.platformAdmin() && only == null ? null : ids),
+                    routingMode);
         });
         Instant now = Instant.now();
         List<ResourceGroup> groups = new ArrayList<>(data.groups().values());
@@ -117,6 +123,8 @@ public final class OverviewHandler
                 Map<String, Object> row = new LinkedHashMap<>();
                 row.put("id", t.id());
                 row.put("name", t.name());
+                row.put("vipTier", t.vipTier());
+                row.put("isolation", t.isolation());
                 row.put("trinoQuota", t.trinoQuota());
                 row.put("sparkQuota", t.sparkQuota());
                 row.put("trinoConcurrency", known ? json.get("trinoConcurrency").asLong() : null);
@@ -158,6 +166,8 @@ public final class OverviewHandler
         out.put("groups", groupRows);
         out.put("sparkPools", poolRows);
         out.put("counts", data.counts());
+        out.put("pendingApprovals", data.counts().get("pendingApprovals"));
+        out.put("trinoRoutingMode", data.trinoRoutingMode());
         return out;
     }
 
@@ -166,6 +176,7 @@ public final class OverviewHandler
     {
         String accounts = tenants == null ? "" : " AND sa.tenant IN (<t>)";
         String raises = tenants == null ? "" : " AND COALESCE(o.grant_tenant, g.tenant) IN (<t>)";
+        String approvals = tenants == null ? "" : " AND a.tenant IN (<t>)";
         var query = h.createQuery("""
                 SELECT
                   (SELECT COUNT(*) FROM uqp_service_account sa WHERE sa.workload <> 'CONSOLE'%s) AS service_accounts,
@@ -173,8 +184,9 @@ public final class OverviewHandler
                     WHERE t.revoked_at IS NULL AND t.expires_at > (CURRENT_TIMESTAMP(3) AT TIME ZONE 'UTC')%s) AS active_tokens,
                   (SELECT COUNT(*) FROM uqp_datasource) AS data_sources,
                   (SELECT COUNT(*) FROM uqp_quota_override o LEFT JOIN uqp_resource_group g ON g.name = o.resource_group
-                    WHERE o.expires_at > (CURRENT_TIMESTAMP(3) AT TIME ZONE 'UTC')%s) AS active_overrides
-                """.formatted(accounts, accounts, raises));
+                    WHERE o.expires_at > (CURRENT_TIMESTAMP(3) AT TIME ZONE 'UTC')%s) AS active_overrides,
+                  (SELECT COUNT(*) FROM uqp_approval_request a WHERE a.status = 'PENDING'%s) AS pending_approvals
+                """.formatted(accounts, accounts, raises, approvals));
         if (tenants != null) {
             query.bindList("t", tenants.isEmpty() ? List.of("") : List.copyOf(tenants));
         }
@@ -184,6 +196,7 @@ public final class OverviewHandler
         counts.put("activeTokens", Rows.longOrNull(row.get("active_tokens")));
         counts.put("dataSources", Rows.longOrNull(row.get("data_sources")));
         counts.put("activeOverrides", Rows.longOrNull(row.get("active_overrides")));
+        counts.put("pendingApprovals", Rows.longOrNull(row.get("pending_approvals")));
         return counts;
     }
 

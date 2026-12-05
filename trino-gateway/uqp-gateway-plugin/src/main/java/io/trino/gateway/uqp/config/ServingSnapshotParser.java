@@ -37,7 +37,7 @@ import java.util.TreeMap;
 import java.util.regex.Pattern;
 
 /**
- * Reads and checks a serving snapshot (console answer, cache file or seed) before it may be used (gw-auth-serving F05).
+ * Reads and checks a serving snapshot (console answer, cache file or seed) before it may be used.
  * <p>
  * A snapshot that is not a JSON object, has no version or lacks one of the parts of the contract is refused as a whole,
  * so the previous one stays in use. A single bad entry (a data source whose backend is not listed, a guard rule without

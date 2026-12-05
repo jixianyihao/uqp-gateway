@@ -168,11 +168,15 @@ class TenancyPostgresTest
         sessions = new SessionService(() -> master, config.admins(), Clock.systemUTC());
         ConsoleUsers users = new ConsoleUsers(jdbi, sessions::isPlatformAdmin);
         writer = new TrinoBackstopWriter(jdbi, rg, null, 2, new TrinoInfoClient(CLIENT));
-        // Callers sign in with a real session cookie; there are no internal tokens here.
-        AccessGuard guard = new AccessGuard(sessions, new InternalTokens(keys.resolve("no-internal-tokens"), Clock.systemUTC()), users::of);
+        Path tokensDir = keys.resolve("internal-tokens");
+        Files.createDirectories(tokensDir);
+        Files.writeString(tokensDir.resolve("adapter"), "shared-adapter-token\n");
+        Files.writeString(tokensDir.resolve("adapter-db-bi-1"), "bi-pool-token\n");
+        InternalTokens internalTokens = new InternalTokens(tokensDir, Clock.systemUTC());
+        AccessGuard guard = new AccessGuard(sessions, internalTokens, users::of);
         console = WebServer.create(guard::check,
                 router -> ConsoleApp.routes(router, config, jdbi, crypto, tokens, new GatewayClient(fakeBase, CLIENT, tokens), sessions,
-                        new SsoClient(fakeBase, "uqp-gateway", CLIENT), new EnterpriseDirectory(fakeBase, fakeBase, CLIENT), writer),
+                        new SsoClient(fakeBase, "uqp-gateway", CLIENT), new EnterpriseDirectory(fakeBase, fakeBase, CLIENT), writer, internalTokens, CLIENT),
                 _ -> {}).start("127.0.0.1", 0);
         base = "http://127.0.0.1:" + console.port();
     }
@@ -1348,5 +1352,153 @@ class TenancyPostgresTest
         ok(root("DELETE", "/api/v1/allowed-networks?entry=analytic&cidr=2001%3A0db8%3A%3A%2F32", null));
         assertEquals("0.0.0.0/0", text("SELECT STRING_AGG(cidr, ',' ORDER BY cidr) FROM uqp_allowed_network WHERE entry = 'analytic'"));
         refused(root("DELETE", "/api/v1/allowed-networks?entry=analytic&cidr=0.0.0.0%2F0", null), 400, "VALIDATION_FAILED");
+    }
+
+    // ------------------------------------------------------------------ V5 governance, routing & approvals
+
+    @Test
+    @Order(24)
+    void governanceEnforcesVipIsolationDefaultRgReadOnlyIntraTenantOverrideCapAndHrLookup()
+            throws Exception
+    {
+        // Public tenant cannot have tenant admins assigned.
+        Answer pubAdmin = root("PUT", "/api/v1/tenants/public", bi("admins", List.of(LI)));
+        refused(pubAdmin, 400, "VALIDATION_FAILED");
+        assertEquals("admins", pubAdmin.field());
+
+        // Platform admin updates VIP tier and 6-dimension isolation on tenant bi.
+        Answer vipUpdated = root("PUT", "/api/v1/tenants/bi", bi("vipTier", "P0", "isolation", Map.of("trino", "VIP_ELASTIC", "dbAnalytic", "DEDICATED")));
+        ok(vipUpdated);
+        assertEquals("P0", vipUpdated.json().path("vipTier").asText());
+        assertEquals("VIP_ELASTIC", vipUpdated.json().path("isolation").path("trino").asText());
+        assertEquals("DEDICATED", vipUpdated.json().path("isolation").path("dbAnalytic").asText());
+        assertEquals("SHARED", vipUpdated.json().path("isolation").path("spark").asText());
+
+        // Tenant default resource group is read-only for tenant admins.
+        refused(li("PUT", "/api/v1/resource-groups", bi("name", "rg_bi", "maxConcurrency", 99)), 403, "PLATFORM_ADMIN_ONLY");
+        ok(root("PUT", "/api/v1/resource-groups", bi("name", "rg_bi", "maxConcurrency", 6)));
+
+        // Intra-tenant temporary override cannot exceed tenant quota ceiling (bi has trinoQuota=7, sparkQuota=0).
+        Answer tooHigh = li("POST", "/api/v1/quota-overrides", bi("resourceGroup", "rg_bi", "maxConcurrency", 20, "ttlSeconds", 300, "reason", "burst"));
+        refused(tooHigh, 400, "VALIDATION_FAILED");
+        assertEquals("maxConcurrency", tooHigh.field());
+        Answer withinCeiling = li("POST", "/api/v1/quota-overrides", bi("resourceGroup", "rg_bi", "maxConcurrency", 5, "ttlSeconds", 300, "reason", "within quota"));
+        ok(withinCeiling);
+        ok(li("DELETE", "/api/v1/quota-overrides/" + withinCeiling.json().path("id").asLong(), null));
+
+        // HR lookup scopes by tenant visibility.
+        Answer hrBi = li("GET", "/api/v1/hr/lookup?account=zhang", null);
+        ok(hrBi);
+        assertEquals("bi", hrBi.json().path("tenant").asText());
+        assertTrue(hrBi.json().path("knownInHr").asBoolean());
+        refused(li("GET", "/api/v1/hr/lookup?account=alice", null), 403, "NOT_YOUR_TENANT");
+        ok(root("GET", "/api/v1/hr/lookup?account=alice", null));
+    }
+
+    @Test
+    @Order(25)
+    void trinoRoutingPolicyHotReloadsAndDryRunEnforcesTenantGuardrails()
+            throws Exception
+    {
+        HttpServer routerSvc = HttpServer.create(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0), 0);
+        routerSvc.createContext("/route-allow", ex -> reply(ex, 200, "{\"routingGroup\":\"adhoc\",\"errors\":[]}"));
+        routerSvc.createContext("/route-deny", ex -> reply(ex, 200, "{\"routingGroup\":\"secret_cluster\",\"errors\":[]}"));
+        routerSvc.createContext("/route-bad-tag", ex -> reply(ex, 200, "{\"routingGroup\":\"adhoc\",\"externalHeaders\":{\"X-Trino-Client-Tags\":\"uqp.vip=P0\"}}"));
+        routerSvc.start();
+        try {
+            String baseUrl = "http://127.0.0.1:" + routerSvc.getAddress().getPort();
+            Answer initial = li("GET", "/api/v1/trino-routing", null);
+            ok(initial);
+            assertEquals("OFF", initial.json().path("mode").asText());
+            assertFalse(initial.json().path("canEdit").asBoolean());
+            refused(li("PUT", "/api/v1/trino-routing", bi("mode", "SHADOW")), 403, "PLATFORM_ADMIN_ONLY");
+
+            Answer saved = root("PUT", "/api/v1/trino-routing", bi("mode", "CANARY", "canaryPercent", 25, "externalUrl", baseUrl + "/route-allow", "timeoutMs", 500));
+            ok(saved);
+            assertEquals("CANARY", saved.json().path("mode").asText());
+            assertEquals(25, saved.json().path("canaryPercent").asInt());
+
+            // Dry-run applies allowed group (bi allows ["adhoc", "bi"], default rg_bi uses "bi").
+            Answer applied = li("POST", "/api/v1/trino-routing/dry-run", bi("account", "zhang", "sql", "SELECT 1"));
+            ok(applied);
+            assertEquals("bi", applied.json().path("staticResult").path("trinoGroup").asText());
+            assertEquals("adhoc", applied.json().path("externalResult").path("effectiveRoutingGroup").asText());
+            assertEquals("APPLIED", applied.json().path("externalResult").path("guardrailStatus").asText());
+
+            // Guardrail blocks unallowed group and reserved uqp.* client tags.
+            Answer blocked = root("POST", "/api/v1/trino-routing/dry-run", bi("account", "zhang", "externalUrlOverride", baseUrl + "/route-deny"));
+            ok(blocked);
+            assertEquals("bi", blocked.json().path("externalResult").path("effectiveRoutingGroup").asText());
+            assertEquals("REJECTED_NOT_ALLOWED", blocked.json().path("externalResult").path("guardrailStatus").asText());
+
+            Answer badTag = root("POST", "/api/v1/trino-routing/dry-run", bi("account", "zhang", "externalUrlOverride", baseUrl + "/route-bad-tag"));
+            ok(badTag);
+            assertEquals("bi", badTag.json().path("externalResult").path("effectiveRoutingGroup").asText());
+            assertEquals("REJECTED_FORBIDDEN_TAG", badTag.json().path("externalResult").path("guardrailStatus").asText());
+
+            // Restore policy back to OFF via change log.
+            long changeId = lastChange("trino-routing-policy", "platform", "UPDATE");
+            ok(root("POST", "/api/v1/changes/" + changeId + "/restore", null));
+            assertEquals("OFF", root("GET", "/api/v1/trino-routing", null).json().path("mode").asText());
+        }
+        finally {
+            routerSvc.stop(0);
+        }
+    }
+
+    @Test
+    @Order(26)
+    void approvalsCloseTheLoopAtomicallyAndPoolScopedAdapterTokensIsolateDatasources()
+            throws Exception
+    {
+        // Tenant admin submits quota upgrade request; platform admin approves atomically.
+        Answer reqQuota = li("POST", "/api/v1/approvals", bi("tenant", "bi", "kind", "TENANT_QUOTA",
+                "payload", Map.of("trinoQuota", 12, "defaultMaxConcurrency", 8), "reason", "季度大促扩容"));
+        ok(reqQuota);
+        long quotaReqId = reqQuota.json().path("id").asLong();
+        refused(li("POST", "/api/v1/approvals/" + quotaReqId + "/approve", bi("note", "self")), 403, "PLATFORM_ADMIN_ONLY");
+        Answer approvedQuota = root("POST", "/api/v1/approvals/" + quotaReqId + "/approve", bi("note", "同意扩容"));
+        ok(approvedQuota);
+        assertEquals("APPROVED", approvedQuota.json().path("requestStatus").asText());
+        assertEquals(12, count("SELECT trino_quota FROM uqp_tenant WHERE id = 'bi'"));
+        assertEquals(8, count("SELECT max_concurrency FROM uqp_resource_group WHERE name = 'rg_bi'"));
+        refused(root("POST", "/api/v1/approvals/" + quotaReqId + "/approve", bi("note", "dup")), 409, "ALREADY_REVIEWED");
+
+        // Tenant admin submits extra concurrency request; approval creates a real tenant extra grant.
+        Answer reqExtra = li("POST", "/api/v1/approvals", bi("tenant", "bi", "kind", "TENANT_EXTRA_CONCURRENCY",
+                "payload", Map.of("engine", "trino", "extraConcurrency", 3, "ttlSeconds", 1800), "reason", "临时补数"));
+        ok(reqExtra);
+        ok(root("POST", "/api/v1/approvals/" + reqExtra.json().path("id").asLong() + "/approve", bi()));
+        assertEquals(1, count("SELECT COUNT(*) FROM uqp_quota_override WHERE grant_tenant = 'bi' AND extra_concurrency = 3"));
+
+        // Tenant admin submits isolation upgrade and cancels another request.
+        Answer reqIso = li("POST", "/api/v1/approvals", bi("tenant", "bi", "kind", "RESOURCE_ISOLATION",
+                "payload", Map.of("dimension", "spark", "targetMode", "DEDICATED"), "reason", "核心任务独占 Spark"));
+        ok(reqIso);
+        ok(root("POST", "/api/v1/approvals/" + reqIso.json().path("id").asLong() + "/approve", bi()));
+        assertEquals("DEDICATED", root("GET", "/api/v1/tenants/bi", null).json().path("isolation").path("spark").asText());
+
+        Answer reqCancel = li("POST", "/api/v1/approvals", bi("tenant", "bi", "kind", "RESOURCE_SCALE",
+                "payload", Map.of("engine", "TRINO", "targetName", "bi", "desiredSpec", "replicas=4"), "reason", "撤销测试"));
+        ok(reqCancel);
+        ok(li("POST", "/api/v1/approvals/" + reqCancel.json().path("id").asLong() + "/cancel", null));
+
+        // Pool-scoped adapter credential isolation: db-bi-1 belongs to bi, datasource 48 granted only to public -> 403!
+        jdbi.useHandle(h -> h.execute("""
+                INSERT INTO uqp_adapter_group (name, group_slug, kind, entry, stateful_set, headless_service, owner_tenant)
+                VALUES ('db-bi-1', 'dbbi1', 'DB', 'analytic', 'uqp-db-bi-1', 'uqp-db-bi-1', 'bi')
+                ON CONFLICT (name) DO UPDATE SET owner_tenant = 'bi'
+                """));
+        ok(root("PUT", "/api/v1/datasources", bi("cid", "48", "authorizedTenants", List.of("public"))));
+        HttpResponse<String> denied = CLIENT.send(HttpRequest.newBuilder(URI.create(base + "/internal/v1/datasources/48/connection?usage=serving"))
+                .header("Authorization", "Bearer bi-pool-token").GET().build(), HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+        assertEquals(403, denied.statusCode(), denied.body());
+        assertEquals("POOL_DATASOURCE_DENIED", Json.tryParse(denied.body()).path("code").asText());
+
+        // Grant datasource 48 to bi -> now bi-pool-token succeeds with 200!
+        ok(root("PUT", "/api/v1/datasources", bi("cid", "48", "authorizedTenants", List.of("public", "bi"))));
+        HttpResponse<String> allowed = CLIENT.send(HttpRequest.newBuilder(URI.create(base + "/internal/v1/datasources/48/connection?usage=serving"))
+                .header("Authorization", "Bearer bi-pool-token").GET().build(), HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+        assertEquals(200, allowed.statusCode(), allowed.body());
     }
 }

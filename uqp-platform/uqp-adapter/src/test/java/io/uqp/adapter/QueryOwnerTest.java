@@ -1,12 +1,7 @@
 package io.uqp.adapter;
 
-import com.github.fppt.jedismock.RedisServer;
-import org.apache.commons.pool2.impl.GenericObjectPoolConfig;
-import org.junit.jupiter.api.AfterEach;
-import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
-import redis.clients.jedis.JedisPooled;
 
 import java.net.URI;
 import java.nio.file.Files;
@@ -23,55 +18,19 @@ import static io.uqp.adapter.TestAdapter.json;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
-import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class QueryOwnerTest
 {
     @TempDir Path temp;
-    private RedisServer server;
-    private JedisPooled redis;
-    private String redisUri;
-
-    @BeforeEach
-    void start() throws Exception
-    {
-        server = RedisServer.newRedisServer().start();
-        redisUri = "redis://127.0.0.1:" + server.getBindPort();
-        redis = new JedisPooled(new GenericObjectPoolConfig<>(), URI.create(redisUri), 15_000);
-        // jedis-mock initializes its Java Lua runtime on first EVAL. Keep that fixture cost out of Adapter deadlines.
-        redis.eval("return 1");
-    }
-
-    @AfterEach
-    void stop() throws Exception
-    {
-        redis.close();
-        if (server != null) {
-            server.stop();
-        }
-    }
 
     private TestAdapter adapter(String directory) throws Exception
     {
-        return new TestAdapter(Files.createDirectory(temp.resolve(directory)), TestAdapter.defaults(), null, null, null,
-                UsageReceiptPublisher.disabled(), null, new QueryOwnerStore(redisUri));
+        return new TestAdapter(Files.createDirectory(temp.resolve(directory)), TestAdapter.defaults());
     }
 
     @Test
-    void claimIsExclusiveAndRenewalCannotReplaceAnotherOwner()
-    {
-        try (QueryOwnerStore store = new QueryOwnerStore(redisUri)) {
-            assertTrue(store.claim("query", "first"));
-            assertFalse(store.claim("query", "second"));
-            store.renew(List.of("query"), "second");
-            assertEquals("first", redis.get(QueryOwnerStore.KEY_PREFIX + "query"));
-            assertTrue(redis.ttl(QueryOwnerStore.KEY_PREFIX + "query") > 0);
-        }
-    }
-
-    @Test
-    void renewsLiveAndRetryableResultsAndStopsAfterEviction() throws Exception
+    void queryIdEmbedsBootIdAndGroupSlugAndValidatesSlug() throws Exception
     {
         try (TestAdapter t = adapter("current")) {
             CountDownLatch finish = new CountDownLatch(1);
@@ -81,27 +40,17 @@ class QueryOwnerTest
             });
             Map<String, Object> first = json(t.submit("hold", Map.of("X-Trino-Session", "uqp_sync_wait_ms=0")).body());
             String id = (String) first.get("id");
-            String key = QueryOwnerStore.KEY_PREFIX + id;
             String next = (String) first.get("nextUri");
             String boot = (String) json(t.call("GET", "/livez").body()).get("bootId");
             assertTrue(id.matches("[0-9]{8}_[0-9]{6}_[0-9]{5}_uqpa" + boot + "[0-9a-f]{32}zdbag1z"));
-            assertEquals(boot, redis.get(key));
+            assertEquals(boot, json(t.call("GET", "/readyz").body()).get("bootId"));
             assertEquals(404, t.call("HEAD", next.replaceFirst("/x[0-9a-f]{32}/", "/x" + "0".repeat(32) + "/")).statusCode());
-            redis.del(key);
-            t.adapter.renewOwners();
-            assertEquals(boot, redis.get(key));
             finish.countDown();
             List<Map<String, Object>> pages = t.follow(first);
             String lastUri = (String) pages.get(pages.size() - 2).get("nextUri");
-            redis.del(key);
-            t.adapter.renewOwners();
-            assertEquals(boot, redis.get(key), "the terminal page is still retryable");
             assertEquals(pages.getLast().get("data"), json(t.call("GET", lastUri).body()).get("data"));
             TestAdapter.await(() -> t.adapter.inFlight() == 0, "engine permit released");
             t.adapter.reap(System.currentTimeMillis() + 100_000);
-            redis.del(key);
-            t.adapter.renewOwners();
-            assertNull(redis.get(key), "no owner mapping is recreated for an evicted session");
             assertEquals(404, t.call("GET", lastUri).statusCode());
         }
     }
@@ -137,7 +86,7 @@ class QueryOwnerTest
     }
 
     @Test
-    void drainDuringRegistrationCannotLaunchSql() throws Exception
+    void drainDuringCredentialRefreshCannotLaunchSql() throws Exception
     {
         var refresh = new CountDownLatch(1);
         var resume = new CompletableFuture<Void>();
@@ -149,7 +98,7 @@ class QueryOwnerTest
                         resume.orTimeout(15, TimeUnit.SECONDS).join();
                     }
                     return new ConnectionCache.ConnectionSpec(cid, "analytic", "MYSQL", "jdbc:fake", "", "u", "p", 1);
-                }, new QueryOwnerStore(redisUri));
+                });
                 var executor = Executors.newVirtualThreadPerTaskExecutor()) {
             var submit = executor.submit(() -> t.submit("must not run"));
             try {
@@ -168,22 +117,34 @@ class QueryOwnerTest
     }
 
     @Test
-    void redisLossRejectsOnlyNewWorkAndReturnsItsPermit() throws Exception
+    void preDrainGraceKeepsAcceptingSubmitsWhileReadyzIs503ThenStopsAdmission() throws Exception
     {
-        try (TestAdapter t = adapter("redis-loss")) {
-            t.driver.on("held", FakeDriver.untilCancelled(0));
-            Map<String, Object> first = json(t.submit("held", Map.of("X-Trino-Session", "uqp_sync_wait_ms=0")).body());
-            String next = (String) first.get("nextUri");
-            server.stop();
-            server = null;
-            var rejected = t.submit("must not run");
-            assertEquals(503, rejected.statusCode());
-            assertEquals("ADAPTER_OWNER_UNAVAILABLE", json(rejected.body()).get("code"));
-            assertEquals(1, t.adapter.inFlight());
-            assertEquals(200, t.call("HEAD", next).statusCode());
-            assertEquals(200, t.call("GET", next).statusCode());
-            assertEquals(204, t.call("DELETE", next).statusCode());
-            assertEquals(List.of("held"), t.driver.requests.stream().map(QueryEngineDriver.ExecutionRequest::sql).toList());
+        AdapterServer.Settings settings = TestAdapter.settings("analytic", "DB", 4, 200, 60_000, 2_000, 64L << 20, 400L);
+        try (TestAdapter t = new TestAdapter(Files.createDirectory(temp.resolve("grace")), settings)) {
+            t.driver.on("during-grace", FakeDriver.rows(1));
+            Thread drainer = Thread.ofVirtual().start(t.adapter::drain);
+            TestAdapter.await(() -> {
+                try {
+                    return t.call("GET", "/readyz").statusCode() == 503;
+                }
+                catch (Exception e) {
+                    return false;
+                }
+            }, "readyz answers 503");
+            assertEquals(200, t.call("GET", "/livez").statusCode());
+
+            // In-flight submit arriving during the grace window is still admitted cleanly.
+            var admitted = t.submit("during-grace");
+            assertEquals(200, admitted.statusCode());
+            List<Map<String, Object>> pages = t.follow(json(admitted.body()));
+            assertEquals(1, pages.stream().mapToInt(p -> TestAdapter.rows(p).size()).sum());
+
+            // Once the grace window expires, drain finishes and rejects subsequent submits.
+            drainer.join(5_000);
+            assertFalse(drainer.isAlive());
+            var refused = t.submit("after-grace");
+            assertEquals(503, refused.statusCode());
+            assertEquals("ADAPTER_DRAINING", json(refused.body()).get("code"));
         }
     }
 }

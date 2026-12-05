@@ -178,7 +178,7 @@ public final class ServingAdmission
     }
 
     /**
-     * The guard rule as session properties (C5): Trino gets only its run-time limit (it refuses unknown properties);
+     * The guard rule as session properties: Trino gets only its run-time limit (it refuses unknown properties);
      * Spark gets no row or byte cap; database adapters get the caps the rule sets.
      */
     public static Map<String, String> sessionLimits(EngineType engine, ServingGuardRule rule, int runTimeSec)

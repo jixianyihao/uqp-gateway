@@ -1,10 +1,10 @@
 // 变更记录：谁在什么时候改了什么（改前、改后的值用页面上同样的名字和写法），可按类型筛选；
 // 能改这个对象的人可以把它恢复到某次改动前的值。平台管理员看全部；租户管理员看自己租户的记录。
 
-import { api, pageHeader, confirmAction, toast, reportError, effect, state, tenantQuery, tenantName, showTenantColumn } from '../app.js';
-import { h, sub, query, btn, enc } from '../lib/dom.js';
-import { dataTable, loadingBlock, errorBlock, emptyContent, toolbar } from '../components/table.js';
-import { selectInput } from '../components/form.js';
+import { api, pageHeader, confirmAction, formDialog, toast, reportError, effect, replaceParams, state, tenantQuery, tenantName, showTenantColumn } from '../app.js';
+import { h, sub, status, query, btn, enc, rowActions } from '../lib/dom.js';
+import { dataTable, loadingBlock, errorBlock, emptyContent, toolbar, tabs } from '../components/table.js';
+import { Form, selectInput, textArea } from '../components/form.js';
 import {
   fmtDateTime, fmtFull, fmtSec, fmtMs, fmtBytes, fmtNum, fmtLimitSec, fmtConcLimit, fmtQuota, fmtOperator, label, isTenantConcurrency, overrideAudience,
   WORKLOAD_LABEL, ENGINE_LABEL, ENTRY_LABEL, LEVEL_LABEL, STATUS_LABEL, STRATEGY_LABEL, OWNER_TYPE_LABEL, METER_LABEL,
@@ -33,6 +33,8 @@ const TARGET_LABEL = {
   datasource: '数据源',
   'trino-backend': 'Trino 集群',
   'trino-backstop': 'Trino 集群兜底',
+  'trino-routing-policy': 'Trino 路由策略',
+  'approval-request': '审批申请',
   'query-ceiling': '单查询上限',
 };
 const ACTION_LABEL = {
@@ -48,6 +50,24 @@ const ACTION_LABEL = {
   SET_SECRET: '设置凭据',
   RESTORE: '恢复',
   APPLY: '写入集群',
+  SUBMIT: '提交申请',
+  APPROVE: '审批通过',
+  REJECT: '审批驳回',
+  CANCEL: '撤回申请',
+};
+
+const APPROVAL_KIND_LABEL = {
+  TENANT_QUOTA: '租户配额调整',
+  TENANT_EXTRA_CONCURRENCY: '临时额外并发',
+  RESOURCE_ISOLATION: '隔离等级升级',
+  RESOURCE_SCALE: '资源池扩容',
+};
+
+const APPROVAL_STATUS_META = {
+  PENDING: ['warn', '待审批'],
+  APPROVED: ['ok', '已批准'],
+  REJECTED: ['error', '已驳回'],
+  CANCELED: ['off', '已撤回'],
 };
 
 const targetLabel = (t) => TARGET_LABEL[t] || t || '—';
@@ -67,6 +87,9 @@ const FIELD_LABEL = {
   workloads: '负载类型', dataSources: '数据源', timeWindows: '时间段',
   account: '账号', expiresAt: '到期', reason: '原因', createdAt: '创建时间', updatedAt: '修改时间', active: '状态', ttlSeconds: '持续多久',
   trinoQuota: 'Trino 配额', sparkQuota: 'Spark 配额', trinoGroups: 'Trino 转发组', sparkPools: 'Spark 池', admins: '管理员',
+  vipTier: 'VIP 等级', isolation: '隔离策略', ownerTenant: '独占归属租户', authorizedTenants: '授权租户',
+  mode: '路由模式', canaryPercent: '灰度比例', timeoutMs: '超时（ms）',
+  requester: '申请人', reviewer: '审批人', reviewNote: '审批意见', payload: '申请参数',
   defaultGroup: '默认资源组', members: '归属', builtIn: '平台自带',
   kind: '类型', value: '部门或账号',
   dataSource: '数据源', workload: '负载类型', maxRunTimeSec: '最长运行', maxRows: '最多返回行数', maxBytes: '最多返回数据量',
@@ -266,8 +289,27 @@ function objectName(e) {
   }
 }
 
-export async function render(root) {
-  const page = pageHeader(root, { title: '变更记录', desc: '谁在什么时候改了什么。', tip: 'changeLog' });
+export async function render(root, ctx) {
+  const page = pageHeader(root, { title: '审批与变更记录', desc: '处理租户配额/资源申请，追踪并回退控制台配置变更。', tip: 'changeLog' });
+  const initialTab = ctx && ctx.params && ctx.params.get('tab') === 'approvals' ? 'approvals' : 'changes';
+
+  const changesPanel = h('div', { class: 'tab-panel', role: 'tabpanel', hidden: initialTab !== 'changes' });
+  const approvalsPanel = h('div', { class: 'tab-panel', role: 'tabpanel', hidden: initialTab !== 'approvals' });
+  const tabBar = tabs([
+    { id: 'changes', label: '变更记录' },
+    { id: 'approvals', label: '待审批申请' },
+  ], {
+    selected: initialTab,
+    label: '审批与变更分类',
+    onSelect: (id, user) => {
+      changesPanel.hidden = id !== 'changes';
+      approvalsPanel.hidden = id !== 'approvals';
+      if (user) replaceParams({ tab: id === 'approvals' ? 'approvals' : null });
+    },
+  });
+  changesPanel.setAttribute('aria-labelledby', tabBar.tabId('changes'));
+  approvalsPanel.setAttribute('aria-labelledby', tabBar.tabId('approvals'));
+
   const types = Object.keys(TARGET_LABEL);
   let current = '';
   const options = () => [{ value: '', label: '全部类型' }, ...types.map((t) => ({ value: t, label: targetLabel(t) }))];
@@ -275,27 +317,154 @@ export async function render(root) {
   filter.input.setAttribute('aria-label', '按类型筛选');
   filter.input.addEventListener('change', () => {
     current = filter.input.value;
-    load();
+    loadChanges();
   });
   const listEl = h('div', null, loadingBlock());
-  page.body.append(toolbar([filter.el]), listEl);
+  changesPanel.append(toolbar([filter.el]), listEl);
 
-  async function load() {
+  let statusFilter = state.platformAdmin ? 'PENDING' : '';
+  const statusSel = selectInput({
+    options: [
+      { value: '', label: '全部状态' },
+      { value: 'PENDING', label: '待审批' },
+      { value: 'APPROVED', label: '已批准' },
+      { value: 'REJECTED', label: '已驳回' },
+      { value: 'CANCELED', label: '已撤回' },
+    ],
+    value: statusFilter,
+  });
+  statusSel.input.setAttribute('aria-label', '按审批状态筛选');
+  statusSel.input.addEventListener('change', () => {
+    statusFilter = statusSel.input.value;
+    loadApprovals();
+  });
+  const approvalsList = h('div', null, loadingBlock());
+  approvalsPanel.append(toolbar([statusSel.el], [btn('刷新', () => loadApprovals())]), approvalsList);
+
+  page.body.append(tabBar.el, changesPanel, approvalsPanel);
+  tabBar.select(initialTab);
+
+  async function loadChanges() {
     try {
       const d = await api.get(`/api/v1/changes${query({ ...tenantQuery(), limit: LIMIT, targetType: current })}`);
       const entries = d.entries || [];
-      // 认不出的新类型也能筛选。
       const unknown = [...new Set(entries.map((e) => e.targetType))].filter((t) => t && !types.includes(t));
       if (unknown.length) {
         types.push(...unknown);
         filter.setOptions(options());
       }
-      listEl.replaceChildren(tableView(entries, current, load));
+      listEl.replaceChildren(tableView(entries, current, loadChanges));
     } catch (e) {
-      if (!e.handled) listEl.replaceChildren(errorBlock(e, load, '变更记录'));
+      if (!e.handled) listEl.replaceChildren(errorBlock(e, loadChanges, '变更记录'));
     }
   }
-  await load();
+
+  async function loadApprovals() {
+    try {
+      const d = await api.get(`/api/v1/approvals${query({ ...tenantQuery(), status: statusFilter })}`);
+      approvalsList.replaceChildren(approvalsTable(d.approvals || [], () => { loadApprovals(); loadChanges(); }));
+    } catch (e) {
+      if (e.handled) return;
+      approvalsList.replaceChildren(e.status === 404
+        ? emptyContent('暂无审批数据。')
+        : errorBlock(e, loadApprovals, '审批申请'));
+    }
+  }
+
+  await Promise.all([loadChanges(), loadApprovals()]);
+}
+
+function summarizeApprovalPayload(kind, payload) {
+  const p = isObj(payload) ? payload : {};
+  switch (kind) {
+    case 'TENANT_QUOTA': {
+      const bits = [];
+      if (p.trinoQuota !== undefined) bits.push(`Trino 配额 → ${p.trinoQuota}`);
+      if (p.sparkQuota !== undefined) bits.push(`Spark 配额 → ${p.sparkQuota}`);
+      if (p.defaultMaxConcurrency !== undefined) bits.push(`默认组并发 → ${p.defaultMaxConcurrency}`);
+      if (p.vipTier) bits.push(`VIP → ${p.vipTier}`);
+      return bits.join(' · ') || JSON.stringify(p);
+    }
+    case 'TENANT_EXTRA_CONCURRENCY':
+      return `${String(p.engine || '').toUpperCase()} +${p.extraConcurrency ?? 0} 并发（${p.account ? `账号 ${p.account}` : '全租户共享'}，${fmtSec(p.ttlSeconds || 3600)}）`;
+    case 'RESOURCE_ISOLATION':
+      return `${p.dimension || '—'} → ${p.targetMode || '—'}${p.targetPool ? `（${p.targetPool}）` : ''}`;
+    case 'RESOURCE_SCALE':
+      return `${p.engine || '—'} / ${p.targetName || '—'}：${p.desiredSpec || '—'}${p.maxConcurrency !== undefined ? `（并发上限 ${p.maxConcurrency}）` : ''}`;
+    default:
+      return JSON.stringify(p);
+  }
+}
+
+export function approvalsTable(items, reload) {
+  return dataTable({
+    caption: '审批申请',
+    rows: items,
+    empty: emptyContent('当前没有符合条件的审批申请。'),
+    columns: [
+      { label: '单号', render: (a) => h('span', { class: 'mono' }, `#${a.id}`) },
+      { label: '租户', render: (a) => [h('span', { class: 'strong' }, tenantName(a.tenant)), sub(a.tenant)] },
+      { label: '申请类型', render: (a) => APPROVAL_KIND_LABEL[a.kind] || a.kind },
+      { label: '申请内容', render: (a) => [summarizeApprovalPayload(a.kind, a.payload), a.reason ? sub(`原因：${a.reason}`) : null] },
+      { label: '申请人 / 时间', priority: 2, render: (a) => [fmtOperator(a.requester), sub(fmtDateTime(a.createdAt))] },
+      {
+        label: '状态',
+        render: (a) => {
+          const [kind, text] = APPROVAL_STATUS_META[a.status] || ['off', a.status];
+          return [status(kind, text), a.reviewNote ? sub(`${a.reviewer ? `${a.reviewer}：` : ''}${a.reviewNote}`) : null];
+        },
+      },
+    ],
+    actions: (a) => {
+      if (a.status !== 'PENDING') return null;
+      if (state.platformAdmin) {
+        return rowActions(
+          btn('批准执行', () => openReviewDialog(a, 'approve', reload), { kind: 'text' }),
+          btn('驳回', () => openReviewDialog(a, 'reject', reload), { kind: 'text-danger' }));
+      }
+      return btn('撤回', () => cancelApproval(a, reload), { kind: 'text-danger' });
+    },
+  });
+}
+
+function openReviewDialog(a, mode, reload) {
+  const isApprove = mode === 'approve';
+  const form = new Form();
+  form.add('note', textArea({ rows: 2, maxLength: 255, placeholder: isApprove ? '可选审批备注（留空自动写入执行说明）' : '请填写驳回原因' }), {
+    label: isApprove ? '审批意见' : '驳回原因',
+    required: !isApprove,
+  });
+  formDialog({
+    title: isApprove ? `批准申请 #${a.id}？` : `驳回申请 #${a.id}？`,
+    subtitle: `${tenantName(a.tenant)} · ${APPROVAL_KIND_LABEL[a.kind] || a.kind} · ${summarizeApprovalPayload(a.kind, a.payload)}`,
+    form,
+    submitText: isApprove ? '批准并执行' : '驳回',
+    danger: !isApprove,
+    doneText: (r) => (isApprove ? (r.executionNote || '已批准并执行') : '已驳回'),
+    onSubmit: async (v) => {
+      const r = isApprove
+        ? await api.post(`/api/v1/approvals/${enc(a.id)}/approve`, { note: v.note || '' })
+        : await api.post(`/api/v1/approvals/${enc(a.id)}/reject`, { note: v.note || '' });
+      reload();
+      return r;
+    },
+  });
+}
+
+async function cancelApproval(a, reload) {
+  const ok = await confirmAction({
+    title: `撤回申请 #${a.id}？`,
+    message: `${APPROVAL_KIND_LABEL[a.kind] || a.kind}：撤回后平台管理员将不再处理。`,
+    confirmText: '撤回',
+  });
+  if (!ok) return;
+  try {
+    await api.post(`/api/v1/approvals/${enc(a.id)}/cancel`);
+    toast('已撤回申请');
+    reload();
+  } catch (e) {
+    reportError(e);
+  }
 }
 
 const PAGE = 50;

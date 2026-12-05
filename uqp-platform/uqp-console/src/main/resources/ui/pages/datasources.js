@@ -1,12 +1,12 @@
 // 数据源：列表；编辑面板（cid、名称、引擎、状态、catalog 与权限名、入口、连接凭据），只显示和这个引擎有关的项。
 // 凭据只显示“有没有、第几版”，可以填写或更换，值从不显示。
 
-import { api, pageHeader, openPanel, bindForm, effect } from '../app.js';
+import { api, pageHeader, openPanel, bindForm, effect, tenantName } from '../app.js';
 import { h, btn, status, lines } from '../lib/dom.js';
 import { dataTable, loadingBlock, errorBlock, emptyContent, nameCell } from '../components/table.js';
 import { tip } from '../components/tip.js';
-import { Form, textInput, selectInput, radioGroup } from '../components/form.js';
-import { fmtDateTime, label, ENGINE_LABEL, ENGINE_OPTIONS, KIND_LABEL, DB_ENGINES } from '../lib/format.js';
+import { Form, textInput, selectInput, radioGroup, checkboxGroup } from '../components/form.js';
+import { fmtDateTime, label, joinList, ENGINE_LABEL, ENGINE_OPTIONS, KIND_LABEL, DB_ENGINES } from '../lib/format.js';
 
 const CID_RE = /^[A-Za-z0-9_-]{1,64}$/;
 const CATALOG_RE = /^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$/;
@@ -25,15 +25,17 @@ export async function render(root) {
 
   async function load() {
     try {
-      const [ds, ag, tb] = await Promise.all([
+      const [ds, ag, tb, ts] = await Promise.all([
         api.get('/api/v1/datasources'),
         api.get('/api/v1/adapter-groups'),
         api.get('/api/v1/trino-backends').catch((e) => { if (e.handled) throw e; return null; }),
+        api.get('/api/v1/tenants').catch((e) => { if (e.handled) throw e; return null; }),
       ]);
       data = {
         list: ds.datasources || [],
         adapterGroups: ag.adapterGroups,
         backends: ((tb && tb.backends) || []).map((b) => b.name),
+        tenants: (ts && ts.tenants) || [],
       };
       addBtn.disabled = false;
       page.body.replaceChildren(listView(data, load));
@@ -81,6 +83,13 @@ function listView(data, reload) {
       { label: 'catalog', tip: 'catalog', priority: 2, render: catalogText },
       { label: '分析入口', priority: 3, render: analyticText },
       { label: '网站入口', priority: 2, render: servingText },
+      {
+        label: '授权租户',
+        priority: 3,
+        render: (d) => ((d.authorizedTenants || []).length
+          ? joinList(d.authorizedTenants.map((id) => tenantName(id)))
+          : muted('全平台共享')),
+      },
       { label: '凭据', tip: 'secret', priority: 3, render: secretText },
       { label: '状态', render: (d) => (d.status === 'INACTIVE' ? status('off', '停用') : status('ok', '启用')) },
     ],
@@ -259,6 +268,17 @@ function openDataSourcePanel(ds, data, reload) {
     showIf: (vals) => vals.engine === 'TRINO',
   });
 
+  if ((data.tenants || []).length) {
+    form.section('租户凭据隔离授权');
+    form.add('authorizedTenants', checkboxGroup({
+      options: data.tenants.map((t) => ({ value: t.id, label: `${t.name}（${t.id}）` })),
+      values: v.authorizedTenants || [],
+    }), {
+      label: '允许访问的租户',
+      hint: '全不勾选表示全平台共享；勾选后，独占 DB Adapter 池仅在所属租户位于此列表时才允许拉取本数据源凭据',
+    });
+  }
+
   const credSection = form.section('连接凭据', { tip: 'secret' });
   const metaByUsage = Object.fromEntries(((ds && ds.secrets) || []).map((s) => [s.usage, s]));
   const engineOf = () => form.field('engine').control.get();
@@ -306,6 +326,9 @@ function openDataSourcePanel(ds, data, reload) {
         trinoClusterServing: val.trinoClusterServing || null,
         status: val.status,
       };
+      if (val.authorizedTenants !== undefined) {
+        body.authorizedTenants = val.authorizedTenants || [];
+      }
       // 凭据和目录一起提交，服务端在同一个事务里保存：要么都存上，要么都不存。
       secretChanged = false;
       for (const u of USAGES) {

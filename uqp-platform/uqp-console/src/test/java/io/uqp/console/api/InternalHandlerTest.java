@@ -10,7 +10,7 @@ import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
- * R28 remainder: the connection endpoint answers with an ETag that changes whenever the stored credential changes,
+ * Connection endpoint ETag behavior: the ETag changes whenever the stored credential changes,
  * so an adapter polling with If-None-Match gets 304 (and no decryption) while nothing changed.
  */
 class InternalHandlerTest

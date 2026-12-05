@@ -69,6 +69,8 @@ public class HeadlessAdapterDiscovery
     private static final int REFRESH_THREADS = 4;
     // A group whose DNS keeps failing loses its instances after this long instead of keeping dead addresses forever
     private static final Duration STALE_AFTER = Duration.ofSeconds(30);
+    // An unobserved bootId stays retryable (503) across JVM DNS TTL (3 s) and CoreDNS propagation before 410.
+    private static final Duration NEW_OWNER_DNS_GRACE = Duration.ofSeconds(8);
     private static final ObjectMapper MAPPER = new ObjectMapper();
     private static final Pattern OWNER_ID = Pattern.compile("[0-9]{8}_[0-9]{6}_[0-9]{5}_uqpa([0-9a-f]{32})[0-9a-f]{32}z([a-z0-9]{1,32})z");
     private static final Pattern BOOT_ID = Pattern.compile("[0-9a-f]{32}");
@@ -112,7 +114,6 @@ public class HeadlessAdapterDiscovery
     @Nullable
     private final UqpServingSnapshotStore servingStore;
     private final Resolver resolver;
-    private final AdapterOwnerReader ownerReader;
     // Wait for discovery started AFTER the miss: another gateway may just have submitted to a newly added pod.
     private final Cache<OwnerKey, Long> firstOwnerMiss = Caffeine.newBuilder()
             .maximumSize(10_000)
@@ -124,6 +125,7 @@ public class HeadlessAdapterDiscovery
             .expireAfterWrite(Duration.ofHours(2))
             .build();
     private final long staleAfterNanos;
+    private final long newOwnerDnsGraceNanos;
     private final HttpClient probeClient;
     private final ConcurrentHashMap<String, GroupState> healthyByGroup = new ConcurrentHashMap<>();
     private final Set<String> refreshing = ConcurrentHashMap.newKeySet();
@@ -146,7 +148,7 @@ public class HeadlessAdapterDiscovery
             @Nullable UqpServingSnapshotStore servingStore)
     {
         this(config, analyticStore, servingStore, InetAddress::getAllByName,
-                Duration.ofMillis(Math.max(STALE_AFTER.toMillis(), config.adapterDnsReloadInterval().toMillis() * 2)), new AdapterOwnerReader(config));
+                Duration.ofMillis(Math.max(STALE_AFTER.toMillis(), config.adapterDnsReloadInterval().toMillis() * 2)), NEW_OWNER_DNS_GRACE);
         java.security.Security.setProperty("networkaddress.cache.ttl", "3");
         java.security.Security.setProperty("networkaddress.cache.negative.ttl", "1");
     }
@@ -156,15 +158,25 @@ public class HeadlessAdapterDiscovery
             @Nullable UqpAnalyticConfigStore analyticStore,
             @Nullable UqpServingSnapshotStore servingStore,
             Resolver resolver,
+            Duration staleAfter)
+    {
+        this(config, analyticStore, servingStore, resolver, staleAfter, Duration.ZERO);
+    }
+
+    HeadlessAdapterDiscovery(
+            UqpConfig config,
+            @Nullable UqpAnalyticConfigStore analyticStore,
+            @Nullable UqpServingSnapshotStore servingStore,
+            Resolver resolver,
             Duration staleAfter,
-            AdapterOwnerReader ownerReader)
+            Duration newOwnerDnsGrace)
     {
         this.config = requireNonNull(config, "config is null");
         this.analyticStore = analyticStore;
         this.servingStore = servingStore;
         this.resolver = requireNonNull(resolver, "resolver is null");
-        this.ownerReader = requireNonNull(ownerReader, "ownerReader is null");
         this.staleAfterNanos = staleAfter.toNanos();
+        this.newOwnerDnsGraceNanos = newOwnerDnsGrace.toNanos();
         this.probeClient = HttpClient.newBuilder().connectTimeout(PROBE_TIMEOUT).build();
     }
 
@@ -180,7 +192,6 @@ public class HeadlessAdapterDiscovery
     {
         scheduler.shutdownNow();
         refresher.shutdownNow();
-        ownerReader.close();
     }
 
     public Optional<AdapterInstance> selectHealthyInstance(AdapterGroupMeta group)
@@ -221,19 +232,20 @@ public class HeadlessAdapterDiscovery
             if (state != null && group.equals(state.group())) {
                 AdapterInstance owner = state.owners().get(boot);
                 if (owner != null && System.nanoTime() - state.refreshedNanos() <= staleAfterNanos) {
-                    String registered = ownerReader.registeredBoot(queryId, boot);
-                    if (registered != null && !registered.equals(boot)) {
-                        throw new OwnerRouteException(true);
-                    }
                     return Optional.of(owner.baseUrl());
                 }
             }
             OwnerKey key = new OwnerKey(group, boot);
             long firstMiss = firstOwnerMiss.get(key, _ -> System.nanoTime());
-            if (state != null && group.equals(state.group()) && state.unidentifiedHosts() != null && state.startedNanos() - firstMiss >= 0
+            if (state != null && group.equals(state.group()) && state.unidentifiedHosts() != null
                     && System.nanoTime() - state.refreshedNanos() <= staleAfterNanos) {
                 String previousHost = lastObservedHost.getIfPresent(key);
-                if (state.unidentifiedHosts().isEmpty() || (previousHost != null && !state.unidentifiedHosts().contains(previousHost))) {
+                boolean observedBefore = previousHost != null;
+                boolean pastGrace = observedBefore
+                        ? state.startedNanos() - firstMiss >= 0
+                        : state.startedNanos() - firstMiss >= newOwnerDnsGraceNanos;
+                if (pastGrace && (state.unidentifiedHosts().isEmpty()
+                        || (observedBefore && !state.unidentifiedHosts().contains(previousHost)))) {
                     throw new OwnerRouteException(true);
                 }
             }

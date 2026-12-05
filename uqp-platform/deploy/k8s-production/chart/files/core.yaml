@@ -45,6 +45,7 @@ resources:
           ${ENV:UQP_KAFKA_BOOTSTRAP_SERVERS}
         uqp.kafka.client-config-file: /etc/uqp/kafka/client.properties
       @@UQP_TRUSTED_PROXIES@@
+      @@UQP_REDIS_REPLICA_ACK@@
         uqp.auth.sso.audience: |-
           ${ENV:UQP_SSO_AUDIENCE}
       dataStore:
@@ -69,6 +70,7 @@ resources:
       monitor:
         taskDelay: 10s
       modules:
+      - io.trino.gateway.ha.module.QueryCountBasedRouterProvider
       - io.trino.gateway.uqp.UqpGatewayModule
 - apiVersion: policy/v1
   kind: PodDisruptionBudget
@@ -169,6 +171,20 @@ resources:
               configMapKeyRef:
                 name: uqp-production-settings
                 key: UQP_USAGE_DAY_OFFSET
+          - name: UQP_REDIS_SENTINEL_NODES
+            value: sentinel-0.invalid:26379,sentinel-1.invalid:26379,sentinel-2.invalid:26379
+          - name: UQP_REDIS_SENTINEL_MASTER
+            value: mymaster
+          - name: UQP_REDIS_SENTINEL_USER
+            valueFrom:
+              secretKeyRef:
+                name: uqp-redis-secret
+                key: sentinel-user
+          - name: UQP_REDIS_SENTINEL_PASSWORD
+            valueFrom:
+              secretKeyRef:
+                name: uqp-redis-secret
+                key: sentinel-password
           - name: UQP_DEFAULT_TRINO_DATASOURCE
             valueFrom:
               configMapKeyRef:
@@ -295,8 +311,6 @@ resources:
         proxy.http-client.max-connections-per-server: '256'
         proxy.http-client.max-response-content-length: 16MB
         uqp.mode: serving
-        uqp.redis.uri: |-
-          ${ENV:UQP_REDIS_URI}
         uqp.auth.service-token.key-dir: /etc/uqp/console-keys
         uqp.config.reload-interval: 30s
         uqp.adapter.dns-reload-interval: 5s
@@ -364,11 +378,6 @@ resources:
             valueFrom:
               fieldRef:
                 fieldPath: metadata.name
-          - name: UQP_REDIS_URI
-            valueFrom:
-              secretKeyRef:
-                name: uqp-redis-secret
-                key: owner-read-uri
           - name: UQP_KAFKA_BOOTSTRAP_SERVERS
             valueFrom:
               configMapKeyRef:
@@ -742,8 +751,8 @@ resources:
     strategy:
       type: RollingUpdate
       rollingUpdate:
-        maxSurge: 0
-        maxUnavailable: 1
+        maxSurge: 1
+        maxUnavailable: 0
     selector:
       matchLabels:
         app: uqp-db-adapter-serving
@@ -774,11 +783,8 @@ resources:
             valueFrom:
               fieldRef:
                 fieldPath: metadata.name
-          - name: UQP_REDIS_URI
-            valueFrom:
-              secretKeyRef:
-                name: uqp-redis-secret
-                key: owner-write-uri
+          - name: UQP_PRE_DRAIN_GRACE_SEC
+            value: '10'
           - name: UQP_DRAIN_TIMEOUT_SEC
             value: '120'
           - name: UQP_ADAPTER_KIND
@@ -941,8 +947,8 @@ resources:
     strategy:
       type: RollingUpdate
       rollingUpdate:
-        maxSurge: 0
-        maxUnavailable: 1
+        maxSurge: 1
+        maxUnavailable: 0
     selector:
       matchLabels:
         app: uqp-db-adapter-analytic
@@ -973,11 +979,8 @@ resources:
             valueFrom:
               fieldRef:
                 fieldPath: metadata.name
-          - name: UQP_REDIS_URI
-            valueFrom:
-              secretKeyRef:
-                name: uqp-redis-secret
-                key: owner-write-uri
+          - name: UQP_PRE_DRAIN_GRACE_SEC
+            value: '10'
           - name: UQP_DRAIN_TIMEOUT_SEC
             value: '120'
           - name: UQP_ADAPTER_KIND
@@ -1141,8 +1144,8 @@ resources:
     strategy:
       type: RollingUpdate
       rollingUpdate:
-        maxSurge: 0
-        maxUnavailable: 1
+        maxSurge: 1
+        maxUnavailable: 0
     selector:
       matchLabels:
         app: uqp-spark-adapter
@@ -1173,11 +1176,8 @@ resources:
             valueFrom:
               fieldRef:
                 fieldPath: metadata.name
-          - name: UQP_REDIS_URI
-            valueFrom:
-              secretKeyRef:
-                name: uqp-redis-secret
-                key: owner-write-uri
+          - name: UQP_PRE_DRAIN_GRACE_SEC
+            value: '10'
           - name: UQP_DRAIN_TIMEOUT_SEC
             value: '1800'
           - name: UQP_ADAPTER_KIND
@@ -1470,6 +1470,22 @@ resources:
             value: '8081'
           - name: UQP_KAFKA_CLIENT_CONFIG_FILE
             value: /etc/uqp/kafka/client.properties
+          - name: UQP_REDIS_SENTINEL_NODES
+            value: sentinel-0.invalid:26379,sentinel-1.invalid:26379,sentinel-2.invalid:26379
+          - name: UQP_REDIS_SENTINEL_MASTER
+            value: mymaster
+          - name: UQP_REDIS_SENTINEL_USER
+            valueFrom:
+              secretKeyRef:
+                name: uqp-redis-secret
+                key: sentinel-user
+          - name: UQP_REDIS_SENTINEL_PASSWORD
+            valueFrom:
+              secretKeyRef:
+                name: uqp-redis-secret
+                key: sentinel-password
+          - name: UQP_REDIS_REQUIRE_REPLICA_ACK
+            value: 'true'
           ports:
           - containerPort: 8081
             name: health
@@ -1712,3 +1728,18 @@ resources:
       - namespaceSelector:
           matchLabels:
             uqp.io/monitoring-client: 'true'
+redisCa:
+  env:
+    name: UQP_REDIS_CA_FILE
+    value: /etc/uqp/redis-ca/ca.crt
+  mount:
+    name: redis-ca
+    mountPath: /etc/uqp/redis-ca
+    readOnly: true
+  volume:
+    name: redis-ca
+    configMap:
+      name: redis-ca.invalid
+      items:
+      - key: ca.crt
+        path: ca.crt

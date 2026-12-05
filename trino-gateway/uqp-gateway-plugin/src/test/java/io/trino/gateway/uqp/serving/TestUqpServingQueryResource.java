@@ -65,8 +65,8 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
 /**
- * The website's own JSON API, kept behind uqp.serving.http-api.enabled (C3), with the fixes that still apply to it:
- * C5 limits, F15 rejection records, F22 status mapping, F23 guard rule as a cap, and a cancel that is really sent.
+ * The website's own JSON API, kept behind uqp.serving.http-api.enabled, with the fixes that still apply to it:
+ * query limits, rejection records, status mapping, guard rule as a cap, and a cancel that is really sent.
  */
 class TestUqpServingQueryResource
 {
@@ -167,7 +167,7 @@ class TestUqpServingQueryResource
     @Test
     void theApiIsClosedUnlessEnabled()
     {
-        // C3: the website uses the Trino protocol; nothing is authenticated, checked or sent while the API is off
+        // The website uses the Trino protocol; nothing is authenticated, checked or sent while the API is off
         UqpServingQueryResource off = resource(false);
         HttpServletRequest request = request("POST", "/uqp/v1/query/sync");
         for (Response response : List.of(
@@ -186,13 +186,13 @@ class TestUqpServingQueryResource
     void limitsFollowTheEngineAndTheGuardRuleIsACap()
     {
         UqpServingQueryResource api = resource(true);
-        // F23: asking for 120 s gets the guard rule's 15 s
+        // Asking for 120 s gets the guard rule's 15 s
         assertThat(api.executeSync(request("POST", "/uqp/v1/query/sync"), query("48", "SELECT 1", 120)).getStatus()).isEqualTo(200);
         assertThat(received.getLast().get("x-trino-session"))
                 .isEqualTo("query_max_run_time=15s,uqp_max_result_rows=10000,uqp_max_result_bytes=20971520,uqp_max_concurrency_per_instance=16,uqp_sync_wait_ms=200");
         assertThat(received.getLast()).containsEntry("x-uqp-data-source", "48").containsEntry("x-uqp-read-only", "true").containsEntry("x-trino-catalog", "c48");
 
-        // C5: Trino would refuse any uqp_* property (the old code sent five, so every Trino query failed)
+        // Trino would refuse any uqp_* property (the old code sent five, so every Trino query failed)
         submitBody.set("{\"id\":\"20261201_000000_00002_k3x9q\",\"columns\":[{\"name\":\"n\",\"type\":\"bigint\"}],\"data\":[[1]],\"stats\":{\"state\":\"FINISHED\"}}");
         assertThat(api.executeSync(request("POST", "/uqp/v1/query/sync"), query("10", "SELECT 1", 5)).getStatus()).isEqualTo(200);
         assertThat(received.getLast().get("x-trino-session")).isEqualTo("query_max_run_time=5s");
@@ -204,21 +204,21 @@ class TestUqpServingQueryResource
     void refusalsAreRecordedAndBackendTroubleIsNotPassedThrough()
     {
         UqpServingQueryResource api = resource(true);
-        // F15: a refused website query leaves a REJECTED record
+        // A refused website query leaves a REJECTED record
         Response denied = api.executeSync(request("POST", "/uqp/v1/query/sync"), query("49", "SELECT 1", null));
         assertThat(denied.getStatus()).isEqualTo(403);
         assertThat(code(denied)).isEqualTo("DATASOURCE_DENIED");
         assertThat(audit.records("REJECTED").getLast()).containsEntry("stage", "PERMISSION").containsEntry("entry", "serving").containsEntry("cid", "49");
         assertThat(api.executeSync(request("POST", "/uqp/v1/query/sync"), query("48", "DROP TABLE t", null)).getStatus()).isEqualTo(400);
 
-        // F22: a busy adapter is 429 with Retry-After: 1
+        // A busy adapter is 429 with Retry-After: 1
         submitStatus.set(429);
         Response busy = api.executeSync(request("POST", "/uqp/v1/query/sync"), query("48", "SELECT 1", null));
         assertThat(busy.getStatus()).isEqualTo(429);
         assertThat(busy.getHeaderString("Retry-After")).isEqualTo("1");
         assertThat(code(busy)).isEqualTo("ADAPTER_FULL");
 
-        // F22: another backend status is the backend's trouble: 503 with a plain message, never its raw body
+        // Another backend status is the backend's trouble: 503 with a plain message, never its raw body
         submitStatus.set(401);
         submitBody.set("{\"message\":\"internal stack trace from adapter-0\"}");
         Response broken = api.executeSync(request("POST", "/uqp/v1/query/sync"), query("48", "SELECT 1", null));
@@ -231,7 +231,7 @@ class TestUqpServingQueryResource
     @Test
     void aSyncQueryStopsAtItsDeadlineAndIsCancelledOnTheBackend()
     {
-        // F18: one slow poll could hold the caller 30 s past its deadline, and the cancel went to the https nextUri,
+        // One slow poll could hold the caller 30 s past its deadline, and the cancel went to the https nextUri,
         // which names the gateway, so nothing was cancelled
         UqpServingQueryResource api = resource(true);
         String page = "/v1/statement/executing/20261201_000000_00004_dbsg1x0/s1/1";

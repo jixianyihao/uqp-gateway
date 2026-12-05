@@ -45,7 +45,7 @@ class TestExternalSqlParserClient
     @Test
     void aMissingFieldIsABrokenContractNotARead()
     {
-        // UQP-GW-05: absent readOnly or access used to default to a read
+        // Absent readOnly or access used to default to a read
         for (String body : List.of(
                 "{}",
                 "{\"ok\": \"yes\"}",

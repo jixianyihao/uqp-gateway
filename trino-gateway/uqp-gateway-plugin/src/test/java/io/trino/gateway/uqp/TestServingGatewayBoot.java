@@ -60,7 +60,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 /**
  * LLD 9.2 F1 and F2 with the real modules: the website gateway starts with no config database and the module's own
- * forward signer and interceptor in place of upstream's. C3: a website query travels the Trino protocol through the
+ * forward signer and interceptor in place of upstream's. A website query travels the Trino protocol through the
  * real proxy, straight to the data source's Trino cluster, and its pages come back through any gateway pod.
  */
 class TestServingGatewayBoot
@@ -105,7 +105,7 @@ class TestServingGatewayBoot
             assertThat(info.statusCode()).isEqualTo(200);
             assertThat(info.body()).contains("\"version\":\"484\"").contains("\"environment\":\"uqp_serving\"");
 
-            // C3: a website query on the Trino protocol
+            // A website query on the Trino protocol
             String token = keys.sign(keys.consoleToken("svc_web").withClaim("workload", "SERVING").withClaim("wl", "SERVING"));
             HttpResponse<String> submitted = send(client, HttpRequest.newBuilder(base.resolve("/v1/statement"))
                     .header("Authorization", "Bearer " + token)
@@ -145,7 +145,7 @@ class TestServingGatewayBoot
             HttpResponse<String> unknown = send(client, HttpRequest.newBuilder(base.resolve("/v1/statement/executing/20261201_000000_00009_zzzzz/y0f3a9c/1")).GET());
             assertThat(unknown.statusCode()).isEqualTo(404);
 
-            // F07: an account the console disabled is refused at once
+            // An account the console disabled is refused at once
             String disabled = keys.sign(keys.consoleToken("svc_off").withClaim("workload", "SERVING").withClaim("wl", "SERVING"));
             HttpResponse<String> refused = send(client, HttpRequest.newBuilder(base.resolve("/v1/statement"))
                     .header("Authorization", "Bearer " + disabled).header("X-Uqp-Data-Source", "10").POST(HttpRequest.BodyPublishers.ofString("SELECT 1")));
@@ -168,7 +168,7 @@ class TestServingGatewayBoot
             assertThat(api.statusCode()).isEqualTo(403);
             assertThat(api.body()).contains("PATH_DENIED");
 
-            // With http-server.process-forwarded=false (C3) Airlift refuses a client's forwarded headers outright
+            // With http-server.process-forwarded=false Airlift refuses a client's forwarded headers outright
             HttpResponse<String> forged = send(client, HttpRequest.newBuilder(base.resolve("/v1/statement"))
                     .header("Authorization", "Bearer " + token).header("X-Uqp-Data-Source", "10").header("X-Forwarded-For", "6.6.6.6")
                     .POST(HttpRequest.BodyPublishers.ofString("SELECT 1")));

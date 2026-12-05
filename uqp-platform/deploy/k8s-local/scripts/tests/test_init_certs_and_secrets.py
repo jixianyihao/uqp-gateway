@@ -25,7 +25,7 @@ EXPECTED_SECRETS = {
     "uqp-serving-hmac", "uqp-scs-token", "uqp-internal-tokens", "uqp-redis-secret", "uqp-postgres-secret",
     "uqp-trino-secret", "uqp-console-trino-rg", "uqp-biz-mysql-secret",
 }
-# Contract C1: the console certificate answers to these names.
+# The console certificate answers to these names.
 CONSOLE_NAMES = ["DNS:uqp-console", "DNS:uqp-console.uqp", "DNS:uqp-console.uqp.svc",
                  "DNS:uqp-console.uqp.svc.cluster.local", "DNS:localhost", "IP Address:127.0.0.1"]
 

@@ -92,7 +92,7 @@ class TestServingSnapshotParser
     @Test
     void refusesWhatIsNotACompleteSnapshot()
     {
-        // F05: these used to be swapped in, after which every website request failed with an NPE
+        // These used to be swapped in, after which every website request failed with an NPE
         assertInvalid(null, "not a JSON object");
         assertInvalid("null", "not a JSON object");
         assertInvalid("[]", "not a JSON object");

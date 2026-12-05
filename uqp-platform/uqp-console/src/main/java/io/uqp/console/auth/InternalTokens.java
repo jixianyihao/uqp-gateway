@@ -14,8 +14,11 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.EnumMap;
 import java.util.EnumSet;
+import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
+import java.util.stream.Stream;
 
 /**
  * The static internal tokens, one per calling service (Secret {@code uqp-internal-tokens}, mounted as a directory with
@@ -48,11 +51,16 @@ public final class InternalTokens
         }
     }
 
+    private static final String POOL_TOKEN_PREFIX = "adapter-";
+
     private record Loaded(byte[] expected, Instant readAt) {}
+
+    private record LoadedPools(Map<String, byte[]> poolTokens, Instant readAt) {}
 
     private final Path dir;
     private final Clock clock;
     private final Map<Caller, Loaded> loaded = new EnumMap<>(Caller.class);
+    private LoadedPools loadedPools;
 
     public InternalTokens(Path dir, Clock clock)
     {
@@ -74,7 +82,67 @@ public final class InternalTokens
                 out.add(caller);
             }
         }
+        if (adapterPoolOf(authorization).isPresent()) {
+            out.add(Caller.ADAPTER);
+        }
         return out;
+    }
+
+    /**
+     * When {@code authorization} matches a pool-scoped token file ({@code adapter-<poolName>}), returns that pool name.
+     * Shared {@code adapter} token returns empty.
+     */
+    public Optional<String> adapterPoolOf(String authorization)
+    {
+        if (authorization == null) {
+            return Optional.empty();
+        }
+        byte[] given = authorization.trim().getBytes(StandardCharsets.UTF_8);
+        for (Map.Entry<String, byte[]> entry : poolTokens().entrySet()) {
+            if (MessageDigest.isEqual(given, entry.getValue())) {
+                return Optional.of(entry.getKey());
+            }
+        }
+        return Optional.empty();
+    }
+
+    private synchronized Map<String, byte[]> poolTokens()
+    {
+        Instant now = clock.instant();
+        if (loadedPools == null || !now.isBefore(loadedPools.readAt().plus(REFRESH))) {
+            loadedPools = new LoadedPools(readPoolTokens(), now);
+        }
+        return loadedPools.poolTokens();
+    }
+
+    private Map<String, byte[]> readPoolTokens()
+    {
+        if (!Files.isDirectory(dir)) {
+            return Map.of();
+        }
+        Map<String, byte[]> out = new LinkedHashMap<>();
+        try (Stream<Path> files = Files.list(dir)) {
+            for (Path file : files.toList()) {
+                String name = file.getFileName().toString();
+                if (!name.startsWith(POOL_TOKEN_PREFIX) || name.length() <= POOL_TOKEN_PREFIX.length() || !Files.isRegularFile(file)) {
+                    continue;
+                }
+                String pool = name.substring(POOL_TOKEN_PREFIX.length());
+                try {
+                    String token = Files.readString(file, StandardCharsets.UTF_8).trim();
+                    if (!token.isEmpty()) {
+                        out.put(pool, ("Bearer " + token).getBytes(StandardCharsets.UTF_8));
+                    }
+                }
+                catch (IOException e) {
+                    log.warn("Could not read pool token file {}: {}", file, e.toString());
+                }
+            }
+        }
+        catch (IOException e) {
+            log.warn("Could not scan internal token directory {}: {}", dir, e.toString());
+        }
+        return Map.copyOf(out);
     }
 
     /** True when the caller's token file holds a token (for the startup log; never prints it). */

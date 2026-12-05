@@ -197,6 +197,9 @@ public final class QuotaOverrideHandler
         }
         long ttlSeconds = in.ttlSeconds() == null ? DEFAULT_TTL_SECONDS : in.ttlSeconds();
         String tenant = tenantOf(h, user, in.resourceGroup());
+        if (!user.platformAdmin()) {
+            enforceIntraTenantCeiling(h, tenant, in);
+        }
         long id = h.createUpdate("""
                         INSERT INTO uqp_quota_override
                           (resource_group, account, max_concurrency, max_concurrency_per_account,
@@ -219,6 +222,47 @@ public final class QuotaOverrideHandler
                 .one();
         audit.recordFor(h, tenant, user.account(), "CREATE", TARGET, String.valueOf(id), AuditLog.change(null, json(load(h, id).orElseThrow())));
         return id;
+    }
+
+    /**
+     * A tenant admin may redistribute quotas inside the tenant, never above the tenant's own allocated ceiling;
+     * exceeding the tenant quota requires a platform-approved TENANT_EXTRA_CONCURRENCY request.
+     */
+    private static void enforceIntraTenantCeiling(Handle h, String tenant, CreateInput in)
+    {
+        Tenants.Tenant t = Tenants.find(h, tenant).orElseThrow(() -> ApiException.invalid("tenant", "租户 " + tenant + " 不存在"));
+        int tenantMaxConc = Math.max(t.trinoQuota(), t.sparkQuota());
+        if (in.maxConcurrency() != null && tenantMaxConc > 0 && in.maxConcurrency() > tenantMaxConc) {
+            throw ApiException.invalid("maxConcurrency",
+                    "租户内临时调额不能超过租户总并发配额（" + tenantMaxConc + "）；如需突破租户配额，请发起「临时提额审批申请」");
+        }
+        if (in.maxConcurrencyPerAccount() != null && in.maxConcurrency() != null && in.maxConcurrencyPerAccount() > in.maxConcurrency()) {
+            throw ApiException.invalid("maxConcurrencyPerAccount", "单账号并发上限不能超过全组并发上限");
+        }
+        if (in.maxConcurrencyPerAccount() != null && tenantMaxConc > 0 && in.maxConcurrencyPerAccount() > tenantMaxConc) {
+            throw ApiException.invalid("maxConcurrencyPerAccount",
+                    "单账号并发上限不能超过租户总并发配额（" + tenantMaxConc + "）；如需突破配额请发起审批申请");
+        }
+        Optional<String> defName = Tenants.defaultGroup(h, tenant);
+        if (defName.isPresent()) {
+            h.createQuery("SELECT * FROM uqp_resource_group WHERE name = :n")
+                    .bind("n", defName.get())
+                    .mapToMap()
+                    .findOne()
+                    .ifPresent(row -> {
+                        checkUsageCeiling("cpu1dSec", in.cpu1dSec(), Rows.longOrNull(row.get("cpu_1d_sec")), "当日 Trino CPU 上限");
+                        checkUsageCeiling("cpu7dSec", in.cpu7dSec(), Rows.longOrNull(row.get("cpu_7d_sec")), "近 7 天 Trino CPU 上限");
+                        checkUsageCeiling("spark1dSec", in.spark1dSec(), Rows.longOrNull(row.get("spark_1d_sec")), "当日 Spark 用量上限");
+                        checkUsageCeiling("spark7dSec", in.spark7dSec(), Rows.longOrNull(row.get("spark_7d_sec")), "近 7 天 Spark 用量上限");
+                    });
+        }
+    }
+
+    private static void checkUsageCeiling(String field, Long requested, Long ceiling, String label)
+    {
+        if (requested != null && ceiling != null && ceiling > 0 && requested > ceiling) {
+            throw ApiException.invalid(field, label + "不能超过租户默认上限（" + ceiling + " 秒）；如需提升请提交配额审批申请");
+        }
     }
 
     /** 提前恢复: deletes the raise, so the group's own limits apply again at the gateways' next reload. */

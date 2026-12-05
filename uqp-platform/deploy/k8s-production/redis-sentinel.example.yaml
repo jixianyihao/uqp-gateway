@@ -1,0 +1,12 @@
+# UQP client overlay for the Redis release uqp-redis in namespace uqp-prod.
+# The chart expects uri in uqp-redis-secret (for uqp-gateway and uqp-usage-meter), plus
+# sentinel-user (uqp-discovery) and sentinel-password for discovery.
+# Confirm quota reservations before dispatch and metering writes before advancing Kafka offsets.
+redisRequireReplicaAck: true
+redisSentinel:
+  masterName: mymaster
+  nodes:
+    - uqp-redis-0.uqp-redis-headless.uqp-prod.svc.cluster.local:26379
+    - uqp-redis-1.uqp-redis-headless.uqp-prod.svc.cluster.local:26379
+    - uqp-redis-2.uqp-redis-headless.uqp-prod.svc.cluster.local:26379
+  caConfigMap: uqp-redis-ca

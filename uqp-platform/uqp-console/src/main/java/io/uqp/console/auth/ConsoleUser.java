@@ -1,14 +1,17 @@
 package io.uqp.console.auth;
 
 import io.uqp.console.http.ApiException;
+import io.uqp.console.tenant.Tenants;
 
 import java.util.Set;
+import java.util.stream.Collectors;
 
 /**
  * Who is calling the management API, as read on this request (LLD 11.4). Platform admins (UQP_CONSOLE_ADMINS) see and
- * change everything; a tenant admin only the tenants uqp_tenant_admin lists for him now, so a removed admin loses
- * access at once. The console keeps no "current tenant": lists and creates name the tenant in the request, updates and
- * deletes take the tenant of the stored row, and every write checks that the caller administers that tenant.
+ * change everything; a tenant admin only the tenants uqp_tenant_admin lists for him now (never the platform-owned
+ * {@code public} tenant), so a removed admin loses access at once. The console keeps no "current tenant": lists and
+ * creates name the tenant in the request, updates and deletes take the tenant of the stored row, and every write checks
+ * that the caller administers that tenant.
  *
  * @param tenants the tenants he administers now (empty for a platform admin, who needs none)
  */
@@ -16,7 +19,17 @@ public record ConsoleUser(String account, boolean platformAdmin, Set<String> ten
 {
     public ConsoleUser
     {
-        tenants = tenants == null ? Set.of() : Set.copyOf(tenants);
+        if (tenants == null) {
+            tenants = Set.of();
+        }
+        else if (platformAdmin) {
+            tenants = Set.copyOf(tenants);
+        }
+        else {
+            tenants = tenants.stream()
+                    .filter(t -> t != null && !Tenants.PUBLIC.equals(t))
+                    .collect(Collectors.toUnmodifiableSet());
+        }
     }
 
     /** May use the console at all: a platform admin, or the admin of at least one tenant right now. */
@@ -25,10 +38,10 @@ public record ConsoleUser(String account, boolean platformAdmin, Set<String> ten
         return platformAdmin || !tenants.isEmpty();
     }
 
-    /** Platform admins see every tenant; a tenant admin only his own. */
+    /** Platform admins see every tenant; a tenant admin sees only his own non-public tenants. */
     public boolean canSee(String tenant)
     {
-        return platformAdmin || (tenant != null && tenants.contains(tenant));
+        return platformAdmin || (tenant != null && !Tenants.PUBLIC.equals(tenant) && tenants.contains(tenant));
     }
 
     public void requirePlatformAdmin(String what)

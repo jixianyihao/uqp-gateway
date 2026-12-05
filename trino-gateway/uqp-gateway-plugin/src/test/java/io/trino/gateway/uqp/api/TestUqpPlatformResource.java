@@ -174,7 +174,7 @@ class TestUqpPlatformResource
     @Test
     void releaseSaysWhetherASlotWasFreed()
     {
-        // F25: "released" is what Redis did, never a constant true, and a Redis failure is a 503 with a message
+        // "released" is what Redis did, never a constant true, and a Redis failure is a 503 with a message
         HttpServletRequest console = console("/uqp/v1/slots/release");
         when(quota.isEnabled()).thenReturn(true);
         when(quota.releaseSlot("20261201_101500_00042_abcde", false)).thenReturn(true);

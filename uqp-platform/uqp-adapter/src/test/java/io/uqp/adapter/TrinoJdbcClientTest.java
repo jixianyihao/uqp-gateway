@@ -35,7 +35,7 @@ import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 /**
  * Reads adapter results with the official Trino JDBC driver, which follows nextUri exactly as
- * returned and parses column type signatures (R02, R06, R07, R08, R27).
+ * returned and parses column type signatures.
  */
 class TrinoJdbcClientTest
 {

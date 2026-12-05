@@ -114,7 +114,7 @@ public class UqpPathGuardFilter
 
     private static Access servingAccess(boolean httpApi, String method, String path)
     {
-        // C3: the website uses the Trino protocol; its own JSON API stays closed unless uqp.serving.http-api.enabled
+        // The website uses the Trino protocol; its own JSON API stays closed unless uqp.serving.http-api.enabled
         if (!httpApi) {
             return Access.DENIED;
         }

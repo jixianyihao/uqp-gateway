@@ -77,6 +77,7 @@ public final class ConnectionCache
     private final String usage;
     private final Supplier<String> token;
     private final HttpClient httpClient;
+    private final String adapterGroup;
     private final ConcurrentHashMap<String, Entry> entries = new ConcurrentHashMap<>();
     private final ScheduledExecutorService scheduler = Executors.newSingleThreadScheduledExecutor(r -> {
         Thread t = new Thread(r, "uqp-adapter-conn-refresh");
@@ -90,10 +91,16 @@ public final class ConnectionCache
      */
     public ConnectionCache(String consoleBaseUrl, String usage, Supplier<String> token, HttpClient httpClient, Duration refreshInterval)
     {
+        this(consoleBaseUrl, usage, token, httpClient, refreshInterval, null);
+    }
+
+    public ConnectionCache(String consoleBaseUrl, String usage, Supplier<String> token, HttpClient httpClient, Duration refreshInterval, String adapterGroup)
+    {
         this.consoleBaseUrl = consoleBaseUrl.endsWith("/") ? consoleBaseUrl.substring(0, consoleBaseUrl.length() - 1) : consoleBaseUrl;
         this.usage = usage;
         this.token = token;
         this.httpClient = httpClient;
+        this.adapterGroup = adapterGroup == null || adapterGroup.isBlank() ? null : adapterGroup.trim();
         long seconds = Math.max(1, refreshInterval.toSeconds());
         scheduler.scheduleWithFixedDelay(this::refreshKnownQuietly, seconds, seconds, TimeUnit.SECONDS);
     }
@@ -208,6 +215,9 @@ public final class ConnectionCache
                 .timeout(Duration.ofSeconds(3))
                 .header("Authorization", "Bearer " + token.get())
                 .GET();
+        if (adapterGroup != null) {
+            req.header("X-Uqp-Adapter-Pool", adapterGroup);
+        }
         if (etag != null) {
             req.header("If-None-Match", etag);
         }

@@ -1,4 +1,4 @@
-"""Exercise owner routing with real serving Gateways, JDBC Adapters, Redis and MySQL.
+"""Exercise bootId + /livez owner routing with real serving Gateways, JDBC Adapters and MySQL (zero Redis).
 
 Pass freshly built Gateway plugin and Adapter JARs (or images containing them). The signed snapshot
 and HTTPS connection-descriptor stub replace the Console only. All credentials are ephemeral.
@@ -117,14 +117,8 @@ def signed_config(directory):
               "jti": uuid.uuid4().hex, "exp": int((now + timedelta(hours=2)).timestamp())}
     message = header + b"." + b64(json.dumps(claims).encode())
     (directory / "service.jwt").write_bytes(message + b"." + b64(service.sign(message, padding.PKCS1v15(), hashes.SHA256())))
-    for name in ("db-pass", "internal", "hmac", "redis-admin", "redis-reader", "redis-writer"):
+    for name in ("db-pass", "internal", "hmac"):
         (directory / name).write_text(secrets.token_hex(32), encoding="ascii")
-    def redis_hash(role):
-        return "#" + hashlib.sha256((directory / ("redis-" + role)).read_bytes()).hexdigest()
-    rules = ["user default on " + redis_hash("admin") + " ~* +@all",
-             "user reader on " + redis_hash("reader") + " ~uqp:adapter-owner:* -@all +get",
-             "user writer on " + redis_hash("writer") + " ~uqp:adapter-owner:* -@all +set +get +eval"]
-    (directory / "redis.acl").write_text("\n".join(rules) + "\n", encoding="ascii")
     groups = {group: {"name": group, "groupSlug": slug, "kind": "DB", "entry": "serving",
                       "statefulSet": group, "headlessService": group, "port": 8080, "strategy": "ROUND_ROBIN"}
               for group, slug, _ in SERVERS.values()}
@@ -142,7 +136,6 @@ def signed_config(directory):
                   "uqp.serving.snapshot-fallback-file": "/fixture/snapshot.json",
                   "uqp.serving.query-id-hmac-key-file": "/fixture/hmac", "uqp.forward-sign.key-dir": "/fixture/sign",
                   "uqp.forward-sign.active-kid": "k1",
-                  "uqp.redis.uri": "redis://reader:" + (directory / "redis-reader").read_text() + "@redis:6379",
                   "uqp.adapter.dns-reload-interval": "2s", "proxy.http-client.max-response-content-length": "16MB"}
     (directory / "config.yaml").write_text(json.dumps({"serverConfig": properties,
                     "proxyResponseConfiguration": {"responseSize": "16MB"}, "clusterStatsConfiguration": {"monitorType": "NOOP"},
@@ -207,9 +200,8 @@ class Harness:
                    "--network-alias", f"{group}-{role[-1]}.{group}"]
         env = {"POD_NAME": group + "-" + role[-1], "UQP_ADAPTER_GROUP": group, "UQP_GROUP_SLUG": slug, "UQP_ADAPTER_USAGE": "serving",
                "UQP_ADAPTER_KIND": "DB", "UQP_CONSOLE_URL": "https://fixture:8443",
-               "UQP_REDIS_URI": "redis://writer:" + (self.tmp / "redis-writer").read_text() + "@redis:6379",
                "UQP_GATEWAY_KEYS_DIR": "/fixture/forward-public", "UQP_CA_CERT_FILE": "/fixture/ca.pem",
-               "UQP_INTERNAL_API_TOKEN_FILE": "/fixture/internal", "UQP_DRAIN_TIMEOUT_SEC": "2"}
+               "UQP_INTERNAL_API_TOKEN_FILE": "/fixture/internal", "UQP_PRE_DRAIN_GRACE_SEC": "0", "UQP_DRAIN_TIMEOUT_SEC": "2"}
         for k, v in env.items():
             options += ["-e", k + "=" + v]
         if self.args.adapter_jar:
@@ -244,17 +236,13 @@ class Harness:
                               f"AND command_type IN ('Query','Execute') AND argument LIKE 'SELECT id,%' "
                               f"AND LOCATE('{marker}',argument)>0"))
 
-    def redis(self, *args):
-        return docker("exec", self.name("redis"), "redis-cli", "--raw", *args)
-
     def sql(self, marker):
         return f"SELECT id, RPAD('{marker}',16384,'x') AS payload FROM owner_rows ORDER BY id"
 
     def submit(self, cid, marker, wait_admission=False):
         for _ in range(20 if wait_admission else 1):
             response = self.call("gwa", "/v1/statement", "POST", self.sql(marker), cid)
-            if (not wait_admission or response["status"] != 503 or
-                    response["body"].get("code") not in ("NO_HEALTHY_ADAPTER", "ADAPTER_OWNER_UNAVAILABLE")):
+            if not wait_admission or response["status"] != 503 or response["body"].get("code") != "NO_HEALTHY_ADAPTER":
                 break
             time.sleep(.5)
         self.expect(response["status"] == 200 and not response["body"].get("error"), response)
@@ -263,10 +251,6 @@ class Harness:
         self.expect(match and body.get("nextUri"), body)
         owner = next((role for role, boot in self.boots.items() if boot == match[1]), None)
         self.expect(owner and SERVERS[owner][1:] == (match[3], cid), (match.groups(), self.boots))
-        redis_key = "uqp:adapter-owner:" + body["id"]
-        value = self.redis("GET", redis_key)
-        self.expect(value == match[1], (value, body["id"]))
-        self.expect(0 < int(self.redis("TTL", redis_key)) <= 600, redis_key)
         return body, owner
 
     def page(self, role, uri, method="GET", cid="48"):
@@ -275,12 +259,7 @@ class Harness:
         return self.call(role, route.path + ("?" + route.query if route.query else ""), method, cid=cid)
 
     def verify(self):
-        old, owner = self.submit("48", "owner_outage_old", wait_admission=True)
-        first_key = "uqp:adapter-owner:" + old["id"]
-        self.expect(self.redis("--scan", "--pattern", "uqp:adapter-owner:*").splitlines() == [first_key], first_key)
-        key_memory = int(self.redis("MEMORY", "USAGE", first_key))
-        key_ttl = int(self.redis("TTL", first_key))
-        self.expect(key_memory > 0 and 0 < key_ttl <= 600, (key_memory, key_ttl))
+        old, owner = self.submit("48", "owner_zero_redis", wait_admission=True)
         cancel_query, _ = self.submit("48", "owner_cancel")
         gone, gone_owner = self.submit("48", "owner_replaced")
         other, other_owner = self.submit("49", "owner_other_pool")
@@ -290,20 +269,13 @@ class Harness:
         retry = self.page("gwa", old["nextUri"])
         self.expect(first["body"].get("rowIds") and first["body"]["dataSha256"] == retry["body"].get("dataSha256")
                     and first["body"]["rowIds"] == retry["body"].get("rowIds"), retry)
-        reader_gets = [line for line in self.redis("CLIENT", "LIST").splitlines()
-                       if "user=reader" in line.split() and "cmd=get" in line.split()]
-        self.expect(reader_gets, "Redis did not observe a Gateway GET under the reader ACL")
-        docker("stop", "-t", "2", self.name("redis"))
-        rejected = self.call("gwa", "/v1/statement", "POST", self.sql("owner_rejected"))
-        self.expect(rejected["status"] == 503 and rejected["body"].get("code") == "ADAPTER_OWNER_UNAVAILABLE", rejected)
-        self.expect(self.count_executions("owner_rejected") == 0, "Rejected query reached MySQL")
-        self.gateway("gwc")  # this process has never read the Redis owner key
+        self.gateway("gwc")  # cold Gateway resolves owner via bootId + headless /livez without Redis
         def next_cold():
             result = self.page("gwc", first["body"]["nextUri"])
             self.expect(result["status"] == 200 and result["body"].get("id") == old["id"], result)
             return result["body"]
         last_uri = first["body"]["nextUri"]
-        page = self.until("cold Gateway resolves owner while Redis is offline", next_cold)
+        page = self.until("cold Gateway resolves owner via /livez", next_cold)
         ids = list(old.get("rowIds", [])) + first["body"]["rowIds"] + page.get("rowIds", [])
         pages = 3
         while page.get("nextUri") and pages < 30:
@@ -339,32 +311,14 @@ class Harness:
         other_page = self.page("gwb", other["nextUri"], cid="49")
         self.expect(other_page["status"] == 200 and other_page["body"].get("id") == other["id"], other_page)
         executions = {marker: self.count_executions(marker) for marker in
-                      ("owner_outage_old", "owner_cancel", "owner_replaced", "owner_other_pool", "owner_rejected")}
-        self.expect(list(executions.values()) == [1, 1, 1, 1, 0], executions)
-        docker("start", self.name("redis"))
-        recovered, recovered_owner = self.submit("48", "owner_recovered", wait_admission=True)
-        self.expect(recovered["id"] != gone["id"], recovered["id"])
-        # Simulate a missing owner row after Redis replacement. Only the production Adapter renewer can restore it.
-        recovered_key = "uqp:adapter-owner:" + recovered["id"]
-        self.expect(self.redis("DEL", recovered_key) == "1", recovered_key)
-        print("Fault path passed; waiting for the Adapter's scheduled owner renewal.", flush=True)
-        def renewed():
-            self.expect(self.redis("GET", recovered_key) == self.boots[recovered_owner], recovered_key)
-        self.until("production Adapter owner renewal under writer ACL", renewed, seconds=85)
-        renewed_ttl = int(self.redis("TTL", recovered_key))
-        self.expect(0 < renewed_ttl <= 600, renewed_ttl)
+                      ("owner_zero_redis", "owner_cancel", "owner_replaced", "owner_other_pool")}
+        self.expect(list(executions.values()) == [1, 1, 1, 1], executions)
         return {"protocol": "Trino HTTPS /v1/statement", "pages": pages, "rowCount": len(ids),
-                "crossGatewayRetry": True, "terminalPageRetry": True,
-                "coldGatewayDuringRedisOutage": True,
-                "rejectedHttpStatus": rejected["status"], "rejectedCode": rejected["body"]["code"],
+                "crossGatewayRetry": True, "terminalPageRetry": True, "coldGatewayZeroRedis": True,
                 "canceledHttpStatus": canceled["status"], "cancelTerminalErrorName": cancel_error,
                 "replacedOwnerCode": stale["body"]["code"],
                 "replacedOwnerHttpStatus": stale["status"], "lostBootId": before, "replacementBootId": self.boots[gone_owner],
-                "originalOwner": owner, "otherPoolOwner": other_owner, "recoveredId": recovered["id"],
-                "mysqlExecutions": executions, "ownerKeysAfterFirstAdmission": 1,
-                "ownerKeyBytes": key_memory, "initialTtlSeconds": key_ttl,
-                "renewedTtlSeconds": renewed_ttl, "gatewayConnectionsWithLastCmdGet": len(reader_gets),
-                "redisOwnerAcl": {"reader": ["GET"], "writer": ["SET", "GET", "EVAL"]}}
+                "originalOwner": owner, "otherPoolOwner": other_owner, "mysqlExecutions": executions}
 
     def run(self):
         docker("network", "create", "--internal", self.net)
@@ -372,9 +326,6 @@ class Harness:
             self.start("fixture", "python:3.12-slim-bookworm",
                        [*mount(self.tmp, "/fixture"), *mount(Path(__file__).resolve(), "/fixture.py")],
                        ["python", "/fixture.py", "_console"])
-            self.start("redis", self.args.redis_image, [*mount(self.tmp / "redis.acl", "/owner.acl"),
-                       "-e", "REDISCLI_AUTH=" + (self.tmp / "redis-admin").read_text()],
-                       ["redis-server", "--aclfile", "/owner.acl"])
             dbpass = (self.tmp / "db-pass").read_text()
             self.start("mysql", self.args.mysql_image,
                        ["-e", "MYSQL_ROOT_PASSWORD=" + secrets.token_hex(28), "-e", "MYSQL_DATABASE=bench",
@@ -412,7 +363,6 @@ if __name__ == "__main__":
         parser.add_argument("--gateway-jar", type=lambda s: Path(s).resolve(strict=True))
         parser.add_argument("--gateway-ha-jar", type=lambda s: Path(s).resolve(strict=True))
         parser.add_argument("--adapter-jar", type=lambda s: Path(s).resolve(strict=True))
-        parser.add_argument("--redis-image", default="redis:7-alpine")
         parser.add_argument("--mysql-image", default="mysql:8.4")
         parser.add_argument("--output", type=Path, required=True, help="Fresh diagnostics directory")
         args = parser.parse_args()
@@ -422,7 +372,7 @@ if __name__ == "__main__":
             signed_config(temp)
             result = Harness(args, temp).run()
         result["images"] = {"gateway": args.gateway_image, "adapter": args.adapter_image,
-                            "mysql": args.mysql_image, "redis": args.redis_image}
+                            "mysql": args.mysql_image}
         result["artifactSha256"] = {}
         for label, jar in (("adapter", args.adapter_jar), ("gatewayPlugin", args.gateway_jar),
                            ("gatewayHa", args.gateway_ha_jar)):

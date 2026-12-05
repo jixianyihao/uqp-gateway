@@ -73,7 +73,7 @@ class TestDefaultAccessAuthorizer
     @Test
     void aFailedLookupIsRetriedWithinSecondsNotMinutes()
     {
-        // UQP-GW-22: one authz timeout used to put the account in the wrong resource group for 5 minutes
+        // One authz timeout used to put the account in the wrong resource group for 5 minutes
         rolesStatus.set(500);
         EnterpriseIdentity degraded = resolve();
         assertThat(degraded.dataRoles()).isEmpty();

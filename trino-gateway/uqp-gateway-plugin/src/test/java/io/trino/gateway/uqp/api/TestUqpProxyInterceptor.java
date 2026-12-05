@@ -16,6 +16,8 @@ package io.trino.gateway.uqp.api;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.sun.net.httpserver.HttpServer;
 import io.trino.gateway.ha.handler.schema.RoutingDestination;
+import io.trino.gateway.ha.router.RoutingGroupSelector;
+import io.trino.gateway.ha.router.schema.RoutingSelectorResponse;
 import io.trino.gateway.proxyserver.extension.ProxyRequestInterceptor.InterceptResult;
 import io.trino.gateway.uqp.UqpTestSupport.RecordingAuditPublisher;
 import io.trino.gateway.uqp.auth.UqpAuthService;
@@ -54,6 +56,7 @@ import io.trino.gateway.uqp.quota.RedisQuotaManager.AcquireResult;
 import io.trino.gateway.uqp.quota.RedisQuotaManager.TenantQuota;
 import io.trino.gateway.uqp.routing.HeadlessAdapterDiscovery;
 import io.trino.gateway.uqp.routing.HeadlessAdapterDiscovery.AdapterInstance;
+import io.trino.gateway.uqp.routing.TrinoRoutingPolicyAdapter;
 import io.trino.gateway.uqp.spi.UqpSpis.AccessAuthorizer;
 import jakarta.servlet.ReadListener;
 import jakarta.servlet.ServletInputStream;
@@ -168,7 +171,7 @@ class TestUqpProxyInterceptor
     void refusesEveryRequestItDoesNotGovern()
             throws Exception
     {
-        // F01 / R01: a trailing slash or any other spelling must not skip governance and get a backend credential
+        // A trailing slash or any other spelling must not skip governance and get a backend credential
         for (String[] request : List.of(
                 new String[] {"POST", "/v1/statement/"},
                 new String[] {"POST", "/v1/statement/x"},
@@ -281,12 +284,12 @@ class TestUqpProxyInterceptor
     void everySessionHeaderIsCheckedAndOneMergedHeaderIsForwarded()
             throws Exception
     {
-        // UQP-GW-13: a forbidden property in a second header is still refused
+        // A forbidden property in a second header is still refused
         HttpServletRequest twoHeaders = submit("SELECT 1", Map.of("X-Trino-Session", List.of("", "resource_overcommit=true,query_max_run_time=7d")));
         assertThat(queryError(twoHeaders)).containsEntry("errorName", "NOT_SUPPORTED");
         assertThat(errorMessage(twoHeaders)).startsWith("[SESSION_PROPERTY_DENIED]");
 
-        // UQP-GW-26: the client keeps its properties and may lower a limit; it cannot raise one
+        // The client keeps its properties and may lower a limit; it cannot raise one
         HttpServletRequest lower = submit("SELECT 1", Map.of("X-Trino-Session", List.of("query_max_cpu_time=30s", "join_distribution_type=BROADCAST,query_max_memory=10GB")));
         InterceptResult result = interceptor.beforeRoute(lower);
         assertThat(result.headerOverrides()).containsEntry("X-Trino-Session",
@@ -322,7 +325,7 @@ class TestUqpProxyInterceptor
             assertThat(response.getHeaderString("X-Trino-Set-Catalog")).isEqualTo("tpch");
             assertThat(response.getHeaderString("X-Trino-Set-Schema")).isEqualTo("tiny");
         }
-        // UQP-GW-29: c<cid> names a Spark or extension-DB datasource in USE too
+        // C<cid> names a Spark or extension-DB datasource in USE too
         Response alias = local(submit("USE c48.uqp_biz", Map.of()));
         assertThat(alias.getHeaderString("X-Trino-Set-Catalog")).isEqualTo("c48");
         assertThat(errorMessage(submit("USE c10.tiny", Map.of()))).contains("tpch", "memory");
@@ -348,7 +351,7 @@ class TestUqpProxyInterceptor
     void showCatalogsColumnsAreUnboundedVarchars()
             throws Exception
     {
-        // trino-jdbc reads argument 0 of every varchar signature (R07); TestTrinoJdbcCompatibility runs the real driver
+        // trino-jdbc reads argument 0 of every varchar signature; TestTrinoJdbcCompatibility runs the real driver
         Map<?, ?> body = (Map<?, ?>) local(submit("SHOW CATALOGS", Map.of())).getEntity();
         Map<String, Object> varchar = Map.of(
                 "rawType", "varchar",
@@ -362,7 +365,7 @@ class TestUqpProxyInterceptor
     void trinoJdbcReadsTheGatewaysOwnAnswers()
             throws Exception
     {
-        // R07 / round-2 items b and f, with the real driver: the version probe and SHOW CATALOGS as the gateway answers them
+        // With the real driver: the version probe and SHOW CATALOGS as the gateway answers them
         ObjectMapper mapper = new ObjectMapper();
         AtomicInteger submissions = new AtomicInteger();
         HttpServer server = HttpServer.create(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0), 0);
@@ -448,7 +451,7 @@ class TestUqpProxyInterceptor
     @Test
     void resultCapsGoOnlyToDatabaseAdapters()
     {
-        // C5: Spark has only its run-time limit (HLD 5.2); Trino has its own per-query limits
+        // Spark has only its run-time limit (HLD 5.2); Trino has its own per-query limits
         AnalyticSnapshot snap = snapshot(Map.of("rg_default", RG_DEFAULT), List.of(new GuardRuleMeta("*", "*", 60, 500L, 600L, 7)), Map.of());
         assertThat(UqpProxyInterceptor.gatewaySessionLimits(snap, MYSQL_48, RG_DEFAULT, DB_GROUP, "ADHOC"))
                 .containsEntry("uqp_max_result_rows", "500")
@@ -470,7 +473,7 @@ class TestUqpProxyInterceptor
     void nonTrinoTablesNeedASchema()
             throws Exception
     {
-        // UQP-GW-03: without a schema the adapter would run in the connection's own database
+        // Without a schema the adapter would run in the connection's own database
         when(parser.analyze(eq("mysql"), anyString(), isNull())).thenReturn(parsed(true, "SELECT", new ParsedTable("", "daily_sales", false)));
         HttpServletRequest noSchema = submit("SELECT * FROM daily_sales", Map.of("X-Uqp-Data-Source", List.of("48")));
         assertThat(errorMessage(noSchema)).startsWith("[PARSE_INCOMPLETE]");
@@ -543,7 +546,7 @@ class TestUqpProxyInterceptor
     void nonTrinoWritesNeedAWriteTargetAndSessionStatementsAreRefused()
             throws Exception
     {
-        // UQP-GW-05: a statement that is not read-only but writes no known table fails closed
+        // A statement that is not read-only but writes no known table fails closed
         when(parser.analyze(eq("mysql"), eq("SET PASSWORD = 'x'"), any())).thenReturn(parsed(false, "SET", new ParsedTable[0]));
         when(parser.analyze(eq("mysql"), eq("LOAD DATA INPATH '/x' INTO TABLE t"), any())).thenReturn(parsed(false, "LOADDATA", new ParsedTable("s", "t", false)));
         Map<String, List<String>> cid48 = Map.of("X-Uqp-Data-Source", List.of("48"), "X-Trino-Schema", List.of("s"));
@@ -556,7 +559,7 @@ class TestUqpProxyInterceptor
     void unregisteredAndForeignCatalogsAreRefused()
             throws Exception
     {
-        // UQP-GW-14: only the session datasource's own catalogs are allowed
+        // Only the session datasource's own catalogs are allowed
         assertThat(queryError(submit("SELECT * FROM hive_raw.hr.salaries", Map.of()))).containsEntry("errorName", "CATALOG_NOT_FOUND");
         assertThat(errorMessage(submit("SELECT * FROM spark_default.db.t", Map.of()))).startsWith("[CROSS_DATASOURCE]");
         assertThat(errorMessage(submit("SELECT * FROM c48.db.t", Map.of()))).startsWith("[CROSS_DATASOURCE]");
@@ -585,10 +588,10 @@ class TestUqpProxyInterceptor
     void sessionStatementsAreCheckedLikeHeaders()
             throws Exception
     {
-        // UQP-GW-29: SET SESSION of a forbidden property is refused up front; RESET SESSION passes through
+        // SET SESSION of a forbidden property is refused up front; RESET SESSION passes through
         assertThat(errorMessage(submit("SET SESSION query_max_run_time = '2h'", Map.of()))).startsWith("[SESSION_PROPERTY_DENIED]");
         assertThat(interceptor.beforeRoute(submit("RESET SESSION query_max_run_time", Map.of())).routingGroupOverride()).hasValue("adhoc");
-        // UQP-GW-07: inline WITH SESSION cannot lift the group's limits
+        // Inline WITH SESSION cannot lift the group's limits
         assertThat(errorMessage(submit("WITH SESSION query_max_memory = '1PB' SELECT 1", Map.of()))).startsWith("[SESSION_PROPERTY_DENIED]");
     }
 
@@ -655,7 +658,7 @@ class TestUqpProxyInterceptor
     void aFinalFirstAnswerReleasesTheSlotInsteadOfBindingIt()
             throws Exception
     {
-        // UQP-GW-10: an adapter that returns the whole result in the POST answer leaves no page to release the slot
+        // An adapter that returns the whole result in the POST answer leaves no page to release the slot
         HttpServletRequest r = submit("SELECT * FROM tpch.tiny.nation", Map.of());
         interceptor.beforeRoute(r);
         Object pendingId = r.getAttribute("uqp.pendingSlotId");
@@ -676,7 +679,7 @@ class TestUqpProxyInterceptor
     void aSubmissionThatReachedNoBackendReleasesItsSlotAndIsAudited()
             throws Exception
     {
-        // UQP-GW-11: no healthy Trino backend, a connection error or a timeout after beforeRoute
+        // No healthy Trino backend, a connection error or a timeout after beforeRoute
         HttpServletRequest r = submit("SELECT * FROM tpch.tiny.nation", Map.of());
         interceptor.beforeRoute(r);
         Object pendingId = r.getAttribute("uqp.pendingSlotId");
@@ -702,11 +705,11 @@ class TestUqpProxyInterceptor
     void onlyAFinalPageReleasesTheSlot()
             throws Exception
     {
-        // UQP-GW-09: a 401, 429 or 5xx on a page says nothing about whether the query ended
+        // A 401, 429 or 5xx on a page says nothing about whether the query ended
         interceptor.onPaginationHeadPeek("q1", Optional.empty(), 500);
         interceptor.onPaginationHeadPeek("q1", Optional.empty(), 401);
         interceptor.onPaginationHeadPeek("q1", Optional.empty(), 200);
-        // R13: a 404 or 410 also answers a wrong slug or an old token while the query runs on
+        // A 404 or 410 also answers a wrong slug or an old token while the query runs on
         interceptor.onPaginationHeadPeek("q3", Optional.empty(), 404);
         interceptor.onPaginationHeadPeek("q4", Optional.empty(), 410);
         verify(quota, never()).releaseSlot(anyString(), anyBoolean());
@@ -723,7 +726,7 @@ class TestUqpProxyInterceptor
     void aHeartbeatRenewsTheSlotAndAConfirmedCancelReleasesIt()
             throws Exception
     {
-        // R19: a client that pauses fetching keeps its query alive with HEAD heartbeats
+        // A client that pauses fetching keeps its query alive with HEAD heartbeats
         interceptor.onQueryHeartbeat("q1");
         verify(quota).renewSlotDebounced("q1");
 
@@ -771,7 +774,7 @@ class TestUqpProxyInterceptor
     void guardRuleAndPerInstanceCapsReachTheAdapter()
             throws Exception
     {
-        // UQP-GW-25 and the most specific guard rule: (cid, workload) > (cid, *) > (*, workload) > (*, *)
+        // The most specific guard rule: (cid, workload) > (cid, *) > (*, workload) > (*, *)
         List<GuardRuleMeta> rules = List.of(
                 new GuardRuleMeta("*", "*", 600, 1L, 1L, 99),
                 new GuardRuleMeta("48", "*", 60, 50_000L, 1_000L, 8),
@@ -795,7 +798,7 @@ class TestUqpProxyInterceptor
     void missingResourceGroupOrTargetFailsClosed()
             throws Exception
     {
-        // UQP-GW-27: no rule matched and no default group means no limits, so the query is refused
+        // No rule matched and no default group means no limits, so the query is refused
         // A table query, since only those take a slot: the refusal comes before any slot is taken
         when(store.getSnapshot()).thenReturn(snapshot(Map.of("rg_other", resourceGroup("rg_other", false, "adhoc")), List.of(), Map.of()));
         assertThatThrownBy(() -> interceptor.beforeRoute(submit("SELECT * FROM tpch.tiny.nation", Map.of())))
@@ -980,6 +983,22 @@ class TestUqpProxyInterceptor
     }
 
     @Test
+    void unconfirmedExtensionDatabaseQuotaReturnsServiceUnavailable()
+            throws Exception
+    {
+        when(parser.analyze(eq("mysql"), anyString(), any())).thenReturn(parsed(true, "SELECT", new ParsedTable("s", "t", false)));
+        when(quota.acquireSlot(anyString(), eq(RG_DEFAULT), eq("alice"), isNull(), isNull(), anyInt(), eq("none")))
+                .thenReturn(new AcquireResult(false, false, RedisQuotaManager.QUOTA_UNAVAILABLE, 0, 0, 0));
+        HttpServletRequest request = submit("SELECT * FROM t", Map.of("X-Uqp-Data-Source", List.of("48"), "X-Trino-Schema", List.of("s")));
+        assertThatThrownBy(() -> interceptor.beforeRoute(request))
+                .isInstanceOfSatisfying(WebApplicationException.class, e -> {
+                    assertThat(e.getResponse().getStatus()).isEqualTo(503);
+                    assertThat(body(e)).containsEntry("code", RedisQuotaManager.QUOTA_UNAVAILABLE).doesNotContainKey("usage");
+                });
+        assertThat(request.getAttribute("uqp.pendingSlotId")).isNull();
+    }
+
+    @Test
     void anExtensionDatabaseQueryTakesNoTenantQuota()
             throws Exception
     {
@@ -1054,6 +1073,98 @@ class TestUqpProxyInterceptor
         assertThat(UqpProxyInterceptor.gatewaySessionLimits(tight, MYSQL_48, withValues, DB_GROUP, "ADHOC")).containsEntry("query_max_run_time", "300s");
         AnalyticSnapshot oneMinute = snapshot(Map.of(), List.of(), Map.of(), Map.of(), Map.of(), Map.of(), new QueryCeiling(60, 60));
         assertThat(UqpProxyInterceptor.gatewaySessionLimits(oneMinute, MYSQL_48, withValues, DB_GROUP, "ADHOC")).containsEntry("query_max_run_time", "300s");
+    }
+
+    @Test
+    void trinoSubmitAppliesNativeRoutingSelectorWithGuardrails()
+            throws Exception
+    {
+        Map<String, ResourceGroupMeta> groups = Map.of(
+                "bi_default", BI_DEFAULT,
+                "bi_heavy", resourceGroup("bi_heavy", "bi", false, "bi_trino_heavy", 300, 180),
+                "risk_default", resourceGroup("risk_default", "risk", true, "risk_dedicated", 120, 180));
+        Map<String, TenantMeta> tenants = Map.of(
+                PUBLIC, new TenantMeta(PUBLIC, 10, 10),
+                "bi", new TenantMeta("bi", 4, 0),
+                "risk", new TenantMeta("risk", 4, 0));
+        when(store.getSnapshot()).thenReturn(snapshot(
+                groups,
+                List.of(),
+                Map.of(),
+                tenants,
+                Map.of(new TenantMember(TenantMemberKind.PERSON, "alice"), "bi"),
+                Map.of(),
+                CEILING));
+
+        UqpConfig activeConfig = UqpConfig.fromProperties(Map.of("uqp.trino.routing-selector.mode", "active"));
+        RoutingGroupSelector selector = req -> new RoutingSelectorResponse(
+                "bi_trino_heavy",
+                Map.of(
+                        "X-Trino-Session", "query_max_run_time=60s",
+                        "X-Trino-Client-Tags", "tier=heavy",
+                        "X-Trino-User", "evil"));
+        UqpProxyInterceptor governed = new UqpProxyInterceptor(
+                activeConfig, authService, discovery, audit, store, authorizer, parser, quota, null,
+                new TrinoRoutingPolicyAdapter(activeConfig, selector));
+
+        HttpServletRequest okReq = submit("SELECT * FROM tpch.tiny.orders", Map.of(
+                "Authorization", List.of("Bearer person-tok"),
+                "X-Trino-Session", List.of("query_max_cpu_time=15s")));
+        InterceptResult okResult = governed.beforeRoute(okReq);
+
+        assertThat(okResult.routingGroupOverride()).contains("bi_trino_heavy");
+        assertThat(okResult.headerOverrides().get("X-Trino-Session"))
+                .contains("query_max_run_time=60s")
+                .contains("query_max_cpu_time=15s");
+        assertThat(okResult.headerOverrides().get("X-Trino-Client-Tags"))
+                .contains("uqp.rg=bi_default")
+                .contains("uqp.tenant=bi")
+                .contains("tier=heavy");
+        governed.onQuerySubmitted(okReq, destination(), 200, Optional.of("q_trino_sel_1"), Optional.of(false));
+        Map<String, Object> submittedOk = audit.records("SUBMITTED").getLast();
+        assertThat(submittedOk).containsEntry("queryId", "q_trino_sel_1").containsEntry("forwardGroup", "bi_trino_heavy");
+        @SuppressWarnings("unchecked")
+        Map<String, Object> rsOk = (Map<String, Object>) submittedOk.get("routingSelector");
+        assertThat(rsOk).containsEntry("outcome", "APPLIED").containsEntry("selectedGroup", "bi_trino_heavy");
+
+        // Cross-tenant routing group proposed by the selector must be blocked and fall back to static group
+        UqpProxyInterceptor crossTenantBlocked = new UqpProxyInterceptor(
+                activeConfig, authService, discovery, audit, store, authorizer, parser, quota, null,
+                new TrinoRoutingPolicyAdapter(activeConfig, req -> new RoutingSelectorResponse("risk_dedicated")));
+        HttpServletRequest blockedReq = submit("SELECT * FROM tpch.tiny.orders", Map.of());
+        InterceptResult fallbackResult = crossTenantBlocked.beforeRoute(blockedReq);
+
+        assertThat(fallbackResult.routingGroupOverride()).contains("bi_trino");
+        crossTenantBlocked.onQuerySubmitted(blockedReq, destination(), 200, Optional.of("q_trino_sel_2"), Optional.of(false));
+        Map<String, Object> submittedBlocked = audit.records("SUBMITTED").getLast();
+        assertThat(submittedBlocked).containsEntry("queryId", "q_trino_sel_2").containsEntry("forwardGroup", "bi_trino");
+        @SuppressWarnings("unchecked")
+        Map<String, Object> rsBlocked = (Map<String, Object>) submittedBlocked.get("routingSelector");
+        assertThat(rsBlocked).containsEntry("outcome", "GUARDRAIL_REJECTED").containsEntry("reason", "ROUTING_GROUP_NOT_ALLOWED");
+    }
+
+    @Test
+    void sparkAndMysqlSubmitsNeverInvokeTrinoRoutingSelector()
+            throws Exception
+    {
+        AtomicInteger selectorCalls = new AtomicInteger();
+        UqpConfig activeConfig = UqpConfig.fromProperties(Map.of("uqp.trino.routing-selector.mode", "active"));
+        UqpProxyInterceptor governed = new UqpProxyInterceptor(
+                activeConfig, authService, discovery, audit, store, authorizer, parser, quota, null,
+                new TrinoRoutingPolicyAdapter(activeConfig, req -> {
+                    selectorCalls.incrementAndGet();
+                    return new RoutingSelectorResponse("adhoc");
+                }));
+
+        when(parser.analyze(eq("mysql"), anyString(), any())).thenReturn(parsed(true, "SELECT", new ParsedTable("sales", "orders", false)));
+        when(parser.analyze(eq("spark"), anyString(), any())).thenReturn(parsed(true, "SELECT", new ParsedTable("dw", "events", false)));
+
+        InterceptResult mysqlResult = governed.beforeRoute(submit("SELECT 1 FROM sales.orders", Map.of("X-Trino-Catalog", List.of("c48"))));
+        InterceptResult sparkResult = governed.beforeRoute(submit("SELECT 1 FROM dw.events", Map.of("X-Trino-Catalog", List.of("c30"))));
+
+        assertThat(mysqlResult.directDestination()).isPresent();
+        assertThat(sparkResult.directDestination()).isPresent();
+        assertThat(selectorCalls.get()).isZero();
     }
 
     // Tenants (Trino/Spark quota, default group on its forwarding group): public (10/10, rg_default on adhoc),

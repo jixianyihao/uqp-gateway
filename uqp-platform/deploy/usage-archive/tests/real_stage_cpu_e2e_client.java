@@ -31,10 +31,9 @@ class StageCpuJdbcIT
         var engine = new SparkConnectDriver("sc://spark:15002", () -> System.getenv("SPARK_TEST_TOKEN"), 128L << 20, null);
         var producer = new KafkaProducer<String, String>(AuditPublisher.producerConfig("broker:9092", ""));
         var tls = TestTls.create(dir, "adapter");
-        String redis = System.getenv("UQP_REDIS_URI");
         try (var adapter = new TestAdapter(Files.createDirectories(dir.resolve("keys")),
                 TestAdapter.settings("analytic", "SPARK", 4, 1000, 60000, 2000), producer, tls.serverContext(), engine,
-                UsageReceiptPublisher.disabled(), null, redis == null ? null : new QueryOwnerStore(redis))) {
+                UsageReceiptPublisher.disabled(), null)) {
             Properties auth = new Properties();
             auth.setProperty("user", "alice");
             auth.setProperty("SSL", "true");
@@ -48,13 +47,11 @@ class StageCpuJdbcIT
                 assertEquals(shuffle ? 19_999_900_000L : 4_999_950_000L, rs.getLong(1));
                 assertFalse(rs.next());
                 Files.writeString(Path.of("/tmp/uqp-" + scenario + ".id"), queryId);
-                if (redis != null) {
-                    var request = HttpRequest.newBuilder(URI.create(adapter.base + "/livez")).GET().build();
-                    var live = ConnectionCache.httpClient(adapter.base, tls.certificatePem())
-                            .send(request, HttpResponse.BodyHandlers.ofString());
-                    assertEquals(200, live.statusCode());
-                    Files.writeString(Path.of("/tmp/uqp-" + scenario + ".live.json"), live.body());
-                }
+                var request = HttpRequest.newBuilder(URI.create(adapter.base + "/livez")).GET().build();
+                var live = ConnectionCache.httpClient(adapter.base, tls.certificatePem())
+                        .send(request, HttpResponse.BodyHandlers.ofString());
+                assertEquals(200, live.statusCode());
+                Files.writeString(Path.of("/tmp/uqp-" + scenario + ".live.json"), live.body());
             }
         }
     }

@@ -63,6 +63,7 @@ import io.trino.gateway.uqp.quota.RedisQuotaManager.TenantQuota;
 import io.trino.gateway.uqp.routing.HeadlessAdapterDiscovery;
 import io.trino.gateway.uqp.routing.HeadlessAdapterDiscovery.AdapterInstance;
 import io.trino.gateway.uqp.routing.HeadlessAdapterDiscovery.OwnerRouteException;
+import io.trino.gateway.uqp.routing.TrinoRoutingPolicyAdapter;
 import io.trino.gateway.uqp.serving.ServingAdmission;
 import io.trino.gateway.uqp.serving.ServingAdmission.Admitted;
 import io.trino.gateway.uqp.serving.ServingAdmission.Refusal;
@@ -109,7 +110,7 @@ import static java.util.concurrent.TimeUnit.MILLISECONDS;
 
 /**
  * Governs Trino-protocol traffic before upstream routing. On the analytic entry (LLD 2.3 to 2.6) it authenticates and
- * checks each submission, picks its resource group, slot and target. On the website entry (LLD 2.7, C3) it admits
+ * checks each submission, picks its resource group, slot and target. On the website entry (LLD 2.7) it admits
  * SERVING accounts on their granted data sources with read-only SQL and the guard rule, from the serving snapshot only.
  * On both it routes paging and cancel back to the query's backend. Every request it does not recognize is refused,
  * so nothing reaches a backend without passing through it.
@@ -158,8 +159,9 @@ public class UqpProxyInterceptor
     private final RedisQuotaManager quotaManager;
     @Nullable
     private final UqpServingSnapshotStore servingStore;
+    @Nullable
+    private final TrinoRoutingPolicyAdapter trinoRoutingPolicy;
 
-    @Inject
     public UqpProxyInterceptor(
             UqpConfig config,
             UqpAuthService authService,
@@ -171,6 +173,22 @@ public class UqpProxyInterceptor
             @Nullable RedisQuotaManager quotaManager,
             @Nullable UqpServingSnapshotStore servingStore)
     {
+        this(config, authService, adapterDiscovery, auditPublisher, analyticStore, accessAuthorizer, externalSqlParser, quotaManager, servingStore, null);
+    }
+
+    @Inject
+    public UqpProxyInterceptor(
+            UqpConfig config,
+            UqpAuthService authService,
+            HeadlessAdapterDiscovery adapterDiscovery,
+            AuditPublisher auditPublisher,
+            @Nullable UqpAnalyticConfigStore analyticStore,
+            @Nullable AccessAuthorizer accessAuthorizer,
+            @Nullable ExternalSqlParserClient externalSqlParser,
+            @Nullable RedisQuotaManager quotaManager,
+            @Nullable UqpServingSnapshotStore servingStore,
+            @Nullable TrinoRoutingPolicyAdapter trinoRoutingPolicy)
+    {
         this.config = requireNonNull(config, "config is null");
         this.authService = requireNonNull(authService, "authService is null");
         this.adapterDiscovery = requireNonNull(adapterDiscovery, "adapterDiscovery is null");
@@ -180,6 +198,7 @@ public class UqpProxyInterceptor
         this.externalSqlParser = externalSqlParser;
         this.quotaManager = quotaManager;
         this.servingStore = servingStore;
+        this.trinoRoutingPolicy = trinoRoutingPolicy;
     }
 
     @Override
@@ -377,9 +396,9 @@ public class UqpProxyInterceptor
     }
 
     /**
-     * A website query on the Trino protocol (C3, gw-auth-serving F16): a SERVING account, a data source it was granted,
+     * A website query on the Trino protocol: a SERVING account, a data source it was granted,
      * read-only SQL and the guard rule as session limits; routed straight to the adapter or Trino cluster. No config
-     * database or SQL parsing service. Trino uses the snapshot alone; Adapter submissions register their owner in Redis.
+     * database, Redis or SQL parsing service: both Trino and Adapter routes use the snapshot and headless /livez discovery alone.
      */
     private InterceptResult handleServingSubmit(HttpServletRequest request)
     {
@@ -722,8 +741,50 @@ public class UqpProxyInterceptor
             instance = selected.get();
         }
 
-        // Per-query limits merged with what the client set (a client may only lower them)
+        // Per-query limits and gateway-owned client tags
         Map<String, String> limits = gatewaySessionLimits(snap, ds, rg, adapterGroup, enterpriseId.workload());
+        TenantMeta tenantMeta = snap.tenants().get(tenant);
+        String vipTier = tenantMeta != null && tenantMeta.vipTier() != null ? tenantMeta.vipTier() : "NONE";
+        List<String> tags = new ArrayList<>(clientTags);
+        tags.add("uqp.rg=" + rg.name());
+        tags.add("uqp.tenant=" + tenant);
+        tags.add("uqp.wl=" + enterpriseId.workload());
+        tags.add("uqp.ds=" + ds.cid());
+        if (!"NONE".equalsIgnoreCase(vipTier)) {
+            tags.add("uqp.vip=" + vipTier);
+        }
+        if (sparkPool != null && !sparkPool.isBlank()) {
+            tags.add("uqp.pool=" + sparkPool);
+        }
+
+        // Optional Trino routing refinement via Trino Gateway's native RoutingGroupSelector behind UQP guardrails
+        Map<String, Object> routingSelectorAudit = null;
+        if (ds.engine() == EngineType.TRINO && trinoRoutingPolicy != null) {
+            TrinoRoutingPolicyAdapter.Selection selection = trinoRoutingPolicy.select(new TrinoRoutingPolicyAdapter.Context(
+                    request,
+                    auth.account(),
+                    tenant,
+                    enterpriseId.workload(),
+                    ds.cid(),
+                    rg.name(),
+                    trinoGroup,
+                    TrinoRoutingPolicyAdapter.allowedTrinoGroups(snap, tenant, trinoGroup),
+                    tags,
+                    limits,
+                    snap.trinoRoutingPolicy(),
+                    vipTier));
+            trinoGroup = selection.trinoGroup();
+            s.context.put("forwardGroup", trinoGroup);
+            if (!selection.tighterLimits().isEmpty()) {
+                limits.putAll(selection.tighterLimits());
+            }
+            if (!selection.extraClientTags().isEmpty()) {
+                tags.addAll(selection.extraClientTags());
+            }
+            routingSelectorAudit = selection.auditInfo();
+        }
+
+        // Per-query limits merged with what the client set (a client may only lower them)
         String session;
         try {
             session = SessionProperties.merge(clientSession, limits);
@@ -737,8 +798,13 @@ public class UqpProxyInterceptor
         String meter = ds.engine() == EngineType.TRINO ? "cpu" : (ds.engine() == EngineType.SPARK ? "spark" : "none");
         boolean takesSlot = !tableAccesses.isEmpty() && !METADATA_STATEMENTS.contains(statementType);
         TenantQuota tenantQuota = takesSlot ? tenantQuota(snap, tenant, ds.engine(), auth.account(), Instant.now()) : null;
-        if (tenantQuota != null && tenantQuota.requireSlot() && quotaManager == null) {
-            throw tenantQuotaUnavailable(s);
+        if (takesSlot && quotaManager == null) {
+            if (tenantQuota != null && tenantQuota.requireSlot()) {
+                throw quotaUnavailable(s, RedisQuotaManager.TENANT_QUOTA_UNAVAILABLE);
+            }
+            if (config.redisRequireReplicaAck()) {
+                throw quotaUnavailable(s, RedisQuotaManager.QUOTA_UNAVAILABLE);
+            }
         }
         if (takesSlot && quotaManager != null) {
             String pendingId = "p_" + UUID.randomUUID().toString().replace("-", "");
@@ -756,14 +822,6 @@ public class UqpProxyInterceptor
         Map<String, String> overrides = new LinkedHashMap<>();
         Set<String> removed = new HashSet<>(FORWARDED_HEADERS);
         removed.add("X-Trino-Routing-Group");
-        List<String> tags = new ArrayList<>(clientTags);
-        tags.add("uqp.rg=" + rg.name());
-        tags.add("uqp.tenant=" + tenant);
-        tags.add("uqp.wl=" + enterpriseId.workload());
-        tags.add("uqp.ds=" + ds.cid());
-        if (sparkPool != null && !sparkPool.isBlank()) {
-            tags.add("uqp.pool=" + sparkPool);
-        }
         overrides.put("X-Trino-Client-Tags", String.join(",", tags));
         overrides.put("X-Uqp-Data-Source", ds.cid());
         if (readOnlyHeader) {
@@ -790,6 +848,9 @@ public class UqpProxyInterceptor
         submitMeta.put("ruleId", matchedRg.get().matchedRuleId());
         submitMeta.put("sparkPool", sparkPool);
         submitMeta.put("limits", limits);
+        if (routingSelectorAudit != null) {
+            submitMeta.put("routingSelector", routingSelectorAudit);
+        }
         request.setAttribute(ATTR_SUBMIT_META, submitMeta);
         // Only now may the signer forward this request with the caller's identity
         request.setAttribute(UqpForwardJwtSigner.ATTR_VERIFIED_ACCOUNT, auth.account());
@@ -834,17 +895,18 @@ public class UqpProxyInterceptor
         return grant != null && grant.expiresAt().isAfter(now) ? grant : null;
     }
 
-    private static WebApplicationException tenantQuotaUnavailable(Submission s)
+    private static WebApplicationException quotaUnavailable(Submission s, String reason)
     {
-        String reason = RedisQuotaManager.TENANT_QUOTA_UNAVAILABLE;
-        return s.reject("LIMIT", reason, jsonError(503, reason, "租户并发配额暂时无法校验，请稍后重试"), null);
+        String message = reason.equals(RedisQuotaManager.TENANT_QUOTA_UNAVAILABLE) ?
+                "租户并发配额暂时无法校验，请稍后重试" : "并发配额占位暂时无法确认，请稍后重试";
+        return s.reject("LIMIT", reason, jsonError(503, reason, message), null);
     }
 
     private WebApplicationException rejectLimit(Submission s, AcquireResult acq, ResourceGroupMeta rg, @Nullable TenantQuota tenantQuota, String sparkPool)
     {
         String reason = acq.reason() == null ? "LIMIT" : acq.reason();
-        if (reason.equals(RedisQuotaManager.TENANT_QUOTA_UNAVAILABLE)) {
-            return tenantQuotaUnavailable(s);
+        if (reason.equals(RedisQuotaManager.TENANT_QUOTA_UNAVAILABLE) || reason.equals(RedisQuotaManager.QUOTA_UNAVAILABLE)) {
+            return quotaUnavailable(s, reason);
         }
         // HLD 5.2: a full count is worth retrying shortly, a used-up 1-day / 7-day budget is not
         boolean concurrency = reason.startsWith("CONCURRENCY") || RedisQuotaManager.POOL_FULL.equals(reason) || RedisQuotaManager.TENANT_QUOTA_FULL.equals(reason);

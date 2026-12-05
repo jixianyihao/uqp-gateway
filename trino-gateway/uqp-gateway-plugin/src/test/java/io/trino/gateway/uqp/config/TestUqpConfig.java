@@ -17,6 +17,7 @@ import io.airlift.configuration.ConfigurationFactory;
 import io.airlift.configuration.ConfigurationInspector;
 import io.airlift.configuration.ConfigurationInspector.ConfigAttribute;
 import io.trino.gateway.uqp.config.UqpConfig.Mode;
+import io.trino.gateway.uqp.config.UqpConfig.TrinoRoutingSelectorMode;
 import org.junit.jupiter.api.Test;
 
 import java.time.Duration;
@@ -46,16 +47,19 @@ class TestUqpConfig
         assertThat(config.clientIpHeader()).isEqualTo("X-Real-IP");
         assertThat(config.configReloadInterval()).isEqualTo(Duration.ofSeconds(30));
         assertThat(config.redisTimeout()).isEqualTo(Duration.ofMillis(200));
+        assertThat(config.redisRequireReplicaAck()).isFalse();
         assertThat(config.dayOffset()).isEqualTo(ZoneOffset.ofHours(8));
         assertThat(config.forwardSignKeyDir()).isEqualTo("/etc/uqp/sign");
         assertThat(config.forwardSignActiveKid()).isEqualTo("k1");
         assertThat(config.servingSnapshotSource()).isEqualTo("console");
-        // LLD 1.3: the cache lives on the persistent volume, not in the container's /tmp (F08)
+        // LLD 1.3: the cache lives on the persistent volume, not in the container's /tmp
         assertThat(config.servingSnapshotCacheFile()).isEqualTo("/var/cache/uqp/serving-snapshot.json");
         assertThat(config.servingInternalTokenFile()).isEqualTo("/etc/uqp/internal-api/token");
-        // C3: the website's own JSON API is off unless enabled
+        // The website's own JSON API is off unless enabled
         assertThat(config.servingHttpApiEnabled()).isFalse();
         assertThat(UqpConfig.fromProperties(Map.of("uqp.serving.http-api.enabled", "true")).servingHttpApiEnabled()).isTrue();
+        assertThat(config.trinoRoutingSelectorMode()).isEqualTo(TrinoRoutingSelectorMode.OFF);
+        assertThat(config.trinoRoutingSelectorCanaryPercent()).isEqualTo(0);
     }
 
     @Test
@@ -67,17 +71,27 @@ class TestUqpConfig
                 "uqp.auth.person-token.ttl", "8h",
                 "uqp.access.trusted-proxy-cidrs", " 10.0.0.0/8 , 192.168.1.0/24 ",
                 "uqp.usage.day-offset", "+00:00",
+                "uqp.redis.require-replica-ack", "true",
                 "uqp.auth.cache-size", "500",
-                "uqp.auth.sso.audience", "bi-gateway"));
+                "uqp.auth.sso.audience", "bi-gateway",
+                "uqp.trino.routing-selector.mode", "canary",
+                "uqp.trino.routing-selector.canary-percent", "25"));
 
         assertThat(config.mode()).isEqualTo(Mode.SERVING);
         assertThat(config.configReloadInterval()).isEqualTo(Duration.ofMillis(1500));
         assertThat(config.personTokenTtl()).isEqualTo(Duration.ofHours(8));
         assertThat(config.trustedProxyCidrs()).containsExactly("10.0.0.0/8", "192.168.1.0/24");
         assertThat(config.dayOffset()).isEqualTo(ZoneOffset.UTC);
+        assertThat(config.redisRequireReplicaAck()).isTrue();
         assertThat(config.authCacheSize()).isEqualTo(500);
         assertThat(config.ssoAudience()).isEqualTo("bi-gateway");
+        assertThat(config.trinoRoutingSelectorMode()).isEqualTo(TrinoRoutingSelectorMode.CANARY);
+        assertThat(config.trinoRoutingSelectorCanaryPercent()).isEqualTo(25);
         assertThat(UqpConfig.fromProperties(Map.of("uqp.mode", "ANALYTIC")).mode()).isEqualTo(Mode.ANALYTIC);
+        assertThat(UqpConfig.fromProperties(Map.of("uqp.trino.routing-selector.mode", "SHADOW")).trinoRoutingSelectorMode())
+                .isEqualTo(TrinoRoutingSelectorMode.SHADOW);
+        assertThat(UqpConfig.fromProperties(Map.of("uqp.trino.routing-selector.mode", "ACTIVE")).trinoRoutingSelectorMode())
+                .isEqualTo(TrinoRoutingSelectorMode.ACTIVE);
     }
 
     @Test
@@ -96,6 +110,10 @@ class TestUqpConfig
         assertInvalid("uqp.forward-sign.active-kid", "");
         assertInvalid("uqp.serving.snapshot-source", "redis");
         assertInvalid("uqp.serving.http-api.enabled", "maybe");
+        assertInvalid("uqp.redis.require-replica-ack", "maybe");
+        assertInvalid("uqp.trino.routing-selector.mode", "unknown");
+        assertInvalid("uqp.trino.routing-selector.canary-percent", "-1");
+        assertInvalid("uqp.trino.routing-selector.canary-percent", "101");
     }
 
     @Test
@@ -129,7 +147,7 @@ class TestUqpConfig
         assertThat(analytic.trustedProxyCidrs()).hasSize(4);
         assertThat(analytic.configReloadInterval()).isEqualTo(Duration.ofSeconds(10));
 
-        // As in 02-gateway-serving.yaml (C3): HTTPS snapshot, cache on the PVC, the serving token, no trusted relays
+        // As in 02-gateway-serving.yaml: HTTPS snapshot, cache on the PVC, the serving token, no trusted relays
         UqpConfig serving = UqpConfig.fromProperties(Map.ofEntries(
                 entry("uqp.mode", "serving"),
                 entry("uqp.auth.service-token.key-dir", "/etc/uqp/console-keys"),

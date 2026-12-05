@@ -60,7 +60,7 @@ import static io.trino.gateway.uqp.config.TestServingSnapshotParser.CONSOLE_SNAP
 import static org.assertj.core.api.Assertions.assertThat;
 
 /**
- * gw-auth-serving F05 and F08, meter-parser-cli-deploy F17, C1 and C2: the website entry's configuration store.
+ * The website entry's configuration store.
  */
 class TestUqpServingSnapshotStore
 {
@@ -149,7 +149,7 @@ class TestUqpServingSnapshotStore
         assertThat(store.getSnapshot().version()).isEqualTo("seed-v2");
         assertThat(store.getSource()).contains(Source.SEED);
 
-        // F05: a null body, a missing part and a broken document are refused; the seed stays and the cache is not written
+        // A null body, a missing part and a broken document are refused; the seed stays and the cache is not written
         for (String broken : List.of("null", CONSOLE_SNAPSHOT.replace("\"serviceAccounts\"", "\"accounts\""), "{\"version\": \"x\"")) {
             answer.set(new Answer(200, broken, "\"broken\""));
             store.refreshQuietly();
@@ -265,7 +265,7 @@ class TestUqpServingSnapshotStore
     void aRestartWhileTheConsoleIsDownUsesTheCacheOnTheVolumeNotTheSeed()
             throws Exception
     {
-        // F08 / F17: the seed may still list revoked tokens and old grants
+        // The seed may still list revoked tokens and old grants
         writeSeed(SEED);
         Files.createDirectories(cacheFile().getParent());
         Files.writeString(cacheFile(), CONSOLE_SNAPSHOT.replace("live-0123456789abcdef", "live-7"), StandardCharsets.UTF_8);
@@ -307,11 +307,11 @@ class TestUqpServingSnapshotStore
     void theConsoleIsReadOverHttpsWithTheCaBundleAndTheServingToken()
             throws Exception
     {
-        // C1: the bundle holds two roots; the console's certificate is signed by the second one
+        // The bundle holds two roots; the console's certificate is signed by the second one
         store = store(consoleUrl(), "console");
         store.refreshQuietly();
         assertThat(store.getSource()).contains(Source.CONSOLE);
-        // C2: the serving gateway's own token
+        // The serving gateway's own token
         assertThat(requests.getLast()).containsEntry("Authorization", "Bearer serving-token-1");
 
         // A rotated token is used on the next pull, without a restart
@@ -333,7 +333,7 @@ class TestUqpServingSnapshotStore
     @Test
     void theRefreshNeverThrows()
     {
-        // F05: an exception in the old catch block cancelled the 30 s schedule for good
+        // An exception in the old catch block cancelled the 30 s schedule for good
         store = store("not a url", "console");
         store.refreshQuietly();
         store = store(consoleUrl(), "console");

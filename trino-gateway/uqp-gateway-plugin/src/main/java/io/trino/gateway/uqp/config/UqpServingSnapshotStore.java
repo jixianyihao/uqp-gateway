@@ -24,11 +24,7 @@ import org.weakref.jmx.MBeanExport;
 import org.weakref.jmx.MBeanExporter;
 import org.weakref.jmx.Managed;
 
-import javax.net.ssl.SSLContext;
-import javax.net.ssl.TrustManagerFactory;
-
 import java.io.IOException;
-import java.io.InputStream;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
@@ -37,12 +33,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
-import java.security.KeyStore;
-import java.security.cert.Certificate;
-import java.security.cert.CertificateFactory;
 import java.time.Duration;
-import java.util.Collection;
-import java.util.HashSet;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.Executors;
@@ -253,7 +244,7 @@ public class UqpServingSnapshotStore
         if (!lastEtag.isEmpty()) {
             request.header("If-None-Match", lastEtag);
         }
-        // C2: the serving gateway's own token, read on every pull so a rotated Secret takes effect without a restart
+        // The serving gateway's own token, read on every pull so a rotated Secret takes effect without a restart
         readToken().ifPresent(token -> request.header("Authorization", "Bearer " + token));
 
         HttpResponse<String> response;
@@ -292,7 +283,7 @@ public class UqpServingSnapshotStore
             parsed = ServingSnapshotParser.parse(response.body());
         }
         catch (InvalidSnapshotException e) {
-            // F05: a broken answer is neither used nor written to the cache, and its ETag is not remembered
+            // A broken answer is neither used nor written to the cache, and its ETag is not remembered
             failed("console snapshot refused (" + e.getMessage() + "); keeping " + describeCurrent());
             return;
         }
@@ -385,42 +376,12 @@ public class UqpServingSnapshotStore
         HttpClient.Builder builder = HttpClient.newBuilder().connectTimeout(CONNECT_TIMEOUT);
         if (Files.isRegularFile(caBundle)) {
             try {
-                builder.sslContext(trusting(caBundle));
+                builder.sslContext(PemTrust.from(caBundle));
             }
             catch (Exception e) {
                 log.warn(e, "Cannot read the CA bundle %s; the console's certificate will not be trusted", caBundle);
             }
         }
         return builder.build();
-    }
-
-    /**
-     * Trusts every certificate in the bundle, so both roots work while the platform CA rotates (LLD 8.4).
-     */
-    @VisibleForTesting
-    static SSLContext trusting(Path caBundle)
-            throws Exception
-    {
-        Collection<? extends Certificate> certificates;
-        try (InputStream in = Files.newInputStream(caBundle)) {
-            certificates = CertificateFactory.getInstance("X.509").generateCertificates(in);
-        }
-        if (certificates.isEmpty()) {
-            throw new IOException("no certificate in " + caBundle);
-        }
-        KeyStore trustStore = KeyStore.getInstance(KeyStore.getDefaultType());
-        trustStore.load(null, null);
-        int i = 0;
-        Set<Certificate> seen = new HashSet<>();
-        for (Certificate certificate : certificates) {
-            if (seen.add(certificate)) {
-                trustStore.setCertificateEntry("uqp-ca-" + i++, certificate);
-            }
-        }
-        TrustManagerFactory factory = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm());
-        factory.init(trustStore);
-        SSLContext context = SSLContext.getInstance("TLS");
-        context.init(null, factory.getTrustManagers(), null);
-        return context;
     }
 }

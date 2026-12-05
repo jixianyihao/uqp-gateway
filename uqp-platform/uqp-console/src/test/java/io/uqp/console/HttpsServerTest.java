@@ -39,7 +39,7 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
- * C1: the console serves HTTPS from the PEM files of Secret uqp-console-tls (an EC P-256 PKCS#8 key, as
+ * The console serves HTTPS from the PEM files of Secret uqp-console-tls (an EC P-256 PKCS#8 key, as
  * init-certs-and-secrets.py writes them; PKCS#1 RSA and SEC1 EC keys work too). The certificate is made with the JDK's keytool.
  */
 class HttpsServerTest

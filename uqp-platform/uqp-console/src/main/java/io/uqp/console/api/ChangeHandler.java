@@ -168,8 +168,18 @@ public final class ChangeHandler
 
     private static boolean platformOnly(Restorers.Entry entry, String type, JsonNode detail)
     {
-        return entry.platformOnly() || (QuotaOverrideHandler.TARGET.equals(type) && detail != null
-                && (detail.path("before").hasNonNull("extraConcurrency") || detail.path("after").hasNonNull("extraConcurrency")));
+        if (entry.platformOnly()) {
+            return true;
+        }
+        if (detail == null) {
+            return false;
+        }
+        if (QuotaOverrideHandler.TARGET.equals(type)
+                && (detail.path("before").hasNonNull("extraConcurrency") || detail.path("after").hasNonNull("extraConcurrency"))) {
+            return true;
+        }
+        return ResourceGroupHandler.TARGET.equals(type)
+                && (detail.path("before").path("isDefault").asBoolean(false) || detail.path("after").path("isDefault").asBoolean(false));
     }
 
     static boolean containsMask(JsonNode node)

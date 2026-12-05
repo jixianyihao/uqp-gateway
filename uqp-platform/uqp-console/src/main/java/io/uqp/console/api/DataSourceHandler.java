@@ -11,6 +11,7 @@ import io.uqp.console.http.ApiException;
 import io.uqp.console.http.Json;
 import io.uqp.console.http.Request;
 import io.uqp.console.http.Router;
+import io.uqp.console.tenant.Tenants;
 import io.uqp.console.validation.OneOf;
 import io.uqp.console.validation.Validation;
 import jakarta.validation.Valid;
@@ -156,13 +157,25 @@ public final class DataSourceHandler
 
     private Object list(Request req)
     {
-        if (!req.user().platformAdmin()) {
-            return jdbi.withHandle(h -> Map.of("datasources", h.createQuery("SELECT cid, name, engine FROM uqp_datasource ORDER BY cid")
-                    .mapToMap()
-                    .map(Rows::camelize)
-                    .list()));
+        ConsoleUser user = req.user();
+        if (!user.platformAdmin()) {
+            return jdbi.withHandle(h -> {
+                Map<String, Set<String>> grants = loadGrants(h);
+                List<Map<String, Object>> rows = h.createQuery("SELECT cid, name, engine FROM uqp_datasource ORDER BY cid")
+                        .mapToMap()
+                        .map(Rows::camelize)
+                        .list()
+                        .stream()
+                        .filter(r -> {
+                            Set<String> allowed = grants.get(String.valueOf(r.get("cid")));
+                            return allowed == null || allowed.isEmpty() || allowed.stream().anyMatch(user::canSee);
+                        })
+                        .toList();
+                return Map.of("datasources", rows);
+            });
         }
         return jdbi.withHandle(h -> {
+            Map<String, Set<String>> grants = loadGrants(h);
             Map<String, List<Map<String, Object>>> secrets = new LinkedHashMap<>();
             h.createQuery("SELECT cid, usage_type, secret_version, key_version, updated_at FROM uqp_datasource_secret ORDER BY cid, usage_type")
                     .mapToMap()
@@ -181,13 +194,28 @@ public final class DataSourceHandler
                             """)
                     .mapToMap()
                     .map(r -> {
+                        String cid = r.get("cid").toString();
                         Map<String, Object> m = json(r);
-                        m.put("secrets", secrets.getOrDefault(r.get("cid").toString(), List.of()));
+                        m.put("secrets", secrets.getOrDefault(cid, List.of()));
+                        m.put("authorizedTenants", List.copyOf(grants.getOrDefault(cid, Set.of())));
                         return m;
                     })
                     .list();
             return Map.of("datasources", rows);
         });
+    }
+
+    private static Map<String, Set<String>> loadGrants(Handle h)
+    {
+        Map<String, Set<String>> grants = new LinkedHashMap<>();
+        if (!Sql.tableExists(h, "uqp_datasource_tenant_grant")) {
+            return grants;
+        }
+        h.createQuery("SELECT cid, tenant FROM uqp_datasource_tenant_grant ORDER BY cid, tenant")
+                .mapToMap()
+                .forEach(r -> grants.computeIfAbsent(String.valueOf(r.get("cid")), _ -> new java.util.LinkedHashSet<>())
+                        .add(String.valueOf(r.get("tenant"))));
+        return grants;
     }
 
     static Map<String, Object> json(Map<String, Object> row)
@@ -270,6 +298,29 @@ public final class DataSourceHandler
         if (in.trinoClusterServing() != null) {
             checkTrinoCluster(h, in.trinoClusterServing(), in.engine());
         }
+        List<String> prevGrants = creating ? List.of() : List.copyOf(loadGrants(h).getOrDefault(cid, Set.of()));
+        List<String> nextGrants = prevGrants;
+        if (body.has("authorizedTenants")) {
+            JsonNode gNode = body.get("authorizedTenants");
+            if (gNode == null || gNode.isNull()) {
+                nextGrants = List.of();
+            }
+            else if (!gNode.isArray()) {
+                throw ApiException.invalid("authorizedTenants", "授权租户列表必须为字符串数组");
+            }
+            else {
+                java.util.TreeSet<String> parsed = new java.util.TreeSet<>();
+                for (JsonNode item : gNode) {
+                    if (item == null || !item.isTextual() || item.asText().isBlank()) {
+                        throw ApiException.invalid("authorizedTenants", "授权租户列表中包含空值");
+                    }
+                    String t = item.asText().trim();
+                    Tenants.requireExists(h, t, "authorizedTenants");
+                    parsed.add(t);
+                }
+                nextGrants = List.copyOf(parsed);
+            }
+        }
         if (creating) {
             Sql.insert(h, "uqp_datasource", row);
         }
@@ -279,14 +330,26 @@ public final class DataSourceHandler
                     .bind("cid", cid)
                     .execute();
         }
+        if (body.has("authorizedTenants")) {
+            h.createUpdate("DELETE FROM uqp_datasource_tenant_grant WHERE cid = :cid").bind("cid", cid).execute();
+            for (String t : nextGrants) {
+                h.createUpdate("INSERT INTO uqp_datasource_tenant_grant (cid, tenant) VALUES (:cid, :tenant)")
+                        .bind("cid", cid)
+                        .bind("tenant", t)
+                        .execute();
+            }
+        }
         newSecrets.forEach((usage, secret) -> writeSecret(h, cid, usage, secret));
 
         // updated_at is set by the database, so it is left out of both sides of the change.
         Map<String, Object> before = creating ? null : json(current);
         if (before != null) {
             before.remove("updatedAt");
+            before.put("authorizedTenants", prevGrants);
         }
-        Map<String, Object> detail = AuditLog.change(before, json(row));
+        Map<String, Object> after = json(row);
+        after.put("authorizedTenants", nextGrants);
+        Map<String, Object> detail = AuditLog.change(before, after);
         if (!newSecrets.isEmpty()) {
             detail.put("credentialsSet", List.copyOf(newSecrets.keySet()));
         }

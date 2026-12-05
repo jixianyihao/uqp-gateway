@@ -7,7 +7,7 @@ import yaml
 
 K8S = Path(__file__).resolve().parents[2]
 POLICIES = K8S / "infra" / "10-network-policies.yaml"
-# Manifests whose service URLs this track owns; every URL in them must be allowed by the target's policy.
+# Service URLs configured in application manifests must be allowed by the target workload's NetworkPolicy.
 OWNED = ["apps/01-gateway-analytic.yaml", "apps/02-gateway-serving.yaml", "apps/04-db-adapters.yaml",
          "apps/05-spark-adapter.yaml", "apps/06-sql-parser.yaml", "apps/07-usage-meter.yaml", "apps/08-client.yaml",
          "infra/04-trino.yaml", "infra/08-postgres-setup.yaml", "infra/09-kafka-topics.yaml"]
@@ -25,8 +25,7 @@ REQUIRED = [
     ("uqp-gateway-serving", "uqp-db-adapter-serving", 8080),
     ("uqp-gateway", "uqp-trino", 8080), ("uqp-gateway-serving", "uqp-trino", 8080),
     ("uqp-spark-adapter", "uqp-spark-connect", 15002),
-    *[(src, "uqp-redis", 6379) for src in ("uqp-gateway", "uqp-gateway-serving", "uqp-db-adapter-analytic",
-                                            "uqp-db-adapter-serving", "uqp-spark-adapter", "uqp-usage-meter")],
+    ("uqp-gateway", "uqp-redis", 6379), ("uqp-usage-meter", "uqp-redis", 6379),
     ("uqp-gateway", "uqp-sql-parser", 8090), ("uqp-gateway", "uqp-postgres", 5432),
     ("uqp-trino", "uqp-postgres", 5432), ("uqp-postgres-setup", "uqp-postgres", 5432),
     *[(src, "uqp-kafka", 9092) for src in ("uqp-gateway", "uqp-gateway-serving", "uqp-db-adapter-analytic",
@@ -41,7 +40,11 @@ FORBIDDEN = [
     ("uqp-client", "uqp-gateway", 9404), ("uqp-client", "uqp-gateway-serving", 9404),
     ("uqp-spark-adapter", "uqp-console", 8443), ("uqp-usage-meter", "uqp-console", 8443),
     ("uqp-gateway-serving", "uqp-postgres", 5432),
+    ("uqp-gateway-serving", "uqp-redis", 6379),
     ("uqp-gateway-serving", "uqp-sql-parser", 8090),
+    ("uqp-db-adapter-analytic", "uqp-redis", 6379),
+    ("uqp-db-adapter-serving", "uqp-redis", 6379),
+    ("uqp-spark-adapter", "uqp-redis", 6379),
     ("uqp-trino", "uqp-console", 8443),
 ]
 

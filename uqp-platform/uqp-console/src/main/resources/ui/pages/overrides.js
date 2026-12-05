@@ -32,7 +32,7 @@ export async function render(root) {
   const page = pageHeader(root, {
     title: '临时提额',
     desc: '临时调整资源组上限，或为租户增加指定引擎的并发数，到期自动恢复。',
-    actions: [addBtn],
+    actions: [!state.platformAdmin ? h('a', { class: 'btn btn-text', href: '#/changes' }, '变更记录') : null, addBtn],
   });
   const view = segmented({
     label: '显示哪些',

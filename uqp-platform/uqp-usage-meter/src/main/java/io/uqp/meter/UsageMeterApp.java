@@ -2,6 +2,7 @@ package io.uqp.meter;
 
 import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
+import io.uqp.redis.RedisClients;
 import io.prometheus.metrics.exporter.httpserver.MetricsHandler;
 import org.apache.commons.pool2.impl.GenericObjectPoolConfig;
 import org.apache.kafka.clients.consumer.ConsumerConfig;
@@ -11,13 +12,12 @@ import org.apache.kafka.common.utils.Utils;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import redis.clients.jedis.Connection;
-import redis.clients.jedis.JedisPooled;
 import redis.clients.jedis.UnifiedJedis;
+import redis.clients.jedis.providers.ConnectionProvider;
 
 import java.io.IOException;
 import java.io.OutputStream;
 import java.net.InetSocketAddress;
-import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.time.Clock;
 import java.time.Duration;
@@ -50,17 +50,23 @@ public final class UsageMeterApp
                 .map(String::trim)
                 .filter(s -> !s.isEmpty())
                 .toList();
-        URI redisUri = URI.create(env("UQP_REDIS_URI", "redis://uqp-redis.uqp.svc.cluster.local:6379/0"));
+        String redisUri = env("UQP_REDIS_URI", "redis://uqp-redis.uqp.svc.cluster.local:6379/0");
         ZoneOffset dayOffset = ZoneOffset.of(env("UQP_USAGE_DAY_OFFSET", "+08:00"));
         int port = Integer.parseInt(env("UQP_HEALTH_PORT", "8081"));
 
         Clock clock = Clock.systemUTC();
         GenericObjectPoolConfig<Connection> poolConfig = new GenericObjectPoolConfig<>();
         poolConfig.setMaxTotal(4);
-        UnifiedJedis redis = new JedisPooled(poolConfig, redisUri, 2_000);
+        boolean requireAck = switch (env("UQP_REDIS_REQUIRE_REPLICA_ACK", "false")) {
+            case "true" -> true;
+            case "false" -> false;
+            default -> throw new IllegalArgumentException("UQP_REDIS_REQUIRE_REPLICA_ACK must be true or false");
+        };
+        ConnectionProvider connections = RedisClients.openProvider(redisUri, poolConfig, 2_000);
+        UnifiedJedis redis = new UnifiedJedis(connections);
         KafkaConsumer<String, String> consumer = new KafkaConsumer<>(kafkaConfig);
         MeterMetrics metrics = new MeterMetrics(clock);
-        MeterLoop loop = new MeterLoop(consumer, new UsageStore(redis), metrics, dayOffset, clock);
+        MeterLoop loop = new MeterLoop(consumer, new UsageStore(redis, requireAck ? connections : null), metrics, dayOffset, clock);
         HttpServer http = startHttp(port, loop, metrics);
 
         CountDownLatch closed = new CountDownLatch(1);
@@ -75,8 +81,7 @@ public final class UsageMeterApp
             http.stop(0);
         }, "uqp-usage-meter-shutdown"));
 
-        // Host and port only: the URI may carry a password.
-        log.info("uqp-usage-meter started; topics={} redis={}:{} port={}", topics, redisUri.getHost(), redisUri.getPort(), port);
+        log.info("uqp-usage-meter started; topics={} port={}", topics, port);
         boolean died = false;
         try {
             loop.run(topics);

@@ -40,13 +40,13 @@ class ProductionRendering(unittest.TestCase):
         self.assertEqual(meter["readinessProbe"]["httpGet"], {"port": 8081, "path": "/readyz"})
 
     def test_adapter_deployments_and_redis_consumers(self):
-        consumers = {GATEWAY: "uri", METER: "uri", SERVING: "owner-read-uri",
-                     DB_ANALYTIC: "owner-write-uri", DB_SERVING: "owner-write-uri", SPARK: "owner-write-uri"}
+        consumers = {GATEWAY: "uri", METER: "uri"}
         for (kind, name), workload in self.objects.items():
             if kind != "Deployment":
                 continue
             env = {v["name"]: v for v in workload["spec"]["template"]["spec"]["containers"][0]["env"]}
             self.assertEqual("UQP_REDIS_URI" in env, name in consumers, name)
+            self.assertFalse(any(k.startswith("UQP_REDIS_SENTINEL_") or k == "UQP_REDIS_CA_FILE" for k in env))
             self.assertNotIn("UQP_REDIS_PASSWORD", env)
             if name in consumers:
                 self.assertEqual(env["UQP_REDIS_URI"]["valueFrom"],
@@ -54,7 +54,9 @@ class ProductionRendering(unittest.TestCase):
         for group in (DB_ANALYTIC, DB_SERVING, SPARK):
             spec = self.objects["Deployment", group]["spec"]
             service = self.objects["Service", group]["spec"]
-            self.assertEqual(spec["strategy"]["rollingUpdate"], {"maxUnavailable": 1, "maxSurge": 0})
+            env = {v["name"]: v for v in spec["template"]["spec"]["containers"][0]["env"]}
+            self.assertEqual(spec["strategy"]["rollingUpdate"], {"maxUnavailable": 0, "maxSurge": 1})
+            self.assertEqual(env["UQP_PRE_DRAIN_GRACE_SEC"]["value"], "10")
             self.assertEqual(spec["selector"]["matchLabels"], service["selector"])
             self.assertEqual(service["selector"], {"app": group, "uqp.io/adapter-controller": "deployment"})
             self.assertTrue(service["publishNotReadyAddresses"])
@@ -62,6 +64,47 @@ class ProductionRendering(unittest.TestCase):
             self.assertEqual(service["selector"], spec["template"]["metadata"]["labels"])
             self.assertNotIn("podManagementPolicy", spec)
             self.assertNotIn("serviceName", spec)
+
+    def test_sentinel_credentials_and_ca_are_scoped_to_analytic_gateway_and_meter(self):
+        nodes = [f"redis-{i}.internal:26379" for i in range(3)]
+        consumers = {GATEWAY, METER}
+        for ca in ({}, {"caConfigMap": "team-redis-ca"}):
+            sentinel = {"masterName": "team-master", "nodes": nodes, **ca}
+            objects = render({**self.release, "redisSentinel": sentinel})
+            for obj in (o for o in objects if o["kind"] == "Deployment"):
+                pod = obj["spec"]["template"]["spec"]
+                container, = pod["containers"]
+                env = {e["name"]: e for e in container["env"]}
+                name = obj["metadata"]["name"]
+                if name in consumers:
+                    self.assertEqual(env["UQP_REDIS_SENTINEL_NODES"]["value"], ",".join(nodes))
+                    self.assertEqual(env["UQP_REDIS_SENTINEL_MASTER"]["value"], "team-master")
+                    for suffix in ("USER", "PASSWORD"):
+                        self.assertEqual(env["UQP_REDIS_SENTINEL_" + suffix]["valueFrom"],
+                                         {"secretKeyRef": {"name": "uqp-redis-secret", "key": "sentinel-" + suffix.lower()}})
+                    base = self.objects["Deployment", name]["spec"]["template"]["spec"]["containers"][0]["env"]
+                    self.assertEqual(env["UQP_REDIS_URI"], next(e for e in base if e["name"] == "UQP_REDIS_URI"))
+                else:
+                    self.assertFalse(any(k.startswith("UQP_REDIS_SENTINEL_") for k in env))
+                ca_volumes = [v for v in pod["volumes"] if v["name"] == "redis-ca"]
+                ca_mounts = [m for m in container.get("volumeMounts", []) if m["name"] == "redis-ca"]
+                if ca and name in consumers:
+                    self.assertEqual(env["UQP_REDIS_CA_FILE"]["value"], "/etc/uqp/redis-ca/ca.crt")
+                    self.assertEqual(ca_volumes, [{"name": "redis-ca", "configMap": {
+                        "name": "team-redis-ca", "items": [{"key": "ca.crt", "path": "ca.crt"}]}}])
+                    self.assertEqual(ca_mounts, [{"name": "redis-ca", "mountPath": "/etc/uqp/redis-ca", "readOnly": True}])
+                else:
+                    self.assertNotIn("UQP_REDIS_CA_FILE", env)
+                    self.assertEqual((ca_volumes, ca_mounts), ([], []))
+
+    def test_sentinel_settings_reject_incomplete_or_ambiguous_deployments(self):
+        nodes = ["redis-0:26379", "redis-1:26379", "redis-2:26379"]
+        for cfg in (None, {"nodes": nodes}, {"masterName": "m"}, {"masterName": "m", "nodes": nodes[:2]},
+                    {"masterName": "", "nodes": nodes}, {"masterName": "m", "nodes": [*nodes[:2], "REDIS-1.:26400"]},
+                    {"masterName": "m", "nodes": [*nodes[:2], "redis-2:99999"]},
+                    {"masterName": "m", "nodes": nodes, "caConfigMap": "../ca"}):
+            with self.subTest(config=cfg), self.assertRaises(ValueError):
+                render({**self.release, "redisSentinel": cfg})
 
     def test_meter_can_subscribe_to_recovery_and_audit_topics(self):
         for (kind, name), workload in self.objects.items():
@@ -102,6 +145,24 @@ class ProductionRendering(unittest.TestCase):
             with self.subTest(counts=counts), self.assertRaises(ValueError):
                 render({**self.release, "replicas": counts})
 
+    def test_replica_ack_is_optional_and_applies_to_analytic_gateway_and_meter(self):
+        key = "uqp.redis.require-replica-ack"
+        for enabled in (True, False):
+            objects = render({**self.release, "redisRequireReplicaAck": enabled})
+            for obj in objects:
+                if obj["kind"] == "ConfigMap":
+                    server = yaml.safe_load(obj["data"]["config.yaml"])["serverConfig"]
+                    expected = "true" if enabled and server["uqp.mode"] == "analytic" else None
+                    self.assertEqual(server.get(key), expected)
+                if obj["kind"] == "Deployment":
+                    container, = obj["spec"]["template"]["spec"]["containers"]
+                    entries = [e for e in container["env"] if e["name"] == "UQP_REDIS_REQUIRE_REPLICA_ACK"]
+                    expected = [{"name": "UQP_REDIS_REQUIRE_REPLICA_ACK", "value": "true"}]
+                    self.assertEqual(entries, expected if enabled and obj["metadata"]["name"] == METER else [])
+        for invalid in ("true", 1, None):
+            with self.subTest(invalid=invalid), self.assertRaisesRegex(ValueError, "must be a boolean"):
+                render({**self.release, "redisRequireReplicaAck": invalid})
+
     def test_gateway_configuration_and_mounted_properties(self):
         for name, mode in ((GATEWAY, "analytic"), (SERVING, "serving")):
             content = self.objects["ConfigMap", "uqp-gateway-" + mode + "-config"]["data"]["config.yaml"]
@@ -113,12 +174,14 @@ class ProductionRendering(unittest.TestCase):
             punctuation = 'P@ss: # [a]"\\'
             config = yaml.safe_load(re.sub(r"\$\{ENV:\w+}", lambda _: punctuation, content))
             server = config["serverConfig"]
-            self.assertEqual(server["uqp.redis.uri"], punctuation)
+            self.assertNotIn("uqp.redis.require-replica-ack", server)
             self.assertEqual(server["uqp.kafka.client-config-file"], "/etc/uqp/kafka/client.properties")
             if mode == "analytic":
+                self.assertEqual(server["uqp.redis.uri"], punctuation)
                 self.assertEqual(config["dataStore"]["password"], punctuation)
                 self.assertNotIn("uqp.serving.trino-protocol.require-single-coordinator", server)
             else:
+                self.assertNotIn("uqp.redis.uri", server)
                 self.assertEqual(server["uqp.serving.trino-protocol.require-single-coordinator"], "true")
                 self.assertNotIn("uqp.serving.snapshot-fallback-file", server)
                 self.assertNotIn("dataStore", config)

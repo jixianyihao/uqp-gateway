@@ -43,7 +43,7 @@ class TestTrinoSqlAnalyzer
     @Test
     void mergeIsAWriteOnItsTargetWithOrWithoutAlias()
     {
-        // UQP-GW-02: the aliased form is the documented one and must not degrade to a read
+        // The aliased form is the documented one and must not degrade to a read
         for (String sql : List.of(
                 "MERGE INTO lake.finance.ledger t USING (SELECT 1 AS id) s ON t.id = s.id WHEN MATCHED THEN DELETE",
                 "MERGE INTO lake.finance.ledger AS t USING lake.finance.staging s ON t.id = s.id WHEN MATCHED THEN UPDATE SET amount = s.amount",
@@ -69,7 +69,6 @@ class TestTrinoSqlAnalyzer
     @Test
     void createTableCannotPointAtExistingFiles()
     {
-        // UQP-GW-04
         assertRejected("CREATE TABLE lake.sandbox.x (id bigint) WITH (external_location = 's3a://warehouse/hr.db/salaries/', format = 'ORC')", "UNSUPPORTED_STATEMENT");
         assertRejected("CREATE TABLE lake.sandbox.x WITH (location = 's3://warehouse/hr') AS SELECT 1 AS id", "UNSUPPORTED_STATEMENT");
         assertRejected("CREATE TABLE lake.sandbox.y (LIKE lake.hr.salaries INCLUDING PROPERTIES)", "UNSUPPORTED_STATEMENT");
@@ -85,7 +84,6 @@ class TestTrinoSqlAnalyzer
     @Test
     void inlineSessionAndFunctionsCannotBypassTheGateway()
     {
-        // UQP-GW-07
         assertRejected("WITH SESSION query_max_run_time = '7d', resource_overcommit = true SELECT * FROM lake.big.t", "SESSION_PROPERTY_DENIED");
         assertRejected("WITH SESSION query_max_memory = '1PB' SELECT 1", "SESSION_PROPERTY_DENIED");
         assertRejected("WITH FUNCTION meaning() RETURNS bigint RETURN 42 SELECT meaning()", "UNSUPPORTED_STATEMENT");
@@ -97,7 +95,6 @@ class TestTrinoSqlAnalyzer
     @Test
     void sessionStatements()
     {
-        // UQP-GW-29
         assertRejected("SET SESSION query_max_run_time = '2h'", "SESSION_PROPERTY_DENIED");
         assertRejected("SET SESSION uqp_max_result_rows = 1", "SESSION_PROPERTY_DENIED");
         AnalysisResult set = analyze("SET SESSION join_distribution_type = 'BROADCAST'");

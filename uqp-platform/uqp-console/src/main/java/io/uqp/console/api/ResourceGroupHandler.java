@@ -240,6 +240,12 @@ public final class ResourceGroupHandler
         Map<String, Object> row = in.toRow(name, tenant);
         boolean wasDefault = Rows.intOr(current.get("is_default"), 0) == 1;
         boolean nowDefault = Rows.intOr(row.get("is_default"), 0) == 1;
+        if (wasDefault && !user.platformAdmin()) {
+            throw ApiException.forbidden("PLATFORM_ADMIN_ONLY", "租户默认资源组配额仅平台管理员可修改；如需调整，请在「我的资源」提交配额申请");
+        }
+        if (!wasDefault && nowDefault && !user.platformAdmin()) {
+            throw ApiException.forbidden("PLATFORM_ADMIN_ONLY", "切换默认资源组仅平台管理员可操作");
+        }
         if (wasDefault && !nowDefault) {
             throw ApiException.invalid("isDefault", "不能直接取消默认资源组：把本租户的另一个资源组设为默认后，这个组会自动取消默认");
         }

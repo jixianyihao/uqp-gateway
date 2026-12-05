@@ -28,6 +28,8 @@ Console 完成迁移后，执行[首次拓扑初始化](#首次接入的元数�
 | 历史用量 | 默认关闭。设置 `archive.enabled: true` 和 `archive.image` 的完整 digest，启用 UQP 归档 CronJob。默认每五分钟消费公共 Kafka，批量提交 Iceberg；归档使用独立的持久 checkpoint。 |
 | 可选的 Spark executor CPU | 在已启用的归档作业上设置 `archive.stageCPU.enabled: true`。租户 Driver 启用 listener，归档设置中提供 `UQP_STAGE_CPU_TABLE` 及独立的 `UQP_STAGE_CPU_CHECKPOINT`。[Driver 和归档接入](../usage-archive/README.md#spark-connect-在线-stage-cpu) |
 
+Chart 0.3.0 支持原生 Redis Sentinel。使用这版 Gateway、Adapter 和 Meter 镜像，将 [Sentinel 客户端配置](redis-sentinel.example.yaml) 作为最后一份 values 同时传给 lint、template 和 upgrade。把三个 Pod 域名改为现场域名，保留 `redisRequireReplicaAck: true`。服务端安装、从现有 Redis 迁移及全量重建流程见[无 PVC Sentinel 运行手册](../../../docs/redis-sentinel-production.md)。
+
 归档默认引用已有的 ConfigMap `uqp-usage-archive-settings` 和 Secret `uqp-usage-archive-config`、`uqp-usage-archive-s3`。ConfigMap 提供 `ARCHIVE_SOURCE_ID`、`ARCHIVE_TABLE`、`ARCHIVE_BROKERS`、`ARCHIVE_CHECKPOINT`。两个 Secret 分别提供 Spark/Kafka 客户端配置和 S3 凭据。归档表和 checkpoint 使用环境自己的 HMS 与 S3。[归档镜像、权限与存储设置](../usage-archive/README.md)
 
 从曾同时消费 Kafka 和 S3 收据的旧 CronJob 切换时，先停止新增收据，让旧作业处理完积压，暂停调度并等活动 Job 退出。保留旧 checkpoint，在原 `ARCHIVE_SOURCE_ID` 和历史表上为 Kafka 单源任务分配新的 `ARCHIVE_CHECKPOINT`。新作业从 Kafka 仍保留的记录重放，Iceberg 按查询键去重；切换前核对主题保留期覆盖尚未归档的记录。沿用旧双源 checkpoint 会触发来源校验并使作业退出。使用引擎原生指标补录的部署可继续在归档 ConfigMap 指定 `UQP_ARCHIVE_PROFILE_PLAN`。
@@ -49,11 +51,11 @@ Chart 包中已包含基础对象，安装现场只需 Helm 和集群访问权�
 
 ## Adapter 迁移
 
-Chart 0.2.0 把分析 DB、网站 DB 和 Spark 三组 Adapter 由 StatefulSet 改为 Deployment。每条新查询先在公共 Redis 登记执行进程，然后才提交 SQL。查询进行中若客户端或 Gateway 切换实例，取页、重试末页、取消都回到原执行进程。原 Pod 被替换后，该查询明确失败。新旧 Adapter 镜像、Gateway 镜像和 Chart 版本应作为同一发布组合核验。
+Chart 0.2.0 起把分析 DB、网站 DB 和 Spark 三组 Adapter 由 StatefulSet 改为 Deployment。每条新查询在签发 `queryId` 时嵌入当前进程的 128 位 `bootId` 与 `groupSlug`，不依赖 Redis。查询进行中若客户端或 Gateway 切换实例，Gateway 直接通过该组的 Headless DNS 与 `/livez` 定位 `bootId` 对应的 Pod IP，取页、重试末页、取消都回到原执行进程；原 Pod 退出后返回 `410 ADAPTER_OWNER_GONE`。三个 Adapter Deployment 均采用 `maxSurge: 1, maxUnavailable: 0`（滚动排空期间短暂存在 `N+1` 副本连接余量），并配合 10 秒排空前 `/readyz` 宽限期（`UQP_PRE_DRAIN_GRACE_SEC=10`）与 Gateway 侧 8 秒新 `bootId` DNS 传播宽限期，避免滚动发布期间的提交抖动与误判 `410`。新旧 Adapter 镜像、Gateway 镜像和 Chart 版本应作为同一发布组合核验。
 
 首次安装直接使用上面的 Helm 命令。从 0.1.0 迁移时为 Adapter 查询安排维护窗口。仅依靠 kube rollout 不能保留 JDBC 游标。
 
-1. 记录 `helm history` 的旧 revision、旧镜像及完整 values。把支持 Redis 归属的新 Gateway 和 Adapter 镜像 digest 填入发布文件，并在原 `uqp-redis-secret` 增加 `owner-read-uri` 和 `owner-write-uri`。暂缓 GitOps 自动同步。关闭三组的新提交，保留旧分页和取消入口，逐 Pod 核对 `activeQueries` 和 `cachedResultBytes` 已归零。
+1. 记录 `helm history` 的旧 revision、旧镜像及完整 values。把支持 Deployment `bootId` 路由的新 Gateway 和 Adapter 镜像 digest 填入发布文件（无需修改 `uqp-redis-secret`）。暂缓 GitOps 自动同步。关闭三组的新提交，保留旧分页和取消入口，逐 Pod 核对 `activeQueries` 和 `cachedResultBytes` 已归零。
 2. 缩容原三个 StatefulSet 并等待旧 Pod 全部退出。Headless Service、外部 Secret、PG 组记录继续供原命名空间使用。
 3. 用全套 values 升级 Helm release，等待 Gateway 和所有 Adapter 就绪。对三个池分别提交多页查询，从第二个 Gateway 拉下一页并取消。确认旧 Pod 退出、查询归属和错误行为后恢复新提交。
 
@@ -73,7 +75,7 @@ Helm 连集群发布时需要在此命名空间读取 StatefulSet；发现旧控
 
 2026-12-04 在独立 Kubernetes 1.36.1 集群用 Helm 4.3.2 验证了全新安装、升级、回滚和 0.1.0 ↔ 0.2.0 迁移。三个旧控制器有副本或有残留 Pod 时，升级按预期被拒绝。两个命名空间共检查九个 revision，每次都用真实 Parser 的 HTTP 接口解析出 `sales.orders`。其余七个工作负载在该集群验证了资源规格；生产连通性由放量前的五引擎探针覆盖。Helm 3.22.1 与 4.3.2 均通过本地打包和渲染回归。
 
-另一次运行时验收使用三个真实 Gateway、两个池共三个 DB Adapter、MySQL 8.4 和 Redis 7。Redis 停机后，冷启动的 Gateway 仍能完成 320 行、7 页、约 5 MiB 的既有查询。拒绝的新查询返回 `503 ADAPTER_OWNER_UNAVAILABLE`，MySQL 日志中执行次数为 0。替换原 Adapter 后，该查询返回 `410 ADAPTER_OWNER_GONE`，另一池继续取页。四条已接纳 SQL 各只执行一次，同页、末页重取以及跨 Gateway 取消也通过。该测试用隔离 Docker DNS 模拟 Headless Service，现场需另验托管 Redis 主从切换。[复现脚本](tests/real_adapter_owner.py)
+另一次运行时验收使用三个真实 Gateway、两个池共三个 DB Adapter 和 MySQL 8.4（零 Redis 依赖）。冷启动的 Gateway 通过 `queryId` 内的 `bootId` 与 Headless `/livez` 发现，能够完成 320 行、7 页、约 5 MiB 的既有查询。替换原 Adapter 后，该查询返回 `410 ADAPTER_OWNER_GONE`，另一池继续取页。所有已接纳 SQL 各只执行一次，同页、末页重取以及跨 Gateway 取消也通过。该测试用隔离 Docker DNS 模拟 Headless Service。[复现脚本](tests/real_adapter_owner.py)
 
 ## 从源码构建
 
@@ -101,8 +103,8 @@ mvn -B -f uqp-platform/pom.xml -pl bd-cli -am clean package
 ```sh
 python uqp-platform/deploy/k8s-production/release.py build \
   --repo . --rev release/uqp-20261203.2 --tag uqp-20261203.2 \
-  --output /handoff/uqp-20261203.2/artifacts --save-images
-python uqp-platform/deploy/k8s-production/release.py verify /handoff/uqp-20261203.2/artifacts
+  --output /var/tmp/uqp-release/artifacts --save-images
+python uqp-platform/deploy/k8s-production/release.py verify /var/tmp/uqp-release/artifacts
 ```
 
 `artifacts/` 内含五个服务的发布清单、无内置开发 CA 的可运行 `bd-cli.jar`、`SHA256SUMS`，以及选择 `--save-images` 时生成的单个 `images.tar`。发布清单分别记录提交、tree、本地镜像标识、平台 manifest、应用载荷及 CLI 散列。镜像归档和 JAR 以本次收据为准，不同构建时刻可能产生不同的摘要。
@@ -200,7 +202,7 @@ kafka-consumer-groups.sh --bootstrap-server "$UQP_KAFKA_BOOTSTRAP_SERVERS" --com
 
 | 同一命名空间内的已有对象 | 键或文件 |
 | --- | --- |
-| Secret `uqp-postgres-secret`、`uqp-redis-secret` | PG 使用 `password`。Redis 的 `uri` 用于分析 Gateway 和 Meter，`owner-read-uri` 用于网站 Gateway 读查询归属，`owner-write-uri` 用于 Adapter 登记及续期。三个 URI 都指向相同 Redis 逻辑库，携带各角色的 URL 编码凭据。 |
+| Secret `uqp-postgres-secret`、`uqp-redis-secret` | PG 使用 `password`。Redis 仅需 `uri`（携带分析 Gateway 与 Meter 共用的 URL 编码凭据，指向同一逻辑库）；网站 Gateway 与三个 Adapter 池不连接 Redis。 |
 | Secret `uqp-console-trino-rg` | `url`、`user`、`password`，连接已建表的 Trino 资源组库。目标 Trino 需使用该资源组库。 |
 | Secret `uqp-gateway-tls`、`uqp-console-tls` | 网关使用合并 PEM `server.pem`；Console 使用 `tls.crt`、`tls.key`。证书 SAN 应覆盖实际客户端名称及内部调用所用的 `uqp-gateway.<namespace>.svc`、`uqp-console.<namespace>.svc`。 |
 | ConfigMap `uqp-ca-bundle` | `ca.crt` 为内部 HTTPS 调用的信任 CA。 |

@@ -2,6 +2,7 @@ package io.uqp.console;
 
 import com.zaxxer.hikari.HikariConfig;
 import com.zaxxer.hikari.HikariDataSource;
+import io.uqp.console.api.ApprovalHandler;
 import io.uqp.console.api.AuditLog;
 import io.uqp.console.api.ChangeHandler;
 import io.uqp.console.api.DataSourceHandler;
@@ -19,6 +20,7 @@ import io.uqp.console.api.SessionHandler;
 import io.uqp.console.api.TenantHandler;
 import io.uqp.console.api.TrinoBackendHandler;
 import io.uqp.console.api.TrinoBackstopHandler;
+import io.uqp.console.api.TrinoRoutingHandler;
 import io.uqp.console.api.UsageHandler;
 import io.uqp.console.auth.AccessGuard;
 import io.uqp.console.auth.ConsoleUsers;
@@ -116,7 +118,7 @@ public final class ConsoleApp
         EnterpriseDirectory directory = new EnterpriseDirectory(config.hrUrl(), config.authzUrl(), plainHttp);
 
         Javalin server = WebServer.create(guard::check,
-                router -> routes(router, config, jdbi, crypto, tokens, gateway, sessions, sso, directory, backstop),
+                router -> routes(router, config, jdbi, crypto, tokens, gateway, sessions, sso, directory, backstop, internalTokens, plainHttp),
                 https);
         server.start();
         log.info("uqp-console listening on HTTPS port {}; console admins: {}", config.port(), config.admins());
@@ -142,6 +144,23 @@ public final class ConsoleApp
             EnterpriseDirectory directory,
             TrinoBackstopWriter backstop)
     {
+        routes(router, config, jdbi, crypto, tokens, gateway, sessions, sso, directory, backstop, null, null);
+    }
+
+    static void routes(
+            Router router,
+            ConsoleConfig config,
+            Jdbi jdbi,
+            SecretCrypto crypto,
+            ServiceTokenService tokens,
+            GatewayClient gateway,
+            SessionService sessions,
+            SsoClient sso,
+            EnterpriseDirectory directory,
+            TrinoBackstopWriter backstop,
+            InternalTokens internalTokens,
+            HttpClient plainHttp)
+    {
         Map<String, String> health = Map.of("status", "ok", "service", "uqp-console");
         router.get("/healthz", PUBLIC, _ -> health)
                 .get("/readyz", PUBLIC, _ -> configDatabaseReady(jdbi)
@@ -154,23 +173,28 @@ public final class ConsoleApp
         AuditLog audit = new AuditLog();
         Restorers restorers = new Restorers();
         ResourceGroupHandler groups = new ResourceGroupHandler(jdbi, audit);
+        TenantHandler tenantHandler = new TenantHandler(jdbi, audit, groups, directory);
+        QuotaOverrideHandler quotaOverrides = new QuotaOverrideHandler(jdbi, audit);
+        ProtectionHandler protection = new ProtectionHandler(jdbi, audit);
         new SessionHandler(sessions, new ConsoleUsers(jdbi, sessions::isPlatformAdmin), sso, config.configReloadSeconds(), config.usageDayOffset()).register(router);
         new OverviewHandler(jdbi, gateway, config.configReloadSeconds()).register(router);
-        new TenantHandler(jdbi, audit, groups).register(router, restorers);
+        tenantHandler.register(router, restorers);
         groups.register(router, restorers);
         new RuleHandler(jdbi, audit, directory, config.usageDayOffset(), Clock.systemUTC()).register(router, restorers);
-        new QuotaOverrideHandler(jdbi, audit).register(router, restorers);
+        quotaOverrides.register(router, restorers);
         new UsageHandler(jdbi, audit, gateway).register(router);
-        new ProtectionHandler(jdbi, audit).register(router, restorers);
+        protection.register(router, restorers);
         new NetworkHandler(jdbi, audit).register(router, restorers);
         TrinoBackstopHandler backstopNumbers = new TrinoBackstopHandler(jdbi, audit, backstop);
         backstopNumbers.register(router, restorers);
         new TrinoBackendHandler(gateway, jdbi, audit, backstopNumbers).register(router);
+        new TrinoRoutingHandler(jdbi, audit, directory, plainHttp, config.usageDayOffset(), Clock.systemUTC()).register(router, restorers);
+        new ApprovalHandler(jdbi, audit, tenantHandler, groups, quotaOverrides, protection).register(router);
         new ServiceAccountHandler(jdbi, audit, tokens).register(router, restorers);
         new PersonRevocationHandler(jdbi, audit).register(router);
         new DataSourceHandler(jdbi, audit, crypto).register(router, restorers);
         new ChangeHandler(jdbi, audit, restorers).register(router);
-        new InternalHandler(jdbi, crypto).register(router);
+        new InternalHandler(jdbi, crypto, internalTokens).register(router);
     }
 
     private static boolean configDatabaseReady(Jdbi jdbi)

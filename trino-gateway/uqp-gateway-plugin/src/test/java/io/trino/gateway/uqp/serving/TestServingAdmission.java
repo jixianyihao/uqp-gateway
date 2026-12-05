@@ -38,7 +38,7 @@ class TestServingAdmission
     @Test
     void theGuardRuleBecomesSessionLimitsPerEngine()
     {
-        // C5: row and byte caps only for database adapters; Trino only its run-time limit
+        // Row and byte caps only for database adapters; Trino only its run-time limit
         assertThat(ServingAdmission.sessionLimits(EngineType.MYSQL, RULE, 15)).containsExactly(
                 Map.entry("query_max_run_time", "15s"),
                 Map.entry("uqp_max_result_rows", "10000"),

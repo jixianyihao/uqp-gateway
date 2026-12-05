@@ -91,4 +91,18 @@ class InternalTokensTest
         assertEquals(Set.of(), tokens.callersOf("Bearer old"));
         assertEquals(Set.of(Caller.SERVING), tokens.callersOf("Bearer new"));
     }
+
+    @Test
+    void poolScopedAdapterTokensIdentifyTheirDedicatedPool(@TempDir Path dir)
+            throws Exception
+    {
+        Files.writeString(dir.resolve("adapter"), "shared-token\n");
+        Files.writeString(dir.resolve("adapter-db-flagship-1"), "flagship-pool-token\n");
+        InternalTokens tokens = new InternalTokens(dir, Clock.fixed(T0, ZoneOffset.UTC));
+        assertEquals(Set.of(Caller.ADAPTER), tokens.callersOf("Bearer shared-token"));
+        assertTrue(tokens.adapterPoolOf("Bearer shared-token").isEmpty());
+        assertEquals(Set.of(Caller.ADAPTER), tokens.callersOf("Bearer flagship-pool-token"));
+        assertEquals("db-flagship-1", tokens.adapterPoolOf("Bearer flagship-pool-token").orElseThrow());
+        assertTrue(tokens.adapterPoolOf("Bearer wrong").isEmpty());
+    }
 }

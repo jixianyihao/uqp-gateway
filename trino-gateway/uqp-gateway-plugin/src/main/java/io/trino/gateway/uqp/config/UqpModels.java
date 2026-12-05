@@ -13,6 +13,8 @@
  */
 package io.trino.gateway.uqp.config;
 
+import io.trino.gateway.uqp.config.UqpConfig.TrinoRoutingSelectorMode;
+
 import java.time.Instant;
 import java.util.List;
 import java.util.Map;
@@ -100,12 +102,42 @@ public final class UqpModels
      * A tenant ({@code uqp_tenant}, LLD 11.1). A quota is the most business-table queries the tenant may run at once on
      * that engine, whatever forwarding group or Spark pool they use; 0 runs none (it never means "no limit").
      */
-    public record TenantMeta(String id, int trinoQuota, int sparkQuota)
+    public record TenantMeta(String id, int trinoQuota, int sparkQuota, String vipTier)
     {
         /**
          * The tenant every account and resource group belongs to unless the console says otherwise; it always exists.
          */
         public static final String PUBLIC = "public";
+
+        public TenantMeta(String id, int trinoQuota, int sparkQuota)
+        {
+            this(id, trinoQuota, sparkQuota, "NONE");
+        }
+
+        public TenantMeta
+        {
+            vipTier = (vipTier == null || vipTier.isBlank()) ? "NONE" : vipTier.trim().toUpperCase(java.util.Locale.ENGLISH);
+        }
+    }
+
+    /**
+     * Hot-reloaded Trino routing selector policy from {@code uqp_trino_routing_policy}.
+     */
+    public record TrinoRoutingPolicyMeta(
+            TrinoRoutingSelectorMode mode,
+            int canaryPercent,
+            String externalUrl,
+            int timeoutMs)
+    {
+        public static final TrinoRoutingPolicyMeta DEFAULT = new TrinoRoutingPolicyMeta(TrinoRoutingSelectorMode.OFF, 0, "", 150);
+
+        public TrinoRoutingPolicyMeta
+        {
+            mode = mode == null ? TrinoRoutingSelectorMode.OFF : mode;
+            canaryPercent = Math.clamp(canaryPercent, 0, 100);
+            externalUrl = externalUrl == null ? "" : externalUrl.trim();
+            timeoutMs = Math.clamp(timeoutMs <= 0 ? 150 : timeoutMs, 10, 10_000);
+        }
     }
 
     public enum TenantMemberKind
@@ -226,8 +258,37 @@ public final class UqpModels
             Map<String, TenantMeta> tenants,
             Map<TenantMember, String> tenantMembers,
             QueryCeiling queryCeiling,
-            TenantConcurrencyPolicy tenantConcurrency)
+            TenantConcurrencyPolicy tenantConcurrency,
+            TrinoRoutingPolicyMeta trinoRoutingPolicy)
     {
+        public AnalyticSnapshot(
+                Map<String, DataSourceMeta> dataSourcesByCid,
+                Map<String, DataSourceMeta> dataSourcesByCatalog,
+                Map<String, AdapterGroupMeta> adapterGroupsByName,
+                Map<String, AdapterGroupMeta> adapterGroupsBySlug,
+                Map<String, AdapterGroupMeta> adapterGroupsBySparkPool,
+                Map<String, ServiceAccountMeta> serviceAccounts,
+                Set<String> revokedJtis,
+                Map<String, String> tokenLevelsByJti,
+                Map<String, Instant> personRevokedBefore,
+                Map<String, ResourceGroupMeta> resourceGroups,
+                List<RgRuleMeta> rgRules,
+                List<QuotaOverrideMeta> quotaOverrides,
+                Map<String, Integer> sparkPoolMaxConcurrency,
+                Map<String, Integer> adapterCaps,
+                List<GuardRuleMeta> guardRules,
+                List<String> allowedNetworksAnalytic,
+                Map<String, TenantMeta> tenants,
+                Map<TenantMember, String> tenantMembers,
+                QueryCeiling queryCeiling,
+                TenantConcurrencyPolicy tenantConcurrency)
+        {
+            this(dataSourcesByCid, dataSourcesByCatalog, adapterGroupsByName, adapterGroupsBySlug, adapterGroupsBySparkPool,
+                    serviceAccounts, revokedJtis, tokenLevelsByJti, personRevokedBefore, resourceGroups, rgRules, quotaOverrides,
+                    sparkPoolMaxConcurrency, adapterCaps, guardRules, allowedNetworksAnalytic, tenants, tenantMembers, queryCeiling,
+                    tenantConcurrency, TrinoRoutingPolicyMeta.DEFAULT);
+        }
+
         public AnalyticSnapshot(
                 Map<String, DataSourceMeta> dataSourcesByCid,
                 Map<String, DataSourceMeta> dataSourcesByCatalog,
@@ -252,20 +313,21 @@ public final class UqpModels
             this(dataSourcesByCid, dataSourcesByCatalog, adapterGroupsByName, adapterGroupsBySlug, adapterGroupsBySparkPool,
                     serviceAccounts, revokedJtis, tokenLevelsByJti, personRevokedBefore, resourceGroups, rgRules, quotaOverrides,
                     sparkPoolMaxConcurrency, adapterCaps, guardRules, allowedNetworksAnalytic, tenants, tenantMembers, queryCeiling,
-                    TenantConcurrencyPolicy.EMPTY);
+                    TenantConcurrencyPolicy.EMPTY, TrinoRoutingPolicyMeta.DEFAULT);
         }
 
         public static final AnalyticSnapshot EMPTY = new AnalyticSnapshot(
                 Map.of(), Map.of(), Map.of(), Map.of(), Map.of(), Map.of(),
                 Set.of(), Map.of(), Map.of(), Map.of(), List.of(), List.of(),
                 Map.of(), Map.of(), List.of(), List.of(), Map.of(), Map.of(), QueryCeiling.NONE,
-                new TenantConcurrencyPolicy(Map.of(), Set.of(), false));
+                new TenantConcurrencyPolicy(Map.of(), Set.of(), false), TrinoRoutingPolicyMeta.DEFAULT);
 
         public AnalyticSnapshot withTenantConcurrency(TenantConcurrencyPolicy policy)
         {
             return new AnalyticSnapshot(dataSourcesByCid, dataSourcesByCatalog, adapterGroupsByName, adapterGroupsBySlug, adapterGroupsBySparkPool,
                     serviceAccounts, revokedJtis, tokenLevelsByJti, personRevokedBefore, resourceGroups, rgRules, quotaOverrides,
-                    sparkPoolMaxConcurrency, adapterCaps, guardRules, allowedNetworksAnalytic, tenants, tenantMembers, queryCeiling, policy);
+                    sparkPoolMaxConcurrency, adapterCaps, guardRules, allowedNetworksAnalytic, tenants, tenantMembers, queryCeiling,
+                    policy, trinoRoutingPolicy);
         }
     }
 

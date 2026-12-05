@@ -406,7 +406,7 @@ public class UqpAuthService
         if (workloads.isEmpty() || !workloads.stream().allMatch("SERVING"::equalsIgnoreCase)) {
             throw new AuthFailureException(403, "WRONG_ENTRY", "网站入口只接受负载类型为 SERVING 的服务账号", clientIp);
         }
-        // F07: the snapshot lists only ACTIVE SERVING accounts, so a disabled or deleted account stops at once
+        // The snapshot lists only ACTIVE SERVING accounts, so a disabled or deleted account stops at once
         ServingAccount registered = snap.serviceAccounts().get(account);
         if (registered == null || !registered.isActiveServing()) {
             throw new AuthFailureException(401, "REVOKED", "服务账号 " + account + " 不是在用的网站账号（没有登记、已停用或已改成其他负载类型）", clientIp);

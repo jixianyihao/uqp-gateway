@@ -129,16 +129,32 @@ export async function render(root, ctx) {
     }
 
     const c = ov.counts || {};
+    const pending = Number(ov.pendingApprovals ?? c.pendingApprovals ?? 0);
+    const routingMode = ov.trinoRoutingMode || 'OFF';
     const foot = h('p', { class: 'board-foot' },
-      countLink(c.serviceAccounts, '个服务账号', 'service-accounts'),
-      countLink(c.activeTokens, '个有效 token', 'service-accounts'),
+      countLink(c.serviceAccounts, '个服务账号', 'accounts'),
+      countLink(c.activeTokens, '个有效 token', 'accounts'),
       state.platformAdmin ? countLink(c.dataSources, '个数据源', 'datasources') : null,
-      countLink(c.activeOverrides, '条生效中的临时提额', 'overrides'));
+      countLink(c.activeOverrides, '条生效中的临时提额', 'overrides'),
+      countLink(pending, '条待审批申请', state.platformAdmin ? 'changes?tab=approvals' : 'my-resources'),
+      h('a', { href: '#/trino-routing' }, `Trino 路由策略：${routingMode}`));
+
+    const notices = attentionItems(groups, tenants, pools, reload);
+    if (pending > 0) {
+      notices.unshift({
+        level: 'warn',
+        text: `有 ${fmtNum(pending)} 条资源与配额申请待审批`,
+        action: {
+          label: state.platformAdmin ? '去审批' : '查看申请',
+          onClick: () => (state.platformAdmin ? go('changes', { tab: 'approvals' }) : go('my-resources')),
+        },
+      });
+    }
 
     fill(page.body,
       h('div', { class: 'refresh-slot' }, refreshError ? notice('刷新没有成功，15 秒后自动重试。', { kind: 'error', detail: refreshError.message }) : null),
       missing ? notice('用量暂时读不到，稍后自动重试。', { detail: state.platformAdmin && reasons.length ? reasons.join('；') : null }) : null,
-      attention(attentionItems(groups, tenants, pools, reload)),
+      attention(notices),
       groupsSec.el,
       tenantSec ? tenantSec.el : null,
       poolSec ? poolSec.el : null,
@@ -234,7 +250,9 @@ function groupRow(g, overrides, animate, reload) {
     titleExtra: g.isDefault ? [' ', tag('默认')] : null,
     sub: showTenantColumn() ? tenantName(g.tenant) : null,
     actions: [
-      btn('编辑', () => openResourceGroupPanel(g.name, { onSaved: reload }), { kind: 'text', ariaLabel: `编辑资源组 ${g.name}` }),
+      state.platformAdmin || !g.isDefault
+        ? btn('编辑', () => openResourceGroupPanel(g.name, { onSaved: reload }), { kind: 'text', ariaLabel: `编辑资源组 ${g.name}` })
+        : btn('申请调额', () => go('my-resources'), { kind: 'text', ariaLabel: `为默认资源组 ${g.name} 发起配额申请` }),
       btn('清零', () => openResetDialog({ rg: g.name, onDone: reload }), { kind: 'text', ariaLabel: `清零 ${g.name} 的用量` }),
       btn('看账号用量', () => go('usage', { rg: g.name, focus: 'account' }), { kind: 'text', ariaLabel: `看 ${g.name} 里某个账号的用量` }),
     ],
@@ -263,6 +281,7 @@ function tenantRow(t, animate) {
   });
   return boardRow({
     title: t.name,
+    titleExtra: t.vipTier && t.vipTier !== 'NONE' ? [' ', h('span', { class: 'badge-vip' }, `VIP ${t.vipTier}`)] : null,
     labels: ['Trino', 'Spark'],
     cells: [
       [quotaGauge('Trino 在跑', t.trinoConcurrency, t.trinoQuota)],

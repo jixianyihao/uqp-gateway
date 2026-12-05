@@ -19,6 +19,7 @@ import com.google.inject.Scopes;
 import com.google.inject.Singleton;
 import io.airlift.log.Logger;
 import io.trino.gateway.ha.config.HaGatewayConfiguration;
+import io.trino.gateway.ha.router.RoutingGroupSelector;
 import io.trino.gateway.ha.security.ProxyRequestAuthenticator;
 import io.trino.gateway.proxyserver.extension.ProxyRequestInterceptor;
 import io.trino.gateway.uqp.api.UqpHealthResource;
@@ -35,6 +36,7 @@ import io.trino.gateway.uqp.config.UqpServingSnapshotStore;
 import io.trino.gateway.uqp.policy.ExternalSqlParserClient;
 import io.trino.gateway.uqp.quota.RedisQuotaManager;
 import io.trino.gateway.uqp.routing.HeadlessAdapterDiscovery;
+import io.trino.gateway.uqp.routing.TrinoRoutingPolicyAdapter;
 import io.trino.gateway.uqp.serving.UqpServingQueryResource;
 import io.trino.gateway.uqp.spi.DefaultAccessAuthorizer;
 import io.trino.gateway.uqp.spi.DefaultSsoTokenAuthenticator;
@@ -207,5 +209,16 @@ public class UqpGatewayModule
             @Nullable UqpServingSnapshotStore servingStore)
     {
         return new HeadlessAdapterDiscovery(config, analyticStore, servingStore);
+    }
+
+    @Provides
+    @Singleton
+    @Nullable
+    public TrinoRoutingPolicyAdapter provideTrinoRoutingPolicyAdapter(UqpConfig config, RoutingGroupSelector routingGroupSelector)
+    {
+        if (config.mode() == Mode.SERVING) {
+            return null;
+        }
+        return new TrinoRoutingPolicyAdapter(config, routingGroupSelector);
     }
 }

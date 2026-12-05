@@ -18,6 +18,7 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import io.airlift.log.Logger;
 import io.trino.gateway.uqp.auth.CidrMatcher;
+import io.trino.gateway.uqp.config.UqpConfig.TrinoRoutingSelectorMode;
 import io.trino.gateway.uqp.config.UqpModels.AdapterGroupMeta;
 import io.trino.gateway.uqp.config.UqpModels.AnalyticSnapshot;
 import io.trino.gateway.uqp.config.UqpModels.CatalogMeta;
@@ -37,6 +38,7 @@ import io.trino.gateway.uqp.config.UqpModels.TenantEngine;
 import io.trino.gateway.uqp.config.UqpModels.TenantMember;
 import io.trino.gateway.uqp.config.UqpModels.TenantMemberKind;
 import io.trino.gateway.uqp.config.UqpModels.TenantMeta;
+import io.trino.gateway.uqp.config.UqpModels.TrinoRoutingPolicyMeta;
 import io.trino.gateway.uqp.spi.UqpSpis.DataSourceCatalog;
 import jakarta.annotation.PostConstruct;
 import jakarta.annotation.PreDestroy;
@@ -100,7 +102,7 @@ public class UqpAnalyticConfigStore
         queries.put("uqp_service_account", "SELECT account, tenant, owner_type, owner_id, dept_id, dept_path, workload, status FROM uqp_service_account");
         queries.put("uqp_sa_token", "SELECT jti, level, revoked_at FROM uqp_sa_token");
         queries.put("uqp_person_revocation", "SELECT account, revoked_before FROM uqp_person_revocation");
-        queries.put("uqp_tenant", "SELECT id, trino_quota, spark_quota FROM uqp_tenant");
+        queries.put("uqp_tenant", "SELECT * FROM uqp_tenant");
         queries.put("uqp_tenant_member", "SELECT kind, value, tenant FROM uqp_tenant_member");
         queries.put("uqp_resource_group", "SELECT * FROM uqp_resource_group ORDER BY name");
         queries.put("uqp_rg_rule", "SELECT * FROM uqp_rg_rule ORDER BY priority ASC, id ASC");
@@ -273,6 +275,9 @@ public class UqpAnalyticConfigStore
         }
     }
 
+    static final String OPTIONAL_ROUTING_POLICY_TABLE = "uqp_trino_routing_policy";
+    static final String OPTIONAL_ROUTING_POLICY_QUERY = "SELECT mode, canary_percent, external_url, timeout_ms FROM uqp_trino_routing_policy WHERE id = 1";
+
     // Per table: its rows, or no entry and an error when the query failed (missing table, timeout, SQL error)
     private static Fetched queryTables(Handle handle)
     {
@@ -297,6 +302,25 @@ public class UqpAnalyticConfigStore
                 catch (RuntimeException ignored) {
                     // Connection lost or non-transactional mock
                 }
+            }
+        }
+        // Optional hot-reloaded Trino routing policy table (present once Console V5 migration has run)
+        String spPolicy = "sp_" + OPTIONAL_ROUTING_POLICY_TABLE;
+        handle.savepoint(spPolicy);
+        try {
+            rows.put(OPTIONAL_ROUTING_POLICY_TABLE, handle.createQuery(OPTIONAL_ROUTING_POLICY_QUERY)
+                    .setQueryTimeout(QUERY_TIMEOUT_SECONDS)
+                    .mapToMap()
+                    .list());
+            handle.releaseSavepoint(spPolicy);
+        }
+        catch (RuntimeException e) {
+            try {
+                handle.rollbackToSavepoint(spPolicy);
+                handle.releaseSavepoint(spPolicy);
+            }
+            catch (RuntimeException ignored) {
+                // Connection lost or non-transactional mock
             }
         }
         return new Fetched(rows, errors);
@@ -415,7 +439,11 @@ public class UqpAnalyticConfigStore
                 // A tenant whose row cannot be read has no quota, so its Trino and Spark queries are refused
                 b.row("uqp_tenant", row.get("id"), () -> {
                     String id = required(row, "id");
-                    out.put(id, new TenantMeta(id, quota(row, "trino_quota"), quota(row, "spark_quota")));
+                    String vipTier = str(row.get("vip_tier")).toUpperCase(Locale.ENGLISH);
+                    if (vipTier.isEmpty() || !Set.of("NONE", "P0", "P1", "P2").contains(vipTier)) {
+                        vipTier = "NONE";
+                    }
+                    out.put(id, new TenantMeta(id, quota(row, "trino_quota"), quota(row, "spark_quota"), vipTier));
                 });
             }
             return Map.copyOf(out);
@@ -611,6 +639,30 @@ public class UqpAnalyticConfigStore
             return List.copyOf(out);
         }, previous::allowedNetworksAnalytic);
 
+        TrinoRoutingPolicyMeta trinoRoutingPolicy = previous.trinoRoutingPolicy();
+        List<Map<String, Object>> policyRows = rowsByTable.get(OPTIONAL_ROUTING_POLICY_TABLE);
+        if (policyRows != null) {
+            if (policyRows.isEmpty()) {
+                trinoRoutingPolicy = TrinoRoutingPolicyMeta.DEFAULT;
+            }
+            else {
+                Map<String, Object> row = policyRows.getFirst();
+                try {
+                    String modeText = str(row.get("mode")).toUpperCase(Locale.ENGLISH);
+                    TrinoRoutingSelectorMode parsedMode = modeText.isEmpty()
+                            ? TrinoRoutingSelectorMode.OFF
+                            : TrinoRoutingSelectorMode.valueOf(modeText);
+                    int canaryPercent = toInt(row.get("canary_percent"), 0);
+                    String externalUrl = str(row.get("external_url"));
+                    int timeoutMs = toInt(row.get("timeout_ms"), 150);
+                    trinoRoutingPolicy = new TrinoRoutingPolicyMeta(parsedMode, canaryPercent, externalUrl, timeoutMs);
+                }
+                catch (RuntimeException e) {
+                    b.problem(OPTIONAL_ROUTING_POLICY_TABLE, "1", "row skipped: " + e.getMessage());
+                }
+            }
+        }
+
         AnalyticSnapshot snapshot = new AnalyticSnapshot(
                 ds.byCid(),
                 ds.byCatalog(),
@@ -632,7 +684,8 @@ public class UqpAnalyticConfigStore
                 tenantMembers,
                 queryCeiling,
                 new TenantConcurrencyPolicy(grantsAvailable ? Map.copyOf(grants) : Map.of(), grantsAvailable ? Map.copyOf(sharedGrants) : Map.of(),
-                        protectedScopes, protectionLoaded));
+                        protectedScopes, protectionLoaded),
+                trinoRoutingPolicy);
         return new LoadResult(snapshot, List.copyOf(b.failedTables), List.copyOf(b.problems));
     }
 

@@ -127,7 +127,7 @@ class JdbcQueryDriverTest
     @Test
     void sessionSchemaIsUsedAndThenRestored()
     {
-        // R05: unqualified names resolve in X-Trino-Schema, and the pooled connection goes back unchanged
+        // Unqualified names resolve in X-Trino-Schema, and the pooled connection goes back unchanged
         JdbcQueryDriver driver = new JdbcQueryDriver(false, 1);
         try {
             Sink reporting = new Sink();
@@ -152,7 +152,6 @@ class JdbcQueryDriverTest
     @Test
     void columnsAndValuesUseTrinoTypes()
     {
-        // R07 / R08
         JdbcQueryDriver driver = new JdbcQueryDriver(false, 1);
         try {
             Sink sink = new Sink();
@@ -227,7 +226,7 @@ class JdbcQueryDriverTest
     void rotationLetsRunningQueriesFinish()
             throws Exception
     {
-        // R28: a new secretVersion must not abort queries still using the old pool
+        // A new secretVersion must not abort queries still using the old pool
         JdbcQueryDriver driver = new JdbcQueryDriver(false, 2);
         try {
             Sink slow = new Sink();
@@ -256,7 +255,7 @@ class JdbcQueryDriverTest
     @Test
     void changedConnectionGetsANewPoolEvenWithTheSameVersion()
     {
-        // R28: the pool follows the console's connection, not only its version number
+        // The pool follows the console's connection, not only its version number
         JdbcQueryDriver driver = new JdbcQueryDriver(false, 1);
         try {
             Sink first = new Sink();
@@ -284,7 +283,7 @@ class JdbcQueryDriverTest
     @Test
     void stoppingTheSinkEndsTheQueryEarly()
     {
-        // R09 / R10: when the shell refuses a row the driver stops reading and frees the connection
+        // When the shell refuses a row the driver stops reading and frees the connection
         JdbcQueryDriver driver = new JdbcQueryDriver(false, 1);
         try {
             Sink sink = new Sink();

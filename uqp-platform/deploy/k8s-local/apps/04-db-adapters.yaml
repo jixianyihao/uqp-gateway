@@ -25,8 +25,8 @@ spec:
   strategy:
     type: RollingUpdate
     rollingUpdate:
-      maxSurge: 0
-      maxUnavailable: 1
+      maxSurge: 1
+      maxUnavailable: 0
   selector:
     matchLabels:
       app: uqp-db-adapter-serving
@@ -53,13 +53,8 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: metadata.name
-            - name: UQP_REDIS_PASSWORD
-              valueFrom:
-                secretKeyRef:
-                  name: uqp-redis-secret
-                  key: password
-            - name: UQP_REDIS_URI
-              value: "redis://default:$(UQP_REDIS_PASSWORD)@uqp-redis.uqp.svc.cluster.local:6379/0"
+            - name: UQP_PRE_DRAIN_GRACE_SEC   # keep accepting submits while /readyz=503 propagates to gateways
+              value: "10"
             - name: UQP_DRAIN_TIMEOUT_SEC   # stop taking queries, let running ones finish, then exit
               value: "120"
             - name: UQP_ADAPTER_KIND
@@ -159,8 +154,8 @@ spec:
   strategy:
     type: RollingUpdate
     rollingUpdate:
-      maxSurge: 0
-      maxUnavailable: 1
+      maxSurge: 1
+      maxUnavailable: 0
   selector:
     matchLabels:
       app: uqp-db-adapter-analytic
@@ -187,13 +182,8 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: metadata.name
-            - name: UQP_REDIS_PASSWORD
-              valueFrom:
-                secretKeyRef:
-                  name: uqp-redis-secret
-                  key: password
-            - name: UQP_REDIS_URI
-              value: "redis://default:$(UQP_REDIS_PASSWORD)@uqp-redis.uqp.svc.cluster.local:6379/0"
+            - name: UQP_PRE_DRAIN_GRACE_SEC   # keep accepting submits while /readyz=503 propagates to gateways
+              value: "10"
             - name: UQP_DRAIN_TIMEOUT_SEC   # stop taking queries, let running ones finish, then exit
               value: "120"
             - name: UQP_ADAPTER_KIND

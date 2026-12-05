@@ -105,7 +105,7 @@ class AdapterServerTest
     void pagesReturnEveryRowWhileTheEngineIsStillProducing()
             throws Exception
     {
-        // R02: the submit response and polls land in the middle of the producer's loop
+        // The submit response and polls land in the middle of the producer's loop
         start(TestAdapter.defaults());
         t.driver.on("slow", FakeDriver.slowRows(1_200, 25, 2));
         Map<String, Object> first = json(t.submit("slow", Map.of("X-Trino-Session", "uqp_sync_wait_ms=20")).body());
@@ -124,7 +124,7 @@ class AdapterServerTest
     void slugIsCheckedOnEveryPagingCall()
             throws Exception
     {
-        // R03 / UQP-GW-01 / F14: the query id alone opens nothing
+        // The query id alone opens nothing
         start(TestAdapter.defaults());
         t.driver.on("hold", FakeDriver.untilCancelled(0));
         Map<String, Object> first = json(t.submit("hold").body());
@@ -245,7 +245,7 @@ class AdapterServerTest
     void nextUriKeepsTheGatewayHostAndPort()
             throws Exception
     {
-        // R06: the gateway sends the port separately from the host
+        // The gateway sends the port separately from the host
         start(TestAdapter.defaults());
         t.driver.on("hold", FakeDriver.untilCancelled(0));
         Map<String, Object> first = json(t.submit("hold", Map.of(
@@ -262,7 +262,7 @@ class AdapterServerTest
     void forwardedHeadersAsJettyReadsThem()
             throws Exception
     {
-        // R06: the first value counts, a default port is left out, the host's own port wins over X-Forwarded-Port,
+        // The first value counts, a default port is left out, the host's own port wins over X-Forwarded-Port,
         // and without forwarded headers the address the client used is kept
         start(TestAdapter.defaults());
         assertEquals("https://gw.example/ui/query.html", infoUri(Map.of("X-Forwarded-Proto", "https", "X-Forwarded-Host", "gw.example", "X-Forwarded-Port", "443")));
@@ -309,7 +309,6 @@ class AdapterServerTest
     void malformedParamsDoNotLeakConcurrencySlots()
             throws Exception
     {
-        // R16
         start(TestAdapter.settings("analytic", "DB", 2, 100, 60_000, 2_000));
         // not Base64; Base64 of {}; Base64 of the broken JSON "[1,"
         for (String params : List.of("%%%not-base64", "e30=", "WzEs")) {
@@ -352,7 +351,7 @@ class AdapterServerTest
     void concurrencyCapIsPerDatasourceAndWaitsBeforeAnswering429()
             throws Exception
     {
-        // R18: one database's cap does not block another; the 429 comes after a short wait, with Retry-After
+        // One database's cap does not block another; the 429 comes after a short wait, with Retry-After
         start(TestAdapter.settings("analytic", "DB", 8, 150, 60_000, 2_000));
         t.driver.on("hold", FakeDriver.untilCancelled(0));
         Map<String, String> cid48 = Map.of("X-Uqp-Data-Source", "48", "X-Trino-Session", "uqp_max_concurrency_per_instance=1");
@@ -510,7 +509,7 @@ class AdapterServerTest
     void slotIsHeldUntilTheEngineWorkReturns()
             throws Exception
     {
-        // R09: cancel answers at once but the slot frees only when the driver returns
+        // Cancel answers at once but the slot frees only when the driver returns
         start(TestAdapter.settings("analytic", "DB", 1, 100, 60_000, 2_000));
         t.driver.on("slow-cancel", FakeDriver.untilCancelled(700));
         Map<String, Object> first = json(t.submit("slow-cancel").body());
@@ -525,7 +524,7 @@ class AdapterServerTest
     void heartbeatKeepsTheQueryAliveAndAnIdleQueryIsCanceled()
             throws Exception
     {
-        // R19 + R09: HEAD counts as activity; without paging or heartbeat the query is canceled in the engine
+        // HEAD counts as activity; without paging or heartbeat the query is canceled in the engine
         start(TestAdapter.settings("analytic", "DB", 4, 100, 400, 2_000));
         t.driver.on("hold", FakeDriver.untilCancelled(0));
         Map<String, Object> first = json(t.submit("hold").body());
@@ -552,7 +551,7 @@ class AdapterServerTest
     void cancelIsSentAgainWhileTheEngineKeepsRunning()
             throws Exception
     {
-        // R09: a JDBC cancel that lands just before the statement starts is lost, so the reaper sends it again,
+        // A JDBC cancel that lands just before the statement starts is lost, so the reaper sends it again,
         // and the session is kept past its retention while the engine work runs
         start(TestAdapter.defaults());
         t.driver.on("deaf", t.driver.untilCancelledTimes(3));
@@ -601,7 +600,6 @@ class AdapterServerTest
     void sessionSchemaAndCatalogReachTheDriver()
             throws Exception
     {
-        // R05
         start(TestAdapter.defaults());
         assertEquals(200, t.submit("select 1", Map.of("X-Trino-Catalog", "c48", "X-Trino-Schema", "reporting")).statusCode());
         ExecutionRequest request = t.driver.requests.getFirst();
@@ -614,7 +612,6 @@ class AdapterServerTest
     void lastPageCanBeFetchedAgainButOlderPagesAreGone()
             throws Exception
     {
-        // R20
         start(TestAdapter.defaults());
         t.driver.on("slow", FakeDriver.slowRows(300, 10, 5));
         Map<String, Object> page = json(t.submit("slow", Map.of("X-Trino-Session", "uqp_sync_wait_ms=10")).body());
@@ -636,7 +633,7 @@ class AdapterServerTest
     void pagesStayWithinOneMegabyte()
             throws Exception
     {
-        // R20: wide rows are split over pages by size, not by a fixed row count
+        // Wide rows are split over pages by size, not by a fixed row count
         start(TestAdapter.defaults());
         String wide = "x".repeat(100_000);
         t.driver.on("wide", (request, sink) -> {
@@ -703,7 +700,7 @@ class AdapterServerTest
     void pagesOfNarrowRowsStayWithinOneMegabyte()
             throws Exception
     {
-        // R20: the comma between rows counts too; with short rows it adds about 8% to a page
+        // The comma between rows counts too; with short rows it adds about 8% to a page
         start(TestAdapter.defaults());
         t.driver.on("narrow", FakeDriver.rows(150_000));
         HttpResponse<String> response = t.submit("narrow", Map.of("X-Trino-Session", "uqp_max_result_rows=200000"));
@@ -746,7 +743,7 @@ class AdapterServerTest
     void queryStartsWithTheConnectionSpecCurrentAfterTheAdmissionWait()
             throws Exception
     {
-        // R28: a credential refresh during the admission wait must not hand the driver the old credentials
+        // A credential refresh during the admission wait must not hand the driver the old credentials
         start(TestAdapter.settings("analytic", "DB", 1, 5_000, 60_000, 2_000));
         t.driver.on("hold", FakeDriver.untilCancelled(0));
         Map<String, Object> first = json(t.submit("hold").body());
@@ -771,7 +768,7 @@ class AdapterServerTest
     void errorMessageInTheCompletedRecordIsAtMost2KB()
             throws Exception
     {
-        // R21 / LLD §4.3: 2 KB of UTF-8, not 2048 characters (a Chinese character is 3 bytes)
+        // LLD §4.3: 2 KB of UTF-8, not 2048 characters (a Chinese character is 3 bytes)
         start(TestAdapter.defaults());
         String longMessage = "表不存在".repeat(1_000);
         t.driver.on("bad", (request, sink) -> sink.onFailed("JDBC_EXECUTION_ERROR", longMessage));
@@ -793,7 +790,6 @@ class AdapterServerTest
     void completedRecordCarriesTheLldFields()
             throws Exception
     {
-        // R21
         start(TestAdapter.settings("analytic", "SPARK", 4, 100, 60_000, 2_000));
         t.driver.on("select region", FakeDriver.rows(3));
         t.driver.on("bad", (request, sink) -> sink.onFailed("SPARK_EXECUTION_ERROR", "Table not found: nope"));
@@ -847,7 +843,7 @@ class AdapterServerTest
     void resourceGroupComesOnlyFromTheGatewayTag()
             throws Exception
     {
-        // meter F07: a query without uqp.rg (website entry, or a direct call) must not be charged to an invented group
+        // A query without uqp.rg (website entry, or a direct call) must not be charged to an invented group
         start(TestAdapter.defaults());
         String tagged = (String) json(t.submit("select 1", Map.of("X-Trino-Client-Tags", "uqp.rg=rg_vip,uqp.wl=ADHOC")).body()).get("id");
         String untagged = (String) json(t.submit("select 1").body()).get("id");
@@ -864,7 +860,7 @@ class AdapterServerTest
     void everySparkQueryGetsExactlyOneCompletedRecordWithItsOccupancy()
             throws Exception
     {
-        // meter F08: finished, failed, canceled, abandoned and drained queries are all charged, once, submit to end
+        // Finished, failed, canceled, abandoned and drained queries are all charged, once, submit to end
         start(TestAdapter.settings("analytic", "SPARK", 8, 100, 60_000, 300));
         t.driver.on("ok", (request, sink) -> {
             sink.onColumns(FakeDriver.COLUMNS);
@@ -989,7 +985,7 @@ class AdapterServerTest
     void finishedQueryStoppedBeforeItsLastPageKeepsItsOneRecord()
             throws Exception
     {
-        // meter F08: engine work that finished is charged once, even when the client cancels or abandons the query
+        // Engine work that finished is charged once, even when the client cancels or abandons the query
         // before reading its last page, or a drain stops it
         start(TestAdapter.settings("analytic", "SPARK", 8, 100, 60_000, 300));
         // about 1.2 MB: the first page takes 1 MiB, the engine finishes, the rest waits for the client
@@ -1111,7 +1107,6 @@ class AdapterServerTest
     void drainCancelsLeftoverQueriesWithInstanceStopping()
             throws Exception
     {
-        // R17
         start(TestAdapter.settings("analytic", "DB", 4, 100, 60_000, 300));
         t.driver.on("hold", FakeDriver.untilCancelled(0));
         String qid = (String) json(t.submit("hold").body()).get("id");

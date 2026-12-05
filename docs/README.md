@@ -7,13 +7,14 @@
 - 初次接手项目，先了解服务对象、查询入口与生产部署顺序。[项目首页](../README.md)
 - 使用 `bd-cli` 的 Agent 可以按引擎查目录、执行只读 SQL、处理分页和本地结果文件。[Agent 查询指南](../.agents/skills/uqp-query/SKILL.md)
 
-## 架构
+## 架构与设计
 
 | 要了解什么 | 文档 |
 | --- | --- |
-| 当前部署了哪些服务，一次查询如何认证、分配、取页和计量，哪些状态保存在 Adapter | [架构图、组件清单与查询流程](architecture/README.md) |
-| 身份、治理、引擎路由、网站入口和企业集成的设计原则 | [概要设计（HLD）](unified-query-gateway-hld-v2.md) |
-| 接口、配置、Redis 脚本、分页协议和各模块的设计规约 | [详细设计（LLD）](unified-query-gateway-lld-v2.md) |
+| 平台业务目标、角色边界、租户隔离与配额、Trino 原生路由复用、审批闭环与 9/5 控制台信息架构 | [需求与控制台产品说明](requirements.md) |
+| 组件分层、在线查询链路、Adapter 粘滞寻址与异步计量流向 | [架构与查询链路](architecture/README.md) |
+| 身份与安全边界、零 K8s RBAC 控制面、Trino 路由护栏、故障降级与企业 SPI 设计原则 | [概要设计（HLD）](unified-query-gateway-hld.md) |
+| 接口契约、双模式配置、Redis Lua 脚本、V5 数据表、分页协议与各模块实现规约 | [详细设计（LLD）](unified-query-gateway-lld.md) |
 
 ## 生产部署
 
@@ -34,12 +35,3 @@
 | 获取各引擎输入、输出与 CPU 的字段口径，部署 Kafka → Iceberg 归档，恢复 checkpoint 或补录原生指标 | [历史用量与恢复手册](../uqp-platform/deploy/usage-archive/README.md) |
 | 为目标 Spark 版本构建并加载 Driver listener，检查对应 Kafka 客户端依赖 | [Spark stage CPU listener 构建说明](../uqp-platform/uqp-spark-stage-listener/README.md) |
 | 维护启用了独立收据的环境，检查 HTTPS 接收器权限、S3 保留与容量 | [独立收据接收器](../uqp-platform/deploy/usage-archive/receipts/README.md) |
-
-## 历史验收与实施计划
-
-| 日期 | 材料 |
-| --- | --- |
-| 2026-12-03 | [生产候选验收记录](production-readiness-2026-12-03.md)，含本机实测、覆盖范围和目标环境待签收项 |
-| 2026-12-03 | [用量持久化实施计划](superpowers/plans/2026-12-03-usage-history.md) |
-| 2026-12-03 | [查询资源指标实施计划](superpowers/plans/2026-12-03-query-resource-metrics.md) |
-| 2026-12-04 | [Spark Connect 按 stage 采集 executor CPU 实施计划](superpowers/plans/2026-12-04-spark-stage-listener.md) |

@@ -3,7 +3,10 @@ package io.uqp.meter;
 import com.github.fppt.jedismock.RedisServer;
 import com.github.fppt.jedismock.datastructures.Slice;
 import com.github.fppt.jedismock.operations.server.MockExecutor;
+import com.github.fppt.jedismock.server.RedisCommandInterceptor;
+import com.github.fppt.jedismock.server.Response;
 import com.github.fppt.jedismock.server.ServiceOptions;
+import com.github.fppt.jedismock.storage.OperationExecutorState;
 import com.sun.net.httpserver.HttpServer;
 import org.apache.kafka.clients.consumer.CommitFailedException;
 import org.apache.kafka.clients.consumer.ConsumerConfig;
@@ -22,7 +25,9 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import redis.clients.jedis.HostAndPort;
 import redis.clients.jedis.JedisPooled;
+import redis.clients.jedis.providers.PooledConnectionProvider;
 
 import java.io.IOException;
 import java.net.URI;
@@ -69,6 +74,7 @@ class TestMeterLoop
     private final Fixtures.MutableClock clock = new Fixtures.MutableClock(NOW);
     /** Redis drops the connection on any command whose text matches. */
     private final AtomicReference<Predicate<String>> outage = new AtomicReference<>(command -> false);
+    private final AtomicReference<RedisCommandInterceptor> commandHandler = new AtomicReference<>(MockExecutor::proceed);
 
     private RedisServer server;
     private JedisPooled redis;
@@ -82,7 +88,7 @@ class TestMeterLoop
                 .setClock(clock)
                 .setOptions(ServiceOptions.withInterceptor((state, command, params) -> {
                     String text = command + " " + params.stream().map(Slice::toString).collect(Collectors.joining(" "));
-                    return outage.get().test(text) ? MockExecutor.breakConnection(state) : MockExecutor.proceed(state, command, params);
+                    return outage.get().test(text) ? MockExecutor.breakConnection(state) : commandHandler.get().execCommand(state, command, params);
                 }))
                 .start();
         redis = new JedisPooled(server.getHost(), server.getBindPort());
@@ -99,10 +105,15 @@ class TestMeterLoop
 
     private MeterLoop loop(MockConsumer<String, String> consumer)
     {
+        return loop(consumer, new UsageStore(redis));
+    }
+
+    private MeterLoop loop(MockConsumer<String, String> consumer, UsageStore store)
+    {
         consumer.subscribe(List.of(TOPIC));
         consumer.rebalance(List.of(TP));
         consumer.updateBeginningOffsets(Map.of(TP, 0L));
-        return new MeterLoop(consumer, new UsageStore(redis), metrics, ZoneOffset.ofHours(8), clock);
+        return new MeterLoop(consumer, store, metrics, ZoneOffset.ofHours(8), clock);
     }
 
     private static void add(MockConsumer<String, String> consumer, long offset, String json)
@@ -142,7 +153,52 @@ class TestMeterLoop
         assertEquals(1, processed(MeterEvent.NONE, MeterMetrics.SKIPPED));
     }
 
-    // F05: nothing after a Redis failure is committed; the retry charges every query exactly once.
+    @Test
+    void offsetsWaitForReplicationOfTheCurrentAttemptEvenOnReplay()
+    {
+        String query = "q-ack";
+        String tombstone = UsageStore.tombstoneKey(query);
+        AtomicReference<OperationExecutorState> claimConnection = new AtomicReference<>();
+        AtomicReference<Slice> ack = new AtomicReference<>(Response.integer(0));
+        commandHandler.set((state, command, params) -> {
+            if ((command.equalsIgnoreCase("EVAL") || command.equalsIgnoreCase("EVALSHA")) && params.contains(Slice.create(tombstone))) {
+                claimConnection.set(state);
+            }
+            if (command.equalsIgnoreCase("WAIT")) {
+                if (!claimConnection.compareAndSet(state, null) || !params.equals(List.of(Slice.create("1"), Slice.create("1000")))) {
+                    return Response.error("ERR expected WAIT on this attempt's tombstone-writing connection");
+                }
+                return ack.get();
+            }
+            return MockExecutor.proceed(state, command, params);
+        });
+        try (var provider = new PooledConnectionProvider(new HostAndPort(server.getHost(), server.getBindPort()))) {
+            var consumer = new MockConsumer<String, String>(OffsetResetStrategy.EARLIEST);
+            MeterLoop loop = loop(consumer, new UsageStore(redis, provider));
+            String event = trino(query, "1.500000000", END);
+            for (Slice unavailable : List.of(Response.integer(0), Response.error("NOPERM WAIT denied"))) {
+                ack.set(unavailable);
+                add(consumer, 0, event);
+                assertFalse(loop.pollOnce());
+                assertEquals(-1, committed(consumer));
+                assertEquals(0, consumer.position(TP));
+                // Drop just the tombstone so the next attempt must write it again even though the usage mark exists.
+                assertEquals(1L, redis.del(tombstone));
+                assertEquals("1500", redis.get(rgUsageKey("rg_default", "cpu", TODAY)));
+            }
+            ack.set(Response.integer(1));
+            add(consumer, 0, event);
+            assertTrue(loop.pollOnce());
+            assertEquals(1, committed(consumer));
+            assertTrue(redis.exists(tombstone));
+            assertEquals("1500", redis.hget(UsageStore.accountUsageKey("rg_default", "cpu", TODAY), "alice"));
+            assertEquals("1500", redis.get(rgUsageKey("rg_default", "cpu", TODAY)));
+            assertEquals(2, metrics.redisRetries.getLongValue());
+            assertEquals(1, processed(MeterEvent.CPU, MeterMetrics.DUPLICATE));
+        }
+    }
+
+    // Nothing after a Redis failure is committed; the retry charges every query exactly once.
     @Test
     void redisOutageRewindsAndLosesNothing()
     {
@@ -236,7 +292,7 @@ class TestMeterLoop
         assertEquals(0, metrics.redisRetries.getLongValue());
     }
 
-    // F07: website records are skipped before any Redis call.
+    // Website records are skipped before any Redis call.
     @Test
     void websiteRecordsNeverReachRedis()
     {
@@ -253,7 +309,7 @@ class TestMeterLoop
         assertTrue(redis.keys("*").isEmpty());
     }
 
-    // F14: records whose day has left the quota window are skipped, not charged to today.
+    // Records whose day has left the quota window are skipped, not charged to today.
     @Test
     void recordsOlderThanTheWindowAreSkipped()
     {
@@ -341,7 +397,7 @@ class TestMeterLoop
         }
     }
 
-    // F06: /livez turns red when polling stops or the loop has died.
+    // /livez turns red when polling stops or the loop has died.
     @Test
     void livenessFollowsPolling()
             throws Exception
@@ -463,7 +519,7 @@ class TestMeterLoop
         }
     }
 
-    // F05: offsets move only through the loop's commit of applied records, never by auto-commit.
+    // Offsets move only through the loop's commit of applied records, never by auto-commit.
     @Test
     void offsetsAreNeverAutoCommitted()
             throws IOException

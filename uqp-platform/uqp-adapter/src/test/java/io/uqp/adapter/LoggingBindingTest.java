@@ -10,7 +10,7 @@ class LoggingBindingTest
     @Test
     void slf4jBindsToTheSimpleProvider()
     {
-        // R24: with slf4j-api 1.7 next to slf4j-simple 2.x every log line was dropped (NOP logger)
+        // with slf4j-api 1.7 next to slf4j-simple 2.x every log line was dropped (NOP logger)
         assertEquals("org.slf4j.simple.SimpleLoggerFactory", LoggerFactory.getILoggerFactory().getClass().getName());
     }
 }

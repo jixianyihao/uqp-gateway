@@ -12,7 +12,7 @@ import unittest
 
 import yaml
 
-from render import DB_ANALYTIC, GATEWAY, SERVING, render
+from render import DB_ANALYTIC, GATEWAY, METER, SERVING, render
 
 
 HERE = Path(__file__).resolve().parent
@@ -94,7 +94,7 @@ class ProductionHelm(unittest.TestCase):
         self.helm("package", CHART, "--destination", self.tmp)
         package, = self.tmp.glob("*.tgz")
         meta = yaml.safe_load(self.helm("show", "chart", package))
-        self.assertEqual(meta["version"], "0.2.0")
+        self.assertEqual(meta["version"], "0.3.0")
         self.assertFalse(meta.get("dependencies"))
         expected = indexed(render(self.release))
         self.assert_base_equal(self.template(config, ns), expected)
@@ -102,7 +102,8 @@ class ProductionHelm(unittest.TestCase):
 
     def test_namespaces_replicas_proxies_and_per_workload_resources(self):
         ns = "team-warehouse"
-        self.release.update(namespace=ns, trustedProxyCidrs={"analytic": ["192.0.2.0/24"], "serving": ["2001:db8::/48"]})
+        self.release.update(namespace=ns, trustedProxyCidrs={"analytic": ["192.0.2.0/24"], "serving": ["2001:db8::/48"]},
+                            redisRequireReplicaAck=True)
         self.release["replicas"].update({GATEWAY: 3, DB_ANALYTIC: 1})
         expected = indexed(render(self.release))
         resource_limits = {"requests": {"cpu": "375m"}, "limits": {"memory": "2Gi"}}
@@ -118,15 +119,28 @@ class ProductionHelm(unittest.TestCase):
         self.assertNotIn(("PodDisruptionBudget", DB_ANALYTIC), actual)
         self.assert_base_equal(actual, expected)
 
-    def test_analytic_config_change_rolls_only_its_gateway(self):
+    def test_proxy_and_replica_ack_changes_roll_only_their_consumers(self):
         before = self.template(self.release, self.release["namespace"])
-        after = self.template({**self.release, "trustedProxyCidrs": {"analytic": ["192.0.2.0/24"]}},
-                              self.release["namespace"])
         def checksum(manifest, name):
             return manifest["Deployment", name]["spec"]["template"]["metadata"]["annotations"]["checksum/uqp-gateway-config"]
 
-        self.assertNotEqual(checksum(before, GATEWAY), checksum(after, GATEWAY))
-        self.assertEqual(checksum(before, SERVING), checksum(after, SERVING))
+        for override in ({"trustedProxyCidrs": {"analytic": ["192.0.2.0/24"]}}, {"redisRequireReplicaAck": True}):
+            with self.subTest(override=override):
+                after = self.template({**self.release, **override}, self.release["namespace"])
+                self.assertNotEqual(checksum(before, GATEWAY), checksum(after, GATEWAY))
+                self.assertEqual(checksum(before, SERVING), checksum(after, SERVING))
+                changed = {name for kind, name in before if kind == "Deployment" and
+                           before[kind, name]["spec"]["template"] != after[kind, name]["spec"]["template"]}
+                self.assertEqual(changed, {GATEWAY, METER} if "redisRequireReplicaAck" in override else {GATEWAY})
+
+    def test_sentinel_example_and_system_trust_match_the_standalone_renderer(self):
+        overlay = yaml.safe_load((HERE / "redis-sentinel.example.yaml").read_text(encoding="utf-8"))
+        for with_ca in (True, False):
+            with self.subTest(with_ca=with_ca):
+                release = {**self.release, **copy.deepcopy(overlay)}
+                if not with_ca:
+                    del release["redisSentinel"]["caConfigMap"]
+                self.assert_base_equal(self.template(release, self.release["namespace"]), indexed(render(release)))
 
     def test_archive_reuses_external_components_and_stage_cpu_is_opt_in(self):
         ns = self.release["namespace"]
@@ -173,6 +187,10 @@ class ProductionHelm(unittest.TestCase):
             {**self.release, "trustedProxyCidrs": {"analytic": ["10.1.2.3/8"]}},
             {**self.release, "archive": {"enabled": True, "image": "registry.example.org/usage:latest"}},
             {**self.release, "archive": {"enabled": False, "stageCPU": {"enabled": True}}},
+            {**self.release, "redisSentinel": {"nodes": ["a:26379", "b:26379", "c:26379"]}},
+            {**self.release, "redisSentinel": {"masterName": "m", "nodes": ["a:26379", "b:26379", "B.:16379"]}},
+            {**self.release, "redisSentinel": {"masterName": "m", "nodes": ["a:26379", "b:26379", "c:65536"]}},
+            {**self.release, "redisSentinel": {"masterName": "m", "nodes": ["a:26379", "b:26379", "c:26379"], "caConfigMap": "../ca"}},
         ]
         for values in invalid:
             with self.subTest(values=values):

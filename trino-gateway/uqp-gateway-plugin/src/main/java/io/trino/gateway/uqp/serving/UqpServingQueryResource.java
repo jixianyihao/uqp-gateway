@@ -162,7 +162,7 @@ public class UqpServingQueryResource
                     cancelQuietly(target, nextUri);
                     return err(504, "QUERY_TIMEOUT", "同步查询超过了 " + sent.timeoutSec() + " 秒", nativeQueryId);
                 }
-                // F18: one poll never outlasts the caller's deadline
+                // one poll never outlasts the caller's deadline
                 page = pollBackendUri(resolveAbsoluteNextUri(target.baseUrl(), nextUri), Duration.ofMillis(Math.min(MAX_POLL_WAIT.toMillis(), remainingMs)));
                 if (columns.isEmpty()) {
                     columns = extractColumns(page);
@@ -374,7 +374,7 @@ public class UqpServingQueryResource
 
     /**
      * Admits the query (refusals are audited) and sends it to its backend; the run-time limit is the guard rule's,
-     * lowered to the caller's timeout when it asks for less (F23: the guard rule is a cap, not a floor).
+     * lowered to the caller's timeout when it asks for less (the guard rule is a cap, not a floor).
      */
     private Sent submit(HttpServletRequest servletReq, AuthenticatedIdentity identity, ServingQueryRequest req, int syncWaitMs)
             throws ApiError
@@ -460,7 +460,7 @@ public class UqpServingQueryResource
         return MAPPER.readTree(resp.body());
     }
 
-    // F22: a busy adapter is 429 with Retry-After; anything else is the backend's trouble, not the caller's request
+    // a busy adapter is 429 with Retry-After; anything else is the backend's trouble, not the caller's request
     private static void checkBackendStatus(HttpResponse<String> resp, String what)
             throws BackendHttpException
     {
@@ -469,9 +469,6 @@ public class UqpServingQueryResource
         }
         if (resp.statusCode() == 429) {
             throw new BackendHttpException(429, "ADAPTER_FULL", "数据源并发已满，请稍后重试");
-        }
-        if (resp.statusCode() == 503 && hasBackendCode(resp, "ADAPTER_OWNER_UNAVAILABLE")) {
-            throw new BackendHttpException(503, "ADAPTER_OWNER_UNAVAILABLE", "Adapter 归属登记暂不可用");
         }
         String body = resp.body() == null ? "" : resp.body();
         log.warn("Backend %s answered HTTP %s: %s", what, resp.statusCode(), body.length() > 500 ? body.substring(0, 500) : body);
@@ -518,7 +515,7 @@ public class UqpServingQueryResource
         }
     }
 
-    // gw-auth-serving F15: every refusal on the website entry leaves a REJECTED record
+    // Every refusal on the website entry leaves a REJECTED record
     private Response reject(HttpServletRequest servletReq, AuthenticatedIdentity identity, @Nullable ServingQueryRequest req, String stage, String reason, Response response)
     {
         Map<String, Object> rec = record("REJECTED", servletReq, identity, req);
@@ -687,7 +684,7 @@ public class UqpServingQueryResource
         return parsed.getRawPath() + (parsed.getRawQuery() != null ? "?" + parsed.getRawQuery() : "");
     }
 
-    // F18: the backend's nextUri carries the gateway's https scheme and port, so the backend is addressed directly
+    // the backend's nextUri carries the gateway's https scheme and port, so the backend is addressed directly
     static String resolveAbsoluteNextUri(String baseUrl, String nextUri)
     {
         return baseUrl + extractPathAndQuery(nextUri);

@@ -62,8 +62,11 @@ def release_inputs(release):
     proxies = release.get("trustedProxyCidrs", {})
     if not isinstance(proxies, dict) or set(proxies) - {"analytic", "serving"}:
         raise ValueError("trustedProxyCidrs accepts analytic and serving")
-    if set(release) - {"namespace", "images", "trustedProxyCidrs", "replicas"}:
+    if set(release) - {"namespace", "images", "trustedProxyCidrs", "replicas", "redisRequireReplicaAck", "redisSentinel"}:
         raise ValueError("unknown release configuration key")
+    require_ack = release.get("redisRequireReplicaAck", False)
+    if not isinstance(require_ack, bool):
+        raise ValueError("redisRequireReplicaAck must be a boolean")
     for entry, networks in proxies.items():
         if not isinstance(networks, list):
             raise ValueError(f"{entry} proxy CIDRs must be a list")
@@ -76,14 +79,40 @@ def release_inputs(release):
     for name, count in replicas.items():
         if type(count) is not int or not 1 <= count <= 2_147_483_647:
             raise ValueError(f"replicas.{name} must be a positive Kubernetes int32")
-    return namespace, images, proxies, replicas
+    return namespace, images, proxies, replicas, require_ack, sentinel_settings(release.get("redisSentinel", {}))
+
+
+def sentinel_settings(settings):
+    if settings == {}:
+        return {}
+    if (not isinstance(settings, dict) or not {"masterName", "nodes"} <= settings.keys()
+            or settings.keys() - {"masterName", "nodes", "caConfigMap"}):
+        raise ValueError("redisSentinel requires masterName and nodes, and accepts caConfigMap")
+    if not isinstance(settings["masterName"], str) or not re.fullmatch(r"[a-zA-Z0-9_.-]+", settings["masterName"]):
+        raise ValueError("redisSentinel.masterName must name one monitored Redis master")
+    nodes = settings["nodes"]
+    if not isinstance(nodes, list) or len(nodes) != 3:
+        raise ValueError("redisSentinel.nodes requires the addresses of three Sentinels")
+    hosts = set()
+    for node in nodes:
+        address = re.fullmatch(r"([a-zA-Z0-9.-]+|\[[a-fA-F0-9:.]+\]):([1-9][0-9]{0,4})", node) if isinstance(node, str) else None
+        if not address or int(address[2]) > 65535:
+            raise ValueError("redisSentinel.nodes entries must be host:port addresses")
+        hosts.add(address[1].lower().rstrip("."))
+    if len(hosts) != 3:
+        raise ValueError("redisSentinel.nodes must use three different hosts")
+    if "caConfigMap" in settings:
+        name = settings["caConfigMap"]
+        if not isinstance(name, str) or len(name) > 253 or not re.fullmatch(r"[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*", name):
+            raise ValueError("redisSentinel.caConfigMap must be a Kubernetes ConfigMap name")
+    return settings
 
 
 def env(name):
     return "${ENV:" + name + "}"
 
 
-def gateway_config(resource, proxies, namespace):
+def gateway_config(resource, proxies, namespace, require_ack):
     config = yaml.safe_load(resource["data"]["config.yaml"])
     server = config["serverConfig"]
     mode = server["uqp.mode"]
@@ -93,6 +122,8 @@ def gateway_config(resource, proxies, namespace):
     if proxies.get(mode):
         server["uqp.access.trusted-proxy-cidrs"] = ",".join(proxies[mode])
     if mode == "analytic":
+        if require_ack:
+            server["uqp.redis.require-replica-ack"] = "true"
         server.update({
             "proxy.http-client.max-connections-per-server": "512",
             "uqp.auth.sso.introspection-url": env("UQP_SSO_INTROSPECT_URL"),
@@ -112,7 +143,7 @@ def gateway_config(resource, proxies, namespace):
     resource["data"]["config.yaml"] = yaml.dump(config, Dumper=GatewayDumper, sort_keys=False)
 
 
-def configure_workload(resource, images, namespace, replicas):
+def configure_workload(resource, images, namespace, replicas, sentinel, require_ack):
     name = resource["metadata"]["name"]
     spec = resource["spec"]
     spec["replicas"] = replicas.get(name, 2)
@@ -147,15 +178,16 @@ def configure_workload(resource, images, namespace, replicas):
             setting(var)
     if name in {GATEWAY, METER, CONSOLE}:
         setting("UQP_USAGE_DAY_OFFSET")
-    if name in {GATEWAY, SERVING, DB_ANALYTIC, DB_SERVING, SPARK, METER}:
+    if name in {GATEWAY, METER}:
         entries.pop("UQP_REDIS_PASSWORD", None)
-        key = "uri"
-        if name == SERVING:
-            key = "owner-read-uri"
-        elif name in {DB_ANALYTIC, DB_SERVING, SPARK}:
-            key = "owner-write-uri"
         entries["UQP_REDIS_URI"] = {
-            "name": "UQP_REDIS_URI", "valueFrom": {"secretKeyRef": {"name": "uqp-redis-secret", "key": key}}}
+            "name": "UQP_REDIS_URI", "valueFrom": {"secretKeyRef": {"name": "uqp-redis-secret", "key": "uri"}}}
+        if sentinel:
+            value("UQP_REDIS_SENTINEL_NODES", ",".join(sentinel["nodes"]))
+            value("UQP_REDIS_SENTINEL_MASTER", sentinel["masterName"])
+            for var, key in (("UQP_REDIS_SENTINEL_USER", "sentinel-user"),
+                             ("UQP_REDIS_SENTINEL_PASSWORD", "sentinel-password")):
+                entries[var] = {"name": var, "valueFrom": {"secretKeyRef": {"name": "uqp-redis-secret", "key": key}}}
     if name == GATEWAY:
         setting("UQP_DEFAULT_TRINO_DATASOURCE")
     if name == SERVING:
@@ -198,11 +230,27 @@ def configure_workload(resource, images, namespace, replicas):
             setting("UQP_JDBC_RESOURCE_TRACE_ENABLED")
             entries["UQP_JDBC_RESOURCE_TRACE_ENABLED"]["valueFrom"]["configMapKeyRef"]["optional"] = True
     if name == METER:
+        if require_ack:
+            value("UQP_REDIS_REQUIRE_REPLICA_ACK", "true")
         setting("UQP_KAFKA_GROUP_ID")
         setting("UQP_KAFKA_TOPICS")
         entries["UQP_KAFKA_TOPICS"]["valueFrom"]["configMapKeyRef"]["optional"] = True
     if entries:
         container["env"] = list(entries.values())
+    if "UQP_REDIS_URI" in entries and sentinel.get("caConfigMap"):
+        ca = redis_ca_mount(sentinel["caConfigMap"])
+        container["env"].append(ca["env"])
+        container["volumeMounts"].append(ca["mount"])
+        pod["volumes"].append(ca["volume"])
+
+
+def redis_ca_mount(config_map):
+    path = "/etc/uqp/redis-ca"
+    return {
+        "env": {"name": "UQP_REDIS_CA_FILE", "value": path + "/ca.crt"},
+        "mount": {"name": "redis-ca", "mountPath": path, "readOnly": True},
+        "volume": {"name": "redis-ca", "configMap": {"name": config_map, "items": [{"key": "ca.crt", "path": "ca.crt"}]}},
+    }
 
 
 def policies(namespace):
@@ -234,7 +282,7 @@ def policies(namespace):
 
 
 def render(release):
-    namespace, images, proxies, replicas = release_inputs(release)
+    namespace, images, proxies, replicas, require_ack, sentinel = release_inputs(release)
     resources = []
     for filename in APPLICATIONS:
         with (BASE / (filename + ".yaml")).open(encoding="utf-8") as stream:
@@ -245,9 +293,9 @@ def render(release):
                     continue
                 resource["metadata"]["namespace"] = namespace
                 if kind == "ConfigMap":
-                    gateway_config(resource, proxies, namespace)
+                    gateway_config(resource, proxies, namespace, require_ack)
                 elif kind == "Deployment":
-                    configure_workload(resource, images, namespace, replicas)
+                    configure_workload(resource, images, namespace, replicas, sentinel, require_ack)
                     if resource["spec"]["replicas"] >= 2:
                         resources.append({
                             "apiVersion": "policy/v1", "kind": "PodDisruptionBudget",
@@ -263,7 +311,7 @@ def render(release):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("release", type=Path, help="JSON with namespace, image digests, optional replicas and proxy CIDRs")
+    parser.add_argument("release", type=Path, help="JSON with namespace, image digests and optional deployment settings")
     parser.add_argument("--output", type=Path, help="write UTF-8 YAML to this path (default: stdout)")
     args = parser.parse_args()
     try:

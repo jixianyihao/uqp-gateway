@@ -24,7 +24,7 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
-/** Credentials lookup against a console stand-in over HTTPS (C1), with the adapter's token (C2) and the console's ETag. */
+/** Credentials lookup against a console stand-in over HTTPS, with the adapter's token and the console's ETag. */
 class ConnectionCacheTest
 {
     @TempDir
@@ -116,7 +116,7 @@ class ConnectionCacheTest
     void unchangedConnectionIsNotDownloadedAgain()
             throws Exception
     {
-        // R28 remainder: the console's ETag answers 304 while nothing changed
+        // the console's ETag answers 304 while nothing changed
         try (ConnectionCache cache = cache("analytic", () -> "adapter-token")) {
             ConnectionCache.ConnectionSpec first = cache.getOrFetch("48");
             cache.refreshKnown();
@@ -134,7 +134,7 @@ class ConnectionCacheTest
     void rotatedTokenIsUsedWithoutARestart()
             throws Exception
     {
-        // C2: the adapter token is read from its mounted file for every request
+        // The adapter token is read from its mounted file for every request
         Path tokenFile = dir.resolve("adapter");
         Files.writeString(tokenFile, "token-1\n");
         try (ConnectionCache cache = cache("serving", AdapterServer.secretFile(tokenFile, "internal API token"))) {
@@ -181,7 +181,7 @@ class ConnectionCacheTest
     void missingSecretFilesStopTheAdapter()
             throws Exception
     {
-        // R23: no built-in token when a secret is not mounted
+        // No built-in token when a secret is not mounted
         assertThrows(IllegalStateException.class, () -> AdapterServer.readSecret(dir.resolve("absent"), "internal API token"));
         assertThrows(IllegalStateException.class, () -> AdapterServer.secretFile(dir.resolve("absent"), "internal API token"));
         Files.writeString(dir.resolve("empty"), " \n");

@@ -97,14 +97,14 @@ class TestUqpAnalyticConfigStore
         assertThat(result.failedTables()).isEmpty();
         assertThat(result.problems()).isEmpty();
         AnalyticSnapshot snap = result.snapshot();
-        // A catalog without permissionName is checked under its own name (UQP-GW-14)
+        // A catalog without permissionName is checked under its own name
         assertThat(snap.dataSourcesByCid().get("10").catalogs()).containsExactly(new CatalogMeta("tpch", "tpch"), new CatalogMeta("memory", "memory"));
         assertThat(snap.dataSourcesByCatalog()).containsKeys("tpch", "memory");
         assertThat(snap.serviceAccounts().get("svc_etl_orders").workload()).isEqualTo("ETL");
         assertThat(snap.revokedJtis()).containsExactly("j2");
         assertThat(snap.tokenLevelsByJti()).containsEntry("j2", "trusted");
         assertThat(snap.rgRules().getFirst().workloads()).containsExactly("ETL");
-        // UQP-GW-25: the per-instance caps are read
+        // The per-instance caps are read
         assertThat(snap.guardRules()).containsExactly(new GuardRuleMeta("48", "ADHOC", 60, 50_000L, 52_428_800L, 8));
         assertThat(snap.adapterCaps()).containsEntry("db-analytic-g1:48", 4);
         assertThat(snap.allowedNetworksAnalytic()).containsExactly("10.0.0.0/8");
@@ -336,10 +336,12 @@ class TestUqpAnalyticConfigStore
         });
 
         UqpAnalyticConfigStore.Fetched fetched = UqpAnalyticConfigStore.readTables(handle);
-        assertThat(readInTransaction).containsExactlyInAnyOrderElementsOf(UqpAnalyticConfigStore.QUERIES.values());
+        List<String> expectedQueries = new ArrayList<>(UqpAnalyticConfigStore.QUERIES.values());
+        expectedQueries.add(UqpAnalyticConfigStore.OPTIONAL_ROUTING_POLICY_QUERY);
+        assertThat(readInTransaction).containsExactlyInAnyOrderElementsOf(expectedQueries);
         // A table that fails rolls back its savepoint and still lets the others load
         assertThat(fetched.errors()).containsOnlyKeys("uqp_tenant_member");
-        assertThat(fetched.rows()).hasSize(UqpAnalyticConfigStore.QUERIES.size() - 1);
+        assertThat(fetched.rows()).hasSize(UqpAnalyticConfigStore.QUERIES.size());
         verify(handle).rollbackToSavepoint("sp_uqp_tenant_member");
         InOrder order = inOrder(handle);
         order.verify(handle).setReadOnly(true);
@@ -360,7 +362,6 @@ class TestUqpAnalyticConfigStore
     @Test
     void aBadRowIsSkippedAndNeverFreezesTheRest()
     {
-        // UQP-GW-08 / UQP-GW-12
         Map<String, List<Map<String, Object>>> rows = goodRows();
         rows.put("uqp_datasource", List.of(
                 row("cid", "10", "name", "trino", "engine", "TRINO", "catalogs_json", "[{\"name\":\"tpch\",\"comment\":\"extra field\"}]", "status", "ACTIVE"),
@@ -384,7 +385,7 @@ class TestUqpAnalyticConfigStore
         assertThat(result.failedTables()).isEmpty();
         assertThat(snap.dataSourcesByCid()).containsOnlyKeys("10", "13");
         assertThat(snap.dataSourcesByCatalog().get("tpch").cid()).isEqualTo("10");
-        // Unsupported strategies are refused, not run as round robin (UQP-GW-28)
+        // Unsupported strategies are refused, not run as round robin
         assertThat(snap.adapterGroupsByName()).containsOnlyKeys("g3");
         assertThat(snap.adapterGroupsByName().get("g3").strategy()).isEqualTo(SelectionStrategy.RANDOM);
         // A rule that cannot be read is dropped, never turned into "matches everyone"
@@ -433,7 +434,7 @@ class TestUqpAnalyticConfigStore
         assertThat(result.snapshot().resourceGroups()).isEmpty();
         assertThat(result.problems()).anySatisfy(p -> assertThat(p).contains("no default resource group"));
 
-        // GW-AUTH F04: a missing security table counts as a failed load, so a fresh pod stays not ready
+        // A missing security table counts as a failed load, so a fresh pod stays not ready
         UqpAnalyticConfigStore store = new UqpAnalyticConfigStore(mock(Jdbi.class), UqpConfig.fromProperties(Map.of()));
         store.apply(UqpAnalyticConfigStore.build(rows, AnalyticSnapshot.EMPTY), Map.of("uqp_sa_token", "Table 'uqp_sa_token' doesn't exist"));
         assertThat(store.isLoaded()).isFalse();
@@ -447,7 +448,7 @@ class TestUqpAnalyticConfigStore
     @Test
     void aMissingSecurityTableKeepsTheLastGoodContent()
     {
-        // F04: a missing account, token or person-revocation table is a failed reload, never "nothing registered or revoked"
+        // A missing account, token or person-revocation table is a failed reload, never "nothing registered or revoked"
         Map<String, List<Map<String, Object>>> good = goodRows();
         good.put("uqp_person_revocation", List.of(row("account", "alice", "revoked_before", LocalDateTime.parse("2026-12-01T08:00:00"))));
         AnalyticSnapshot lastGood = UqpAnalyticConfigStore.build(good, AnalyticSnapshot.EMPTY).snapshot();
@@ -485,7 +486,7 @@ class TestUqpAnalyticConfigStore
     @Test
     void anEmptyNetworkTableAdmitsNobody()
     {
-        // UQP-GW-27: no implicit 0.0.0.0/0
+        // No implicit 0.0.0.0/0
         Map<String, List<Map<String, Object>>> rows = goodRows();
         rows.put("uqp_allowed_network", List.of());
         assertThat(UqpAnalyticConfigStore.build(rows, AnalyticSnapshot.EMPTY).snapshot().allowedNetworksAnalytic()).isEmpty();

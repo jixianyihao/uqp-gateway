@@ -8,7 +8,7 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
-/** gw-auth-serving F11 on the console's login: a token issued to another application does not sign anyone in. */
+/** Console login check: a token issued to another application does not sign anyone in. */
 class SsoClientTest
 {
     private static SsoClient.Introspection read(String json)

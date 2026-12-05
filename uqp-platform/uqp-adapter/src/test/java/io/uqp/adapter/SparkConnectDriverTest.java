@@ -371,7 +371,7 @@ class SparkConnectDriverTest
     void typedRowsInTheSessionSchemaWithTheSharedToken()
             throws Exception
     {
-        // R11: Spark types map to Trino types; X-Trino-Schema becomes the session database; the token is a bearer token
+        // Spark types map to Trino types; X-Trino-Schema becomes the session database; the token is a bearer token
         Sink sink = new Sink();
         driver.execute(request("q1", "SELECT typed", "sales", List.of()), null, sink);
 

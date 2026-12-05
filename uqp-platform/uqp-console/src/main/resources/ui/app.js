@@ -103,6 +103,8 @@ const CODE_MESSAGES = {
   PROTECTED: '这是控制台自用的账号，不能停用，也不能改负载类型。',
   NOT_FOUND: '要操作的内容已经不存在，可能刚被别人删了。请刷新后再试。',
   IN_USE: '还在被使用，不能删除。',
+  ALREADY_REVIEWED: '该审批申请已处理，不能重复操作。',
+  POOL_DATASOURCE_DENIED: '独占池无权读取未授权数据源的连接凭据。',
   PRIORITY_TAKEN: '这个优先级已被另一条规则占用，请换一个数字。',
   ACCOUNT_DISABLED: '这个服务账号已停用，先启用才能签发 token。',
   CONFLICT: '和现有内容冲突，请刷新后再试。',
@@ -574,24 +576,59 @@ export function pageHeader(root, { title, desc, tip: tipKey, actions }) {
 /* 路由                                                                */
 /* ------------------------------------------------------------------ */
 
-// 第三项为 true 的只有平台管理员能用，租户管理员看不到。没有 group 的不显示分组标题。
-const NAV = [
-  { items: [['overview', '概览'], ['usage', '用量']] },
-  { group: '租户与限额', items: [['tenants', '租户'], ['resource-groups', '资源组'], ['rules', '分组规则'], ['overrides', '临时提额']] },
-  { group: '接入', items: [['service-accounts', '服务账号'], ['person-revocations', '按人吊销', true], ['networks', '入口允许网段', true]] },
-  { group: '平台', items: [['datasources', '数据源', true], ['trino-backends', 'Trino 转发组', true], ['trino-backstop', 'Trino 集群兜底', true], ['protection', '保护上限', true]] },
-  { items: [['changes', '变更记录']] },
+// 平台管理员 9 项导航、租户管理员 5 项导航；旧路由仍在 PAGES 中保留，兼容书签与自动化回归。
+const PLATFORM_NAV = [
+  { items: [['overview', '概览']] },
+  { group: '租户与资源', items: [['tenants', '租户管理'], ['resources', '资源池管理'], ['trino-routing', 'Trino 路由']] },
+  { group: '数据与接入', items: [['datasources', '数据源管理'], ['accounts', '账号管理']] },
+  { group: '审计与运维', items: [['usage', '用量审计'], ['changes', '审批与变更记录'], ['system', '系统运维']] },
 ];
 
-const TITLES = Object.fromEntries(NAV.flatMap((g) => g.items.map(([key, text]) => [key, text])));
-const PLATFORM_PAGES = new Set(NAV.flatMap((g) => g.items.filter((i) => i[2]).map((i) => i[0])));
+const TENANT_NAV = [
+  { items: [['overview', '概览'], ['my-resources', '我的资源'], ['trino-routing', 'Trino 路由'], ['accounts', '账号管理'], ['usage', '用量审计']] },
+];
+
+const TITLES = {
+  overview: '概览',
+  tenants: '租户管理',
+  resources: '资源池管理',
+  'trino-routing': 'Trino 路由',
+  datasources: '数据源管理',
+  accounts: '账号管理',
+  usage: '用量审计',
+  changes: '审批与变更记录',
+  system: '系统运维',
+  'my-resources': '我的资源',
+  'resource-groups': '资源组',
+  rules: '分组规则',
+  overrides: '临时提额',
+  'service-accounts': '服务账号',
+  'person-revocations': '按人吊销',
+  networks: '入口允许网段',
+  'trino-backends': 'Trino 转发组',
+  'trino-backstop': 'Trino 集群兜底',
+  protection: '保护上限',
+};
+
+const PLATFORM_PAGES = new Set([
+  'tenants', 'resources', 'datasources', 'system',
+  'person-revocations', 'networks', 'trino-backends', 'trino-backstop', 'protection',
+]);
 /** 顶栏的租户筛选只在会按它筛选的页面上显示。 */
-const TENANT_PAGES = new Set(['overview', 'usage', 'resource-groups', 'rules', 'overrides', 'service-accounts', 'changes']);
+const TENANT_PAGES = new Set([
+  'overview', 'my-resources', 'trino-routing', 'accounts', 'usage',
+  'resource-groups', 'rules', 'overrides', 'service-accounts', 'changes',
+]);
 
 const PAGES = {
   overview: () => import('./pages/overview.js'),
   usage: () => import('./pages/usage.js'),
   tenants: () => import('./pages/tenants.js'),
+  resources: () => import('./pages/resources.js'),
+  'trino-routing': () => import('./pages/trino-routing.js'),
+  accounts: () => import('./pages/accounts.js'),
+  'my-resources': () => import('./pages/my-resources.js'),
+  system: () => import('./pages/system.js'),
   'resource-groups': () => import('./pages/resource-groups.js'),
   rules: () => import('./pages/rules.js'),
   overrides: () => import('./pages/overrides.js'),
@@ -799,7 +836,7 @@ function renderShell() {
       toggle.setAttribute('aria-expanded', String(open));
     },
   }, '菜单');
-  const groups = NAV.map((g) => ({ group: g.group, items: g.items.filter((i) => state.platformAdmin || !i[2]) })).filter((g) => g.items.length);
+  const groups = state.platformAdmin ? PLATFORM_NAV : TENANT_NAV;
   const nav = h('nav', { id: 'sidenav', class: 'sidenav', 'aria-label': '主导航' },
     groups.map((g) => {
       const gid = `nav-${g.items[0][0]}`;

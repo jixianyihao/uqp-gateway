@@ -82,7 +82,7 @@ class QuerySessionTest
     void slowProducerAndShortPollsLoseNoRows()
             throws Exception
     {
-        // R02: pages served while rows are still being appended
+        // Pages served while rows are still being appended
         QuerySession s = session(300, 0, 0);
         Thread producer = Thread.ofVirtual().start(() -> {
             try {
@@ -119,7 +119,7 @@ class QuerySessionTest
     void pageServedMidAppendContinuesWhereItStopped()
             throws Exception
     {
-        // R02: the reviewed case, 300 rows read at row 120
+        // The reviewed case, 300 rows read at row 120
         QuerySession s = session(1 << 20, 0, 0);
         for (long i = 0; i < 120; i++) {
             s.offer(row(i));
@@ -141,7 +141,7 @@ class QuerySessionTest
     void tokensFollowTrinoRules()
             throws Exception
     {
-        // R03 / R20: retry gets the same page, older tokens are gone, skipping ahead is unknown
+        // Retry gets the same page, older tokens are gone, skipping ahead is unknown
         QuerySession s = session(60, 0, 0);
         Thread producer = produce(s, 30);
         s.page(0, 1_000);
@@ -164,7 +164,7 @@ class QuerySessionTest
     void producerWaitsForTheClientAndDeliveredRowsAreFreed()
             throws Exception
     {
-        // R10: the buffer is bounded and drained rows are not kept
+        // The buffer is bounded and drained rows are not kept
         QuerySession s = session(100, 0, 0);
         AtomicLong offered = new AtomicLong();
         CountDownLatch done = new CountDownLatch(1);
@@ -323,7 +323,6 @@ class QuerySessionTest
     void drainWaitsOnlyWhileTheClientStillNeedsTheQuery()
             throws Exception
     {
-        // R17
         QuerySession s = session(1 << 20, 0, 0);
         assertTrue(s.needsDrainWait());
         s.offer(row(1));

@@ -445,7 +445,7 @@ class TestUqpAuthService
     @Test
     void servingEntryTakesOnlyAccountsTheSnapshotListsAsActiveServing()
     {
-        // F07: disabling an account in the console stops its tokens on the website entry with the next snapshot
+        // Disabling an account in the console stops its tokens on the website entry with the next snapshot
         UqpAuthService auth = serving(servingSnapshot(Set.of(), List.of("0.0.0.0/0")));
         assertThat(auth.authenticateRequest(query(servingToken("svc_web"))).account()).isEqualTo("svc_web");
         assertFailure(() -> auth.authenticateRequest(query(servingToken("svc_web_disabled"))), 401, "REVOKED");

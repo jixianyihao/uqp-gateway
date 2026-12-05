@@ -143,7 +143,7 @@ class RouterTest
         assertTrue(anonymous.json().hasNonNull("message"));
 
         assertEquals("vip_admin", call("GET", "/api/v1/whoami", null, "Cookie", sessionCookie()).json().get("operator").asText());
-        // C2: neither internal token is a way into the management API.
+        // Neither internal token is a way into the management API.
         assertEquals(401, call("GET", "/api/v1/whoami", null, "Authorization", "Bearer " + SERVING_TOKEN_VALUE).status());
         assertEquals(401, call("GET", "/api/v1/whoami", null, "Authorization", "Bearer " + ADAPTER_TOKEN_VALUE).status());
 

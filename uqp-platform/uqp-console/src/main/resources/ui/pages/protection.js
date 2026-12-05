@@ -1,7 +1,7 @@
 // 保护上限（平台管理员），分四个页签：Spark 池（总并发）、单查询上限（平台）、护库规则（扩展库，数据源 × 负载类型）、
 // Adapter（Adapter 组的分配方式，和每台 Adapter 的并发上限）。
 
-import { api, pageHeader, formPanel, formDialog, confirmAction, toast, reportError, effect, replaceParams } from '../app.js';
+import { api, pageHeader, formPanel, formDialog, openModal, confirmAction, toast, reportError, effect, replaceParams, tenantName, state } from '../app.js';
 import { h, btn, sub, status, enc, query, rowActions } from '../lib/dom.js';
 import { dataTable, loadingBlock, errorBlock, emptyContent, section, facts, nameCell, tabs } from '../components/table.js';
 import { tip, moreMenu } from '../components/tip.js';
@@ -32,7 +32,10 @@ export async function render(root, ctx) {
   let guardData = { rules: [], datasources: [] };
   let capData = { caps: [], groups: [], datasources: [] };
   const actions = {
-    pools: () => [btn('新建 Spark 池', () => openPoolDialog(null, loadPools), { kind: 'primary' })],
+    pools: () => [
+      btn('连通探测', () => openProbeDialog(), { kind: 'secondary' }),
+      btn('新建 Spark 池', () => openPoolDialog(null, loadPools), { kind: 'primary' }),
+    ],
     ceiling: () => [btn('编辑', () => ceilingValue && openCeilingDialog(ceilingValue, loadCeiling), { kind: 'primary' })],
     guards: () => [btn('新建护库规则', () => openGuardPanel(null, guardData, loadGuards), { kind: 'primary' })],
     // Adapter 组是部署时登记的，不能新建；“新建并发上限”放在它所属的那一节上。
@@ -212,6 +215,41 @@ async function removePool(p, reload) {
   } catch (e) {
     reportError(e, { IN_USE: '先在资源组里换掉它；Adapter 组用到它时要先改部署配置。' });
   }
+}
+
+function openProbeDialog() {
+  const sheet = openModal({ title: 'Spark Connect 连通探测' });
+  const endpoint = textInput({ placeholder: 'sc://spark-pool-a.uqp.svc.cluster.local:15002', maxLength: 256, size: 'wide' });
+  const resultSlot = h('div', { style: { marginTop: '12px' } });
+  const form = new Form();
+  form.add('endpoint', endpoint, {
+    label: 'Spark Connect 地址',
+    required: true,
+    hint: '仅发起 2 秒 TCP 连通探测，不调用 Kubernetes API',
+    validate: (s) => (s.startsWith('sc://') ? null : '地址必须以 sc:// 开头'),
+  });
+  const probeBtn = btn('开始探测', async () => {
+    if (!form.validate()) return;
+    probeBtn.disabled = true;
+    probeBtn.textContent = '探测中…';
+    resultSlot.replaceChildren(loadingBlock('正在测试 TCP 连通性…'));
+    try {
+      const r = await api.post('/api/v1/spark-pools/probe', { endpoint: endpoint.get() });
+      resultSlot.replaceChildren(facts([
+        ['连通结果', r.reachable ? status('ok', '可达') : status('error', '不可达')],
+        ['目标地址', `${r.host}:${r.port}`],
+        ['耗时', `${fmtNum(r.latencyMs)} ms`],
+        ['说明', r.message || '—'],
+      ]));
+    } catch (e) {
+      if (!e.handled) resultSlot.replaceChildren(errorBlock(e));
+    } finally {
+      probeBtn.disabled = false;
+      probeBtn.textContent = '开始探测';
+    }
+  }, { kind: 'primary' });
+  sheet.setContent(h('div', null, form.el, resultSlot));
+  sheet.setFooter(btn('关闭', () => sheet.close()), probeBtn);
 }
 
 /* ---------------- 护库规则 ---------------- */
@@ -458,9 +496,14 @@ function adaptersTable(list, reload) {
       { label: '类型', render: (a) => h('span', { class: 'nowrap' }, label(KIND_LABEL, a.kind)) },
       { label: '入口', render: (a) => h('span', { class: 'nowrap' }, label(ENTRY_LABEL, a.entry)) },
       { label: 'Spark 池', priority: 2, render: (a) => h('span', { class: 'nowrap' }, a.sparkPool || '—') },
+      {
+        label: '池归属',
+        priority: 2,
+        render: (a) => (a.ownerTenant ? status('warn', `独占 · ${tenantName(a.ownerTenant)}`) : h('span', { class: 'muted' }, '共享')),
+      },
       { label: '分配方式', tip: 'strategy', render: strategyCell },
     ],
-    actions: (a) => btn('改分配方式', () => openStrategyDialog(a, reload), { kind: 'text', ariaLabel: `改 Adapter 组 ${a.name} 的分配方式` }),
+    actions: (a) => btn('配置', () => openStrategyDialog(a, reload), { kind: 'text', ariaLabel: `配置 Adapter 组 ${a.name}` }),
   });
 }
 
@@ -475,17 +518,23 @@ function openStrategyDialog(a, reload) {
     tip: 'strategy',
     hint: '轮流分配：按顺序一台一台分；随机分配：每次随机挑一台健康的',
   });
+  const tenantOpts = [{ value: '', label: '共享池（不绑定单一租户）' },
+    ...(state.tenants || []).filter((t) => t.id !== 'public').map((t) => ({ value: t.id, label: `独占 · ${t.name}（${t.id}）` }))];
+  form.add('ownerTenant', selectInput({ options: tenantOpts, value: a.ownerTenant || '' }), {
+    label: '独占归属租户',
+    hint: '绑定后，配合池级凭证 adapter-<池名>，仅允许读取授权给该租户的数据源',
+  });
   form.el.append(h('div', { style: { marginTop: '4px' } }, facts([
     ['部署', a.statefulSet || '—'],
     ['地址', a.headlessService ? `${a.headlessService}:${a.port || 8080}` : '—'],
     ['编号', a.groupSlug || '—'],
   ])));
   formDialog({
-    title: `改 ${a.name} 的分配方式`,
+    title: `配置 ${a.name}`,
     subtitle: `${label(KIND_LABEL, a.kind)} · ${label(ENTRY_LABEL, a.entry)}`,
     form,
     onSubmit: async (v) => {
-      await api.put('/api/v1/adapter-groups', { name: a.name, strategy: v.strategy });
+      await api.put('/api/v1/adapter-groups', { name: a.name, strategy: v.strategy, ownerTenant: v.ownerTenant || null });
       reload();
     },
   });

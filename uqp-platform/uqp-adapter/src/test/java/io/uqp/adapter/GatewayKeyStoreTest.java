@@ -40,7 +40,7 @@ class GatewayKeyStoreTest
     void keyRemovedFromTheDirectoryIsNoLongerTrusted()
             throws Exception
     {
-        // R23: LLD §8.4 retires the old key after the rotation
+        // LLD §8.4 retires the old key after the rotation
         TestKeys old = new TestKeys("k1");
         TestKeys current = new TestKeys("k2");
         old.writePublicKey(dir);

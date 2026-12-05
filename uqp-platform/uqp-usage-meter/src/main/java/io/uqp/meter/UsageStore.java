@@ -1,9 +1,11 @@
 package io.uqp.meter;
 
+import redis.clients.jedis.Connection;
 import redis.clients.jedis.UnifiedJedis;
 import redis.clients.jedis.exceptions.JedisDataException;
 import redis.clients.jedis.exceptions.JedisException;
 import redis.clients.jedis.exceptions.JedisNoScriptException;
+import redis.clients.jedis.providers.ConnectionProvider;
 
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
@@ -123,10 +125,17 @@ final class UsageStore
     }
 
     private final UnifiedJedis redis;
+    private final ConnectionProvider confirmedWrites;
 
     UsageStore(UnifiedJedis redis)
     {
+        this(redis, null);
+    }
+
+    UsageStore(UnifiedJedis redis, ConnectionProvider confirmedWrites)
+    {
         this.redis = requireNonNull(redis, "redis is null");
+        this.confirmedWrites = confirmedWrites;
     }
 
     boolean reachable()
@@ -145,17 +154,34 @@ final class UsageStore
      */
     Result apply(MeterEvent e, LocalDate day, long expireAtEpochSec)
     {
+        if (confirmedWrites == null) {
+            return apply(redis, e, day, expireAtEpochSec);
+        }
+        try (Connection connection = confirmedWrites.getConnection()) {
+            UnifiedJedis session = new UnifiedJedis(connection);
+            Result result = apply(session, e, day, expireAtEpochSec);
+            // CLAIM_SLOT writes the tombstone even on duplicates. WAIT therefore covers a write
+            // on this physical connection on every retry, before Kafka can commit the offset.
+            if (session.waitReplicas(tombstoneKey(e.queryId()), 1, 1_000) < 1) {
+                throw new JedisException("No Redis replica acknowledged the metering event");
+            }
+            return result;
+        }
+    }
+
+    private static Result apply(UnifiedJedis redis, MeterEvent e, LocalDate day, long expireAtEpochSec)
+    {
         String qid = e.queryId();
         List<String> slotKeys = claimKeys(qid);
         List<String> ttl = List.of(Integer.toString(TOMBSTONE_TTL_SEC));
-        Slot slot = Slot.of((List<?>) eval(CLAIM_SLOT, slotKeys, ttl));
+        Slot slot = Slot.of((List<?>) eval(redis, CLAIM_SLOT, slotKeys, ttl));
         if (slot != null) {
             for (String set : releaseSets(slot, e)) {
                 redis.zrem(set, qid);
             }
         }
         long usageMs = MeterEvent.NONE.equals(e.meter()) ? 0 : Math.max(0, e.usageMs());
-        List<?> reply = (List<?>) eval(RECORD_USAGE, usageKeys(e, day, usageMs > 0),
+        List<?> reply = (List<?>) eval(redis, RECORD_USAGE, usageKeys(e, day, usageMs > 0),
                 List.of(qid, e.account(), Long.toString(usageMs), Long.toString(expireAtEpochSec), Long.toString(Long.MAX_VALUE - usageMs)));
         // Older records and completions arriving before bind can name a pool only in the event.
         if ((slot == null || slot.pool().isEmpty()) && !e.sparkPool().isEmpty()) {
@@ -163,7 +189,7 @@ final class UsageStore
         }
         // RECORD_USAGE also releases the event's group and account on duplicate and zero-usage events.
         // Only the final removal counts, even when another meter or gateway is releasing the same query.
-        boolean released = slot != null && Long.valueOf(1).equals(eval(FINISH_RELEASE, slotKeys, ttl));
+        boolean released = slot != null && Long.valueOf(1).equals(eval(redis, FINISH_RELEASE, slotKeys, ttl));
         return new Result(Status.valueOf(str(reply.get(0))), released);
     }
 
@@ -293,7 +319,7 @@ final class UsageStore
         return keys;
     }
 
-    private Object eval(Script script, List<String> keys, List<String> args)
+    private static Object eval(UnifiedJedis redis, Script script, List<String> keys, List<String> args)
     {
         try {
             return redis.evalsha(script.sha(), keys, args);

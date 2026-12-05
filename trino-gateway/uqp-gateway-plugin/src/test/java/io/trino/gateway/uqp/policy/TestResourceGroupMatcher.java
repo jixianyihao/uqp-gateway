@@ -65,7 +65,6 @@ class TestResourceGroupMatcher
     @Test
     void withoutADefaultGroupNothingMatchesInsteadOfRunningUnlimited()
     {
-        // UQP-GW-27
         AnalyticSnapshot noDefault = snapshot(List.of(), List.of(), Map.of("rg_vip", group("rg_vip", PUBLIC, false)));
         assertThat(match(noDefault, ALICE, MORNING)).isEmpty();
         AnalyticSnapshot twoDefaults = snapshot(List.of(), List.of(), Map.of("rg_b", group("rg_b", PUBLIC, true), "rg_a", group("rg_a", PUBLIC, true)));

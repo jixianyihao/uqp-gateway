@@ -20,7 +20,9 @@ import io.airlift.units.Duration;
 import io.airlift.units.MinDuration;
 import io.trino.gateway.uqp.auth.CidrMatcher;
 import io.trino.gateway.uqp.config.UqpConfig.Mode;
+import io.trino.gateway.uqp.config.UqpConfig.TrinoRoutingSelectorMode;
 import jakarta.validation.constraints.AssertTrue;
+import jakarta.validation.constraints.Max;
 import jakarta.validation.constraints.Min;
 import jakarta.validation.constraints.NotBlank;
 import jakarta.validation.constraints.NotNull;
@@ -65,6 +67,7 @@ public class UqpAirConfig
     private Duration adapterDnsReloadInterval = new Duration(5, SECONDS);
     private String redisUri = "";
     private Duration redisTimeout = new Duration(200, MILLISECONDS);
+    private boolean redisRequireReplicaAck;
     private String dayOffset = "+08:00";
     private String defaultTrinoDatasource = "10";
     private String forwardSignKeyDir = "/etc/uqp/sign";
@@ -80,6 +83,8 @@ public class UqpAirConfig
     private String servingHmacKeyFile = "/etc/uqp/serving-hmac/key";
     private boolean servingHttpApiEnabled;
     private boolean servingTrinoSingleCoordinatorRequired;
+    private TrinoRoutingSelectorMode trinoRoutingSelectorMode = TrinoRoutingSelectorMode.OFF;
+    private int trinoRoutingSelectorCanaryPercent;
 
     @NotNull
     public Mode getMode()
@@ -387,6 +392,18 @@ public class UqpAirConfig
         return this;
     }
 
+    public boolean isRedisRequireReplicaAck()
+    {
+        return redisRequireReplicaAck;
+    }
+
+    @Config("uqp.redis.require-replica-ack")
+    public UqpAirConfig setRedisRequireReplicaAck(boolean redisRequireReplicaAck)
+    {
+        this.redisRequireReplicaAck = redisRequireReplicaAck;
+        return this;
+    }
+
     @NotNull
     public String getDayOffset()
     {
@@ -588,6 +605,37 @@ public class UqpAirConfig
     public UqpAirConfig setServingTrinoSingleCoordinatorRequired(boolean required)
     {
         this.servingTrinoSingleCoordinatorRequired = required;
+        return this;
+    }
+
+    @NotNull
+    public TrinoRoutingSelectorMode getTrinoRoutingSelectorMode()
+    {
+        return trinoRoutingSelectorMode;
+    }
+
+    /**
+     * How analytic Trino submissions invoke Trino Gateway's native {@code RoutingGroupSelector}
+     * (FILE rules or EXTERNAL routing service) behind UQP's tenant and session-limit guardrails.
+     */
+    @Config("uqp.trino.routing-selector.mode")
+    public UqpAirConfig setTrinoRoutingSelectorMode(TrinoRoutingSelectorMode trinoRoutingSelectorMode)
+    {
+        this.trinoRoutingSelectorMode = trinoRoutingSelectorMode;
+        return this;
+    }
+
+    @Min(0)
+    @Max(100)
+    public int getTrinoRoutingSelectorCanaryPercent()
+    {
+        return trinoRoutingSelectorCanaryPercent;
+    }
+
+    @Config("uqp.trino.routing-selector.canary-percent")
+    public UqpAirConfig setTrinoRoutingSelectorCanaryPercent(int trinoRoutingSelectorCanaryPercent)
+    {
+        this.trinoRoutingSelectorCanaryPercent = trinoRoutingSelectorCanaryPercent;
         return this;
     }
 }

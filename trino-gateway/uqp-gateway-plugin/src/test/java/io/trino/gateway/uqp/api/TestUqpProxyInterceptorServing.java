@@ -58,9 +58,9 @@ import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 /**
- * C3 and gw-auth-serving F16: the website entry speaks the Trino protocol. A SERVING account may query the data sources
+ * The website entry speaks the Trino protocol. A SERVING account may query the data sources
  * it was granted, with read-only SQL and the guard rule's limits, from the serving snapshot alone (no config database,
- * no Redis, no SQL parsing service). Every refusal leaves a REJECTED record (F15).
+ * no Redis, no SQL parsing service). Every refusal leaves a REJECTED record.
  */
 class TestUqpProxyInterceptorServing
 {
@@ -137,7 +137,7 @@ class TestUqpProxyInterceptorServing
     void aTrinoQueryGetsOnlyItsRunTimeLimitAndMustParseAsReadOnly()
             throws Exception
     {
-        // C5: Trino refuses unknown session properties, so no uqp_* property reaches it
+        // Trino refuses unknown session properties, so no uqp_* property reaches it
         InterceptResult result = interceptor.beforeRoute(submit("SELECT * FROM nation",
                 Map.of("X-Uqp-Data-Source", List.of("10"), "X-Trino-Catalog", List.of("tpch"), "X-Trino-Schema", List.of("tiny"))));
         RoutingDestination dest = result.directDestination().orElseThrow();
@@ -166,7 +166,7 @@ class TestUqpProxyInterceptorServing
     void sparkGetsNoRowOrByteCaps()
             throws Exception
     {
-        // C5: the * rule's caps reach a database data source, never Spark
+        // The * rule's caps reach a database data source, never Spark
         assertThat(interceptor.beforeRoute(submit("SELECT 1", Map.of("X-Uqp-Data-Source", List.of("30")))).headerOverrides())
                 .containsEntry("X-Trino-Session", "query_max_run_time=5s,uqp_max_concurrency_per_instance=4");
         assertThat(interceptor.beforeRoute(submit("SELECT 1", Map.of("X-Uqp-Data-Source", List.of("49")))).headerOverrides())

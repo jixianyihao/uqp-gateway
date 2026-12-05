@@ -179,8 +179,7 @@ spec:
       from:
         - podSelector:
             matchExpressions:
-              - {key: app, operator: In, values: [uqp-gateway, uqp-gateway-serving,
-                uqp-db-adapter-analytic, uqp-db-adapter-serving, uqp-spark-adapter, uqp-usage-meter]}
+              - {key: app, operator: In, values: [uqp-gateway, uqp-usage-meter]}
 ---
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy

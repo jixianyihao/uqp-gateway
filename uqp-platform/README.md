@@ -2,10 +2,11 @@
 
 基于开源 trino-gateway 的统一查询入口：人、调度、AI Agent 和网站都经网关查询 Trino 和 Spark，按需也能查 MySQL、ClickHouse、Doris。本文写给接手的工程师：代码在哪，怎么构建、部署、测试和运维。设计以这两份文档为准：
 
-- 概要设计：[docs/unified-query-gateway-hld-v2.md](../docs/unified-query-gateway-hld-v2.md)
-- 详细设计：[docs/unified-query-gateway-lld-v2.md](../docs/unified-query-gateway-lld-v2.md)
+- 需求与控制台说明：[docs/requirements.md](../docs/requirements.md)
+- 概要设计：[docs/unified-query-gateway-hld.md](../docs/unified-query-gateway-hld.md)
+- 详细设计：[docs/unified-query-gateway-lld.md](../docs/unified-query-gateway-lld.md)
 
-使用现成 PostgreSQL、Redis、Kafka 和企业服务的环境，请从[生产部署说明](deploy/k8s-production/README.md)开始。候选版本的构建、测试、性能和待签收条件见[生产验收记录](../docs/production-readiness-2026-12-03.md)。
+使用现成 PostgreSQL、Redis、Kafka 和企业服务的环境，请从[生产部署说明](deploy/k8s-production/README.md)开始。
 
 ## 1 平台是什么
 

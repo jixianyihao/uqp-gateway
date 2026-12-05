@@ -61,6 +61,7 @@ data:
     monitor:
       taskDelay: "10s"
     modules:
+      - io.trino.gateway.ha.module.QueryCountBasedRouterProvider
       - io.trino.gateway.uqp.UqpGatewayModule
 ---
 apiVersion: apps/v1

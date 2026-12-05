@@ -3,11 +3,13 @@ package io.uqp.console.api;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import io.uqp.console.auth.ConsoleUser;
+import io.uqp.console.clients.EnterpriseDirectory;
 import io.uqp.console.db.Rows;
 import io.uqp.console.http.ApiException;
 import io.uqp.console.http.Json;
 import io.uqp.console.http.Request;
 import io.uqp.console.http.Router;
+import io.uqp.console.tenant.TenantResolver;
 import io.uqp.console.tenant.Tenants;
 import io.uqp.console.tenant.Tenants.Tenant;
 import io.uqp.console.validation.OneOf;
@@ -21,7 +23,9 @@ import jakarta.validation.constraints.Size;
 import org.jdbi.v3.core.Handle;
 import org.jdbi.v3.core.Jdbi;
 
+import java.io.IOException;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
@@ -29,6 +33,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.TreeMap;
+import java.util.TreeSet;
 import java.util.regex.Pattern;
 
 import static io.uqp.console.http.Router.Access.ADMIN;
@@ -75,13 +80,16 @@ public final class TenantHandler
             List<@jakarta.validation.constraints.Pattern(regexp = Validation.SPARK_POOL_NAME_REGEX,
                     message = "Spark 池名只能用小写字母、数字、下划线和短横线，2 到 64 个字符") String> sparkPools,
             List<@jakarta.validation.constraints.Pattern(regexp = MEMBER_VALUE_REGEX, message = "账号里不能有空格，最多 128 个字符")
-                 @jakarta.validation.constraints.Pattern(regexp = "^(?i)(?!svc_).*$", message = "服务账号不能当租户管理员：租户管理员要用人的账号登录控制台") String> admins)
+                 @jakarta.validation.constraints.Pattern(regexp = "^(?i)(?!svc_).*$", message = "服务账号不能当租户管理员：租户管理员要用人的账号登录控制台") String> admins,
+            @OneOf(value = {"NONE", "P0", "P1", "P2"}, message = "VIP 等级只能是 NONE、P0、P1、P2")
+            String vipTier)
     {
         TenantBodyInput
         {
             trinoGroups = trinoGroups == null ? List.of() : trinoGroups.stream().sorted().toList();
             sparkPools = sparkPools == null ? List.of() : sparkPools.stream().sorted().toList();
             admins = admins == null ? List.of() : admins.stream().sorted().toList();
+            vipTier = vipTier == null || vipTier.isBlank() ? "NONE" : vipTier.trim().toUpperCase(Locale.ROOT);
         }
     }
 
@@ -103,17 +111,25 @@ public final class TenantHandler
     private final Jdbi jdbi;
     private final AuditLog audit;
     private final ResourceGroupHandler groups;
+    private final EnterpriseDirectory directory;
 
     public TenantHandler(Jdbi jdbi, AuditLog audit, ResourceGroupHandler groups)
+    {
+        this(jdbi, audit, groups, null);
+    }
+
+    public TenantHandler(Jdbi jdbi, AuditLog audit, ResourceGroupHandler groups, EnterpriseDirectory directory)
     {
         this.jdbi = jdbi;
         this.audit = audit;
         this.groups = groups;
+        this.directory = directory;
     }
 
     public void register(Router router, Restorers restorers)
     {
         router.get("/api/v1/tenants", ADMIN, this::list)
+                .get("/api/v1/hr/lookup", ADMIN, this::hrLookup)
                 .post("/api/v1/tenants", PLATFORM_ADMIN, req -> {
                     JsonNode body = req.json();
                     return jdbi.inTransaction(h -> create(h, req.user(), body));
@@ -215,14 +231,51 @@ public final class TenantHandler
     // ------------------------------------------------------------------ create, change, delete
 
     /** What a body sets on a tenant; on update, fields the body leaves out keep their current value. */
-    record Input(String name, int trinoQuota, int sparkQuota, List<String> trinoGroups, List<String> sparkPools, List<String> admins) {}
+    record Input(
+            String name,
+            int trinoQuota,
+            int sparkQuota,
+            List<String> trinoGroups,
+            List<String> sparkPools,
+            List<String> admins,
+            String vipTier,
+            Map<String, String> isolation) {}
 
     static Input input(JsonNode body, Tenant current)
     {
         TenantBodyInput in = current == null
                 ? Validation.bind(body, TenantBodyInput.class)
                 : Validation.merge(body, current.json(), TenantBodyInput.class);
-        return new Input(in.name(), in.trinoQuota(), in.sparkQuota(), in.trinoGroups(), in.sparkPools(), in.admins());
+        Map<String, String> isolation = parseIsolationInput(body, current);
+        return new Input(in.name(), in.trinoQuota(), in.sparkQuota(), in.trinoGroups(), in.sparkPools(), in.admins(), in.vipTier(), isolation);
+    }
+
+    private static Map<String, String> parseIsolationInput(JsonNode body, Tenant current)
+    {
+        Map<String, String> merged = new LinkedHashMap<>(current == null ? Tenants.defaultIsolation() : current.isolation());
+        if (body == null || !body.has("isolation") || body.get("isolation").isNull()) {
+            return Collections.unmodifiableMap(merged);
+        }
+        JsonNode node = body.get("isolation");
+        if (!node.isObject()) {
+            throw ApiException.invalid("isolation", "隔离策略格式不对，需为 JSON 对象");
+        }
+        for (var entry : node.properties()) {
+            String dim = entry.getKey();
+            if (!Tenants.ISOLATION_DIMENSIONS.contains(dim)) {
+                throw ApiException.invalid("isolation", "不支持的隔离维度：" + dim);
+            }
+            JsonNode val = entry.getValue();
+            if (val == null || !val.isTextual()) {
+                throw ApiException.invalid("isolation", "隔离模式必须填写 SHARED、VIP_ELASTIC 或 DEDICATED");
+            }
+            String mode = val.asText().trim().toUpperCase(Locale.ROOT);
+            if (!Tenants.ISOLATION_MODES.contains(mode)) {
+                throw ApiException.invalid("isolation", "隔离模式只能是 SHARED、VIP_ELASTIC 或 DEDICATED");
+            }
+            merged.put(dim, mode);
+        }
+        return Collections.unmodifiableMap(merged);
     }
 
     /**
@@ -237,15 +290,20 @@ public final class TenantHandler
             throw new ApiException(409, "NAME_TAKEN", "租户编号 " + id + " 已经有了，请换一个，或直接编辑它", "id", Map.of());
         }
         Input in = input(body, null);
+        if (Tenants.PUBLIC.equals(id) && !in.admins().isEmpty()) {
+            throw ApiException.invalid("admins", "公共租户仅平台管理员可见与管理，不能指派租户管理员");
+        }
         requireTargets(h, in, Set.of(), Set.of());
         h.createUpdate("""
-                        INSERT INTO uqp_tenant (id, name, trino_quota, spark_quota, updated_by, updated_at)
-                        VALUES (:id, :name, :tq, :sq, :by, CURRENT_TIMESTAMP(3) AT TIME ZONE 'UTC')
+                        INSERT INTO uqp_tenant (id, name, trino_quota, spark_quota, vip_tier, isolation_json, updated_by, updated_at)
+                        VALUES (:id, :name, :tq, :sq, :vip, :iso, :by, CURRENT_TIMESTAMP(3) AT TIME ZONE 'UTC')
                         """)
                 .bind("id", id)
                 .bind("name", in.name())
                 .bind("tq", in.trinoQuota())
                 .bind("sq", in.sparkQuota())
+                .bind("vip", in.vipTier())
+                .bind("iso", Tenants.encodeIsolation(in.isolation()))
                 .bind("by", user.account())
                 .execute();
         writeAllow(h, id, Tenants.TRINO, List.of(), in.trinoGroups());
@@ -288,6 +346,9 @@ public final class TenantHandler
         }
         Tenant before = Tenants.find(h, id).orElseThrow();
         Input in = input(body, before);
+        if (Tenants.PUBLIC.equals(id) && !in.admins().isEmpty()) {
+            throw ApiException.invalid("admins", "公共租户仅平台管理员可见与管理，不能指派租户管理员");
+        }
         for (String kind : List.of(Tenants.TRINO, Tenants.SPARK)) {
             List<String> wanted = Tenants.TRINO.equals(kind) ? in.trinoGroups() : in.sparkPools();
             for (String target : before.allowed(kind)) {
@@ -303,11 +364,18 @@ public final class TenantHandler
             }
         }
         requireTargets(h, in, Set.copyOf(before.trinoGroups()), Set.copyOf(before.sparkPools()));
-        h.createUpdate("UPDATE uqp_tenant SET name = :name, trino_quota = :tq, spark_quota = :sq, updated_by = :by, updated_at = CURRENT_TIMESTAMP(3) AT TIME ZONE 'UTC' WHERE id = :id")
+        h.createUpdate("""
+                        UPDATE uqp_tenant
+                        SET name = :name, trino_quota = :tq, spark_quota = :sq, vip_tier = :vip, isolation_json = :iso,
+                            updated_by = :by, updated_at = CURRENT_TIMESTAMP(3) AT TIME ZONE 'UTC'
+                        WHERE id = :id
+                        """)
                 .bind("id", id)
                 .bind("name", in.name())
                 .bind("tq", in.trinoQuota())
                 .bind("sq", in.sparkQuota())
+                .bind("vip", in.vipTier())
+                .bind("iso", Tenants.encodeIsolation(in.isolation()))
                 .bind("by", user.account())
                 .execute();
         writeAllow(h, id, Tenants.TRINO, before.trinoGroups(), in.trinoGroups());
@@ -426,6 +494,8 @@ public final class TenantHandler
         }
         h.createUpdate("DELETE FROM uqp_tenant_allow WHERE tenant = :t").bind("t", id).execute();
         h.createUpdate("DELETE FROM uqp_tenant_admin WHERE tenant = :t").bind("t", id).execute();
+        h.createUpdate("DELETE FROM uqp_datasource_tenant_grant WHERE tenant = :t").bind("t", id).execute();
+        h.createUpdate("UPDATE uqp_adapter_group SET owner_tenant = NULL WHERE owner_tenant = :t").bind("t", id).execute();
         h.createUpdate("DELETE FROM uqp_tenant WHERE id = :t").bind("t", id).execute();
         audit.recordFor(h, id, user.account(), "DELETE", TARGET, id, AuditLog.change(before.json(), null));
         Map<String, Object> out = new LinkedHashMap<>();
@@ -592,5 +662,64 @@ public final class TenantHandler
         if (!owner.map(tenant::equals).orElse(false)) {
             addMember(h, user, tenant, m, owner.isPresent());
         }
+    }
+
+    /** {@code GET /api/v1/hr/lookup?account=}: looks up an account's HR dept path, data roles and resolved tenant. */
+    private Object hrLookup(Request req)
+    {
+        String account = req.query("account");
+        if (account == null || account.isBlank()) {
+            throw ApiException.invalid("account", "请填写要查询的个人账号或工号");
+        }
+        account = account.trim();
+        if (account.length() > 128 || !MEMBER_VALUE.matcher(account).matches()) {
+            throw ApiException.invalid("account", "账号里不能有空格，最多 128 个字符");
+        }
+        List<String> warnings = new ArrayList<>();
+        List<String> deptPath = List.of();
+        boolean knownInHr = false;
+        Set<String> dataRoles = Set.of();
+        if (directory != null) {
+            try {
+                Optional<List<String>> path = directory.deptPath(account);
+                if (path.isPresent()) {
+                    knownInHr = true;
+                    deptPath = path.get();
+                }
+                else {
+                    warnings.add("HR 中未查到该账号，将按无部门归属处理");
+                }
+            }
+            catch (IOException e) {
+                warnings.add("HR 服务暂不可达，无法获取实时部门链");
+            }
+            try {
+                dataRoles = directory.dataRoles(account);
+            }
+            catch (IOException e) {
+                warnings.add("权限中心暂不可达，无法获取实时数据角色");
+            }
+        }
+        else {
+            warnings.add("未配置 HR/权限中心地址");
+        }
+        final String acc = account;
+        final List<String> resolvedDeptPath = deptPath;
+        String tenant = jdbi.withHandle(h -> {
+            boolean isService = Governance.exists(h, "uqp_service_account", "account", acc) || acc.startsWith("svc_");
+            return TenantResolver.resolve(TenantResolver.load(h), acc, isService, resolvedDeptPath);
+        });
+        ConsoleUser user = req.user();
+        if (!user.canSee(tenant)) {
+            throw ApiException.forbidden("NOT_YOUR_TENANT", acc + " 归属租户 " + tenant + "，你无权查看该账号的 HR 归属信息");
+        }
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("account", acc);
+        out.put("tenant", tenant);
+        out.put("knownInHr", knownInHr);
+        out.put("deptPath", deptPath);
+        out.put("dataRoles", List.copyOf(new TreeSet<>(dataRoles)));
+        out.put("warnings", warnings);
+        return out;
     }
 }

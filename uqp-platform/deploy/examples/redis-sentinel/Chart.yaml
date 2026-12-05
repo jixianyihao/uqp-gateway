@@ -1,0 +1,7 @@
+apiVersion: v2
+name: redis-sentinel-cache
+description: Native Redis Sentinel with in-memory volumes and guarded Redis startup
+type: application
+version: 0.1.0
+appVersion: "8.8.4"
+kubeVersion: ">=1.23.0-0"

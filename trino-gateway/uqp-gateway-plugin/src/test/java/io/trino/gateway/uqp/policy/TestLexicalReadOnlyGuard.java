@@ -24,7 +24,6 @@ class TestLexicalReadOnlyGuard
     @Test
     void refusesStatementsThatWriteBehindAReadOnlyHead()
     {
-        // UQP-GW-06
         for (String sql : List.of(
                 "EXPLAIN ANALYZE INSERT INTO lake.s.t SELECT 1",
                 "explain /* x */ analyze DELETE FROM lake.s.t",

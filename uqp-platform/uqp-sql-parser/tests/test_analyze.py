@@ -59,7 +59,7 @@ CLASSIFICATION = [
     ("mysql", "SHOW COLUMNS FROM t", "SHOW", True, {}),
     ("mysql", "SHOW CREATE TABLE sales.t", "SHOW", True, {}),
     ("doris", "SHOW DATABASES", "SHOW", True, {}),
-    # CTEs (F02): a CTE is visible only after its own definition and never inside its own body.
+    # CTEs: a CTE is visible only after its own definition and never inside its own body.
     ("mysql", "WITH orders AS (SELECT * FROM orders WHERE dt = '2026-12-01') SELECT * FROM orders", "SELECT", True,
      {("", "orders"): R}),
     ("spark", "WITH orders AS (SELECT * FROM orders WHERE dt = '2026-12-01') SELECT * FROM orders", "SELECT", True,
@@ -96,7 +96,7 @@ CLASSIFICATION = [
     # A quoted name `table` is a plain name; only the bare keyword is the TABLE statement.
     ("mysql", "SELECT `table` FROM `table`", "SELECT", True, {("", "table"): R}),
     ("clickhouse", "SELECT table FROM t", "SELECT", True, {("", "t"): R}),
-    # Writes (F01): every write target is WRITE, sources are READ.
+    # Writes: every write target is WRITE, sources are READ.
     ("mysql", "TRUNCATE TABLE sales.orders", "TRUNCATETABLE", False, {("sales", "orders"): W}),
     ("doris", "TRUNCATE TABLE sales.orders", "TRUNCATETABLE", False, {("sales", "orders"): W}),
     ("spark", "TRUNCATE TABLE sales.orders", "TRUNCATETABLE", False, {("sales", "orders"): W}),
@@ -174,7 +174,7 @@ def test_table_identity_keeps_case_and_identifier_boundaries(dialect):
 
 # (dialect, sql, errorCode)
 REJECTED = [
-    # F01: write forms that are not plain table writes
+    # Write forms that are not plain table writes
     ("spark", "INSERT OVERWRITE DIRECTORY '/x' SELECT * FROM src", "UNSUPPORTED_STATEMENT"),
     ("spark", "INSERT OVERWRITE LOCAL DIRECTORY '/x' STORED AS PARQUET SELECT * FROM src", "UNSUPPORTED_STATEMENT"),
     ("clickhouse", "INSERT INTO FUNCTION file('a.csv') SELECT * FROM src", "UNSUPPORTED_STATEMENT"),
@@ -188,7 +188,7 @@ REJECTED = [
     ("spark", "CREATE GLOBAL TEMPORARY VIEW v AS SELECT 1", "UNSUPPORTED_STATEMENT"),
     ("mysql", "WITH x AS (DELETE FROM t RETURNING *) SELECT * FROM x", "UNSUPPORTED_STATEMENT"),
     ("mysql", "EXPLAIN DELETE FROM t", "UNSUPPORTED_STATEMENT"),
-    # F02: statements that would otherwise read with no table check
+    # Statements that would otherwise read with no table check
     ("mysql", "TABLE secret", "UNSUPPORTED_STATEMENT"),
     ("mysql", "WITH x AS (TABLE secret) SELECT * FROM x", "UNSUPPORTED_STATEMENT"),
     ("spark", "WITH x AS (TABLE secret) SELECT * FROM x", "UNSUPPORTED_STATEMENT"),
@@ -199,7 +199,7 @@ REJECTED = [
     ("clickhouse", "SELECT id FROM pub WHERE id GLOBAL NOT IN db.secret", "UNSUPPORTED_STATEMENT"),
     ("clickhouse", "SELECT id FROM pub WHERE (id, v) IN ((secret))", "UNSUPPORTED_STATEMENT"),
     ("clickhouse", "SELECT id FROM pub WHERE id IN url('http://x', CSV)", "UNSUPPORTED_STATEMENT"),
-    # F02: text the engine splits into code and comments differently from sqlglot
+    # Text the engine splits into code and comments differently from sqlglot
     ("mysql", "SELECT * FROM pub /*!, secret */", "UNSUPPORTED_STATEMENT"),
     ("doris", "SELECT * FROM pub /*!, secret */", "UNSUPPORTED_STATEMENT"),
     ("mysql", "SELECT * FROM pub /*M!, secret */", "UNSUPPORTED_STATEMENT"),
@@ -212,7 +212,7 @@ REJECTED = [
     ("spark", "SELECT * FROM pub /* /*+ */ , secret -- */", "UNSUPPORTED_STATEMENT"),
     ("spark", "SELECT /*+ REPARTITION(1) -- */ * FROM pub", "UNSUPPORTED_STATEMENT"),
     ("clickhouse", "WITH x AS (SELECT 1 //* */ 2), secret AS (SELECT 1\n) SELECT * FROM secret", "UNSUPPORTED_STATEMENT"),
-    # F03: session, transaction, privilege and maintenance statements
+    # Session, transaction, privilege and maintenance statements
     ("mysql", "SET GLOBAL max_connections = 1", "UNSUPPORTED_STATEMENT"),
     ("mysql", "SET SESSION max_execution_time = 0", "UNSUPPORTED_STATEMENT"),
     ("mysql", "SET autocommit = 0", "UNSUPPORTED_STATEMENT"),
@@ -246,12 +246,12 @@ REJECTED = [
     ("spark", "SELECT TRANSFORM(a) USING 'cat' AS (b) FROM t", "UNSUPPORTED_STATEMENT"),
     ("mysql", "SELECT a INTO @v FROM t", "UNSUPPORTED_STATEMENT"),
     ("mysql", "SELECT * FROM t INTO OUTFILE '/tmp/x'", "PARSE_ERROR"),
-    # F03: catalog prefixes
+    # Catalog prefixes
     ("spark", "SELECT * FROM other_cat.sales.orders", "CATALOG_PREFIX"),
     ("spark", "SELECT * FROM spark_catalog.db.t", "CATALOG_PREFIX"),
     ("mysql", "SELECT * FROM other_cat.sales.orders", "CATALOG_PREFIX"),
     ("doris", "INSERT INTO hive_cat.db.t SELECT 1", "CATALOG_PREFIX"),
-    # F03: table functions that reach other systems
+    # Table functions that reach other systems
     ("clickhouse", "SELECT * FROM url('http://x', CSV)", "UNSUPPORTED_STATEMENT"),
     ("clickhouse", "SELECT * FROM mysql('h:3306', 'db', 't', 'u', 'p')", "UNSUPPORTED_STATEMENT"),
     ("clickhouse", "SELECT * FROM file('a.csv')", "UNSUPPORTED_STATEMENT"),
@@ -259,7 +259,7 @@ REJECTED = [
     ("clickhouse", "SELECT * FROM remote('h', db.t)", "UNSUPPORTED_STATEMENT"),
     ("clickhouse", "INSERT INTO t SELECT * FROM url('http://x', CSV)", "UNSUPPORTED_STATEMENT"),
     ("spark", "SELECT * FROM range(10)", "UNSUPPORTED_STATEMENT"),
-    # F03: process lists and system schemas
+    # Process lists and system schemas
     ("mysql", "SHOW FULL PROCESSLIST", "SYSTEM_TABLE_DENIED"),
     ("doris", "SHOW PROCESSLIST", "SYSTEM_TABLE_DENIED"),
     ("mysql", "SELECT * FROM information_schema.processlist", "SYSTEM_TABLE_DENIED"),
@@ -277,7 +277,7 @@ REJECTED = [
     ("mysql", "SHOW GRANTS", "UNSUPPORTED_STATEMENT"),
     ("mysql", "SHOW ENGINE INNODB STATUS", "UNSUPPORTED_STATEMENT"),
     ("mysql", "SHOW VARIABLES LIKE 'x'", "UNSUPPORTED_STATEMENT"),
-    # F30: SHOW / EXPLAIN are not parsed for Spark and ClickHouse
+    # SHOW / EXPLAIN are not parsed for Spark and ClickHouse
     ("spark", "SHOW TABLES", "UNSUPPORTED_STATEMENT"),
     ("spark", "EXPLAIN SELECT 1", "UNSUPPORTED_STATEMENT"),
     ("clickhouse", "SHOW TABLES", "UNSUPPORTED_STATEMENT"),

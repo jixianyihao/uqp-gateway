@@ -42,7 +42,7 @@ class TestMeterEvent
         assertTrue(e.analytic());
     }
 
-    // F04: the listener always writes decimal seconds; 10,000 s and more must not be read as millis.
+    // The listener always writes decimal seconds; 10,000 s and more must not be read as millis.
     @ParameterizedTest
     @CsvSource({
             "0.193000000, 193",
@@ -112,7 +112,7 @@ class TestMeterEvent
         assertEquals(3500, e.usageMs());
     }
 
-    // F07: the website entry has no group of its own and must not be charged to an analytic one.
+    // The website entry has no group of its own and must not be charged to an analytic one.
     @ParameterizedTest
     @ValueSource(strings = {
             WEBSITE_TAGS,
@@ -173,7 +173,7 @@ class TestMeterEvent
         assertEquals(5_000, e.usageMs());
     }
 
-    // F08: a present 0 must fall back to the occupancy (wall) time.
+    // A present 0 must fall back to the occupancy (wall) time.
     @ParameterizedTest
     @ValueSource(strings = {"FAILED", "CANCELED"})
     void failedOrCancelledSparkIsChargedItsOccupancy(String state)

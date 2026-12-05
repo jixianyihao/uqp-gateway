@@ -22,6 +22,10 @@ replicas:
 # Override individual requests or limits by workload. Other defaults stay in effect.
 resources: {}
 imagePullSecrets: []
+# Require a Redis replica acknowledgement before admitting a query or committing its metering offset.
+redisRequireReplicaAck: false
+# Supply masterName and three stable host:port addresses to use Sentinel discovery.
+redisSentinel: {}
 trustedProxyCidrs:
   analytic: []
   serving: []

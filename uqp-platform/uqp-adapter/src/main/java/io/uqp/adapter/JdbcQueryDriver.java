@@ -199,7 +199,7 @@ public final class JdbcQueryDriver
         boolean prepared = req.params() != null && !req.params().isEmpty();
         String sql = req.sql();
         boolean traced = resourceTrace && dialect == Dialect.MYSQL
-                && (RESOURCE_TRACE_ID.matcher(req.queryId()).matches() || QueryOwnerStore.QUERY_ID.matcher(req.queryId()).matches());
+                && (RESOURCE_TRACE_ID.matcher(req.queryId()).matches() || AdapterServer.OWNER_QUERY_ID.matcher(req.queryId()).matches());
         if (traced) {
             // Only platform-generated identifiers may enter the backend's audit marker.
             // Keep it first so an exporter can distinguish it from comments in the user's SQL.

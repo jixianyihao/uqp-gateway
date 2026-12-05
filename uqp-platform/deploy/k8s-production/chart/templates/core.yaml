@@ -24,6 +24,15 @@
   {{- end -}}
 {{- end -}}
 {{- $core := .Files.Get "files/core.yaml" | replace "uqp-helm-namespace" .Release.Namespace | fromYaml -}}
+{{- $sentinel := .Values.redisSentinel | default dict -}}
+{{- with $sentinel -}}
+  {{- $hosts := dict -}}
+  {{- range .nodes -}}
+    {{- if gt (int (last (splitList ":" .))) 65535 -}}{{ fail "redisSentinel.nodes contains an invalid port" }}{{- end -}}
+    {{- $_ := set $hosts (trimSuffix "." (lower (regexReplaceAll ":[0-9]+$" . ""))) true -}}
+  {{- end -}}
+  {{- if ne (len $hosts) 3 -}}{{ fail "redisSentinel.nodes must use three different hosts" }}{{- end -}}
+{{- end -}}
 {{- $objects := required "the chart is missing its generated core resources" $core.resources -}}
 {{- $configs := dict -}}
 {{- range $obj := $objects -}}
@@ -36,6 +45,8 @@
       {{- $line = printf "  uqp.access.trusted-proxy-cidrs: %s\n" (toYaml (join "," $proxies)) -}}
     {{- end -}}
     {{- $config := get $obj.data "config.yaml" | replace "@@UQP_TRUSTED_PROXIES@@\n" $line -}}
+    {{- $replicaAck := ternary "  uqp.redis.require-replica-ack: 'true'\n" "" ($.Values.redisRequireReplicaAck | default false) -}}
+    {{- $config = replace "@@UQP_REDIS_REPLICA_ACK@@\n" $replicaAck $config -}}
     {{- $_ := set $obj.data "config.yaml" $config -}}
     {{- $gateway := ternary "uqp-gateway-serving" "uqp-gateway" (eq $mode "serving") -}}
     {{- $_ = set $configs $gateway (sha256sum $config) -}}
@@ -49,6 +60,28 @@
       {{- $_ = set $obj.spec "replicas" (index $.Values.replicas $name) -}}
       {{- $pod := $obj.spec.template.spec -}}
       {{- $container := first $pod.containers -}}
+      {{- $env := list -}}
+      {{- $redisClient := false -}}
+      {{- range $item := $container.env -}}
+        {{- if eq $item.name "UQP_REDIS_URI" -}}{{- $redisClient = true -}}{{- end -}}
+        {{- if hasPrefix "UQP_REDIS_SENTINEL_" $item.name -}}
+          {{- if $sentinel -}}
+            {{- if eq $item.name "UQP_REDIS_SENTINEL_NODES" -}}{{- $_ := set $item "value" (join "," $sentinel.nodes) -}}{{- end -}}
+            {{- if eq $item.name "UQP_REDIS_SENTINEL_MASTER" -}}{{- $_ := set $item "value" $sentinel.masterName -}}{{- end -}}
+            {{- $env = append $env $item -}}
+          {{- end -}}
+        {{- else if or (ne $item.name "UQP_REDIS_REQUIRE_REPLICA_ACK") $.Values.redisRequireReplicaAck -}}
+          {{- $env = append $env $item -}}
+        {{- end -}}
+      {{- end -}}
+      {{- if and $redisClient $sentinel.caConfigMap -}}
+        {{- $ca := deepCopy $core.redisCa -}}
+        {{- $_ := set $ca.volume.configMap "name" $sentinel.caConfigMap -}}
+        {{- $_ := set $pod "volumes" (append $pod.volumes $ca.volume) -}}
+        {{- $_ := set $container "volumeMounts" (append $container.volumeMounts $ca.mount) -}}
+        {{- $env = append $env $ca.env -}}
+      {{- end -}}
+      {{- if $env -}}{{- $_ := set $container "env" $env -}}{{- end -}}
       {{- $_ = set $container "image" (include "uqp.image" (index $.Values.images $container.image)) -}}
       {{- with index $.Values.resources $name -}}
         {{- $_ = set $container "resources" (mergeOverwrite (deepCopy $container.resources) .) -}}

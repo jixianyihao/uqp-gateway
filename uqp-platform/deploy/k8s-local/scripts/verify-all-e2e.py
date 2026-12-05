@@ -11,7 +11,7 @@ the console and Trino) and the cluster checks (job logs, Kafka, Redis, metrics, 
 Options:
     --list                       the sections in run order, with what each needs
     sections / --only a,b        run only these sections; --skip a,b leaves some out
-    --skip-new-gateway           skip the sections that need the round-2 gateway (before it is deployed)
+    --skip-new-gateway           skip the sections that require the analytic/serving gateway extensions
     --skip-new-console           skip the sections that need the HTTPS console with session login
     --tenancy                    also run E7 (tenant quotas and scopes); needs the tenancy-wired gateway and console
     --no-outage                  skip E3 (scales the console to 0 for about a minute and restarts the serving gateway)
@@ -53,7 +53,7 @@ STATE_FILE = "/tmp/uqp-e2e-state.json"
 ANALYTIC_WAIT = 12   # the analytic gateway reloads its config every 10 s locally
 SERVING_WAIT = 35    # the serving gateway pulls the console snapshot every 30 s locally
 
-# Default schema per data source: unqualified names on Spark and database sources need one (gateway UQP-GW-03).
+# Default schema per data source: unqualified names on Spark and database sources need one.
 SCHEMA = {"30": "default", "48": "uqp_biz", "49": "uqp_biz"}
 
 # The real Spark checks (cid 30, tables seeded by infra/07-spark-connect.yaml).

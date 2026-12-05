@@ -2,6 +2,8 @@ package io.uqp.console.api;
 
 import com.fasterxml.jackson.core.type.TypeReference;
 import io.uqp.console.SecretCrypto;
+import io.uqp.console.auth.InternalTokens;
+import io.uqp.console.db.Sql;
 import io.uqp.console.http.ApiException;
 import io.uqp.console.http.Json;
 import io.uqp.console.http.Request;
@@ -34,11 +36,18 @@ public final class InternalHandler
 
     private final Jdbi jdbi;
     private final SecretCrypto crypto;
+    private final InternalTokens internalTokens;
 
     public InternalHandler(Jdbi jdbi, SecretCrypto crypto)
     {
+        this(jdbi, crypto, null);
+    }
+
+    public InternalHandler(Jdbi jdbi, SecretCrypto crypto, InternalTokens internalTokens)
+    {
         this.jdbi = jdbi;
         this.crypto = crypto;
+        this.internalTokens = internalTokens;
     }
 
     public void register(Router router)
@@ -78,6 +87,10 @@ public final class InternalHandler
         if (!"analytic".equals(usage) && !"serving".equals(usage)) {
             throw new ApiException(400, "INVALID_USAGE", "usage 只能是 analytic 或 serving");
         }
+        String poolName = resolveAdapterPool(req);
+        if (poolName != null) {
+            enforcePoolAccess(cid, poolName);
+        }
         Stored stored = jdbi.withHandle(h -> h.createQuery("""
                         SELECT d.engine, s.key_version, s.secret_version, s.ciphertext
                         FROM uqp_datasource d JOIN uqp_datasource_secret s ON d.cid = s.cid
@@ -108,6 +121,51 @@ public final class InternalHandler
         out.put("version", stored.secretVersion());
         out.put("secretVersion", stored.secretVersion());
         return Response.json(200, out).header("ETag", etag).header("Cache-Control", "no-store");
+    }
+
+    private String resolveAdapterPool(Request req)
+    {
+        if (internalTokens != null) {
+            String bound = internalTokens.adapterPoolOf(req.header("Authorization")).orElse(null);
+            if (bound != null) {
+                return bound;
+            }
+        }
+        String header = req.header("X-Uqp-Adapter-Pool");
+        return header == null || header.isBlank() ? null : header.trim();
+    }
+
+    private void enforcePoolAccess(String cid, String poolName)
+    {
+        jdbi.useHandle(h -> {
+            if (!Sql.tableExists(h, "uqp_datasource_tenant_grant")) {
+                return;
+            }
+            String ownerTenant = h.createQuery("SELECT owner_tenant FROM uqp_adapter_group WHERE name = :pool")
+                    .bind("pool", poolName)
+                    .mapTo(String.class)
+                    .findOne()
+                    .orElse(null);
+            if (ownerTenant == null || ownerTenant.isBlank()) {
+                return;
+            }
+            int grantCount = h.createQuery("SELECT COUNT(*) FROM uqp_datasource_tenant_grant WHERE cid = :cid")
+                    .bind("cid", cid)
+                    .mapTo(Integer.class)
+                    .one();
+            if (grantCount == 0) {
+                return;
+            }
+            int allowed = h.createQuery("SELECT COUNT(*) FROM uqp_datasource_tenant_grant WHERE cid = :cid AND tenant = :tenant")
+                    .bind("cid", cid)
+                    .bind("tenant", ownerTenant)
+                    .mapTo(Integer.class)
+                    .one();
+            if (allowed == 0) {
+                throw new ApiException(403, "POOL_DATASOURCE_DENIED",
+                        "独占池 " + poolName + "（所属租户 " + ownerTenant + "）无权读取数据源 " + cid + " 的连接凭据");
+            }
+        });
     }
 
     /**

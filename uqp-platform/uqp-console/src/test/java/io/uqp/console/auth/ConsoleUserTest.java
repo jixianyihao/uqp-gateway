@@ -34,7 +34,12 @@ class ConsoleUserTest
         assertTrue(ROOT.canSee(null), "rows of no tenant are the platform's");
         assertTrue(LI.canSee("bi"));
         assertFalse(LI.canSee("games"));
+        assertFalse(LI.canSee("public"));
         assertFalse(LI.canSee(null));
+        ConsoleUser withPublic = new ConsoleUser("li", false, Set.of("public", "bi"));
+        assertFalse(withPublic.canSee("public"), "public tenant is always hidden from tenant admins");
+        assertTrue(withPublic.canSee("bi"));
+        assertFalse(new ConsoleUser("only_pub", false, Set.of("public")).hasRole());
         ApiException e = assertThrows(ApiException.class, () -> LI.requireTenant("games"));
         assertEquals(403, e.status());
         assertEquals("NOT_YOUR_TENANT", e.code());

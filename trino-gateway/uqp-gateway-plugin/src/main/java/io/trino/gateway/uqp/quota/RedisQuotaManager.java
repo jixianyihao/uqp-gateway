@@ -17,6 +17,7 @@ import com.github.benmanes.caffeine.cache.Cache;
 import com.github.benmanes.caffeine.cache.Caffeine;
 import com.github.benmanes.caffeine.cache.Ticker;
 import io.airlift.log.Logger;
+import io.trino.gateway.uqp.config.RedisPools;
 import io.trino.gateway.uqp.config.UqpConfig;
 import io.trino.gateway.uqp.config.UqpModels.ResourceGroupMeta;
 import jakarta.annotation.Nullable;
@@ -26,12 +27,11 @@ import org.weakref.jmx.MBeanExport;
 import org.weakref.jmx.MBeanExporter;
 import org.weakref.jmx.Managed;
 import redis.clients.jedis.Jedis;
-import redis.clients.jedis.JedisPool;
 import redis.clients.jedis.JedisPoolConfig;
 import redis.clients.jedis.exceptions.JedisDataException;
+import redis.clients.jedis.util.Pool;
 import redis.clients.jedis.exceptions.JedisNoScriptException;
 
-import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
@@ -71,6 +71,7 @@ public class RedisQuotaManager
     private static final long WARN_INTERVAL_MS = 30_000;
     public static final String TENANT_QUOTA_FULL = "TENANT_QUOTA_FULL";
     public static final String TENANT_QUOTA_UNAVAILABLE = "TENANT_QUOTA_UNAVAILABLE";
+    public static final String QUOTA_UNAVAILABLE = "QUOTA_UNAVAILABLE";
     public static final String POOL_FULL = "POOL_FULL";
 
     // {rg} KEYS: group set, account set, 7 group day totals (today first), 7 account day totals.
@@ -406,7 +407,8 @@ public class RedisQuotaManager
     }
 
     private final UqpConfig config;
-    private volatile JedisPool jedisPool;
+    private final int redisTimeoutMillis;
+    private volatile Pool<Jedis> jedisPool;
     private final Cache<String, Boolean> recentRenewals;
     private final Set<String> renewalsInFlight = ConcurrentHashMap.newKeySet();
     private final AtomicLong bypassedCounter = new AtomicLong();
@@ -421,6 +423,7 @@ public class RedisQuotaManager
     RedisQuotaManager(UqpConfig config, Ticker ticker)
     {
         this.config = requireNonNull(config, "config is null");
+        redisTimeoutMillis = (int) Math.clamp(config.redisTimeout().toMillis(), 100L, Integer.MAX_VALUE);
         recentRenewals = Caffeine.newBuilder()
                 .maximumSize(100_000)
                 .expireAfterWrite(Duration.ofSeconds(55))
@@ -441,8 +444,7 @@ public class RedisQuotaManager
         poolCfg.setMinIdle(4);
         poolCfg.setBlockWhenExhausted(true);
         poolCfg.setMaxWait(config.redisTimeout());
-        int timeoutMs = (int) Math.max(100L, config.redisTimeout().toMillis());
-        jedisPool = new JedisPool(poolCfg, URI.create(config.redisUri()), timeoutMs, timeoutMs);
+        jedisPool = RedisPools.create(config.redisUri(), poolCfg, redisTimeoutMillis);
         try {
             // LLD 9.1: uqp_slot_bypassed_total, scraped through JMX
             mbeanExport = MBeanExporter.withPlatformMBeanServer().exportWithGeneratedName(this);
@@ -459,7 +461,7 @@ public class RedisQuotaManager
         if (export != null) {
             export.unexport();
         }
-        JedisPool pool = jedisPool;
+        Pool<Jedis> pool = jedisPool;
         if (pool != null) {
             pool.close();
         }
@@ -476,7 +478,8 @@ public class RedisQuotaManager
     /**
      * Takes a pending slot (LLD 3.3 step 1): {rg} (group and account concurrency, 1-day / 7-day usage), then
      * {tenant} for a Trino or Spark query (the tenant's quota on that engine), then {pool} for a Spark query (the pool's
-     * total). A refused step takes back the steps before it, so a refusal leaves nothing counted.
+     * total). A quota rejection takes back the preceding steps. When replica confirmation is required,
+     * unconfirmed submissions are refused; a pending slot that cannot be cleaned up expires with its lease.
      *
      * @param tenantQuota the tenant's quota on the query's engine; null for an extension database, which has none
      * @param sparkPool the Spark pool of a Spark query, else null
@@ -490,10 +493,11 @@ public class RedisQuotaManager
             int maxPoolConc,
             String meter)
     {
-        JedisPool pool = jedisPool;
+        Pool<Jedis> pool = jedisPool;
         boolean protectedTenant = tenantQuota != null && tenantQuota.requireSlot();
+        boolean failClosed = protectedTenant || config.redisRequireReplicaAck();
         if (pool == null) {
-            return protectedTenant ? unavailable() : AcquireResult.bypassedResult();
+            return failClosed ? unavailable(protectedTenant) : AcquireResult.bypassedResult();
         }
         long rg1d = "cpu".equals(meter) ? nullToNeg(rg.cpu1dMs()) : ("spark".equals(meter) ? nullToNeg(rg.spark1dMs()) : -1L);
         long rg7d = "cpu".equals(meter) ? nullToNeg(rg.cpu7dMs()) : ("spark".equals(meter) ? nullToNeg(rg.spark7dMs()) : -1L);
@@ -552,38 +556,43 @@ public class RedisQuotaManager
                 }
             }
             eval(jedis, PUT_RECORD, List.of(slotKey(pendingId, true)), recordArgs(slot, PENDING_TTL_SECONDS));
-            return AcquireResult.admittedResult();
+            // WAIT covers all preceding writes on this physical connection, including every quota dimension.
+            if (!config.redisRequireReplicaAck() || jedis.waitReplicas(1, Math.min(redisTimeoutMillis / 2, 1_000)) >= 1) {
+                return AcquireResult.admittedResult();
+            }
+            warnRateLimited("No Redis replica acknowledged the pending quota slot; refusing admission");
         }
         catch (RuntimeException e) {
-            if (protectedTenant) {
-                if (attempted) {
-                    cleanupUnconfirmed(pool, slot, pendingId, tenantQuota.extraSlots() > 0);
-                }
-                warnRateLimited("Redis could not confirm a protected tenant slot; refusing admission");
-                return unavailable();
+            if (!failClosed) {
+                bypassedCounter.incrementAndGet();
+                warnRateLimited("Redis acquire_slot failed (" + e.getMessage() + "); admitting without a slot");
+                return AcquireResult.bypassedResult();
             }
-            // Preserve the existing fail-open policy for tenants without protected capacity.
-            bypassedCounter.incrementAndGet();
-            warnRateLimited("Redis acquire_slot failed (" + e.getMessage() + "); admitting without a slot");
-            return AcquireResult.bypassedResult();
+            warnRateLimited("Redis could not confirm the pending quota slot (" + e.getClass().getSimpleName() + "); refusing admission");
         }
+        if (attempted) {
+            cleanupUnconfirmed(pool, slot, pendingId, tenantQuota != null && tenantQuota.extraSlots() > 0);
+        }
+        return unavailable(protectedTenant);
     }
 
-    private static AcquireResult unavailable()
+    private static AcquireResult unavailable(boolean protectedTenant)
     {
-        return new AcquireResult(false, false, TENANT_QUOTA_UNAVAILABLE, 0, 0, 0);
+        return new AcquireResult(false, false, protectedTenant ? TENANT_QUOTA_UNAVAILABLE : QUOTA_UNAVAILABLE, 0, 0, 0);
     }
 
-    private static void cleanupUnconfirmed(JedisPool pool, SlotRef slot, String pendingId, boolean extraPossible)
+    private static void cleanupUnconfirmed(Pool<Jedis> pool, SlotRef slot, String pendingId, boolean extraPossible)
     {
         // A lost write reply can mean either bucket was selected. The pending id is unique to this submit and
         // has never been forwarded. Attempt each dimension independently; unreachable writes expire with the lease.
         try (Jedis jedis = pool.getResource()) {
             List<List<String>> dimensions = new ArrayList<>();
             dimensions.add(groupKeys(slot.rg(), slot.account()));
-            dimensions.add(List.of(tenantSetKey(slot.tenant(), slot.engine())));
-            if (extraPossible) {
-                dimensions.add(extraKeys(slot));
+            if (slot.hasTenant()) {
+                dimensions.add(List.of(tenantSetKey(slot.tenant(), slot.engine())));
+                if (extraPossible) {
+                    dimensions.add(extraKeys(slot));
+                }
             }
             if (!slot.pool().isEmpty()) {
                 dimensions.add(List.of(poolSetKey(slot.pool())));
@@ -608,7 +617,7 @@ public class RedisQuotaManager
      */
     public void bindSlot(String pendingId, String queryId)
     {
-        JedisPool pool = jedisPool;
+        Pool<Jedis> pool = jedisPool;
         if (pool == null) {
             return;
         }
@@ -635,7 +644,7 @@ public class RedisQuotaManager
 
     public void renewSlotDebounced(String queryId)
     {
-        JedisPool pool = jedisPool;
+        Pool<Jedis> pool = jedisPool;
         if (pool != null) {
             renewSlotDebounced(queryId, pool::getResource);
         }
@@ -677,7 +686,7 @@ public class RedisQuotaManager
     public boolean releaseSlot(String id, boolean isPending)
     {
         recentRenewals.invalidate(id);
-        JedisPool pool = jedisPool;
+        Pool<Jedis> pool = jedisPool;
         if (pool == null) {
             return false;
         }
@@ -701,7 +710,7 @@ public class RedisQuotaManager
 
     public Map<String, Object> queryUsage(String rgName, String account, String sparkPool, ResourceGroupMeta rgMeta)
     {
-        JedisPool pool = jedisPool;
+        Pool<Jedis> pool = jedisPool;
         if (pool == null) {
             throw new IllegalStateException("Redis is not configured");
         }
@@ -759,7 +768,7 @@ public class RedisQuotaManager
      */
     public Map<String, Object> tenantUsage(String tenant)
     {
-        JedisPool pool = jedisPool;
+        Pool<Jedis> pool = jedisPool;
         if (pool == null) {
             throw new IllegalStateException("Redis is not configured");
         }
@@ -778,7 +787,7 @@ public class RedisQuotaManager
 
     public long resetUsage(String rgName, String account, String meter, int days)
     {
-        JedisPool pool = jedisPool;
+        Pool<Jedis> pool = jedisPool;
         if (pool == null) {
             throw new IllegalStateException("Redis is not configured");
         }

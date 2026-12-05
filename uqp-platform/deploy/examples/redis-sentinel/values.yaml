@@ -1,0 +1,27 @@
+image: redis:8.8.4-alpine
+clusterDomain: cluster.local
+
+# Existing Secret with redis-password and sentinel-password keys.
+# Use hex passwords of at least 32 characters for both keys.
+existingSecret: redis-sentinel-auth
+
+tls:
+  enabled: false
+  existingSecret: redis-sentinel-tls
+
+redis:
+  maxmemory: 128mb
+  resources:
+    requests:
+      cpu: 100m
+      memory: 192Mi
+    limits:
+      memory: 512Mi
+
+sentinel:
+  resources:
+    requests:
+      cpu: 25m
+      memory: 32Mi
+    limits:
+      memory: 128Mi

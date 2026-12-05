@@ -56,7 +56,7 @@ class TrinoTypeTest
     @Test
     void varcharCarriesItsLengthArgument()
     {
-        // R07: trino-jdbc reads typeSignature.arguments[0] for varchar
+        // Trino-jdbc reads typeSignature.arguments[0] for varchar
         Column column = TrinoType.VARCHAR.column("region");
         assertEquals("region", column.getName());
         assertEquals("varchar", column.getType());
@@ -67,7 +67,7 @@ class TrinoTypeTest
     @Test
     void decimalCarriesPrecisionAndScale()
     {
-        // R07: trino-jdbc reads arguments[0] and [1] for decimal
+        // Trino-jdbc reads arguments[0] and [1] for decimal
         TrinoType decimal = TrinoType.fromJdbc(Types.DECIMAL, 12, 2, true);
         assertEquals("decimal(12,2)", decimal.displayName());
         assertEquals("decimal", decimal.column("gmv").getTypeSignature().getRawType());
@@ -81,7 +81,7 @@ class TrinoTypeTest
     @Test
     void mysqlDatetimeBecomesTrinoTimestampText()
     {
-        // R08: Connector/J returns LocalDateTime for DATETIME
+        // Connector/J returns LocalDateTime for DATETIME
         TrinoType datetime = TrinoType.fromJdbc(Types.TIMESTAMP, 19, 0, true);
         assertEquals("timestamp(3)", datetime.displayName());
         assertEquals(List.of(longArg(3)), arguments(datetime));
@@ -115,7 +115,7 @@ class TrinoTypeTest
     @Test
     void encodedValuesSerializeWithAPlainObjectMapper()
     {
-        // R08: the adapter's ObjectMapper has no java.time support, so encoded rows must never contain java.time values
+        // The adapter's ObjectMapper has no java.time support, so encoded rows must never contain java.time values
         List<Object> row = Arrays.asList(
                 TrinoType.fromJdbc(Types.TIMESTAMP, 19, 0, true).encode(LocalDateTime.now()),
                 TrinoType.DATE.encode(LocalDate.now()),
@@ -146,7 +146,7 @@ class TrinoTypeTest
     @Test
     void smallIntegerAndRealTypesMatchTrino()
     {
-        // R11: Spark byte, short and float columns keep their Trino types
+        // Spark byte, short and float columns keep their Trino types
         assertEquals("tinyint", TrinoType.TINYINT.column("b").getType());
         assertEquals("smallint", TrinoType.SMALLINT.column("s").getType());
         assertEquals("real", TrinoType.REAL.column("f").getType());

@@ -130,12 +130,6 @@ def run(args):
         docker("network", "create", "--internal", network)
         clean.callback(docker, "network", "rm", network)
         start_kafka(clean, network, broker, "broker", args.kafka_image)
-        if args.redis_image:
-            redis = prefix + "-redis"
-            cid = docker("run", "-d", "--pull=never", "--name", redis, "--network", network,
-                         "--network-alias", "owner-redis", args.redis_image).strip()
-            clean.callback(docker, "rm", "-fv", cid)
-            wait_for(lambda: exec_in(redis, "redis-cli", "ping"), "Redis")
 
         def container(name, image, *options):
             cid = docker("run", "-d", "--pull=never", "--network", network, "--name", name, *options,
@@ -149,8 +143,7 @@ def run(args):
                   "-v", str(jar) + ":/opt/proof/listener.jar:ro", "-e", "SPARK_CONNECT_AUTHENTICATE_TOKEN=local-fixture-token")
         docker("volume", "inspect", args.maven_cache)
         container(builder, args.builder_image, "-v", args.maven_cache + ":/root/.m2:ro",
-                  "-e", "SPARK_TEST_TOKEN=local-fixture-token",
-                  *(["-e", "UQP_REDIS_URI=redis://owner-redis:6379/0"] if args.redis_image else []))
+                  "-e", "SPARK_TEST_TOKEN=local-fixture-token")
         exec_in(builder, "mkdir", "-p", "/b/uqp-adapter")
         docker("cp", str(platform / "pom.xml"), builder + ":/b/pom.xml")
         for filename in ("pom.xml", "src"):
@@ -217,14 +210,12 @@ def run(args):
             docker("exec", "-e", "STAGE_CASE=" + scenario, builder, "mvn", "-B", "-o", "-q", "-f",
                    "/b/uqp-adapter/pom.xml", "test", "-Dtest=StageCpuJdbcIT", timeout=260)
             query_id = exec_in(builder, "cat", "/tmp/uqp-" + scenario + ".id").strip()
-            if args.redis_image:
-                live = json.loads(exec_in(builder, "cat", "/tmp/uqp-" + scenario + ".live.json"))
-                owner = exec_in(redis, "redis-cli", "--raw", "GET", "uqp:adapter-owner:" + query_id).strip()
-                match = re.fullmatch(r"\d{8}_\d{6}_\d{5}_uqpa([0-9a-f]{32})[0-9a-f]{32}z([a-z0-9]{1,32})z", query_id)
-                assert match and (owner, live["slug"]) == match.groups()
-                assert owner == live["bootId"] and live["kind"] == "SPARK"
-                owners[query_id] = {"redis_boot_id": owner, "livez": live}
-                (evidence / "owners.json").write_text(json.dumps(owners, indent=2) + "\n", encoding="utf-8")
+            live = json.loads(exec_in(builder, "cat", "/tmp/uqp-" + scenario + ".live.json"))
+            match = re.fullmatch(r"\d{8}_\d{6}_\d{5}_uqpa([0-9a-f]{32})[0-9a-f]{32}z([a-z0-9]{1,32})z", query_id)
+            assert match and (live["bootId"], live["slug"]) == match.groups()
+            assert live["kind"] == "SPARK"
+            owners[query_id] = {"boot_id": live["bootId"], "livez": live}
+            (evidence / "owners.json").write_text(json.dumps(owners, indent=2) + "\n", encoding="utf-8")
             return query_id
 
         def messages(topic, count):

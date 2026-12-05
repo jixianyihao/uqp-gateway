@@ -14,6 +14,11 @@
 package io.trino.gateway.uqp.quota;
 
 import com.github.fppt.jedismock.RedisServer;
+import com.github.fppt.jedismock.datastructures.Slice;
+import com.github.fppt.jedismock.operations.server.MockExecutor;
+import com.github.fppt.jedismock.server.Response;
+import com.github.fppt.jedismock.server.ServiceOptions;
+import com.github.fppt.jedismock.storage.OperationExecutorState;
 import io.trino.gateway.uqp.config.UqpConfig;
 import io.trino.gateway.uqp.config.UqpModels.ResourceGroupMeta;
 import io.trino.gateway.uqp.quota.RedisQuotaManager.AcquireResult;
@@ -41,8 +46,10 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 
+import static io.trino.gateway.uqp.quota.RedisQuotaManager.QUOTA_UNAVAILABLE;
 import static io.trino.gateway.uqp.quota.RedisQuotaManager.TENANT_QUOTA_FULL;
 import static io.trino.gateway.uqp.quota.RedisQuotaManager.TENANT_QUOTA_UNAVAILABLE;
 import static io.trino.gateway.uqp.quota.RedisQuotaManager.accountSetKey;
@@ -106,7 +113,7 @@ class TestRedisQuotaManager
     @Test
     void everyScriptCallStaysInOneClusterSlot()
     {
-        // UQP-GW-21: Redis Cluster refuses a script whose keys span hash slots
+        // Redis Cluster refuses a script whose keys span hash slots
         assertSameSlot(acquireKeys("rg_default", "alice", "cpu", DAY));
         assertSameSlot(acquireKeys("rg-vip.team", "svc_etl_orders", "spark", DAY));
         assertSameSlot(groupKeys("rg_default", "bob"));
@@ -135,6 +142,57 @@ class TestRedisQuotaManager
         assertThat(manager.getSlotBypassed()).isEqualTo(1);
         RedisQuotaManager disabled = new RedisQuotaManager(UqpConfig.fromProperties(Map.of()));
         assertThat(disabled.acquireSlot("p3", group(0, 0, null), "bob", strict, null, 0, "none").reason()).isEqualTo(TENANT_QUOTA_UNAVAILABLE);
+        RedisQuotaManager requireAck = new RedisQuotaManager(UqpConfig.fromProperties(Map.of("uqp.redis.require-replica-ack", "true")));
+        assertThat(requireAck.acquireSlot("p4", group(1, 0, null), "bob", null, null, 0, "none").reason()).isEqualTo(QUOTA_UNAVAILABLE);
+    }
+
+    @Test
+    void pendingSlotRequiresAnAcknowledgmentOnItsWritingConnection()
+            throws IOException
+    {
+        AtomicReference<OperationExecutorState> writer = new AtomicReference<>();
+        AtomicReference<Slice> waitReply = new AtomicReference<>(Response.integer(0));
+        AtomicLong waits = new AtomicLong();
+        RedisServer server = RedisServer.newRedisServer().setOptions(ServiceOptions.withInterceptor((connection, command, arguments) -> {
+            if ((command.equalsIgnoreCase("EVAL") || command.equalsIgnoreCase("EVALSHA")) && arguments.get(2).toString().startsWith("uqp:slot:p:")) {
+                writer.set(connection);
+            }
+            if (command.equalsIgnoreCase("WAIT")) {
+                waits.incrementAndGet();
+                if (connection != writer.get() || !arguments.equals(List.of(Slice.create("1"), Slice.create("100")))) {
+                    return Response.error("ERR expected WAIT 1 100 on the pending slot's connection");
+                }
+                return waitReply.get();
+            }
+            return MockExecutor.proceed(connection, command, arguments);
+        }));
+        server.start();
+        try (Jedis redis = new Jedis("127.0.0.1", server.getBindPort())) {
+            manager = new RedisQuotaManager(UqpConfig.fromProperties(Map.of(
+                    "uqp.redis.uri", "redis://127.0.0.1:" + server.getBindPort(),
+                    "uqp.redis.timeout", "200ms",
+                    "uqp.redis.require-replica-ack", "true")));
+            manager.start();
+            var group = group(1, 1, null);
+            assertThat(manager.acquireSlot("unconfirmed", group, "alice", null, null, 0, "none").reason()).isEqualTo(QUOTA_UNAVAILABLE);
+            assertThat(redis.exists(slotKey("unconfirmed", true))).isFalse();
+            assertThat(redis.zcard(rgSetKey(group.name()))).isZero();
+            assertThat(redis.zcard(accountSetKey(group.name(), "alice"))).isZero();
+
+            waitReply.set(Response.error("NOPERM WAIT is not authorized"));
+            var tenant = new TenantQuota("bi", "trino", 1, 0, 0, true);
+            assertThat(manager.acquireSlot("unavailable", group, "bob", tenant, null, 0, "cpu").reason()).isEqualTo(TENANT_QUOTA_UNAVAILABLE);
+            assertThat(redis.zcard(tenantSetKey("bi", "trino"))).isZero();
+            assertThat(manager.getSlotBypassed()).isZero();
+
+            waitReply.set(Response.integer(1));
+            assertThat(manager.acquireSlot("confirmed", group, "alice", null, null, 0, "none").admitted()).isTrue();
+            assertThat(manager.acquireSlot("overflow", group, "alice", null, null, 0, "none").reason()).isEqualTo("CONCURRENCY_GROUP");
+            assertThat(waits.get()).isEqualTo(3);
+        }
+        finally {
+            server.stop();
+        }
     }
 
     @Test
@@ -669,7 +727,7 @@ class TestRedisQuotaManager
     @Test
     void aQueryTheMeterSawFinishBeforeTheBindHoldsNoSlot()
     {
-        // UQP-GW-10: the meter leaves uqp:done:{queryId} when it finds no slot record yet
+        // The meter leaves uqp:done:{queryId} when it finds no slot record yet
         withRedis(redis -> {
             manager.acquireSlot("p1", group(10, 3, null), "alice", BI_TRINO, null, 0, "cpu");
             redis.setex(tombstoneKey("q1"), 60, "1");

@@ -2,7 +2,7 @@
 // 每个资源组属于一个租户；Trino 转发组和 Spark 池只能选这个租户允许清单里的。
 
 import {
-  api, ApiError, state, pageHeader, openPanel, bindForm, formDialog, confirmAction, toast, reportError, effect,
+  api, ApiError, state, pageHeader, openPanel, bindForm, confirmAction, toast, reportError, effect, go,
   tenantQuery, tenantName, tenantChoices, defaultTenant, showTenantColumn,
 } from '../app.js';
 import { h, btn, tag, status, lines, enc, query, rowActions } from '../lib/dom.js';
@@ -78,37 +78,15 @@ function groupsTable(groups, reload) {
       { label: 'Spark 上限', priority: 2, render: (g) => meterCell(g, 'spark1dSec', 'spark7dSec') },
       { label: '去哪跑', priority: 3, render: routeCell },
     ],
-    actions: (g) => rowActions(
-      btn('编辑', () => open(g), { kind: 'text', ariaLabel: `编辑资源组 ${g.name}` }),
-      moreMenu([
-        state.platformAdmin
-          ? { label: '迁到别的租户', onClick: () => moveGroup(g, reload), disabled: g.isDefault ? '默认资源组不能迁走' : (otherTenants(g.tenant).length ? null : '没有别的租户') }
-          : null,
-        { label: '删除', danger: true, onClick: () => removeGroup(g, reload), disabled: g.isDefault ? '默认资源组不能删' : null },
-      ], { ariaLabel: `资源组 ${g.name} 的更多操作` })),
-  });
-}
-
-/** 能迁去的租户：除了现在这个以外的。 */
-const otherTenants = (current) => tenantChoices().filter((t) => t.value !== current);
-
-function moveGroup(g, reload) {
-  const others = otherTenants(g.tenant);
-  const form = new Form();
-  form.add('tenant', selectInput({ options: [{ value: '', label: '请选择' }, ...others], value: '' }), {
-    label: '迁到哪个租户',
-    required: true,
-    hint: '分组规则随资源组一起迁走',
-  });
-  formDialog({
-    title: `迁移资源组 ${g.name}`,
-    subtitle: `现在属于 ${tenantName(g.tenant)}`,
-    form,
-    submitText: '迁移',
-    doneText: effect('已迁移'),
-    onSubmit: async (v) => {
-      await api.post(`/api/v1/resource-groups/${enc(g.name)}/move`, { tenant: v.tenant });
-      reload();
+    actions: (g) => {
+      const readOnlyDefault = !state.platformAdmin && g.isDefault;
+      return rowActions(
+        btn(readOnlyDefault ? '查看' : '编辑', () => open(g), { kind: 'text', ariaLabel: `${readOnlyDefault ? '查看' : '编辑'}资源组 ${g.name}` }),
+        readOnlyDefault
+          ? null
+          : moreMenu([
+            { label: '删除', danger: true, onClick: () => removeGroup(g, reload), disabled: g.isDefault ? '默认资源组不能删' : null },
+          ], { ariaLabel: `资源组 ${g.name} 的更多操作` }));
     },
   });
 }
@@ -158,7 +136,16 @@ export async function openResourceGroupPanel(input, { onSaved } = {}) {
     return;
   }
   if (!sheet.isOpen) return;
-  if (rg) sheet.setTitle(`编辑资源组 ${rg.name}`, [tenantName(rg.tenant), rg.isDefault ? '默认资源组' : null].filter(Boolean).join(' · '));
+  if (rg) sheet.setTitle(`${!state.platformAdmin && rg.isDefault ? '查看' : '编辑'}资源组 ${rg.name}`, [tenantName(rg.tenant), rg.isDefault ? '默认资源组' : null].filter(Boolean).join(' · '));
+  if (rg && rg.isDefault && !state.platformAdmin) {
+    sheet.setContent(h('div', null,
+      h('p', { class: 'field-hint', style: { marginBottom: '12px' } }, '租户默认资源组配额由平台管理员统一管控，当前为只读视图；如需提额或调整上限，请发起配额审批申请。'),
+      limitsView(rg)));
+    sheet.setFooter(
+      btn('关闭', () => sheet.close()),
+      btn('去发起配额申请', () => { sheet.close(); go('my-resources'); }, { kind: 'primary' }));
+    return;
+  }
   const form = groupForm(rg, tenants);
   sheet.setContent(form.el);
   bindForm(sheet, form, {
@@ -250,7 +237,7 @@ function groupForm(rg, tenants) {
     });
   }
 
-  if (!(rg && rg.isDefault)) {
+  if (!(rg && rg.isDefault) && state.platformAdmin) {
     form.add('isDefault', checkbox({ label: '设为本租户的默认资源组', checked: false }), {
       tip: 'defaultGroup',
       hint: '原来的默认资源组会自动取消',

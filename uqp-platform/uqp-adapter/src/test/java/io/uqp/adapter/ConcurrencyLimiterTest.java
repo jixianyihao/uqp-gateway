@@ -17,7 +17,7 @@ class ConcurrencyLimiterTest
     void capIsPerDatasource()
             throws Exception
     {
-        // R18: a busy database does not starve the others
+        // a busy database does not starve the others
         ConcurrencyLimiter limiter = new ConcurrencyLimiter(10);
         ConcurrencyLimiter.Permit first = limiter.tryAcquire("48", 2, 0);
         assertNotNull(first);
@@ -68,7 +68,7 @@ class ConcurrencyLimiterTest
     void concurrentSubmitsNeverExceedTheCap()
             throws Exception
     {
-        // R18: the old check-then-act let concurrent submits past the cap
+        // the old check-then-act let concurrent submits past the cap
         ConcurrencyLimiter limiter = new ConcurrencyLimiter(100);
         AtomicInteger current = new AtomicInteger();
         AtomicInteger max = new AtomicInteger();

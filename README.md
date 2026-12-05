@@ -23,7 +23,7 @@ UQP 让个人、调度和 AI Agent 通过 `bd-cli`、JDBC 或其他 Trino 客户
 ## 文档导航
 
 - 了解组件、身份传递、Adapter 分页和用量去向，见[架构与查询链路](docs/architecture/README.md)。
-- 查找概要设计、详细设计、公共服务与租户接入手册、历史验收和实施计划，见[文档总目录](docs/README.md)。
+- 查找需求说明、概要设计、详细设计、公共服务与租户接入手册，见[文档总目录](docs/README.md)。
 
 ## 本机快速启动（Docker Desktop Kubernetes）
 

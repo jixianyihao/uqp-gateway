@@ -14,7 +14,7 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
- * C3 / gw-auth-serving F07: the serving snapshot lists only ACTIVE SERVING accounts and their grants, revokes every
+ * The serving snapshot lists only ACTIVE SERVING accounts and their grants, revokes every
  * token of an account that is not ACTIVE, never widens the network list, and folds adapter caps into guard rules.
  */
 class ServingSnapshotTest
