@@ -1,6 +1,6 @@
 # UQP 生产部署与企业内网接入手册
 
-> **适用对象**：发布运维（SRE / K8s）、公共数据库（PG / Redis / Kafka）、企业身份与权限团队、数据平台团队。  
+> **适用对象**：发布运维（SRE / K8s）、公共数据库与消息队列（PG / Kafka）、企业身份与权限团队、数据平台团队（Redis 由本命名空间随仓库 Helm Chart 自建）。  
 > **术语基准**：所有组件与治理概念以[概念与流程框架（术语唯一出处）](concepts.md)为准。  
 > **架构边界**：`uqp-console` 严格保持**零 Kubernetes RBAC**（不连 K8s API），所有容器工作负载、副本、网络策略与租户独占网关均通过 Helm / GitOps 声明式交付。
 
@@ -19,20 +19,20 @@ flowchart LR
     ADM["平台 / 租户管理员"] --> CON["控制面\nuqp-console"]
   end
 
-  subgraph DATA["执行与解析层 (集群内网)"]
+  subgraph DATA["执行、解析与自建缓存层 (集群内网)"]
     GW --> TR["Trino Engine\n(原生转发验签 + 事件监听)"]
     GW --> SPA["Spark Proxy\nuqp-spark-adapter :8080"] --> SCS["Spark Engine\n(租户专属 Spark Connect 4.3.0)"]
     GW --> DBA["DB Proxy\nuqp-db-adapter-analytic :8080"] --> DB1[("直连业务库\nMySQL / Doris / CK")]
     GW --> PAR["SQL 解析器\nuqp-sql-parser :8090"]
+    GW --> RD[("自建 Redis Sentinel\nuqp-redis 1主2从·无PVC\n并发占位 + 1d/7d 用量")]
   end
 
-  subgraph INFRA["公共基础设施与企业系统"]
+  subgraph INFRA["外部公共基础设施与企业系统"]
     CON --> PG[("PostgreSQL 15\nUQP 配置库")]
     CON --> TRDB[("Trino 原生资源组库")]
     PG -. "10s 热刷新" .-> GW
     CON -. "加密凭据" .-> DBA
     GW --> ENT["企业内网\nSSO / HR / 权限中心"]
-    GW --> RD[("Redis HA\n并发占位 + 1d/7d 用量")]
     GW -. "审计" .-> KF[["Kafka"]]
     SPA -. "完成事件" .-> KF
     DBA -. "完成事件" .-> KF
@@ -46,9 +46,9 @@ flowchart LR
 
 ```mermaid
 flowchart LR
-  S1["1. 申请基础设施\nK8s/PG/Redis/Kafka"] --> S2["2. 离线导入镜像\n锁定 @sha256"]
+  S1["1. 申请外部资源\nK8s/PG/Kafka"] --> S2["2. 离线导入镜像\n锁定 @sha256"]
   S2 --> S3["3. 创建 ConfigMap\n与 Secret 凭据"]
-  S3 --> S4["4. Helm 安装\n核心工作负载"]
+  S3 --> S4["4. Helm 部署自建\nRedis Sentinel + UQP"]
   S4 --> S5["5. 初始化拓扑\nbootstrap-topology.sql"]
   S5 --> S6["6. 部署租户\nSpark Connect 池"]
   S6 --> S7["7. 控制台登记\n数据源/租户/网段"]
@@ -86,9 +86,9 @@ flowchart LR
 
 | 负责团队 | 上线前必须交付 | 使用组件 |
 | --- | --- | --- |
-| **K8s 平台** | 应用命名空间、租户计算命名空间、支持 NetworkPolicy 的 CNI、内部 DNS、私有镜像仓库与 `imagePullSecrets`、入口 Ingress/LB 及 TLS 证书、Prometheus 采集权限 | 全部工作负载与 Spark 计算池 |
+| **K8s 平台** | 应用命名空间（含 3 台独立节点/可用区供自建无 PVC Redis Sentinel 调度，单节点预留 `32Gi` 内存）、租户计算命名空间、支持 NetworkPolicy 的 CNI、内部 DNS、私有镜像仓库与 `imagePullSecrets`、入口 Ingress/LB 及 TLS 证书、Prometheus 采集权限 | 全部工作负载、自建 `uqp-redis` 与 Spark 计算池 |
 | **公共 PostgreSQL** | 独立 UQP 配置库（或专用 schema + owner 角色）、发布连接、备份恢复策略；另提供 Trino 原生资源组库连接（承载 Trino Engine 保护上限） | `uqp-gateway`、`uqp-console` |
-| **公共 Redis** | 单分片高可用主从（托管自动切主固定域名，或无 PVC 1 主 2 从 + 3 Sentinel）、`noeviction` 策略、独立逻辑库、TLS CA 与账号 | 仅 `uqp-gateway`、`uqp-usage-meter` |
+| **UQP 自建 Redis Sentinel** | **无需申请外部公共 Redis**；由 UQP 团队使用本仓库 Chart [redis-sentinel](../uqp-platform/deploy/examples/redis-sentinel) 在同命名空间部署 1 主 2 从 + 3 Sentinel（零 PVC、TLS、ACL、`noeviction`、`WAIT 1` 副本确认），详见 [Redis Sentinel 生产部署与恢复](redis-sentinel-production.md) | 仅 `uqp-gateway`、`uqp-usage-meter` |
 | **公共 Kafka** | Broker 列表、TLS/SASL 凭据、3 个审计主题（`uqp-audit-gateway` / `uqp-audit-trino` / `uqp-audit-adapter`）、可选 Spark CPU 主题、独立消费组与最小 ACL | 网关/Proxy/Trino 生产；Meter/Archive 消费 |
 | **企业身份与权限** | SSO introspection 地址与 audience、HR 组织路径接口、账号数据角色与批量表授权接口、联调工号及正反例授权样本 | `uqp-gateway`、`uqp-console` |
 | **数据与对象存储** | Trino 协调器（配置网关转发验签与完成事件 listener）、业务库只读/读写账号（MySQL/Doris/CK）、Hive Metastore URI、S3 endpoint/bucket/prefix 及租户 AK/SK | Trino 路由组、DB Proxy、Spark Engine、Archive |
@@ -108,11 +108,12 @@ python3 uqp-platform/deploy/k8s-production/release.py build \
   --output /var/tmp/uqp-release/artifacts --save-images
 python3 uqp-platform/deploy/k8s-production/release.py verify /var/tmp/uqp-release/artifacts
 
-# 2) 打包离线 Helm Chart（生成 uqp-<version>.tgz）
+# 2) 打包离线 Helm Chart（生成 uqp-<version>.tgz 与自建 Redis Sentinel Chart）
 helm package uqp-platform/deploy/k8s-production/chart -d /var/tmp/uqp-release/artifacts
+helm package uqp-platform/deploy/examples/redis-sentinel -d /var/tmp/uqp-release/artifacts
 ```
 
-移交清单包含：`images.tar`（5 个运行镜像）、`uqp-*.tgz`（Helm Chart）、`bd-cli.jar`（无内置开发 CA）、`release-manifest.json`、`SHA256SUMS` 与 `bootstrap-topology.sql`。
+移交清单包含：`images.tar`（5 个 UQP 运行镜像；内网同步导入自建 Redis 镜像）、`uqp-*.tgz`、`redis-sentinel-cache-*.tgz`、`bd-cli.jar`（无内置开发 CA）、`release-manifest.json`、`SHA256SUMS` 与 `bootstrap-topology.sql`。
 
 ### 2.2 导入企业内网仓库并锁定 Digest（内网发布机）
 
@@ -183,9 +184,12 @@ kubectl --context "$CTX" label ns monitoring       uqp.io/monitoring-client=true
 
 | 对象名（同命名空间） | 类型 | 必填 Key / 文件 | 消费组件 | 生成与安全要求 |
 | --- | --- | --- | --- | --- |
-| `uqp-ca-bundle` | ConfigMap | `ca.crt` | 全部 JVM 组件 | 覆盖内部 HTTPS、PG/Redis/Spark/企业接口私有 CA 链 |
+| `uqp-ca-bundle` | ConfigMap | `ca.crt` | 全部 JVM 组件 | 覆盖内部 HTTPS、PG/Spark/企业接口私有 CA 链 |
+| `uqp-redis-ca` | ConfigMap | `ca.crt` | `uqp-gateway`、`uqp-usage-meter` | 自建 Redis Sentinel（`uqp-redis`）服务端 CA 证书 |
+| `redis-sentinel-auth` | Secret | `redis-password`, `sentinel-password`, `quota-password`, `discovery-password` | 自建 `uqp-redis` | 4 个独立 ≥32 位十六进制密码；前两项仅供 Redis/Sentinel 内部管理 |
+| `redis-sentinel-tls` | Secret | `ca.crt`, `tls.crt`, `tls.key` | 自建 `uqp-redis` | DNS SAN 覆盖 `uqp-redis-{0,1,2}.uqp-redis-headless.<ns>.svc.cluster.local` + IP SAN `127.0.0.1`，EKU 同时含 `serverAuth` 与 `clientAuth` |
 | `uqp-postgres-secret` | Secret | `password` | `uqp-gateway`、`uqp-console` | UQP 配置库应用角色密码 |
-| `uqp-redis-secret` | Secret | `uri` | `uqp-gateway`、`uqp-usage-meter` | 形如 `rediss://<user>:<encoded-pwd>@<host>:<port>/0`（Sentinel 模式按 [Sentinel 手册](redis-sentinel-production.md)） |
+| `uqp-redis-secret` | Secret | `uri`, `sentinel-user`, `sentinel-password` | `uqp-gateway`、`uqp-usage-meter` | `uri` 使用 `uqp-quota`（取 `quota-password`）；`sentinel-user=uqp-discovery`，`sentinel-password` 取 `redis-sentinel-auth` 的 `discovery-password`（详见 [Sentinel 手册](redis-sentinel-production.md)） |
 | `uqp-console-trino-rg` | Secret | `url`, `user`, `password` | `uqp-console` | Trino 原生资源组库连接（承载 Trino Engine 保护上限） |
 | `uqp-gateway-tls` | Secret | `server.pem`（证书链+私钥合并 PEM） | `uqp-gateway`、`uqp-gateway-serving` | SAN 含对外域名及 `uqp-gateway.<ns>.svc` / `uqp-gateway-serving.<ns>.svc` |
 | `uqp-console-tls` | Secret | `tls.crt`, `tls.key` | `uqp-console` | SAN 含管理域名及 `uqp-console.<ns>.svc` |
@@ -216,9 +220,9 @@ openssl rand -base64 32 > v1.key
 SELECT current_database(), current_schema(), current_user;
 ```
 
-### 3.5 公共 Redis 选型与故障降级边界
+### 3.5 自建 Redis Sentinel（零 PVC）架构与故障降级边界
 
-支持**托管主从高可用（固定可写域名）**与**自管零 PVC 1 主 2 从 + 3 Sentinel**（详见 [Redis Sentinel 生产部署与恢复](redis-sentinel-production.md)）。必须配置 `noeviction` 策略。
+生产默认采用**同命名空间自建零 PVC 1 主 2 从 + 3 Sentinel**（Chart：[uqp-platform/deploy/examples/redis-sentinel](../uqp-platform/deploy/examples/redis-sentinel)，完整安装、切主、迁移与冷恢复见 [Redis Sentinel 生产部署与恢复](redis-sentinel-production.md)），开启 TLS、具名 ACL（`uqp-quota` + `uqp-discovery`）、`noeviction`（`maxmemory=12gb` / 容器 `32Gi`）与 `WAIT 1` 副本确认（`redisRequireReplicaAck: true`）。如需复用已有托管主从高可用 Redis（固定可写域名），可省略 `redisSentinel` 段并直接通过 `uqp-redis-secret/uri` 接入。
 
 | 组件 / 场景 | 是否依赖 Redis | Redis 故障 / 切主期间行为 |
 | --- | --- | --- |
@@ -329,15 +333,16 @@ trustedProxyCidrs:
   analytic: ["10.20.1.0/24"]
   serving: ["10.20.2.0/24"]
 
-# 无 PVC Redis Sentinel 接入时启用（托管固定域名留空即可）
-redisRequireReplicaAck: false
-# redisSentinel:
-#   masterName: uqp-master
-#   nodes:
-#     - uqp-redis-0.uqp-redis-headless.uqp-prod.svc.cluster.local:26379
-#     - uqp-redis-1.uqp-redis-headless.uqp-prod.svc.cluster.local:26379
-#     - uqp-redis-2.uqp-redis-headless.uqp-prod.svc.cluster.local:26379
-#   caConfigMap: uqp-ca-bundle
+# 默认对接同命名空间自建零 PVC Redis Sentinel（uqp-redis）并开启 WAIT 1 副本确认
+# 若改用外部托管固定可写域名 Redis，移除 redisSentinel 段并按需调整 redisRequireReplicaAck
+redisRequireReplicaAck: true
+redisSentinel:
+  masterName: mymaster
+  nodes:
+    - uqp-redis-0.uqp-redis-headless.uqp-prod.svc.cluster.local:26379
+    - uqp-redis-1.uqp-redis-headless.uqp-prod.svc.cluster.local:26379
+    - uqp-redis-2.uqp-redis-headless.uqp-prod.svc.cluster.local:26379
+  caConfigMap: uqp-redis-ca
 
 # 可选：为在线网关持久化快照缓存，避免 Console 维护期间 Pod 重建冷启动失败
 servingSnapshotCache:
@@ -380,7 +385,16 @@ cd uqp-platform/deploy/k8s-production
 export CTX="<target-kube-context>"
 export NS="uqp-prod"
 
-# 1) 静态校验与服务端 dry-run
+# 0) 先部署自建零 PVC Redis Sentinel（1 主 2 从 + 3 Sentinel）并授权首次空主
+helm lint ../examples/redis-sentinel --strict -f ../examples/redis-sentinel/values-production.yaml
+helm install uqp-redis ../examples/redis-sentinel --kube-context "$CTX" -n "$NS" \
+  -f ../examples/redis-sentinel/values-production.yaml
+# 确认 3 个 Sentinel 均返回 PONG 且指向 uqp-redis-0 后执行一次建库许可（详见 redis-sentinel-production.md）
+kubectl --context "$CTX" -n "$NS" exec uqp-redis-0 -c redis -- touch /run/cache/allow-bootstrap
+kubectl --context "$CTX" -n "$NS" rollout status statefulset/uqp-redis --timeout=10m
+python3 ../examples/redis-sentinel/check.py --context "$CTX" --namespace "$NS" --release uqp-redis
+
+# 1) UQP 静态校验与服务端 dry-run
 helm lint ./chart -n "$NS" -f release.yaml
 helm template uqp ./chart -n "$NS" -f release.yaml | \
   kubectl --context "$CTX" -n "$NS" apply --dry-run=server -f -
@@ -550,7 +564,7 @@ spark.kubernetes.executor.secretKeyRef.AWS_SECRET_ACCESS_KEY pool-s3:secret-key
 | `UqpConsoleDatabaseDown` | critical | `uqp_console_db_ready == 0` ≥1m | 检查 PG 连通性、TLS 证书与连接池耗尽 |
 | `UqpGatewayConfigReloadFailing` | critical | 5m 内网关配置重载失败 >0 | 网关仍沿用末次健康快照；立即查 PG 连通性与权限 |
 | `UqpServingSnapshotStale` | warning | 在线网关快照年龄 >120s | 检查 Console `/internal/v1/serving/snapshot` 与 `uqp-internal-tokens/serving` |
-| `UqpGatewaySlotBypassed` | warning | 分析网关出现 Redis 占位绕过 | 检查公共 Redis 主从状态、TLS 与 `+wait` 副本延迟 |
+| `UqpGatewaySlotBypassed` | warning | 查询网关出现 Redis 占位绕过 | 检查自建 Redis Sentinel（`uqp-redis`）主从状态、TLS 与 `+wait` 副本延迟 |
 | `UqpGatewayAuditDropped` | warning | 网关审计事件丢弃递增 | 检查 Kafka broker 连通、ACL 与队列背压 |
 | `UqpAdapterRejectionsIncreasing` | warning | Adapter 429 拒单递增 | 区分 `reason="concurrency"`（并发满）或 `reason="result_cache"`（大结果缓存满） |
 | `UqpUsageMeterLagHigh` / `RedisRetries` | warning | 计量延迟 >30s 或因 Redis 重试 | 查 Kafka 消费组位点与 Redis 写入延迟 |
@@ -603,11 +617,11 @@ python3 uqp-platform/deploy/k8s-production/verify_engines.py engine-probes.json 
 
 | # | 验收项 | 通过标准 |
 | --- | --- | --- |
-| 1 | 工作负载与探针 | 8 个基础 Deployment + 独占网关全部 Ready；`/uqp/readyz`、Console `/readyz`、Adapter/Parser/Meter `/readyz` 均返回 200 |
+| 1 | 工作负载、探针与自建 Redis | 核心 6 个 Deployment（及按需启用的扩展/独占网关）与自建 Redis Sentinel（`uqp-redis` 3 Pod）全部 Ready；`check.py` 返回 `full_redundancy=true`；`/uqp/readyz`、Console `/readyz`、Adapter/Parser/Meter `/readyz` 均返回 200 |
 | 2 | 网络隔离 | 未打标签命名空间无法访问网关/Console；普通 Pod 无法直连 Trino 或 Spark Connect 端口 |
 | 3 | 五引擎探针 | `verify_engines.py` 退出码 0；`SHOW CATALOGS` 返回 `Catalog`、`Engine` 两列；Trino/Spark/MySQL/Doris/ClickHouse 均返回预期结果与后端 `queryId` |
 | 4 | 企业工号与表权限 | 有权表放行、无权表 `TABLE_DENIED`、未归属工号入 `public`、按人吊销在刷新周期内生效 |
-| 5 | 在线入口与只读硬拦截 | 独立 `SERVING` 账号查授权 CID 成功并可翻页；未授权 CID 返 `DATASOURCE_DENIED`；写语句返 `READ_ONLY_MODE` |
+| 5 | 独立在线入口与只读拦截（若启用） | 独立 `SERVING` 账号查授权 CID 成功并可翻页；未授权 CID 返 `DATASOURCE_DENIED`；写语句返 `READ_ONLY_MODE` |
 | 6 | 独占网关双向门禁（若启用） | 非本租户连独占入口返 `403 TENANT_GATEWAY_MISMATCH`，本租户连共享入口返 `403 USE_DEDICATED_GATEWAY` |
 | 7 | 跨副本翻页与故障演练 | 多页结果跨网关副本连续翻页无丢行；模拟 Redis 切主验证在线入口与 Proxy 组零影响、分析入口按约定降级恢复 |
 | 8 | 计量与审计闭环 | 以同一 `queryId` 对齐引擎终态、Kafka 事件、Redis 1d/7d 计数及 Iceberg 归档明细（若启用） |

@@ -44,7 +44,7 @@ flowchart LR
   subgraph GOV["查询准入与治理"]
     G["查询网关"] --> ENT["企业 SSO / HR / 表权限"]
     G --> SP["uqp-sql-parser"]
-    G --> RD[("Redis<br/>配额与实时用量")]
+    G --> RD[("自建 Redis Sentinel<br/>uqp-redis · 1主2从 无PVC<br/>配额占位与实时用量")]
   end
   subgraph AP["异步计量与审计"]
     SRC["网关 / Trino Engine / Proxy 组"] -.-> KF[["Kafka"]]
@@ -158,7 +158,7 @@ sequenceDiagram
 | 依赖 | 生产接入约定 |
 | --- | --- |
 | PostgreSQL 15 | 承载 UQP 配置和 Trino 原生资源组库（存放 Trino Engine 保护上限），按用途授权，配置现场需要的 JDBC TLS 验证。 |
-| Redis | 公共 Redis 提供单个可写端点，采用主从高可用和 `noeviction`。仅分析网关（`uqp-gateway`）与实时计量器（`uqp-usage-meter`）连接 Redis，用于配额占位、一天/七天用量窗口和去重键；在线网关（`uqp-gateway-serving`）与三个 Proxy 组（Spark Proxy、分析/在线 DB Proxy）均不连接 Redis。 |
+| 自建 Redis Sentinel | 本命名空间随仓库 Chart（[redis-sentinel](../../uqp-platform/deploy/examples/redis-sentinel)）自建零 PVC 1 主 2 从 + 3 Sentinel（`uqp-redis`），开启 TLS、具名 ACL、`noeviction` 与 `WAIT 1` 副本确认（详见[Redis Sentinel 生产部署与恢复](../redis-sentinel-production.md)）；亦兼容托管主从固定可写地址。仅查询网关（`uqp-gateway`）与实时计量器（`uqp-usage-meter`）连接 Redis，Proxy 组与可选在线网关均不连接 Redis。 |
 | Kafka | 网关、Trino Engine、Proxy 组分别向审计主题发事件。采集 Spark stage CPU 时另用专用主题。生产凭据、TLS/SASL 和主题 ACL 由公共 Kafka 提供。 |
 | HMS 与对象存储 | Spark 与可选归档作业通过 Hive Metastore 访问 Iceberg 元数据，按租户、环境和用途授予 S3 bucket / prefix 权限。 |
 | 企业系统与引擎驱动 | SSO、HR/表权限、数据源目录、审计投递通过四个网关边界 SPI 接入。执行代理通过 `QueryEngineDriver` 对接引擎。 |

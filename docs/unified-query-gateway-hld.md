@@ -70,7 +70,7 @@ flowchart LR
   subgraph GOV["查询准入与 Trino 路由"]
     GW2["查询网关"] --> ENT["企业 SSO / HR / 权限中心"]
     GW2 --> SP["uqp-sql-parser"]
-    GW2 --> RD[("Redis\n并发占位与 1d/7d 用量")]
+    GW2 --> RD[("自建 Redis Sentinel\nuqp-redis (1主2从 · 无PVC)\n并发占位与 1d/7d 用量")]
     GW2 -.->|"原生 RoutingGroupSelector\nOFF/SHADOW/CANARY/ACTIVE"| EXT["MVEL 规则 / 外部路由服务"]
   end
 
@@ -145,7 +145,7 @@ flowchart LR
 | --- | --- | --- |
 | 外部 Trino 路由服务超时/不可用 | 无感知（受控于 `timeoutMs`，默认 150ms） | `TrinoRoutingPolicyAdapter` 自动 Fail-Safe 回退静态 Trino 路由组并记录审计 |
 | `uqp-console` 宕机 | 暂停新增/修改配置与审批；新起在线网关首次拉快照受阻 | 已运行分析网关（保留内存快照）、在线网关（保留本地缓存）、Proxy 组与 Trino Engine 照常服务 |
-| 公共 Redis 故障 | 仅影响分析侧并发占位与 1d/7d 限流（在线网关与所有 Proxy 组**零影响**） | 启用过租户临时额外并发的引擎返回 503，其余分析查询按降级策略处理；已提交 Proxy 组查询正常翻页 |
+| 自建 Redis Sentinel（`uqp-redis`）故障 | 仅影响主查询网关并发占位与 1d/7d 限流（所有 Proxy 组与可选在线网关**零影响**） | 单节点或主节点故障由 3 Sentinel 自动切主（开启 `WAIT 1` 副本确认可拦截少数派脑裂）；切主/不可用期间已启用租户临时额外并发的引擎返 503，其余按降级策略处理，已提交 Proxy 组查询正常翻页；极端三节点全失可从 Kafka 7 日窗口回放重建（见 [redis-sentinel-production.md](redis-sentinel-production.md)） |
 | 公共 Kafka 故障 | 审计与计量落库延迟（不影响实时查询与占位释放） | 生产端短时缓冲，恢复后 `uqp-usage-meter` 幂等补齐 |
 | Proxy 组单 Pod 退出 | 该 Pod 持有的在途游标与末页丢失 | 网关确认原 `bootId` 消失后返回 `410 ADAPTER_OWNER_GONE`，客户端按幂等性决定是否重提 |
 | `uqp-sql-parser` 故障 | 仅非 Trino 分析查询返回 503（Trino 与在线入口零影响） | 多副本自动恢复 |

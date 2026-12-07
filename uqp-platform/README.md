@@ -7,7 +7,7 @@
 - 概要设计：[docs/unified-query-gateway-hld.md](../docs/unified-query-gateway-hld.md)
 - 详细设计：[docs/unified-query-gateway-lld.md](../docs/unified-query-gateway-lld.md)
 
-使用现成 PostgreSQL、Redis、Kafka 和企业服务的环境，请从[生产部署说明](deploy/k8s-production/README.md)开始。
+使用现成 PostgreSQL、Kafka、企业服务及同命名空间自建零 PVC Redis Sentinel 的生产环境，请从[生产部署说明](deploy/k8s-production/README.md)开始。
 
 ## 1 平台是什么
 
@@ -149,7 +149,7 @@ bd-cli 的 JSON 输出按行生成对象。重复列名会依次选择未被原�
 | 找不到 openssl | 安装 OpenSSL（如 Ubuntu 下 `sudo apt install openssl`），或用环境变量 `OPENSSL_BIN` 指定 `openssl` 路径 |
 | 任务 `uqp-kafka-topics` 或 `uqp-postgres-setup` 失败 | `deploy.sh` 会打出任务最后 40 行日志再停下；也可以看 `kubectl -n uqp logs job/uqp-postgres-setup` |
 | `deploy.sh` 在 Spark Proxy（`uqp-spark-adapter`）这一步等很久 | 旧实例在等正在跑的查询结束，最长 30 分钟 |
-| Redis 报错，新 Adapter 查询返回 503，但部分旧查询仍可翻页 | 检查公共 Redis 写入权限和连通性。新查询须先登记归属。继续使用旧查询的 `nextUri`，网关可按组内进程标识找回原游标。确认原进程已丢失时，由调用方决定是否安全重提 SQL。 |
+| Redis 报错，新查询返回 503，但部分旧查询仍可翻页 | 检查自建 Redis Sentinel（`uqp-redis`）主从状态、TLS、ACL 与写入连通性（已启用租户临时额外并发或 `WAIT 1` 副本确认时，无法确认并发占位返回 503）。Proxy 组分页归属编码在 `queryId` 中、不依赖 Redis，已提交查询可继续凭 `nextUri` 找回原游标；原进程已丢失时由调用方决定是否安全重提 SQL。 |
 | 只改了 `apps/` 或 `infra/` 里 ConfigMap 的内容（例如网关的 config.yaml），部署后没生效 | 镜像标签没变时 Pod 不会重启：`kubectl -n uqp rollout restart deploy/<名字>`（StatefulSet 用 `statefulset/<名字>`） |
 | 表名没写全，被网关拒绝 | 写全表名，或在客户端设默认的 catalog 和 schema：trino-cli、bd-cli 用 `--catalog`、`--schema`，直接走 Trino 协议用请求头 `X-Trino-Catalog`、`X-Trino-Schema`。Spark 和数据库数据源只需要 schema：本机 Spark 是 `default`，模拟业务库是 `uqp_biz` |
 | 非 Trino 数据源提示 `AMBIGUOUS_PERMISSION_NAME` | 同一 CID 的 catalog 别名共用一个权限名，大小写也必须一致。在管理台统一各别名的权限名后重试。需要不同物理目标和权限域时分别登记 CID。 |

@@ -1,8 +1,8 @@
 # UQP 生产应用清单
 
-首次上线按[生产部署与企业接入手册](../../../docs/production-deployment.md)准备公共 Redis 和 PostgreSQL、对接企业权限与租户，并完成灰度验收。本目录提供应用清单、拓扑初始化和运维脚本。
+首次上线按[生产部署与企业接入手册](../../../docs/production-deployment.md)准备公共 PostgreSQL 与 Kafka、部署同命名空间自建零 PVC Redis Sentinel（[redis-sentinel](../examples/redis-sentinel)）、对接企业权限与租户，并完成灰度验收。本目录提供应用清单、拓扑初始化和运维脚本。
 
-从 `k8s-local/apps` 读取工作负载和 Service，渲染分析网关、在线网关、Console、两个 DB Proxy（`uqp-db-adapter`）、一个 Spark Proxy（`uqp-spark-adapter`）、解析器、计量器以及相应的入站 NetworkPolicy。PostgreSQL、Redis、Kafka、Trino、Spark Connect、企业身份服务和生产命名空间均由环境提供。
+从 `k8s-local/apps` 读取工作负载和 Service，渲染网关、Console、DB Proxy（`uqp-db-adapter`）、Spark Proxy（`uqp-spark-adapter`）、解析器、计量器以及相应的入站 NetworkPolicy。PostgreSQL、Kafka、Trino、Spark Connect、企业身份服务和生产命名空间由外部环境提供；Redis 默认通过本仓库 [redis-sentinel](../examples/redis-sentinel) Chart 在同命名空间自建（1 主 2 从 + 3 Sentinel，零 PVC，亦兼容外部托管固定地址 Redis）。
 
 ## Helm 发布
 
@@ -202,7 +202,7 @@ kafka-consumer-groups.sh --bootstrap-server "$UQP_KAFKA_BOOTSTRAP_SERVERS" --com
 
 | 同一命名空间内的已有对象 | 键或文件 |
 | --- | --- |
-| Secret `uqp-postgres-secret`、`uqp-redis-secret` | PG 使用 `password`。Redis 仅需 `uri`（携带分析网关与 Meter 共用的 URL 编码凭据，指向同一逻辑库）；在线网关（`uqp-gateway-serving`）与三个 Proxy 组（Spark Proxy / DB Proxy）不连接 Redis。 |
+| Secret `uqp-postgres-secret`、`uqp-redis-secret` 与 ConfigMap `uqp-redis-ca` | PG 使用 `password`。自建 Redis Sentinel 模式下，`uqp-redis-secret` 提供 `uri`（`uqp-quota` 账号）、`sentinel-user`（`uqp-discovery`）与 `sentinel-password`（取 `redis-sentinel-auth/discovery-password`），`uqp-redis-ca` 提供 `ca.crt`；仅主查询网关（`uqp-gateway`）与 Meter 连接 Redis，Proxy 组与可选在线网关不连接 Redis。 |
 | Secret `uqp-console-trino-rg` | `url`、`user`、`password`，连接已建表的 Trino 原生资源组库（承载 Trino Engine 保护上限）。目标 Trino Engine 需使用该原生资源组库。 |
 | Secret `uqp-gateway-tls`、`uqp-console-tls` | 网关使用合并 PEM `server.pem`；Console 使用 `tls.crt`、`tls.key`。证书 SAN 应覆盖实际客户端名称及内部调用所用的 `uqp-gateway.<namespace>.svc`、`uqp-console.<namespace>.svc`。 |
 | ConfigMap `uqp-ca-bundle` | `ca.crt` 为内部 HTTPS 调用的信任 CA。 |
@@ -258,7 +258,7 @@ psql -X --no-password \
 
 NetworkPolicy 要求集群 CNI 支持并执行策略。按调用来源为命名空间设置 `uqp.io/analytic-client=true`、`uqp.io/serving-client=true` 或 `uqp.io/console-client=true`。监控命名空间使用 `uqp.io/monitoring-client=true`。这些标签授权该命名空间的 Pod 访问相应 Service，仅授予运维管控的命名空间。Kubernetes 入站策略会合并，同一工作负载已有的宽泛放行策略也应一并核对。外部流量通过已授权命名空间内的入口或代理进入；服务保持 ClusterIP。
 
-分析网关（`uqp-gateway`）可访问 SQL 解析器、分析入口 DB Proxy 和 Spark Proxy，在线网关（`uqp-gateway-serving`）可访问在线入口 DB Proxy。在线网关、两类 DB Proxy 和已授权的管理客户端可连接 Console。应用清单限定入站来源；外部 PostgreSQL、Redis、Kafka、Spark、Trino、企业服务与 DNS 的出站放行由环境网络策略负责。
+主查询网关（`uqp-gateway`）可访问 SQL 解析器、DB Proxy、Spark Proxy 与同命名空间自建 Redis Sentinel（6379/26379）；在线网关（若启用）可访问在线入口 DB Proxy。DB Proxy、可选在线网关和已授权的管理客户端可连接 Console。应用清单限定入站来源；外部 PostgreSQL、Kafka、Spark、Trino、企业服务、自建 Redis Sentinel 节点间与 DNS 的出站放行由环境网络策略负责。
 
 每个在线网关（`uqp-gateway-serving`）Pod 独享一个 64 MiB `emptyDir`，同一 Pod 内进程重启可复用最近一次快照。新 Pod 首次启动依赖 Console 返回有效快照。运行中的实例可继续使用已加载的快照，Pod 替换后需要重新拉取。
 

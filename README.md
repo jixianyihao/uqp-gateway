@@ -6,7 +6,7 @@ UQP 让个人、调度作业和智能体通过 `bd-cli`、JDBC 或其他 Trino �
 
 **[Helm 安装、升级与回滚](uqp-platform/deploy/k8s-production/README.md#helm-发布)** · [Helm Chart](uqp-platform/deploy/k8s-production/chart)
 
-1. 准备已有的 K8s 命名空间、公共 PostgreSQL、Redis、Kafka、Hive Metastore、S3 和企业权限接口，为应用注入配置与凭据。[生产部署与企业接入手册](docs/production-deployment.md)
+1. 准备已有的 K8s 命名空间、公共 PostgreSQL、Kafka、Hive Metastore、S3 和企业权限接口，并在同命名空间部署自建零 PVC Redis Sentinel（1 主 2 从 + 3 Sentinel），为应用注入配置与凭据。[生产部署与企业接入手册](docs/production-deployment.md) · [自建 Redis Sentinel 手册](docs/redis-sentinel-production.md)
 2. 填写五个运行镜像的 digest，通过 Helm 部署核心应用工作负载。Kafka → Iceberg 用量归档按需开启。租户 Spark Connect 4.3.0 池单独部署，可在 Driver 加载 stage listener 采集 executor CPU。[租户 Spark Connect 池](docs/production-deployment.md#6-租户专属-spark-enginespark-connect-430部署) · [CPU 采集与实测](uqp-platform/deploy/usage-archive/README.md#spark-connect-在线-stage-cpu)
 3. Console 就绪后初始化拓扑，用真实账号验证五种引擎，再逐步开放流量。[上线验收清单](docs/production-deployment.md#8-密钥轮换扩缩容回滚与上线验收)
 

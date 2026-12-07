@@ -305,7 +305,7 @@ modules:
 | `uqp.authz.url`、`uqp.authz.timeout=3s`、`uqp.authz.cache-size=200000` | 仅分析 | 权限中心地址、超时与缓存上限 |
 | `uqp.parser.url`、`uqp.parser.timeout=2s`、`uqp.parse-cache.max-sql-chars=32768` | 仅分析 | `uqp-sql-parser` 地址、超时与缓存最大 SQL 字符数 |
 | `uqp.config.reload-interval=30s`、`uqp.adapter.dns-reload-interval=5s` | 两组 | 配置/快照加载间隔与 Headless DNS 刷新间隔 |
-| `uqp.redis.uri`、`uqp.redis.timeout`（默认 200ms） | 两组 | 通过 `UQP_REDIS_URI` 配置公共 Redis。两个网关只读 Adapter 归属，分析网关另使用配额键。 |
+| `uqp.redis.uri`、`uqp.redis.sentinel.*`、`uqp.redis.require-replica-ack`、`uqp.redis.timeout`（默认 200ms） | 仅主查询网关 | 对接同命名空间自建零 PVC Redis Sentinel（1 主 2 从 + 3 Sentinel，TLS + ACL + `WAIT 1` 副本确认；亦兼容固定可写 URI），仅用于并发占位与 1d/7d 用量；Proxy 组与可选在线网关零 Redis。 |
 | `uqp.usage.day-offset=+08:00` | 仅分析 | 近期配额的自然日时区。 |
 | `uqp.default-trino-datasource` | 仅分析 | 未设 catalog 时的默认 Trino `cid` |
 | `uqp.trino.routing-selector.mode=OFF`、`uqp.trino.routing-selector.canary-percent=0` | 仅分析 | 原生 `RoutingGroupSelector` 初始运行模式与灰度比例（配置库 `uqp_trino_routing_policy` 存在时以库内热更新配置为准） |
@@ -356,7 +356,7 @@ HR 系统   GET <uqp.identity.hr.url>/employees/{account}
 
 ## 3 并发占位与异步用量计量（Redis + `uqp-usage-meter`）
 
-本章的配额和在线计量仅适用于分析入口。公共 Redis 另存两组网关共用的 Adapter 归属键，键协议见 §5.2。公共 Redis 使用独立凭据和 `noeviction`。
+本章的配额和在线计量仅适用于主查询网关（`uqp-gateway`）与实时计量器（`uqp-usage-meter`），底层使用同命名空间自建的零 PVC Redis Sentinel（1 主 2 从 + 3 Sentinel，TLS、独立 ACL 凭据、`noeviction` 与 `WAIT 1` 副本确认，部署见 [redis-sentinel-production.md](redis-sentinel-production.md)）。Proxy 组查询归属编码在 `queryId`（`bootId` + `groupSlug`，见 §5.2），不依赖 Redis。
 
 ### 3.1 资源组匹配与限额模型
 - 规则按 `priority` 升序匹配（数值越小优先级越高），单条规则可组合：`accounts`、`data_roles`、`depts`（前缀匹配 `deptPath`）、`workloads`、`data_sources`（`cid` 列表）、`time_windows`（东八区 `HH:mm-HH:mm`）。只匹配本租户资源组的规则，取第一条命中，全部未命中落入本租户 `is_default=1` 的默认资源组（定租户见 §11.2）。
