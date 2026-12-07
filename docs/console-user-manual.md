@@ -393,7 +393,7 @@
 
 ### SOP 4：为核心租户开通独占网关（分析入口 / 在线入口）
 1. **声明与审批**：租户管理员在 `我的资源` 点 **「申请隔离升级」**（选 `分析网关` 或 `在线网关` → `独占`）→ 平台管理员在 `审批与变更` 点 **「批准」**，审批单进入 `已批准·待交付`。（平台管理员也可跳过审批，部署完成后直接登记。）
-2. **运维 Helm 部署**：在 Helm values 的 `dedicatedGateways` 追加该租户实例（按需配 `replicas`、`nodeSelector`、`tolerations`、`tlsSecret`、`clientNamespaceLabels`）并执行 `helm upgrade`，核对 Pod 通过 HTTPS `/uqp/readyz`（详见 [production-deployment.md](production-deployment.md#按租户部署独占网关分析入口--在线入口)）。
+2. 在 Helm values 的 `dedicatedGateways` 追加该租户实例（按需配 `replicas`、`nodeSelector`、`tolerations`、`tlsSecret`、`clientNamespaceLabels`）。使用现场配置升级并核对 Pod 的 HTTPS `/uqp/readyz` 探针。[部署租户独占网关](../uqp-platform/deploy/k8s-production/README.md#按租户部署独占网关分析入口--在线入口)
 3. **交付登记**：平台管理员在 `审批与变更` 点 **「标记已交付」**（或在 `租户管理 → 资源与隔离` 点 **「登记独占入口」**），填入真实访问地址 `https://...` 与可选工作负载名。
 4. **切流与验收**：租户管理员在 `我的资源` 查看已交付专属地址并通知客户端切流；共享网关将自动拦截该租户并提示专属地址（`403 USE_DEDICATED_GATEWAY`），独占网关将拦截其他租户（`403 TENANT_GATEWAY_MISMATCH`）。
 

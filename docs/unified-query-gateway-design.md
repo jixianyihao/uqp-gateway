@@ -2,22 +2,89 @@
 
 ## 0 总体架构与运行基线
 
-分析网关为 Trino、Spark、MySQL、Doris 和 ClickHouse 提供统一的 Trino 协议入口。网关复用 Trino Gateway 的选路和转发，在独立插件中执行认证、授权、租户配额与路由护栏。在线入口使用相同网关镜像，以 Console 授权快照服务只读请求。产品范围、平台术语与两类入口的流程另有说明。[产品需求](requirements.md) · [概念与流程](concepts.md) · [组件拓扑](architecture/README.md)
+分析网关为 Trino、Spark、MySQL、Doris 和 ClickHouse 提供统一的 Trino 协议入口。网关复用 Trino Gateway 的选路和转发，在独立插件中执行认证、授权、租户配额与路由护栏。在线入口使用相同网关镜像，以 Console 授权快照服务只读请求。[产品与治理边界](concepts.md#product-scope)
 
-| 组件 | 设计边界 |
+<a id="architecture-overview"></a>
+
+### 数据面与控制面
+
+```mermaid
+flowchart LR
+  subgraph L1["L1 · 客户端接入"]
+    U["分析查询客户端<br/>bd-cli / JDBC / BI / 调度 / Agent"]
+    S["在线服务账号"]
+  end
+  subgraph L2["L2 · 统一查询网关"]
+    GW["分析网关<br/>uqp-gateway"]
+    SG["在线网关<br/>uqp-gateway-serving"]
+  end
+  subgraph L3["L3 · Proxy 组（零 Redis）"]
+    SPA["Spark Proxy<br/>uqp-spark-adapter"]
+    DBA["分析 DB Proxy<br/>uqp-db-adapter-analytic"]
+    RO["只读 DB Proxy<br/>uqp-db-adapter-serving"]
+  end
+  subgraph L4["L4 · 现场已有的计算引擎与数据源"]
+    TR["Trino Engine"]
+    SCS["Spark Engine<br/>(Spark Connect)"]
+    DB1[("直连业务库<br/>MySQL / ClickHouse / Doris")]
+  end
+  U --> GW
+  S --> SG
+  SG --> TR
+  SG --> RO --> DB1
+  GW --> TR
+  GW --> SPA --> SCS
+  GW --> DBA --> DB1
+```
+
+`SHOW CATALOGS` 返回 `Catalog`、`Engine` 两列。客户端用 `USE catalog.schema` 切换。在分析入口，资源组决定 Trino 路由组和 Spark Engine，数据源绑定具体 DB Proxy。在线只读入口从授权快照选择 Trino 或直连库，使用独立的服务账号和只读凭据。
+
+```mermaid
+flowchart LR
+  subgraph CP["控制面（零 K8s RBAC）"]
+    ADM["平台 / 租户管理员"] --> CON["uqp-console"]
+    CON --> PG[("PostgreSQL 15<br/>配置 / 加密凭据 / 资源组")]
+    CON -->|写引擎保护上限| RG[("Trino 原生资源组库")]
+  end
+  subgraph GOV["查询准入与治理"]
+    G["分析网关"] --> ENT["企业 SSO / HR / 表权限"]
+    G --> SP["uqp-sql-parser"]
+    G --> RD[("自建 Redis Sentinel<br/>uqp-redis · 1主2从 无PVC<br/>配额占位与实时用量")]
+  end
+  subgraph AP["异步计量与审计"]
+    SRC["网关 / Trino Engine / Proxy 组"] -.-> KF[["Kafka"]]
+    SC["Spark Connect Driver"] -.->|可选 stage CPU 主题| KF
+    KF --> UM["uqp-usage-meter"] --> RD
+    KF --> AR["uqp-usage-archive（可选）"] --> LAKE[("Iceberg / S3")]
+  end
+  G -->|热加载治理配置| PG
+  CON -->|调用管理接口| G
+  SG["在线网关"] -->|拉取授权快照| CON
+  DBA["DB Proxy"] -->|按数据源和用途取凭据| CON
+  TR["Trino Engine"] -->|读取保护上限| RG
+```
+
+| 组件 | 接口与职责 |
 | --- | --- |
-| 分析网关 | 读取 PostgreSQL 配置，验证身份和表权限，执行资源组匹配、配额与 Trino 路由。只将非 Trino 分析 SQL 交给独立解析服务。 |
-| 在线网关 | 从 Console 拉取授权快照并缓存到本地。验证在线服务账号、数据源授权与只读语句，直接向后端转发。 |
-| Trino Engine、Spark Proxy 和 DB Proxy | Trino 使用原生路由组。Spark Proxy 通过 Spark Connect 执行，DB Proxy 通过 JDBC 连接直连库。每个 Proxy 进程持有自己的查询会话与结果页。 |
-| Console | 管理数据源和凭据、审批交付、租户与引擎资源配置。工作负载扩缩容与网络策略由 Helm 或 GitOps 管理，Console Pod 关闭 ServiceAccount Token 自动挂载。 |
-| Meter 与归档作业 | Meter 消费完成事件并更新在线配额用量。归档作业将历史明细写入 Iceberg，启用采集时可关联 Spark Driver 发出的 stage CPU 事件。 |
+| 分析网关、在线网关 | 生产 Helm 入口为 HTTPS 8443，指标为 HTTP 9404。分析网关向企业身份和表权限接口校验请求，只将非 Trino SQL 交给 Parser。在线网关约每 30 秒从 Console 拉取快照并缓存到本地。 |
+| SQL Parser | HTTP 8090。用 sqlglot 分析 Spark、MySQL、Doris 和 ClickHouse 方言，提取表与读写动作。 |
+| Spark、DB Proxy | 网关经各组的 Headless Service 定位实例，以 HTTP 8080 提交和取页。实例持有 Spark 会话或 JDBC 游标并验证网关签名。DB Proxy 从 Console 取得解密后的凭据。Spark Proxy 使用池令牌连接提供方的 Spark Connect，传输协议由连接配置决定。 |
+| Console | HTTPS 8443。管理配置、租户、加密凭据和审批，将保护上限写入 Trino 原生资源组库。工作负载由 Helm 或 GitOps 管理，Console Pod 关闭 ServiceAccount Token 自动挂载。 |
+| Meter、归档 | Meter 的健康和指标接口在 HTTP 8081。Meter 消费引擎完成事件，以查询 ID 去重并更新 Redis 在线用量。可选归档作业将完成事件写入 Iceberg，也可关联 Spark Driver 发出的 stage CPU 事件。[归档手册](../uqp-platform/deploy/usage-archive/README.md) |
 
-发布、迁移与演练使用生产手册中的现场配置。[生产发布](../uqp-platform/deploy/k8s-production/README.md#helm-发布)
+<a id="external-dependencies"></a>
+
+生产在应用命名空间发布 UQP 和独立的 Redis Sentinel。Redis 同集群默认使用明文，生产示例启用副本确认后，分析网关放行新占位、Meter 提交 Kafka 位点前都要取得至少一个 Redis 副本的确认。PostgreSQL、Kafka、企业身份接口、计算引擎和业务数据源由现场提供。启用归档时还需要已有 HMS 和对象存储。企业 SSO、HR 与表权限、数据源目录和审计投递由网关 SPI 对接，Proxy 通过 `QueryEngineDriver` 接入执行端。[生产发布](../uqp-platform/deploy/k8s-production/README.md#helm-发布)
+
+<a id="component-sources"></a>
 
 **代码与运行基线**
 
 - 网关：基于开源 `trino-gateway`（基线 commit `878b2a4`，`pom.xml` 目标 **JDK 25**）按高内聚、低耦合原则开放清晰扩展点（§1.1），平台业务由独立 Maven 模块 `uqp-gateway-plugin` 实现；同一份镜像按 `uqp.mode` 分别以 **分析模式（`analytic`，分析网关 `uqp-gateway` 承接分析入口）** 与 **在线模式（`serving`，在线网关 `uqp-gateway-serving` 承接在线入口，使用 Console 快照授权、零 PG 依赖）** 运行。
 - 后端引擎与代理：Trino 484（仅改配置）；`uqp-spark-adapter`（Spark Proxy）、`uqp-db-adapter`（DB Proxy）、`uqp-usage-meter`、`uqp-console`（服务端 Maven 模块以 Java 25 为编译与运行基线，控制台前端位于 `uqp-console/web/`，基于 React 19 + TypeScript + Vite 7 构建）；`uqp-sql-parser`（Python 3.12 + 锁定版本 `sqlglot`，仅分析入口非 Trino）；`bd-cli`（基于官方 `trino-cli` 484 源码二次开发，JDK 25 编译、字节码目标 Java 11）。[平台构建配置](../uqp-platform/pom.xml) · [CLI 构建配置](../uqp-platform/bd-cli/pom.xml)
+
+
+网关内核和平台插件在 [trino-gateway](../trino-gateway)，Console、Adapter、Meter、解析器和 CLI 在 [uqp-platform](../uqp-platform)。[生产 Helm](../uqp-platform/deploy/k8s-production) 和[本机环境](../uqp-platform/deploy/k8s-local) 分别提供发布和联调入口。
 
 ---
 
@@ -121,7 +188,7 @@ modules:
 
 ### 1.3 在线网关配置（`uqp-gateway-serving`）
 
-在线模式复用网关镜像，省略 `dataStore`、Flyway、外部 SQL 解析和 HR/表权限接口。它使用快照完成授权，不依赖配置库与 Redis（Adapter 归属由 `queryId` + Headless `/livez` 解析，历史迁移配置见下）。
+在线模式复用网关镜像，省略 `dataStore`、Flyway、外部 SQL 解析和 HR/表权限接口。授权使用 Console 快照，Adapter 查询归属由 `queryId` 和 Headless 实例的 `/livez` 确认。
 
 ```yaml
 serverConfig:
@@ -137,7 +204,6 @@ serverConfig:
   proxy.http-client.max-connections-per-server: 256
   proxy.http-client.idle-timeout: 60s
   uqp.mode: serving
-  uqp.redis.uri: ${ENV:UQP_REDIS_URI}                 # 只读 Adapter 查询归属
   uqp.serving.snapshot-source: console                # console（30s 拉只读快照 + 本地落盘兜底）或 file（纯 ConfigMap 离线模式）
   uqp.serving.snapshot-url: https://uqp-console.uqp.svc.cluster.local:8443/internal/v1/serving/snapshot   # 信任 /etc/uqp/ca/ca.crt（ConfigMap uqp-ca-bundle）
   uqp.serving.internal-token-file: /etc/uqp/internal-api/token   # Secret uqp-internal-tokens 的 serving 键，只能取快照
@@ -168,6 +234,58 @@ modules:
 ## 2 网关模块与双模式请求处理
 
 分析入口依次定身份与租户、定数据源、解析 SQL 并判定表权限，再匹配资源组、选择目标与占位。在线入口直接使用授权快照。两个入口均剥离客户端伪造的转发身份，并以网关签名的短期 JWT 向后端传递已验证账号。
+
+<a id="query-sequence"></a>
+
+### 分析查询的提交、分页与异步计量
+
+```mermaid
+sequenceDiagram
+  autonumber
+  actor C as 客户端
+  participant GW as 查询网关
+  participant EXT as 解析 / 企业权限
+  participant RD as Redis
+  participant BE as Trino Engine / Proxy 组
+  participant KF as Kafka
+  participant M as 用量计量服务
+  rect rgb(245,248,255)
+    Note over C,RD: 提交准入
+    C->>GW: 提交 SQL、入口 token 和 cid / catalog
+    GW->>GW: 校验路径、身份与来源网段
+    GW->>EXT: 解析 SQL、逐表检查读写权限
+    GW->>GW: 匹配租户、资源组、临时提额
+    GW->>RD: 检查适用的并发槽及一天 / 七天用量
+  end
+  rect rgb(245,255,248)
+    Note over GW,BE: 签名转发
+    GW->>BE: 清洗头部，注入平台标签、查询限额和转发 JWT
+    BE-->>GW: 校验签名后返回 queryId 和初始页
+    GW->>RD: 绑定正式 queryId，单页终态可立即释放
+    GW--)KF: 异步发送 SUBMITTED
+    GW-->>C: 返回初始页及可用的 nextUri
+  end
+  rect rgb(255,250,240)
+    Note over C,BE: 取页与取消
+    loop 拉取直至终态或取消
+      C->>GW: 取页或取消
+      GW->>BE: 按原 Trino Engine 或已验证的 Proxy 实例启动标识取页
+      BE-->>GW: 返回结果
+      GW-->>C: 流式返回结果
+      alt 有下一页
+        GW--)RD: 限频续租
+      else 识别到终态或取消
+        GW--)RD: 释放并发占位
+      end
+    end
+  end
+  rect rgb(250,245,255)
+    Note over BE,M: 后端完成后的异步计量
+    BE--)KF: 发完成记录及可观察的用量
+    KF->>M: 消费完成记录
+    M->>RD: 去重计量并兜底释放占位
+  end
+```
 
 ### 2.1 路径白名单与核心组件
 
@@ -266,6 +384,16 @@ modules:
     3. 立即将已读的 ≤ 4KB 缓冲 + 剩余 `InputStream` 以 **32KB 固定块**直接拷贝到 `HttpServletResponse.getOutputStream()` 后完成响应。
 - **心跳与取消**：后端对查询心跳 HEAD 返回 200 时，分析网关按续租节流策略更新占位。只有整查询取消已获后端 2xx 确认时才释放占位。
 
+#### 转发热路径的缓存
+
+| 阶段 | 热路径机制 |
+| --- | --- |
+| **认证与网段** | 网关按 `kid` 预建 `JWTVerifier` 并缓存已验签服务账号 JWT（命中仍实时检查过期、公钥轮换、快照吊销与网段）；Proxy 组（`GatewayKeyStore`）同步缓存转发 JWT 验签结果；`CidrMatcher` 缓存不可变字节掩码。 |
+| **请求体与响应** | `MultiReadHttpServletRequest` 直接复用已解码 SQL 字符串；`ProxyUtils` 未开启请求分析器时跳过重读与小写扫描；提交响应 JSON 单次解析并共享 `queryId`。 |
+| **SQL 解析** | 非 Trino 查询经词法预检完全跳过 Trino ANTLR4；Trino（分析/在线双入口）与外置解析器均内置 100,000 条有界解析缓存并复用单次 `SHA-256`；在线入口词法守卫单遍折叠空白并在 `SELECT` 时跳过 `topLevelWords`。 |
+| **路由与匹配** | `ResourceGroupMatcher` 按快照引用预索引租户规则（含预解析时间窗）、默认组与临时提额；动态 Trino 路由在 `OFF` 时零拷贝短路；在线入口按快照引用缓存单 Trino 协调器检查。 |
+| **翻页与透传** | 分页路径经无正则单遍扫描校验并提取 `queryId`；虚拟线程 4 KiB 流头窥探 + 32 KiB 零缓冲透传，续租 55 秒去重。 |
+
 ### 2.7 在线模式：Trino 协议与无状态中转
 
 `uqp-gateway-serving`（在线网关，承接在线入口）用本地授权快照完成服务账号检查。它省略分析配额、配置库、外部 SQL 解析、HR 和表权限调用。在线入口 Proxy 组（Adapter）的后续页和取消按 §5.2 查原进程。在线入口默认使用标准 Trino 协议。下面的自定义 JSON 接口默认关闭（`uqp.serving.http-api.enabled=false`）。
@@ -318,7 +446,7 @@ modules:
 | `uqp.identity.hr.url`、`uqp.identity.timeout=3s`、`uqp.identity.cache-size=100000` | 仅分析 | HR 系统地址、超时与缓存上限 |
 | `uqp.authz.url`、`uqp.authz.timeout=3s`、`uqp.authz.cache-size=200000` | 仅分析 | 权限中心地址、超时与缓存上限 |
 | `uqp.parser.url`、`uqp.parser.timeout=2s`、`uqp.parse-cache.max-sql-chars=32768` | 仅分析 | `uqp-sql-parser` 地址、超时与缓存最大 SQL 字符数 |
-| `uqp.config.reload-interval=30s`、`uqp.adapter.dns-reload-interval=5s` | 两组 | 配置/快照加载间隔与 Headless DNS 刷新间隔 |
+| `uqp.config.reload-interval`、`uqp.adapter.dns-reload-interval=5s` | 两组 | 生产 Helm 将分析网关的配置刷新设为 10 秒、在线网关的快照刷新设为 30 秒。两个入口通过 Headless DNS 发现 Proxy 实例。 |
 | `uqp.redis.uri`、`uqp.redis.sentinel.*`、`uqp.redis.require-replica-ack`、`uqp.redis.timeout`（默认 200ms） | 仅主查询网关 | 用于并发占位与 1d/7d 用量。自建 Sentinel 同集群默认使用 `redis://`，跨集群使用 `rediss://` 并校验证书。支持固定可写 URI。 |
 | `uqp.usage.day-offset=+08:00` | 仅分析 | 近期配额的自然日时区。 |
 | `uqp.default-trino-datasource` | 仅分析 | 未设 catalog 时的默认 Trino `cid` |
@@ -562,7 +690,7 @@ Adapter 对网关实现 Trino 协议，通过 `QueryEngineDriver` 接入具体�
   - 保存前校验：直连库保护规则的全局兜底 `(tenant='*', data_source='*', workload='*')` 行必存在；租户相关的校验见 §11.1；
   - 每次保存在同一事务里往变更记录 `uqp_console_audit` 写一行：操作人、对象、改前和改后的值；
   - 回滚按对象做：在变更记录里选一条，把这个对象改前的值按普通保存写回，照常跑全部保存校验；能编辑这个对象的人就能恢复它，租户管理员能看到本租户的变更记录（§11.3）。
-- **临时提额与临时额外并发**：资源组和组内账号可使用临时提额（`uqp_quota_override`）。平台管理员亦可为租户的 Trino 或 Spark 签发临时额外并发（账号留空时全租户共享；填写时只供该账号使用），两种授权均有截止时间并可提前撤销。[租户临时并发的授权和发布](production-deployment.md#给租户或指定账号临时增加并发)
+- **临时提额与临时额外并发**：资源组和组内账号可使用临时提额（`uqp_quota_override`）。平台管理员亦可为租户的 Trino 或 Spark 签发临时额外并发（账号留空时全租户共享；填写时只供该账号使用），两种授权均有截止时间并可提前撤销。[租户临时并发的授权和发布](../uqp-platform/deploy/k8s-production/README.md#给租户或指定账号临时增加并发)
 - **查询安全红线（单查询最长运行上限与直连库保护规则）**：`uqp_query_ceiling`（全局单行，含 Trino/Spark 最长运行默认值，Spark 默认 3 小时）、`uqp_tenant_query_ceiling`（V7 新增，按租户覆盖单查询最长运行上限）与 `uqp_guard_rule`（V7 新增 `tenant` 列，支持全局 `*` 与租户级直连库保护规则），均由平台管理员在「查询安全红线」页面维护；Spark Engine 总并发上限在「资源池管理 → Spark Engine」维护；网关生效规则见 §2.5。
 - **用量运维**：用量查询（`GET /uqp/v1/usage`）、用量清零（`POST /uqp/v1/usage/reset`）和强制释放并发（`POST /uqp/v1/slots/release`，只有平台管理员）都经 `console` 操作并留痕；预留 `console.approval.url` / `console.notify.url` 对接企业审批流与告警消息。
 

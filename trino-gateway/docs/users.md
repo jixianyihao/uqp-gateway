@@ -1,8 +1,6 @@
 # Overview
 
-The following organizations are known to use Trino Gateway and specific sections
-provide more details and references. Additional public material is referenced in
-the [resources section](resources.md).
+The following organizations have shared how they use Trino Gateway.
 
 Some organizations may have stopped usage or requested not to be listed, while 
 many others are also using Trino Gateway without the Trino Gateway team's

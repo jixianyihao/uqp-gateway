@@ -1,4 +1,22 @@
-# 本机部署（docker-desktop Kubernetes）
+# UQP 开发与本机部署（Docker Desktop Kubernetes）
+
+本手册包括模块源码、单元测试和本机 Kubernetes 联调。生产环境使用[Helm 发布手册](../k8s-production/README.md#helm-发布)。
+
+<a id="modules"></a>
+
+## 代码目录
+
+平台 Java 模块使用 [UQP 父 POM](../../pom.xml) 和 JDK 25，`bd-cli` 编译为 Java 11 字节码。网关使用独立的 [Trino Gateway 父 POM](../../../trino-gateway/pom.xml)。
+
+| 模块 | 用途 |
+|---|---|
+| [gateway-ha](../../../trino-gateway/gateway-ha) 和 [uqp-gateway-plugin](../../../trino-gateway/uqp-gateway-plugin) | 前者提供带契约测试的[网关扩展点](../../../docs/unified-query-gateway-design.md#gateway-extension-points)。后者从 `UqpGatewayModule` 接入身份、权限、并发占位和路由，由 `uqp.mode` 选择分析或在线入口。 |
+| [uqp-console](../../uqp-console) | 管理接口与 UQP 网页。React 19、TypeScript、Vite 7 源码在 `web/`，构建结果随模块的 `src/main/resources/ui/` 发布。 |
+| [uqp-adapter](../../uqp-adapter) | DB Proxy 和 Spark Proxy 共用镜像，分别连接业务数据库和 Spark Connect。 |
+| [uqp-usage-meter](../../uqp-usage-meter) | 消费 Kafka 完成事件，释放并发占位，将用量记入 Redis。 |
+| [uqp-sql-parser](../../uqp-sql-parser) | Python 与 sqlglot 服务，解析分析网关收到的非 Trino SQL。 |
+| [bd-cli](../../bd-cli) | 基于 Trino CLI 484 的查询工具，支持用 `--cid` 选择数据源，用 `BD_CLI_CA_FILE` 或 truststore 信任网关。 |
+| 本机部署 | [infra/](infra/) 提供依赖与模拟企业服务，[apps/](apps/) 保存 UQP 清单，[docker/](docker/) 和 [scripts/](scripts/) 提供构建、部署和测试入口。 |
 
 ## 构建与部署
 
@@ -6,16 +24,37 @@
 
 ```bash
 cd uqp-platform/deploy/k8s-local/scripts
-./build.sh      # 构建全部 jar 和镜像，镜像标签是构建时刻（如 20261201-193000），旧镜像不会被覆盖
+./build.sh      # 构建全部 jar 和镜像，镜像标签取自构建时间
 ./deploy.sh     # 按顺序部署上一次构建出的镜像，每一步等就绪再继续
 ```
 
 - 只构建一部分：`./build.sh --only gateway,adapter`；跳过单元测试：`--skip-tests`。
 - `build.sh` 将六个本机镜像的标签记录在 `.generated/image-tags.json`。可选组件为 `gateway,adapter,console,meter,client,parser`。
-- 部署指定标签：`./deploy.sh --tag 20261201-193000`。
+- 部署指定标签时，在脚本目录运行 `./deploy.sh --tag "$TAG"`，`TAG` 取已构建的镜像标签。
 - 部署顺序：Secret 和网络隔离规则 → PostgreSQL 15、Redis、Kafka、Spark Connect、模拟服务 → 建 Kafka 审计主题（任务 `uqp-kafka-topics`）→ 建库建用户（任务 `uqp-postgres-setup`）与 Trino → 平台服务。
 - 平台服务的镜像标签由 `deploy.sh` 通过 kustomize 写入；`apps/` 下新增清单时同时加进 `apps/kustomization.yaml`。
 - PostgreSQL、Redis、Kafka 的数据，以及在线网关（`uqp-gateway-serving`）最近一次拿到的配置快照，都在 PVC 上，重启不丢。
+
+<a id="unit-tests"></a>
+
+## 单元测试
+
+在仓库内打开 Bash，先进入 `uqp-platform/`。Java 单测使用本机构建流程准备的 `uqp-maven-builder:25` 镜像和 `uqp-m2-cache` 缓存卷。
+
+```bash
+cd "$(git rev-parse --show-toplevel)/uqp-platform"
+
+# Java 模块。在 -pl 后选择 uqp-console、uqp-adapter、uqp-usage-meter 或 bd-cli
+docker run --rm -v uqp-m2-cache:/root/.m2 -v "$PWD:/src:ro" uqp-maven-builder:25 sh -c 'set -e; mkdir -p /b; tar -C /src --exclude=target --exclude=.generated -cf - . | tar -C /b -xf -; cd /b; mvn -B -T 1 -pl uqp-console -am test'
+
+# SQL 解析服务
+docker run --rm -v "$PWD/uqp-sql-parser:/src:ro" python:3.12-slim-bookworm sh -c 'cp -r /src /t && cd /t && pip install -q --require-hashes -r requirements-test.txt && python -m pytest -q'
+
+# 本机部署脚本和清单
+docker run --rm -v "$PWD/deploy/k8s-local:/src:ro" python:3.12 sh -c 'mkdir /t && tar -C /src --exclude=.generated --exclude=__pycache__ -cf - . | tar -C /t -xf - && cd /t/scripts && pip install -q pytest pyyaml && python -m pytest -q tests'
+```
+
+在同一 `uqp-platform/` 目录运行 `./deploy/k8s-local/scripts/build.sh --only gateway` 会测试网关插件与扩展点契约，随后构建本机网关镜像。上游集成测试使用 Docker Testcontainers。
 
 ## 端到端测试
 
@@ -81,7 +120,7 @@ kubectl --context docker-desktop -n uqp exec statefulset/uqp-redis -- redis-cli 
 
 ## Kafka 审计主题
 
-`uqp-audit-gateway`、`uqp-audit-adapter`、`uqp-audit-trino` 由任务 `uqp-kafka-topics` 建好：3 个分区，单条消息上限 5MiB，保留 7 天（usage meter 在 Redis 数据丢失后可从 7 天前重算用量）。Kafka 不再自动建主题，写错主题名会直接报错。生产主题由现场 Kafka 团队按[主题与 ACL 约定](../../../docs/production-deployment.md#36-公共-kafka-主题与-acl-矩阵)创建。
+`uqp-audit-gateway`、`uqp-audit-adapter`、`uqp-audit-trino` 由任务 `uqp-kafka-topics` 建好：3 个分区，单条消息上限 5MiB，保留 7 天（usage meter 在 Redis 数据丢失后可从 7 天前重算用量）。Kafka 不再自动建主题，写错主题名会直接报错。生产主题由现场 Kafka 团队按[主题与 ACL 约定](../k8s-production/README.md#36-公共-kafka-主题与-acl-矩阵)创建。
 
 ## 网络隔离（NetworkPolicy）
 
@@ -158,5 +197,5 @@ kubectl --context docker-desktop -n uqp exec deploy/uqp-client -- bd-cli --acces
 python3 scripts/seed-realistic-tenants.py
 ```
 
-- 不会修改 `public` 租户及 `alice`/`bob` 的测试归属，执行后 `verify-all-e2e.py --tenancy` 依然全量通过。
+- 导入会保留 `public` 租户及 `alice`、`bob` 的原有归属。导入后在同一目录运行 `python3 scripts/verify-all-e2e.py --tenancy` 验证租户隔离。
 - 可用 `person-vip`（平台管理员）查看全部租户，或用 `person-tablet`、`person-iot`、`person-nova`、`person-wearable`、`person-flagship`、`person-hisilicon`、`person-swe` 体验对应租户管理员视角与规则试算。

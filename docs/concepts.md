@@ -1,12 +1,18 @@
-# UQP 概念与流程框架（术语唯一出处）
+# UQP 产品边界、概念与治理流程
 
 ## 0. 本文定位
 
-本页定义治理术语、配额层级、审批状态和管理员权限。各类隔离配置当前生效的范围见[第 9 节](#9-已生效-vs-仅声明诚实现状)。
+<a id="product-scope"></a>
+
+人工查询、调度作业和智能体通过分析入口使用标准 Trino 协议，以数据源编号 `cid` 或 catalog 选择 Trino、Spark、MySQL、Doris 或 ClickHouse。数据产品和看板可接入独立的在线只读入口。两类调用方均由网关转发，客户端无需持有业务数据库凭据。
+
+平台团队通过 Helm 或 GitOps 发布工作负载、Secret 和网络策略。Console 负责数据源、租户、配额、审批、路由与凭据管理，Pod 使用 `automountServiceAccountToken: false`，无 Kubernetes RBAC 权限。引擎提供方负责交付 Trino 和 Spark 计算容量。各项隔离设置在运行时的作用见[第 9 节](#9-已生效-vs-仅声明诚实现状)。
+
+一次查询使用一个引擎，执行调用方提交的 SQL，权限检查以表为粒度。跨引擎 JOIN、透明 SQL 改写、行列级授权、10 毫秒级核心 OLTP 点查和 PySpark 作业提交均超出平台范围。
 
 ## 1. 一条查询的完整流程
 
-分析入口先确认请求身份和租户，按该租户的分组规则确定资源组。网关按数据源检查权限和适用的限额，通过准入后才向引擎提交查询。完成事件到达 Kafka 后，Meter 更新相应的在线用量。提交、取页、取消和异步计量涉及的组件见[查询链路时序图](architecture/README.md#一次查询的完整流程)。
+分析入口先确认请求身份和租户，按该租户的分组规则确定资源组。网关按数据源检查权限和适用的限额，通过准入后才向引擎提交查询。完成事件到达 Kafka 后，Meter 更新相应的在线用量。[查询链路时序图](unified-query-gateway-design.md#query-sequence)
 
 - 查询属于哪个租户、使用哪份配额，见[定租户与定资源组](#3-定租户与定资源组)。
 - 各引擎的执行目标和限额，见[引擎选择](#4-按数据源引擎选目标)和[分层限额](#5-分层限额分析入口)。
@@ -72,6 +78,8 @@
 3. **个人账号（部门归属次之）**：沿企业身份 `deptPath`（从根部门到本人直属部门）**从最深（直属）向上遍历**，命中 `kind='DEPT'` 的首条映射即确定租户（因此绑定上级部门会自动覆盖其所有下级部门，且子部门映射优先于上级部门）。
 4. **兜底**：以上均未命中时，归入「公共租户」（`public`）。
 
+公共租户为系统内置，禁止删除或指派租户管理员。新建业务租户时，可从功耗热领域（`power_thermal`）、旗舰（`flagship`）、IOT（`iot`）、Nova（`nova`）、穿戴（`wearable`）、音频（`audio`）、平板 PC（`tablet_pc`）七个模板中选择，预填并调整配额、VIP 等级和隔离声明。子资源组始终由所属租户管理，控制台不提供跨租户迁移入口。
+
 ### 3.2 定资源组与临时提额
 
 实现与代码位置：[ResourceGroupMatcher.java](../trino-gateway/uqp-gateway-plugin/src/main/java/io/trino/gateway/uqp/policy/ResourceGroupMatcher.java)（网关）与 [ResourceGroupMatcher.java](../uqp-platform/uqp-console/src/main/java/io/uqp/console/policy/ResourceGroupMatcher.java)（控制台试算镜像）：
@@ -97,6 +105,8 @@
 | **Trino** | 数据源（`cid`）→ 当前「资源组」的 `trino_group`（Trino 路由组）→（可选叠加「Trino 路由策略」动态路由，受租户允许清单护栏约束）→ 组内健康的 **Trino Engine** | **按资源组决定** |
 | **Spark** | 数据源（`cid`）→ 当前「资源组」的 `spark_pool`（Spark Engine）→ 关联该 Spark Engine 的 **Spark Proxy**（经 Headless Service 发现实例）→ Spark Connect | **按资源组决定** |
 | **MySQL / Doris / ClickHouse** | 数据源（`cid`）→ 数据源自身绑定的 `adapterGroupAnalytic`（分析入口 **DB Proxy**，校验独占归属 `owner_tenant`）→ 业务数据库 | **按数据源决定** |
+
+只有 Trino 使用动态路由选择器。平台管理员可按账号、负载类型和 SQL 对比静态分组与 `FILE` 或 `EXTERNAL` 的试算结果，再按灰度比例切流。动态选择必须满足租户允许清单，会话上限只能收紧，调用方不能伪造保留标签。选择器超时时回退到静态路由组，组内健康节点由上游路由器选择。[路由与协议实现](unified-query-gateway-design.md)
 
 **为什么 Trino / Spark 按资源组选目标，而直连 DB 按数据源选目标？**
 - Trino 与 Spark 是**计算层与数据层分离**的多租户共享/弹性计算引擎：同一个湖仓数据源，不同租户或不同场景（例如 `ADHOC` 对比 `ETL`）需要路由到不同规格的 Trino 路由组或 Spark Engine 实现算力隔离，因此绑定在「资源组」上。
@@ -181,6 +191,8 @@
 
 ## 7. 提额与审批
 
+租户管理员在「我的资源」提交申请，可在审批前撤回。平台管理员批准或驳回，需交付的申请还须登记交付结果。可按申请核对 `uqp_console_audit` 的操作记录。
+
 ### 7.1 四类审批申请处理行为
 
 对照 [ApprovalHandler.java](../uqp-platform/uqp-console/src/main/java/io/uqp/console/api/ApprovalHandler.java)（L330–415）：
@@ -204,7 +216,7 @@
 
 ## 8. 角色与权限矩阵
 
-下表按操作区分权限，页面导航和按钮位置见[控制台手册](console-user-manual.md#目录)。
+验收权限时分别用平台管理员和租户管理员检查菜单及直接访问页面的权限。租户管理员越权访问其他租户、修改默认组或授予超过租户配额的临时提额时，应收到拒绝。清零只影响在线累计用量，保留历史审计记录。[控制台导航与操作](console-user-manual.md#目录)
 
 | 能力 / 页面 | 平台管理员 | 租户管理员 |
 | --- | --- | --- |

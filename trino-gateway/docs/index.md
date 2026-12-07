@@ -19,5 +19,4 @@ gateway for multiple [Trino](https://trino.io) clusters.
 
 ![High-level architecture](assets/high-level-architecture.png)
 
-Find more information in our [resources page](resources.md), the
-[users page](users.md), and the rest  of the documentation.
+See how [other organizations use Trino Gateway](users.md).

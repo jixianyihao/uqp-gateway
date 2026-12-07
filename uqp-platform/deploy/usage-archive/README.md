@@ -49,26 +49,36 @@ clickhouse-client --config-file /run/secrets/clickhouse-readonly.xml \
 
 ### Spark Connect 在线 stage CPU
 
-有真实计算 stage 的平台查询可以在 Connect 服务仍运行时得到 executor CPU。生产目标 Spark Engine 使用 Spark 4.3.0，对应的 Driver classpath 包含用 4.3.0 编译的 `uqp-spark-stage-listener.jar` 和 Kafka clients 3.9.2。在租户 Spark Engine 启用 `io.uqp.spark.StageCpuListener`。实际 SQL 请求已包含 `uqp-<queryId>` 标签。Driver 累加实际执行的 stage CPU 纳秒，每个查询最多异步发送一条毫秒总值。归档将它与 Adapter 的完成记录关联，Spark 占用毫秒继续由 Adapter 提供。[租户池配置](../../../docs/production-deployment.md#5-租户-spark-connect-池) · [listener 构建说明](../../uqp-spark-stage-listener/README.md)
+平台查询带有 `uqp-<queryId>` 标签。对于成功且有实际计算 stage 的查询，可在 Connect 服务运行时用 Driver listener 采集 executor CPU。它将该查询实际提交的 stage CPU 纳秒累加一次，再换算为毫秒，最多向 Kafka 写一条 v1 `SPARK_STAGE_CPU` 消息，包含 `sourceId`、`sparkPool`、`account`、`queryId`、`sparkExecutorCpuMs`。归档将 CPU 与 Adapter 记录的占用时长按查询关联，默认每五分钟消费一次。[租户池接入](../k8s-production/README.md#external-spark)
 
-启用这项可选采集时，由 Spark 池维护人将监听器加入已有 Driver 的 classpath，排空并重启该 Driver。之后单条 SQL 成功完成、相关 stage 结束即可发送 Kafka。报表在归档消费 CPU 和完成事件后可见，默认调度间隔五分钟，积压和作业耗时会增加可见延迟。本地验收采用真实 Spark Connect 4.3.0、Kafka broker 3.9.0、Spark 4.0.5 归档作业和 Iceberg 1.10.2。扫描查询的 2 个 stage、7 个 task 合计 245,597,800 ns，shuffle 查询的 3 个 stage、10 个 task 合计 432,207,182 ns；换算后 **246 ms 和 432 ms** 均与 Kafka 及 Iceberg 读数相符。两条查询的 Adapter 占用时长分别为 2,508 ms 和 1,836 ms。验收在 Connect 运行期间读回两条记录，并覆盖 CPU 先到、后到、重复和错误账号。保留的 4.0.5 Connect 对照值为 255 ms、436 ms。[端到端验收脚本](tests/real_stage_cpu_e2e.py)
+<a id="spark-listener-build"></a>
 
-本地性能对照使用 Spark standalone 的独立 Driver 和 Executor JVM，单客户端串行查询 25 万行并分组聚合。每个 Spark 版本分别按「关/开/开/关」和反向顺序启动 8 个 Driver，每块预热 24 次、计时 60 次，每种模式各 240 条。P95 取客户端从发起执行到读完结果的墙钟时长；CPU ms/查询用计时区间内 Driver 进程的用户态和内核态 CPU 时间除以查询数。该区间含逐查询会话释放，排除启动、预热和 Kafka 检查。平均核数用同一段累计 CPU 秒除以墙钟秒，各版本的归档作业在性能实验之外运行。[复现脚本](tests/benchmark_stage_listener.py)
+#### 构建并接入 Driver listener
 
-| Connect 版本 | 客户端 P95，关 → 开 | Driver CPU ms/查询，关 → 开 | Driver 平均核数，关 → 开 | 开启组有 CPU 指标的查询 |
-| --- | ---: | ---: | ---: | ---: |
-| **4.3.0，生产目标** | **385.00 → 379.32 ms（−1.48%）** | **351.46 → 353.58（+0.60%）** | **1.145 → 1.174** | 240/240 |
-| 4.0.5，历史对照 | 423.82 → 425.56 ms（+0.41%） | 387.21 → 363.38（−6.16%） | 1.245 → 1.226 | 240/240 |
+由租户 Spark 池维护人从本目录运行下列命令。构建脚本支持 Scala 2.13 的 Spark Connect 4.3.0 和 4.0.5。使用 JDK 17 或更高版本，取与池一致的 Spark 发行包。Kafka clients 对应版本分别为 3.9.2 和 3.9.1，JAR 未包含在 Spark 的 `jars/` 时通过 `--kafka-clients` 指定。[构建脚本](../../uqp-spark-stage-listener/build.py)
 
-4.3.0 的 4 对相邻区块中，P95 差值从 −13.13% 到 +1.18%，Driver CPU ms/查询从 −4.79% 到 +6.74%。关停组 240 条查询均未产生监听器消息。单机串行数据说明这次负载上总体差值较小；生产峰值并发和 stage 完成速率需在目标池观测。
+```sh
+python3 ../../uqp-spark-stage-listener/build.py --spark-home /opt/spark
+```
 
-在本目录复现 4.3.0 时，端到端脚本的 `--connect-image` 使用目标 Connect 镜像，`--expect-connect-version 4.3.0` 核对原生事件里的版本，`--spark-image` 使用带 Iceberg 和 Kafka connector 的归档镜像。性能脚本的 `--spark-image` 则使用 Connect 镜像，Driver 和 standalone Executor 将采用同一发行包。两个脚本均以 `--jar` 指向本次 4.3.0 编译件，以 `--output` 指向新的证据目录。依次运行端到端、性能对照，避免两个作业同时争用同一台机器。
+脚本运行 stage 归属测试，并生成 `../../uqp-spark-stage-listener/target/uqp-spark-stage-listener.jar`。多版本池用 `--output` 分别保存产物。将该 JAR、Kafka clients 及其运行时依赖加入 Connect Driver 的 classpath，在该池的 Spark 配置中设置以下属性。已有 `spark.extraListeners` 时用逗号追加监听器。排空并重启 Driver 后生效，停用时从列表移除并再次重启。
 
-**Kafka 冷启动会影响 CPU 指标覆盖。** 一次 Spark Connect 4.3.0 联测中首条 SQL 成功，原生事件日志也记录了完整查询 ID。Driver 后台发布器使用默认 `max.block.ms=1000`，等待主题元数据超时，记录 `Dropped UQP stage CPU summaries: total=1, reason=TimeoutException`。此次查询的 CPU 汇总未进入 Kafka。
+```properties
+spark.extraListeners io.uqp.spark.StageCpuListener
+spark.uqp.stageCpu.sourceId prod-a
+spark.uqp.stageCpu.sparkPool analytic-pool-a
+spark.uqp.stageCpu.bootstrapServers kafka.internal:9093
+spark.uqp.stageCpu.topic uqp-spark-stage-cpu
+spark.uqp.stageCpu.kafkaProperties /run/secrets/uqp-stage-cpu/producer.properties
+```
 
-在 `spark.uqp.stageCpu.kafkaProperties` 指向的属性文件中设置 `max.block.ms=10000` 可延长后台线程等候主题元数据与缓冲的时间。队列满或 Kafka 长期不可用时仍可能丢汇总，验收时对照完成查询数和有 CPU 的查询数。复现可向端到端脚本传 `--producer-max-block-ms 10000`。上表的性能测量在预热后进行。
+`sourceId` 和 `sparkPool` 必须与归档来源及 Adapter 完成事件中的池名一致。按公共 Kafka 的接入要求给 Driver 挂载生产客户端属性文件。Listener 会跳过失败、重试、无可观察工作、归属不明或指标缺失的查询。复用上游 stage 且本次未提交任务时，该 stage 不计入本次 CPU。
 
-2026-12-04 的扫描与分组聚合分别消耗 552,291,729 ns 和 750,404,871 ns，Kafka 与 Iceberg 的读数分别为 552 ms、750 ms。CPU 表的物理分区是 `query_day=20261204`，基础表是 `ended_at_day=2026-12-04`。当前验收脚本逐笔核对查询 ID 中的 `bootId`、组标识与执行 Adapter 的 `/livez` 响应。兼容参数 `--redis-image redis:7-alpine` 用于额外核对两个 Iceberg 表的物理分区，此参数不会启动 Redis。[复现脚本](tests/real_stage_cpu_e2e.py)
+每个 Driver 最多跟踪 4,096 个并发操作，job、stage 引用映射各容纳 65,536 个条目。超过六小时的陈旧操作在后续带标签的查询开始时清理。单个后台发布线程通过 1,024 条有界队列异步写 Kafka。队列满或发布失败会丢弃汇总并记录 `Dropped UQP stage CPU summaries`，关闭时另报告跳过与丢弃数。Kafka 冷启动可能超过默认的 `max.block.ms=1000`，可在 producer 属性文件中设 `max.block.ms=10000`。对照 Adapter 完成数、CPU 记录数及 Spark listener 队列丢弃数核对覆盖率。
+
+在隔离环境运行[端到端探针](tests/real_stage_cpu_e2e.py)，用 `--connect-image` 和 `--expect-connect-version` 指向目标池相同版本的 Connect 镜像，用 `--spark-image` 指向归档镜像。按查询 ID 和 Adapter `/livez` 核实查询归属，对照原生 stage 汇总、Kafka 和 Iceberg 读数。用[性能对照脚本](tests/benchmark_stage_listener.py)单独比较启停监听器时的查询 P95 和 Driver CPU，该脚本的 `--spark-image` 使用 Connect 镜像。两个探针均以 `--jar` 指向该池编译件，以 `--output` 指向新的输出目录。
+
+#### 归档并读取 CPU 指标
 
 启用前向公共 Kafka 管理方申请该来源的专用主题、Driver 的写权限及归档账号的读权限。在 `uqp-usage-archive-settings` 中配置下列变量，由现有归档 CronJob 消费。为每个输入保留独立的持久 checkpoint。共享主题的所有写者必须处于同一信任边界；单池独立授权可配专用主题和 `UQP_STAGE_CPU_POOL`。
 
@@ -122,7 +132,7 @@ WHERE h.engine = 'SPARK' AND h.ended_at >= TIMESTAMP '2026-12-01 00:00:00'
   | mysql --defaults-extra-file=/run/secrets/mysql-export.cnf --batch --raw --skip-column-names > mysql-profiles.jsonl
 ```
 
-使用与 ClickHouse 相同的 `jdbc-profile` 命令，分别传 `--engine DORIS`、`--engine MYSQL` 以及自己的 CID 和输入路径。导入器要求完成事件中确实存在匹配的 `jdbc_trace_id`，不会按 SQL 内容或相邻时间猜测。CPU 可用性不明的原生零计数保持 NULL；源头有正数、但换算后不足一毫秒时可以得到 0。未打标的老查询、审计未开启或语句未被引擎确认的情况仍可查到 Adapter 结果量和墙钟用时。实测环境为 Doris 4.1.3 与 MySQL 8.4.13，覆盖普通语句和现场默认 Connector/J 客户端预处理。
+使用与 ClickHouse 相同的 `jdbc-profile` 命令，分别传 `--engine DORIS`、`--engine MYSQL` 以及自己的 CID 和输入路径。导入器要求完成事件中确实存在匹配的 `jdbc_trace_id`，不会按 SQL 内容或相邻时间猜测。CPU 可用性不明的原生零计数保持 NULL；源头有正数、但换算后不足一毫秒时可以得到 0。未打标的老查询、审计未开启或语句未被引擎确认的情况仍可查到 Adapter 结果量和墙钟用时。
 
 ### 让定时归档自动补充原生指标
 
@@ -145,10 +155,10 @@ WHERE h.engine = 'SPARK' AND h.ended_at >= TIMESTAMP '2026-12-01 00:00:00'
 
 - 表数据和元数据使用专用 warehouse，Iceberg 写者需要读写权限。查询者通过授权的 catalog/视图只读访问，租户间的行可见性由数据平台落实。
 - Spark checkpoint 使用独立的持久前缀，例如 `s3a://uqp-ops/checkpoints/prod-a/usage-v1`，作业需能列举、读写和清理其中的状态。CronJob 对 S3A 显式指定 `org.apache.spark.internal.io.cloud.AbortableStreamBasedCheckpointFileManager`，通过可中止写入提交 checkpoint。不要并行复用或自动清理运行中的 checkpoint。自行改用支持原子重命名的 HDFS 时移除清单里的这项 `--conf`。[Spark 对象存储 checkpoint 说明](https://spark.apache.org/docs/4.0.5/cloud-integration.html#spark-streaming-and-object-storage)
-- 归档需要读取 S3 收据时，给归档账号授予来源前缀（如 `s3a://uqp-ops/receipts/prod-a`）的列举和读取权限。首次读取前创建输入目录或先写入一笔收据。补录目录仅接纳可信来源的 UTF-8 JSONL，每行一条引擎完成记录。接收器使用单独的写入身份。[接收器权限](receipts/README.md#部署和权限)
+- 归档需要读取 S3 收据时，给归档账号授予来源前缀（如 `s3a://uqp-ops/receipts/prod-a`）的列举和读取权限。首次读取前创建输入目录或先写入一笔收据。补录目录仅接纳可信来源的 UTF-8 JSONL，每行一条引擎完成记录。接收器使用单独的写入身份。[接收器权限](#receipt-permissions)
 - Kafka 给归档客户端开放两个完成主题的读取和描述权限，按现场授权机制放行 Spark 的 `uqp-history` 前缀消费组。归档会给本次输入统一加上 `source_id`，因此共享 broker 的各环境要使用独立主题和收据目录。默认主题是 `uqp-audit-trino,uqp-audit-adapter`，现场可在 CronJob 参数增加 `--topics` 指定。在线 Meter 使用自己的进度。新 checkpoint 从还保留的最早 offset 开始；已被 Kafka 删除且无独立完成记录的历史无法追回。
 
-**自建 S3 需单独验收 checkpoint。** 本地 SeaweedFS 3.93 上，真实 Trino 和 Spark 收据写入、HMS 建表、Iceberg 数据写读均成功，但其无尾斜线目录的 HEAD 返回 `application/x-directory`，Hadoop 3.4.1 误判为文件，Spark 创建 checkpoint 的 `metadata` 时失败。更换 checkpoint manager 也会遇到这个问题。遇到同一行为时，收据与数仓仍可使用该端点，位点可放到另一个已验证的 S3A 端点或现有 HDFS。本地另外验证了 MinIO `RELEASE.2025-09-07T16-13-09Z`：同一 checkpoint 连续运行三次，分别消费第一条、仅消费第二条、空跑，两个批次的 offset 和 commit 文件均可回读。上线前在现场端点重复这一检查。Pod 临时盘仅适于隔离验收。
+**自建 S3 需单独验收 checkpoint。** 若端点对无尾斜线目录的 HEAD 返回 `application/x-directory`，Hadoop 3.4.1 可能将目录判成文件，使 Spark 创建 checkpoint 的 `metadata` 失败。可将 checkpoint 放在另一个兼容的 S3A 端点或现有 HDFS，收据和数仓仍可使用原端点。上线前用同一持久 checkpoint 连续运行三次，分别核对首批消费、仅消费新增记录和空跑，并回读 offset 与 commit 文件。Pod 临时盘仅用于隔离验收。
 
 ## 部署归档作业
 
@@ -161,7 +171,7 @@ WHERE h.engine = 'SPARK' AND h.ended_at >= TIMESTAMP '2026-12-01 00:00:00'
 
 改变启用的输入前，暂停调度并等待活动 Job 退出。保留旧 checkpoint，为新的输入组合分配新 checkpoint，核实来源、历史表和可重放窗口。[查询与恢复](#查询与恢复)
 
-从本目录构建归档镜像后推送现场仓库。已验证 Spark 4.0.5、Scala 2.13、Iceberg 1.10.2 归档运行时与 Connect 4.3.0 Driver 通过 Kafka 交换数据。全套依赖和基础镜像已缓存时可使用 `--offline`。归档配套使用能附带租户标签、投递完成收据的 Gateway 和 Adapter 版本。
+从本目录构建归档镜像后推送现场仓库。归档运行时使用 Spark 4.0.5、Scala 2.13 和 Iceberg 1.10.2，通过 Kafka 接收 Driver 的指标。全套依赖和基础镜像已缓存时可用 `--offline`。归档配套使用能附带租户标签、投递完成收据的 Gateway 和 Adapter 版本。
 
 ```sh
 python build_image.py --tag uqp-usage-archive:site --cache /var/cache/uqp-archive-jars
@@ -208,9 +218,43 @@ kubectl -n "$NAMESPACE" get pods -l app=uqp-usage-archive
 
 默认每 5 分钟运行一次，处理启动时可见且已配置的输入后退出。独立清单使用单个 `local[2]` Pod，限制为 2 CPU、3 GiB。每批默认最多 100,000 个 Kafka offset，启用收据时每批最多 1,000 个收据文件，可通过 `--max-offsets` 和 `--max-files` 调整。`Forbid` 只约束本 CronJob，其他命名空间或集群的任务以及手工补录也应与它错开。按积压和单次耗时决定现场资源。
 
+<a id="receipt-service"></a>
+
 ## 启用 Kafka 故障时的独立收据
 
-需要在 Kafka 漏投时恢复历史用量，可让 Adapter 和 Trino 各向内网收据接收器投递一份完成事件。先部署接收器，确认来源 ID 与归档一致，并验证首次写入及重复投递。镜像、Secret、S3 权限和 HTTP 响应约定见[接收器部署和验收](receipts/README.md)。
+需要在 Kafka 漏投后补录历史时，可让 Trino coordinator 和三个 Proxy 工作负载向内网收据接收器异步投递完成事件。接收器沿用归档规则，只将查询 ID、身份维度、状态、已报告的资源指标、配额用量和结束时间等白名单字段落盘。原始 Trino HTTP 请求可能包含 SQL、执行计划及会话属性。
+
+<a id="receipt-permissions"></a>
+
+### 部署收据服务与配置权限
+
+从本目录构建收据镜像并推送现场仓库，在 [Kubernetes 清单](receipts/k8s.yaml)填入镜像摘要。清单包含两个副本、ClusterIP、探针、资源限制、PodDisruptionBudget 和入站 NetworkPolicy。按现场内部 Ingress Controller 设置命名空间、Pod 选择标签和网络范围，确认 CNI 执行策略。Ingress 使用现场 TLS 证书，向 `uqp-usage-receipts:8080` 转发 HTTP，关闭请求体和 Authorization 日志。
+
+```sh
+docker build -f receipts/Dockerfile -t "${RECEIPT_IMAGE:?设置收据镜像地址和标签}" .
+```
+
+| 对象 | 配置与权限 |
+|---|---|
+| ConfigMap `uqp-usage-receipts` | 设置桶、前缀、稳定的 `UQP_RECEIPT_SOURCE_ID` 和 S3 区域。归档使用相同的来源标识读取 `s3a://<bucket>/<prefix>/<source-id>/`。自定义 S3 endpoint 默认要求 HTTPS，现场明确使用 HTTP 时需设 `UQP_RECEIPT_ALLOW_HTTP_S3=1`。 |
+| Secret `uqp-usage-receipt-tokens` | `trino.token`、`adapter.token` 各使用至少 32 个可打印 ASCII 字符的独立随机值，仅分发给相应的调用方。接收器在启动时读取，轮换时协调两端发布并监控 401。 |
+| ConfigMap `uqp-usage-receipt-s3-ca` | 使用私有 CA 时提供 `ca.crt` 并由 `AWS_CA_BUNDLE` 引用，使用系统公共 CA 时可去掉挂载和变量。 |
+| S3 身份 | 绑定接收器 ServiceAccount 的工作负载身份，按提供方要求投射令牌。使用 AK/SK 时，由 `uqp-usage-receipt-s3` Secret 提供 `AWS_ACCESS_KEY_ID`、`AWS_SECRET_ACCESS_KEY`，临时凭据另加 `AWS_SESSION_TOKEN`。 |
+
+收据写入身份需要来源前缀的 `s3:GetObject`、`s3:PutObject`。缺失对象的 GET 必须返回 404。AWS 在缺少 `s3:ListBucket` 时可能返回 403，需结合桶策略验证该条件。上线前用该身份检查空键返回 404、写后可读、其他身份无法改写其内容键。启用 SSE-KMS 需另授相应 KMS 权限。存储端加密、备份和生命周期保留期须覆盖最长补录窗口。
+
+<a id="receipt-api"></a>
+
+### 接入生产者与核对响应
+
+| 接口或状态 | 语义 |
+|---|---|
+| `POST /v1/receipts/trino` | 发送原生 QueryCompletedEvent JSON，携带 Trino 专用 Bearer 令牌。 |
+| `POST /v1/receipts/adapter` | 发送原生 Adapter COMPLETED JSON，携带 Adapter 专用 Bearer 令牌。两类请求均使用 `Content-Type: application/json`。 |
+| 204 | 已写入对象，或已逐字节核实相同对象。 |
+| 200 | 完成事件不属于平台采集范围，例如缺少治理标签的外部 Trino 查询。已识别的在线服务查询仍进入明细。 |
+| 400、401、413、415 | 分别表示输入不合法、令牌错误、请求过大、媒体类型错误。 |
+| 503 | 存储或授权出错，或同键内容冲突。保留事件供重试，日志中的 `ReceiptConflictError` 表示要核查已有对象。 |
 
 - 三个 Adapter 工作负载在 `uqp-production-settings` 读取 `UQP_USAGE_RECEIPT_URL=https://receipts.example.internal/v1/receipts/adapter`。在 `uqp-usage-receipt-adapter` Secret 提供 `token`；若使用私有 CA，将 PEM 挂载到 Adapter 并设置 `UQP_USAGE_RECEIPT_CA_FILE`。HTTP 发送与 Kafka 分开排队，监控 `uqp_usage_receipt_failed_total` 的增量。失败、重试耗尽或队列满时对账告警，查询线程继续返回。
 - Trino coordinator 在 `etc/config.properties` 使用 `event-listener.config-files=etc/event-listener.properties,etc/uqp-usage-http.properties`，第一项换成现场实际的 Kafka 配置路径。增加以下 HTTP listener 文件，令牌从仅属于 Trino 的 Secret 注入；coordinator 的 JVM 必须信任接收器 TLS 证书。[Trino HTTP listener 文档](https://trino.io/docs/current/admin/event-listeners-http.html)
@@ -223,7 +267,25 @@ http-event-listener.connect-http-headers=Authorization:Bearer ${ENV:UQP_TRINO_RE
 http-event-listener.connect-retry-count=3
 ```
 
-完成事件生成后，Kafka 与收据由两个出口异步投递。Kafka 漏投且 S3 已收到该事件时，配置了收据输入的归档作业会在下次成功运行时补录。仅订阅 Kafka 的 CronJob 需要暂停调度，等活动写者退出，再按下节的 `reconcile` 从 S3 补录。Kafka 持续不可用时也可用此方法入湖。两路均未完成持久化时，从引擎终态日志按来源、查询 ID 和时间窗核对缺口。
+完成事件生成后，Kafka 与收据由两个出口异步投递。Kafka 漏投且 S3 已收到该事件时，配置了收据输入的归档作业会在下次成功运行时补录。仅订阅 Kafka 的 CronJob 需要暂停调度，等活动写者退出，再按[查询与恢复](#查询与恢复)中的 `reconcile` 从 S3 补录。Kafka 持续不可用时也可用此方法入湖。两路均未完成持久化时，从引擎终态日志按来源、查询 ID 和时间窗核对缺口。
+
+<a id="receipt-capacity"></a>
+
+### 收据存储和容量
+
+每条新事件先 GET `<prefix>/<source-id>/<sha256>.jsonl`，收到 404 后用 `If-None-Match: *` 和内容校验进行原子 PUT。顺序重投只需一次 GET。并发创建遇到 412 时再 GET 比对内容。部分 S3 兼容端点会忽略条件写，同键可能重复写入相同字节，需要原子 PUT、读后写一致性及内容键的独占写权限。已有不同内容会返回 503。需物理不可变时使用存储端 Object Lock、版本和访问策略。
+
+每百万条不同的完成事件会产生一百万个小对象，至少各一百万次 GET 和 PUT，另计归档读取、LIST、重试、版本和复制。吞吐量大时，可由既有审计采集器用独立文件名（如 `batch-<uuid>.jsonl`）向同一来源目录原子发布批量原生终态 JSONL。Iceberg 按来源、引擎和查询 ID 去重。
+
+每个副本默认最多同时处理 8 个请求。默认 8 MiB 请求体上限按整个 Trino 原生事件计算，按实际计划大小调整 `UQP_RECEIPT_MAX_BYTES` 和容器内存。Ingress 设置相应的请求体缓冲、大小和上传超时。S3 连接超时 2 秒、单次读取超时 4 秒，标准重试最多两次 SDK 尝试。监控 Ingress 状态码与延迟、生产端未确认数、S3 请求量和归档滞后。`/livez` 只检查进程，持久化要核对成功收据和 S3 错误。
+
+<a id="receipt-check"></a>
+
+### 验收收据
+
+在本目录运行 `python -B -m unittest discover -s receipts -p 'test_*.py' -v`。真实 S3 往返测试使用专用桶，提供 `UQP_RECEIPT_E2E_URL`、桶、前缀、Adapter token 文件及可读该前缀的凭据。保证 Python 可导入本目录的 `usage_events.py` 和 `receipts/receipt_app.py`。重复投递同一查询，用独立 GET 核对内容。验收时还要核对错误 S3 凭据返回 503、缺少时长的 Spark 事件返回 400。
+
+为额外集成测试设置可写的 `UQP_RECEIPT_E2E_SCRATCH_PREFIX`，使用归档输入目录以外的独立前缀。测试会检查首次及重复投递的 S3 操作、既有对象冲突和 PUT 签名错误，测试桶的生命周期策略负责清理样本。[S3 往返测试](receipts/test_s3_roundtrip.py)
 
 ## 查询与恢复
 
@@ -262,33 +324,17 @@ kafka-console-producer.sh --bootstrap-server "$BROKERS" --topic uqp-usage-recove
 
 ## 运行成本和验收
 
-归档产生的 S3 LIST/GET 和小对象数量取决于完成查询数及收据批量大小。按峰值完成率测量对象请求成本、Iceberg MERGE 扫描范围及最早未入账收据的年龄。收据保留期覆盖故障发现和对账窗口，表数据、快照及 checkpoint 分开维护。接收器侧的单笔写入与重试成本见[容量与运维](receipts/README.md#容量与运维)。
+归档产生的 S3 LIST/GET 和小对象数量取决于完成查询数及收据批量大小。按峰值完成率测量对象请求成本、Iceberg MERGE 扫描范围及最早未入账收据的年龄。收据保留期覆盖故障发现和对账窗口，表数据、快照及 checkpoint 分开维护。接收器侧的单笔写入与重试成本见[容量与运维](#receipt-capacity)。
 
-以下是 v2 已实测的单查询读数，每行对应独立查询。在线完成事件与原生日志在 Iceberg 中按同一查询汇合。Doris 的扫描统计可能包含缓存读取。MySQL 的行数表示服务器检查的行数。实际启用随 SQL 变化的 JDBC 注释时，应验证预编译和按 SQL 文本缓存的命中率。
-
-| 引擎 | 查询输入 | 结果输出 | CPU |
-| --- | --- | --- | --- |
-| Trino 484 | 15,000 行，物理读取 19,815 B、处理 135,000 B | 引擎 1 行、18 B | 165 ms |
-| Spark Connect 4.0.5 | task 输入 37 行、2,482 B，所选 Parquet 文件 1,142 B | Adapter 1 行、6 B | executor 516 ms；该笔占用 5,141 ms |
-| Doris 4.1.3 | 扫描 1,000,000 行、8,006,592 B | 1 行 | 46 ms |
-| MySQL 8.4.13 | 检查 100,000 行；扫描字节未知 | 1 行 | 16 ms |
-| ClickHouse | 处理 1,000,000 行、8,000,000 B | 引擎 2 行、256 B；Adapter 2 行、10 B | 92 ms |
+Doris 的扫描统计可能包含缓存读取。启用随 SQL 变化的 JDBC 跟踪注释时，在目标环境核对预编译和按 SQL 文本缓存的命中率。
 
 上线验收至少对齐同一个真实查询 ID 的引擎终态、Iceberg 明细与在线用量，再在隔离环境验证 Kafka 漏投和重复消费。一笔记录通过两个来源各送一次、再重放一次，仍应只查到一行；人为提供不同的用量应使批次失败并保留原值。按环境监控失败 Job、归档延迟、Kafka 位点差、收据非 2xx、Adapter 收据丢弃以及持久层容量。
 
-在本目录运行快速检查。已有 Docker 镜像与构建时 JAR 缓存时，第三条命令会在隔离环境启动 Kafka 和 Spark，通过多个 Spark 进程验证写入、重放、维度补齐和冲突拒绝。
+在本目录运行归档单测。已有 Docker 镜像与构建时 JAR 缓存时，可在隔离环境启动 Kafka 和 Spark，验证跨进程写入、重放、维度补齐和冲突拒绝。
 
 ```sh
 python -B -m unittest discover -s . -p 'test_usage*.py'
-python -B -m unittest discover -s receipts -p test_receipt_app.py
 python tests/real_archive_e2e.py --jars-dir /var/cache/uqp-archive-jars --evidence ./archive-proof.json
 ```
 
-本地隔离验收使用真实远程 HMS、SeaweedFS 的 S3 接口及 Iceberg 1.10.2。归档输入的两个 Kafka 主题末位点均为 0。两个查询直接从 S3 收据入表，新 Spark 进程重放后各保留一行：
-
-| 查询 ID | 生产者与故障条件 | 按该 ID 从 Iceberg 读回 |
-| --- | --- | --- |
-| `20261204_022305_00000_2q4v5` | Trino 484，coordinator 只启用 HTTP 完成事件 listener | `TRINO / cpu / 3455 ms`，租户 `receipt-tenant`、CID `10`、`FINISHED` |
-| `20261204_023440_00001_dbag1x0` | 真实 Spark Connect 4.0.5，Adapter 分页返回 `73`，Kafka Producer 无法连接 | `SPARK / spark / 976 ms`，租户 `receipt-e2e`、CID `30`、`FINISHED` |
-
-用同一份 3,455 ms 的 Trino 收据验证专用 Kafka 在线恢复主题，实际 Meter 处理两次后，资源组和账号的当日 Redis 用量均为 `0 → 3455 → 3455`。另一次整链路测试将收据和 Iceberg 数仓保存在 SeaweedFS，将持久 checkpoint 保存在独立 MinIO；跨进程重放结束后，两条真实查询的维度和用量均与源事件相符。生产峰值吞吐及现场访问控制仍需验收。[Trino 独立收据探针](tests/real_trino_receipt_e2e.py) · [HMS/S3 全链路验收脚本](tests/real_receipt_storage_e2e.py) · [在线恢复主题探针](tests/real_meter_recovery_e2e.py)
+现场验收还应覆盖峰值吞吐和访问控制。可分别验证 Trino 独立收据、HMS/S3 跨进程重放，以及恢复主题重投后 Meter 只计一次。[Trino 收据探针](tests/real_trino_receipt_e2e.py) · [HMS/S3 验收脚本](tests/real_receipt_storage_e2e.py) · [在线恢复主题探针](tests/real_meter_recovery_e2e.py)
