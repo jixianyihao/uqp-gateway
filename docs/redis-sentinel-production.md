@@ -6,7 +6,7 @@
 
 ## 准备资源和凭据
 
-以下 Bash 命令从交付包解压根目录或仓库根目录执行，使用 Helm、kubectl 和 Python 3.10+。首次安装、迁移和升级都使用同一份现场 UQP `release.yaml`，由 `UQP_VALUES` 指定。填写镜像摘要、`redisRequireReplicaAck: true`、`redisSentinel.masterName: mymaster` 和三个现场 Sentinel 地址。另用 `SERVER_VALUES` 指定 Redis 服务端的生产 values，填写现场镜像 digest。默认在同一集群的 `uqp-prod` 命名空间部署，使用明文 TCP 和具名账号。更改 Redis 发布名、命名空间或集群域时，同步更新三个地址和数据 URI。[UQP 生产发布手册](../uqp-platform/deploy/k8s-production/README.md#helm-发布)
+从交付包解压根目录或仓库根目录打开 Bash，在同一会话中先执行下方变量设置，再执行对应场景的代码块。需要 Helm、kubectl 和 Python 3.10+。首次安装、迁移和升级都使用同一份现场 UQP `release.yaml`，由 `UQP_VALUES` 指定。填写镜像摘要、`redisRequireReplicaAck: true`、`redisSentinel.masterName: mymaster` 和三个现场 Sentinel 地址。另用 `SERVER_VALUES` 指定 Redis 服务端的生产 values，填写现场镜像 digest。默认在同一集群的 `uqp-prod` 命名空间部署，使用明文 TCP 和具名账号。更改 Redis 发布名、命名空间或集群域时，同步更新三个地址和数据 URI。[UQP 生产发布手册](../uqp-platform/deploy/k8s-production/README.md#helm-发布)
 
 ```bash
 set -euo pipefail
@@ -31,13 +31,6 @@ fi
 for path in "$SERVER_CHART" "$SERVER_VALUES" "$APP_CHART" "$CHECK" "$UQP_VALUES"; do
   test -r "$path"
 done
-K=(kubectl --context "$REDIS_CTX" -n "$REDIS_NS")
-H=(helm --kube-context "$REDIS_CTX" -n "$REDIS_NS")
-APP_K=(kubectl --context "$CTX" -n "$NS")
-APP_H=(helm --kube-context "$CTX" -n "$NS")
-kubectl --context "$REDIS_CTX" get nodes -L topology.kubernetes.io/zone
-"${K[@]}" get namespace "$REDIS_NS"
-"${APP_K[@]}" get namespace "$NS"
 ```
 
 - **容量。** 生产起配为每个 Redis `maxmemory=12gb`、`noeviction`、容器内存 request 和 limit 各 `32Gi`。三个实例存储相同数据，每台节点另外留足 Sentinel、系统和其他工作负载空间。按每个去重键约 127–191 字节、每天 400 万条、保留 9 天计算，仅去重键就约需 **4.3–6.4 GiB/实例**。还要算入日用量、账号哈希、在途槽、复制缓冲和内存碎片；全量重同步时可能同时保留新旧数据。上述值是容量估算。上线前用现场峰值负载至少覆盖一次全量重同步，记录 RSS 峰值、确认延迟和拒写率，再决定现场上限。
@@ -61,9 +54,17 @@ kubectl --context "$REDIS_CTX" get nodes -L topology.kubernetes.io/zone
 全新环境可以创建空库；迁移时目标是独立的新发布，旧库继续承担业务。本操作只对确认空白的新发布执行。已有集群突然不可用时从“全冷恢复”开始。三个 Pod 并行启动，Headless Service 在 Pod 就绪前即发布 DNS。Redis 与 Sentinel 各运行在自己的容器，关闭 RDB 和 AOF，数据及运行配置保存在内存型 `emptyDir`。重启的 Redis 需等至少两个 Sentinel 指向另一个存活主节点，先以副本在回环地址同步，追平后再开放外部连接。
 
 ```bash
-"${H[@]}" lint "$SERVER_CHART" --strict -f "$SERVER_VALUES"
-"${H[@]}" install "$REDIS_RELEASE" "$SERVER_CHART" -f "$SERVER_VALUES"
-"${K[@]}" get pod -l app.kubernetes.io/instance="$REDIS_RELEASE" -o wide
+helm --kube-context "$REDIS_CTX" -n "$REDIS_NS" lint "$SERVER_CHART" --strict -f "$SERVER_VALUES"
+helm --kube-context "$REDIS_CTX" -n "$REDIS_NS" install "$REDIS_RELEASE" "$SERVER_CHART" -f "$SERVER_VALUES"
+```
+
+读取刚部署的 StatefulSet 标识和 Chart 配置的 DNS 域。后面的授权检查使用这两个实际值。
+
+```bash
+STS_UID=$(kubectl --context "$REDIS_CTX" -n "$REDIS_NS" get "statefulset/${REDIS_RELEASE}" -o jsonpath='{.metadata.uid}')
+CLUSTER_DOMAIN=$(kubectl --context "$REDIS_CTX" -n "$REDIS_NS" get "statefulset/${REDIS_RELEASE}" -o jsonpath='{.spec.template.spec.containers[?(@.name=="redis")].env[?(@.name=="CLUSTER_DOMAIN")].value}')
+: "${STS_UID:?未找到新建的 StatefulSet}" "${CLUSTER_DOMAIN:?未读到 Redis 集群域}"
+kubectl --context "$REDIS_CTX" -n "$REDIS_NS" get pod -l app.kubernetes.io/instance="$REDIS_RELEASE" -o wide
 ```
 
 先启动三个 Sentinel，再人工授权首个空主。首次安装单独执行 `helm install`，把等待就绪放在授权之后。下面的管理函数从目标 Pod 读取内部管理密码，按该容器的 `REDIS_TLS` 选择连接方式。后续查主、对账与切主演练沿用这两个函数。
@@ -71,7 +72,7 @@ kubectl --context "$REDIS_CTX" get nodes -L topology.kubernetes.io/zone
 ```bash
 scli() {
   local pod=$1; shift
-  "${K[@]}" exec "$pod" -c sentinel -- sh -c '
+  kubectl --context "$REDIS_CTX" -n "$REDIS_NS" exec "pod/$pod" -c sentinel -- sh -c '
     export REDISCLI_AUTH="$SENTINEL_PASSWORD"
     if [ "$REDIS_TLS" = true ]; then set -- --tls --cacert /run/redis-tls/ca.crt "$@"; fi
     exec redis-cli -e --raw -p 26379 "$@"
@@ -79,41 +80,56 @@ scli() {
 }
 rcli() {
   local pod=$1; shift
-  "${K[@]}" exec "$pod" -c redis -- sh -c '
+  kubectl --context "$REDIS_CTX" -n "$REDIS_NS" exec "pod/$pod" -c redis -- sh -c '
     export REDISCLI_AUTH="$REDIS_PASSWORD"
     if [ "$REDIS_TLS" = true ]; then set -- --tls --cacert /run/redis-tls/ca.crt "$@"; fi
     exec redis-cli -e --raw -p 6379 "$@"
   ' sh "$@"
 }
-for i in 0 1 2; do
-  for attempt in {1..60}; do
-    if [ "$(scli "$REDIS_RELEASE-$i" PING 2>/dev/null || true)" = PONG ]; then break; fi
-    sleep 2
-  done
-  test "$(scli "$REDIS_RELEASE-$i" PING)" = PONG
-  scli "$REDIS_RELEASE-$i" SENTINEL get-master-addr-by-name mymaster
-done
 ```
 
-首次建库应核实三个 Pod 是本轮的 UID、未处于删除中，三个 Sentinel 均响应并指向 **0 号**的完整域名与端口 6379。初始主尚未启动时，等待 Sentinel 完成彼此发现或等待 Redis Pod Ready 都可能阻塞引导。确认这是目标环境首次建库后执行一次：
+确认这是刚安装的空库后，执行下面整段。它等待三个 Sentinel 可访问，逐个核对 Pod 归属和主地址，全部通过才授权 0 号 Pod 建主。此时 Redis 仍在等待授权，Pod 可以是 `Running` 且尚未 `Ready`。
 
 ```bash
-"${K[@]}" exec "$REDIS_RELEASE-0" -c redis -- touch /run/cache/allow-bootstrap
-"${K[@]}" rollout status statefulset/"$REDIS_RELEASE" --timeout=10m
+first_pod="${REDIS_RELEASE}-0"
+expected=$(printf '%s\n6379' "${first_pod}.${REDIS_RELEASE}-headless.${REDIS_NS}.svc.${CLUSTER_DOMAIN:?}")
 for i in 0 1 2; do
-  scli "$REDIS_RELEASE-$i" SENTINEL ckquorum mymaster
-  scli "$REDIS_RELEASE-$i" SENTINEL get-master-addr-by-name mymaster
-  rcli "$REDIS_RELEASE-$i" INFO replication
+  pod="${REDIS_RELEASE}-$i"
+  for attempt in {1..60}; do
+    if reply=$(scli "$pod" SENTINEL get-master-addr-by-name mymaster 2>/dev/null); then break; fi
+    reply=
+    sleep 2
+  done
+  owner=$(kubectl --context "$REDIS_CTX" -n "$REDIS_NS" get "pod/$pod" -o jsonpath='{.metadata.ownerReferences[?(@.kind=="StatefulSet")].uid}{"/"}{.metadata.deletionTimestamp}')
+  if [[ "$owner" != "${STS_UID:?}/" || "$reply" != "$expected" ]]; then
+    printf '停止建主：%s 的归属、删除状态或 Sentinel 主地址不符合首次安装预期。\n' "$pod" >&2
+    exit 1
+  fi
 done
+
+kubectl --context "$REDIS_CTX" -n "$REDIS_NS" exec "pod/$first_pod" -c redis -- sh -ec '
+  if ! tr "\000" "\n" < /proc/1/cmdline | grep -Fxq /opt/redis-sentinel/start.sh; then
+    echo "Redis 容器已离开启动等待阶段，停止建主。" >&2
+    exit 1
+  fi
+  set -C
+  : > /run/cache/allow-bootstrap
+'
+```
+
+授权命令成功后，**另起一条命令**等待 StatefulSet 就绪，再检查复制状态。启动脚本会在启动空主前删除一次性标记；若等待超时，先检查 Pod 事件和容器日志。
+
+```bash
+kubectl --context "$REDIS_CTX" -n "$REDIS_NS" rollout status "statefulset/${REDIS_RELEASE}" --timeout=10m
 ```
 
 验收为三个 Sentinel 可用且指向同一主，两副本均 `master_link_status:up`，主库 `min_slaves_good_slaves:2`。主探针在该字段至少为 1 时可就绪。核对三个实例的 `CONFIG GET maxmemory maxmemory-policy` 和实际 requests/limits。应用发布后，从分析入口完成一次需占位的测试查询并核对计量写入与副本确认。启用 TLS 的环境另验服务端证书的有效期、信任链和主机名。[切主后的业务验收](../uqp-platform/deploy/k8s-production/README.md#redis-切主后的业务验收)
 
-用下列只读巡检复核三个不同节点上的完整冗余。运行账号需有 Redis 命名空间的 Pod 查询和 `pods/exec` 权限。脚本按 Pod 的传输配置读取角色、复制状态与法定票数，用 `uqp-quota` 查询键是否存在，用 `uqp-discovery` 查主。正常时 JSON 中的 `full_redundancy` 和各 Pod 的 `application_accounts_verified` 为 `true`，`tls` 与现场配置相符，返回码为 0。任一 Sentinel 因时钟跳变或进程停顿进入 TILT 保护时，巡检返回非零。此时即使三个 Sentinel 仍报告相同主库，也应等 TILT 解除并重新巡检，再发起计划切主。自定义 kubeconfig 时追加 `--kubeconfig <路径>`。集群域与默认 `cluster.local` 不同时传入 Redis 实际使用的域名。
+用下列只读巡检复核三个不同节点上的完整冗余。运行账号需有 Redis 命名空间的 Pod 查询和 `pods/exec` 权限。脚本按 Pod 的传输配置读取角色、复制状态与法定票数，用 `uqp-quota` 查询键是否存在，用 `uqp-discovery` 查主。只有返回码为 0、JSON 中的 `full_redundancy` 和各 Pod 的 `application_accounts_verified` 均为 `true`，才继续发布 UQP。若第二个副本尚在同步、Sentinel 仍在发现对端或处于 TILT，按输出核实原因，待收敛后重跑巡检；此时无需再次授权建主。自定义 kubeconfig 时追加 `--kubeconfig <路径>`。
 
 ```bash
 python3 "$CHECK" --context "$REDIS_CTX" --namespace "$REDIS_NS" --release "$REDIS_RELEASE" \
-  --cluster-domain "${CLUSTER_DOMAIN:-cluster.local}"
+  --cluster-domain "${CLUSTER_DOMAIN:?填写 StatefulSet 实际配置的集群域}"
 ```
 
 ## 全新上线和从现有 Redis 切换
@@ -121,9 +137,9 @@ python3 "$CHECK" --context "$REDIS_CTX" --namespace "$REDIS_NS" --release "$REDI
 **全新环境**确认没有已在跑的查询和本窗口内历史用量，已创建现场应用 Secret 和其余 UQP 发布依赖，TLS 环境另备 Redis CA 后，执行以下命令。保持分析入口关闭，直到 Meter 和分析网关（`uqp-gateway`）上线并通过下文的测试租户检查（在线网关 `uqp-gateway-serving` 与三个 Proxy 组不连接 Redis）。
 
 ```bash
-"${APP_H[@]}" upgrade --install "$UQP_RELEASE" "$APP_CHART" \
+helm --kube-context "$CTX" -n "$NS" upgrade --install "$UQP_RELEASE" "$APP_CHART" \
   -f "$UQP_VALUES" --wait --timeout 40m
-"${APP_K[@]}" rollout status deployment/uqp-usage-meter --timeout=10m
+kubectl --context "$CTX" -n "$NS" rollout status deployment/uqp-usage-meter --timeout=10m
 ```
 
 **已有 Redis 或本窗口内存在业务历史**时，按以下顺序切换。若从 TLS 迁至明文，或由明文迁至 TLS，先用新的 `REDIS_RELEASE` 或独立 Redis 命名空间部署目标集群并完成上述查主、冗余和传输验收，旧集群保留原配置。在同一命名空间用新密码或证书时，给目标服务端单独命名 Secret，通过 `existingSecret`、`tls.existingSecret` 引用，保留旧集群正在使用的版本。每个 Sentinel 组内的 Redis、复制及 Sentinel 采用同一传输方式，应用的三个发现地址都属于同一个目标组。计划继续沿用已有 TLS 的环境，在日常升级中显式保留 `tls.enabled: true`、原地址、`rediss://` 与 CA。
@@ -134,17 +150,22 @@ python3 "$CHECK" --context "$REDIS_CTX" --namespace "$REDIS_NS" --release "$REDI
 4. **停旧 Meter，启动独立新消费组。** 记录完截止位点后将旧 Meter 缩至零并确认旧 Pod 已退出。从此刻起保持旧库只读。将现场 `release.yaml` 的三个发现地址、`uqp-redis-secret` 的数据 URI 和发现凭据一起切到目标库。目标是明文时使用 `redis://` 并移除 `redisSentinel.caConfigMap`，目标是 TLS 时使用 `rediss://` 并预置目标 CA。在 `uqp-production-settings` 中把 `UQP_KAFKA_GROUP_ID` 设为新建的组，保留所有输入主题及原日偏移。所有新 Meter 副本使用这同一个组。首次消费从保留的最早位点开始，Meter 跳过超出 7 日窗口的记录。
 
    ```bash
-   METER_REPLICAS=$("${APP_K[@]}" get deployment/uqp-usage-meter -o jsonpath='{.spec.replicas}')
+   METER_REPLICAS=$(kubectl --context "$CTX" -n "$NS" get deployment/uqp-usage-meter -o jsonpath='{.spec.replicas}')
    test "$METER_REPLICAS" -gt 0
-   "${APP_K[@]}" scale deployment/uqp-usage-meter --replicas=0
-   if [ -n "$("${APP_K[@]}" get pods -l app=uqp-usage-meter -o name)" ]; then
-     "${APP_K[@]}" wait --for=delete pod -l app=uqp-usage-meter --timeout=5m
+   kubectl --context "$CTX" -n "$NS" scale deployment/uqp-usage-meter --replicas=0
+   meter_pods=$(kubectl --context "$CTX" -n "$NS" get pods -l app=uqp-usage-meter -o name)
+   if [[ -n "$meter_pods" ]]; then
+     kubectl --context "$CTX" -n "$NS" wait --for=delete pod -l app=uqp-usage-meter --timeout=5m
    fi
-   # 按目标传输更新应用凭据、发现地址和消费组。TLS 目标还需配置 CA。
-   "${APP_H[@]}" upgrade --install "$UQP_RELEASE" "$APP_CHART" \
+   ```
+
+   旧 Meter 退出后，完成上述 Secret、Sentinel 地址和新消费组的变更，核对 `UQP_VALUES` 指向更新后的现场文件。完成这些操作后，在同一 Bash 会话执行发布。
+
+   ```bash
+   helm --kube-context "$CTX" -n "$NS" upgrade --install "$UQP_RELEASE" "$APP_CHART" \
      -f "$UQP_VALUES" --wait --timeout 40m
-   "${APP_K[@]}" scale deployment/uqp-usage-meter --replicas="$METER_REPLICAS"
-   "${APP_K[@]}" rollout status deployment/uqp-usage-meter --timeout=10m
+   kubectl --context "$CTX" -n "$NS" scale deployment/uqp-usage-meter --replicas="$METER_REPLICAS"
+   kubectl --context "$CTX" -n "$NS" rollout status deployment/uqp-usage-meter --timeout=10m
    ```
 
    若 UQP Pod 模板或镜像未变化，Secret/ConfigMap 注入的环境变量会继续使用旧值；在入口关闭、查询已排空期间重启相应 Deployments，核对所有新 Pod 的 UID、镜像和非敏感 Sentinel 配置。正常运行保留新组，使正常消费沿用本次已验证的位点。
@@ -154,10 +175,11 @@ python3 "$CHECK" --context "$REDIS_CTX" --namespace "$REDIS_NS" --release "$REDI
    : "${KAFKA_BOOTSTRAP:?}" "${KAFKA_ADMIN_CLIENT_CONFIG:?}" "${NEW_GROUP:?}"
    kafka-consumer-groups.sh --bootstrap-server "$KAFKA_BOOTSTRAP" \
      --command-config "$KAFKA_ADMIN_CLIENT_CONFIG" --group "$NEW_GROUP" --describe
-   PRIMARY=$(scli "$REDIS_RELEASE-0" SENTINEL get-master-addr-by-name mymaster | head -1 | cut -d. -f1)
-   # 填入实际 rg/account/日期；对账清单需覆盖所有有效日桶，下面仅示范读取一项。
-   rcli "$PRIMARY" GET "uqp:usage:rg:{${RG:?}}:cpu:${DAY:?YYYYMMDD}"
-   rcli "$PRIMARY" HGET "uqp:usage:acct:{${RG}}:cpu:${DAY}" "${ACCOUNT:?}"
+   primary_addr=$(scli "${REDIS_RELEASE}-0" SENTINEL get-master-addr-by-name mymaster)
+   PRIMARY=${primary_addr%%.*}
+   # REDIS_DB 取应用 uri 中的数据库编号（例如 0）；填入实际 rg、账号和日期，逐项核对有效日桶。
+   rcli "$PRIMARY" -n "${REDIS_DB:?设置为应用 URI 中的数据库编号}" GET "uqp:usage:rg:{${RG:?}}:cpu:${DAY:?YYYYMMDD}"
+   rcli "$PRIMARY" -n "$REDIS_DB" HGET "uqp:usage:acct:{${RG}}:cpu:${DAY}" "${ACCOUNT:?}"
    ```
 
 ## 日常监控、升级和回退
@@ -174,6 +196,6 @@ python3 "$CHECK" --context "$REDIS_CTX" --namespace "$REDIS_NS" --release "$REDI
 
 ## 全冷恢复与保证范围
 
-当三个数据实例都丢失，保持新准入和管理写关闭，先检查幸存 Redis、真实后端查询、未发布的完成事件及可用审计材料。确认剩余查询已完成或确已取消，明确接受从空库重建，再按安装章节授权一次性空主，并以全新 Kafka 组执行整个有效窗口的回放和对账。既有消费组的 committed offset 不会随 Redis 丢库自动倒退。分页结果依赖原 Proxy 实例进程（`uqp-spark-adapter` / `uqp-db-adapter`），无法从 Kafka 重建；需要由调用方确认查询结果后决定是否重新提交。
+当三个数据实例都丢失，保持新准入和管理写关闭，先检查幸存 Redis、真实后端查询、未发布的完成事件及可用审计材料。确认剩余查询已完成或确已取消，并明确接受从空库重建。对于仍存在的 StatefulSet，跳过 `helm install`，从读取其 UID 和集群域开始，核对三个 Sentinel 和等待建主的 Pod 后再授权。若它们指向其他节点或有存活主库，停止空库引导，先核实该节点的数据与复制状态。完成建主后，用全新 Kafka 组执行整个有效窗口的回放和对账。既有消费组的 committed offset 不会随 Redis 丢库自动倒退。分页结果依赖原 Proxy 实例进程（`uqp-spark-adapter` / `uqp-db-adapter`），无法从 Kafka 重建；需要由调用方确认查询结果后决定是否重新提交。
 
 服务的恢复时间由检测、选举、首个健康副本、客户端重连及业务重试共同决定，现场以故障到**首笔成功准入/可核对的计量提交**衡量。单次演练的秒数不能代替生产 RTO。Redis 异步复制和 `WAIT 1` 无法提供所有故障下 RPO=0；整集群内存丢失的恢复边界取决于完整事件、已确认的管理变更和后端状态。pending 占位 60 秒，已绑定占位 360 秒并按查询访问续租，完成墓碑 60 秒；长时间无法绑定或续租的后端查询可能继续运行。计量按结束时间计入自然日，窗口 7 天，日桶和去重标记在事件日后第 9 天的起始时刻到期。对任何故障下都要求绝不突破的硬上限，需要事务化的持久准入记录和后端终态核实。[准入与租约实现](../trino-gateway/uqp-gateway-plugin/src/main/java/io/trino/gateway/uqp/quota/RedisQuotaManager.java) · [计量窗口与去重](../uqp-platform/uqp-usage-meter/src/main/java/io/uqp/meter/UsageStore.java)
