@@ -30,6 +30,8 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Consumer;
 import java.util.function.Supplier;
 
 /**
@@ -68,7 +70,7 @@ public final class ConnectionCache
 
     private enum Outcome
     {
-        FOUND, NOT_MODIFIED, MISSING
+        FOUND, NOT_MODIFIED, REVOKED, MISSING
     }
 
     private record Fetched(Outcome outcome, Entry entry) {}
@@ -78,6 +80,7 @@ public final class ConnectionCache
     private final Supplier<String> token;
     private final HttpClient httpClient;
     private final String adapterGroup;
+    private final Consumer<String> onEvict;
     private final ConcurrentHashMap<String, Entry> entries = new ConcurrentHashMap<>();
     private final ScheduledExecutorService scheduler = Executors.newSingleThreadScheduledExecutor(r -> {
         Thread t = new Thread(r, "uqp-adapter-conn-refresh");
@@ -91,16 +94,29 @@ public final class ConnectionCache
      */
     public ConnectionCache(String consoleBaseUrl, String usage, Supplier<String> token, HttpClient httpClient, Duration refreshInterval)
     {
-        this(consoleBaseUrl, usage, token, httpClient, refreshInterval, null);
+        this(consoleBaseUrl, usage, token, httpClient, refreshInterval, null, ignored -> {});
     }
 
     public ConnectionCache(String consoleBaseUrl, String usage, Supplier<String> token, HttpClient httpClient, Duration refreshInterval, String adapterGroup)
+    {
+        this(consoleBaseUrl, usage, token, httpClient, refreshInterval, adapterGroup, ignored -> {});
+    }
+
+    public ConnectionCache(
+            String consoleBaseUrl,
+            String usage,
+            Supplier<String> token,
+            HttpClient httpClient,
+            Duration refreshInterval,
+            String adapterGroup,
+            Consumer<String> onEvict)
     {
         this.consoleBaseUrl = consoleBaseUrl.endsWith("/") ? consoleBaseUrl.substring(0, consoleBaseUrl.length() - 1) : consoleBaseUrl;
         this.usage = usage;
         this.token = token;
         this.httpClient = httpClient;
         this.adapterGroup = adapterGroup == null || adapterGroup.isBlank() ? null : adapterGroup.trim();
+        this.onEvict = onEvict == null ? ignored -> {} : onEvict;
         long seconds = Math.max(1, refreshInterval.toSeconds());
         scheduler.scheduleWithFixedDelay(this::refreshKnownQuietly, seconds, seconds, TimeUnit.SECONDS);
     }
@@ -163,8 +179,7 @@ public final class ConnectionCache
         if (fetched.outcome() != Outcome.FOUND) {
             throw new IllegalStateException("数据源 " + cid + " 没有可用的连接配置（用途 " + usage + "）");
         }
-        entries.put(cid, fetched.entry());
-        return fetched.entry().spec();
+        return putIfNotDowngraded(cid, fetched.entry()).spec();
     }
 
     /** Re-reads every known cid; stops at the first connection failure so a down console does not stall the cycle. */
@@ -182,14 +197,41 @@ public final class ConnectionCache
                 return;
             }
             if (fetched.outcome() == Outcome.FOUND) {
-                Entry previous = entries.put(cid, fetched.entry());
-                if (previous == null || !Objects.equals(previous.version(), fetched.entry().version())
-                        || previous.spec().secretVersion() != fetched.entry().spec().secretVersion()) {
-                    log.info("Connection of cid={} usage={} is now version={} secretVersion={}",
-                            cid, usage, fetched.entry().version(), fetched.entry().spec().secretVersion());
+                putIfNotDowngraded(cid, fetched.entry());
+            }
+            else if (fetched.outcome() == Outcome.REVOKED) {
+                if (entries.remove(cid, known.getValue())) {
+                    log.info("Evicted revoked connection spec cid={} usage={}", cid, usage);
+                    try {
+                        onEvict.accept(cid);
+                    }
+                    catch (RuntimeException e) {
+                        log.warn("Eviction listener failed for cid={}", cid, e);
+                    }
                 }
             }
         }
+    }
+
+    private Entry putIfNotDowngraded(String cid, Entry candidate)
+    {
+        AtomicReference<Entry> previous = new AtomicReference<>();
+        Entry stored = entries.compute(cid, (k, existing) -> {
+            previous.set(existing);
+            if (existing != null && candidate.spec().secretVersion() < existing.spec().secretVersion()) {
+                log.warn("Refusing secretVersion downgrade for cid={} usage={}: existing v{} > fetched v{}",
+                        cid, usage, existing.spec().secretVersion(), candidate.spec().secretVersion());
+                return existing;
+            }
+            return candidate;
+        });
+        Entry prev = previous.get();
+        if (stored == candidate && (prev == null || !Objects.equals(prev.version(), candidate.version())
+                || prev.spec().secretVersion() != candidate.spec().secretVersion())) {
+            log.info("Connection of cid={} usage={} is now version={} secretVersion={}",
+                    cid, usage, candidate.version(), candidate.spec().secretVersion());
+        }
+        return stored;
     }
 
     private void refreshKnownQuietly()
@@ -222,11 +264,16 @@ public final class ConnectionCache
             req.header("If-None-Match", etag);
         }
         HttpResponse<String> resp = httpClient.send(req.build(), HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
-        if (resp.statusCode() == 304 && etag != null) {
+        int status = resp.statusCode();
+        if (status == 304 && etag != null) {
             return new Fetched(Outcome.NOT_MODIFIED, null);
         }
-        if (resp.statusCode() != 200) {
-            log.warn("Console connection lookup cid={} usage={} returned HTTP {}", cid, usage, resp.statusCode());
+        if (status == 403 || status == 404) {
+            log.warn("Console connection lookup cid={} usage={} returned HTTP {}; treating datasource as revoked", cid, usage, status);
+            return new Fetched(Outcome.REVOKED, null);
+        }
+        if (status != 200) {
+            log.warn("Console connection lookup cid={} usage={} returned HTTP {}", cid, usage, status);
             return new Fetched(Outcome.MISSING, null);
         }
         try {

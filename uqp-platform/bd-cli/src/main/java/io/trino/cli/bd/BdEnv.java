@@ -18,6 +18,8 @@ public final class BdEnv
     public static final String TOKEN = "BD_CLI_TOKEN";
     /** Extra CA bundle (PEM) trusted next to the built-in CA; default /etc/uqp/ca/ca.crt when present */
     public static final String CA_FILE = "BD_CLI_CA_FILE";
+    /** Hard cap on agent spill file bytes before cancelling the query (default 16 MiB) */
+    public static final String MAX_SPILL_BYTES = "BD_CLI_MAX_SPILL_BYTES";
 
     private static volatile Map<String, String> overrides;
 

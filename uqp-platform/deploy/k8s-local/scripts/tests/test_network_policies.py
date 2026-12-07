@@ -46,6 +46,11 @@ FORBIDDEN = [
     ("uqp-db-adapter-serving", "uqp-redis", 6379),
     ("uqp-spark-adapter", "uqp-redis", 6379),
     ("uqp-trino", "uqp-console", 8443),
+    ("uqp-gateway-serving", "uqp-db-adapter-analytic", 8080),
+    ("uqp-gateway-serving", "uqp-spark-adapter", 8080),
+    ("uqp-gateway", "uqp-db-adapter-serving", 8080),
+    ("uqp-client", "uqp-usage-meter", 8081),
+    ("uqp-gateway", "uqp-usage-meter", 8081),
 ]
 
 

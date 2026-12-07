@@ -192,12 +192,34 @@ class RouterTest
         assertTrue(!boom.raw().body().contains("secret internal detail"), "internal details stay in the log");
         assertEquals("nosniff", boom.raw().headers().firstValue("X-Content-Type-Options").orElse(""));
 
-        Answer badJson = call("POST", "/api/v1/echo", "{not json", "Cookie", sessionCookie());
+        Answer badJson = call("POST", "/api/v1/echo", "{not json", "Cookie", sessionCookie(), "Content-Type", "application/json");
         assertEquals(400, badJson.status());
         assertEquals("BAD_REQUEST", badJson.json().get("code").asText());
-        assertEquals(400, call("POST", "/api/v1/echo", "[1,2]", "Cookie", sessionCookie()).status());
-        assertEquals("{\"a\":1}", call("POST", "/api/v1/echo", "{\"a\":1}", "Cookie", sessionCookie()).raw().body());
+        assertEquals(400, call("POST", "/api/v1/echo", "[1,2]", "Cookie", sessionCookie(), "Content-Type", "application/json").status());
+        assertEquals("{\"a\":1}", call("POST", "/api/v1/echo", "{\"a\":1}", "Cookie", sessionCookie(), "Content-Type", "application/json").raw().body());
         assertEquals("{}", call("POST", "/api/v1/echo", null, "Cookie", sessionCookie()).raw().body());
+    }
+
+    @Test
+    void csrfHeadersAndNoStoreCacheHeadersAreEnforcedWithoutBlockingOpsCurl()
+            throws Exception
+    {
+        // All /api/v1/** responses carry Cache-Control: no-store (success and error).
+        Answer okGet = call("GET", "/api/v1/whoami", null, "Cookie", sessionCookie());
+        assertEquals(200, okGet.status());
+        assertEquals("no-store", okGet.raw().headers().firstValue("Cache-Control").orElse(""));
+        Answer unauth = call("GET", "/api/v1/whoami", null);
+        assertEquals(401, unauth.status());
+        assertEquals("no-store", unauth.raw().headers().firstValue("Cache-Control").orElse(""));
+
+        // Internal Ops curl / scripts without X-Requested-With or Origin (even curl's default form Content-Type) succeed.
+        Answer curlJson = call("POST", "/api/v1/echo", "{\"a\":1}", "Cookie", sessionCookie(), "Content-Type", "application/json");
+        assertEquals(200, curlJson.status());
+        Answer curlDefault = call("POST", "/api/v1/echo", "{\"a\":1}", "Cookie", sessionCookie(), "Content-Type", "application/x-www-form-urlencoded");
+        assertEquals(200, curlDefault.status());
+        Answer sameOrigin = call("POST", "/api/v1/echo", "{\"a\":1}", "Cookie", sessionCookie(),
+                "Content-Type", "application/json; charset=utf-8", "Origin", base);
+        assertEquals(200, sameOrigin.status());
     }
 
     @Test
@@ -217,13 +239,13 @@ class RouterTest
             throws Exception
     {
         String big = "{\"a\":\"" + "x".repeat(Request.MAX_BODY_BYTES) + "\"}";
-        Answer tooLarge = call("POST", "/api/v1/echo", big, "Cookie", sessionCookie());
+        Answer tooLarge = call("POST", "/api/v1/echo", big, "Cookie", sessionCookie(), "Content-Type", "application/json");
         assertEquals(413, tooLarge.status());
         assertEquals("BODY_TOO_LARGE", tooLarge.json().get("code").asText());
 
         // Also without a Content-Length (chunked).
         Answer chunked = send("POST", "/api/v1/echo", HttpRequest.BodyPublishers.ofInputStream(() -> new ByteArrayInputStream(big.getBytes(StandardCharsets.UTF_8))),
-                "Cookie", sessionCookie());
+                "Cookie", sessionCookie(), "Content-Type", "application/json");
         assertEquals(413, chunked.status());
         assertEquals("BODY_TOO_LARGE", chunked.json().get("code").asText());
     }

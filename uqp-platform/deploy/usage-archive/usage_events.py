@@ -195,19 +195,21 @@ def _ended_at(payload, fallback, *fields):
     raise ValueError("completion has no valid end time or original source timestamp")
 
 
-def normalize_event(raw, fallback_timestamp=None):
-    """Return one platform engine completion, None for unrelated events.
-
-    raw is a Kafka value or a line of an engine completion export. Kafka record
-    time may supply a missing end time. Malformed inputs raise ValueError with
-    no event body; no age limit applies to retained history.
-    """
+def parse_event(raw):
+    """Parse a raw JSON completion payload once using exact Decimal numbers."""
     if not isinstance(raw, (str, bytes, bytearray)):
         raise ValueError("expected a JSON event")
     try:
         root = json.loads(raw, parse_float=Decimal)
     except (UnicodeError, ValueError, InvalidOperation) as exc:
         raise ValueError("invalid JSON event") from exc
+    if not isinstance(root, dict):
+        raise ValueError("expected an event object")
+    return root
+
+
+def normalize_parsed_event(root, fallback_timestamp=None):
+    """Project an already-parsed JSON event object onto the historical usage ledger."""
     if not isinstance(root, dict):
         raise ValueError("expected an event object")
     payload = root.get("eventPayload", root)
@@ -293,3 +295,13 @@ def normalize_event(raw, fallback_timestamp=None):
         "ended_at": _ended_at(payload, fallback_timestamp, "endTime", "timestamp", "recordTime"),
         **resources,
     }
+
+
+def normalize_event(raw, fallback_timestamp=None):
+    """Return one platform engine completion, None for unrelated events.
+
+    raw is a Kafka value or a line of an engine completion export. Kafka record
+    time may supply a missing end time. Malformed inputs raise ValueError with
+    no event body; no age limit applies to retained history.
+    """
+    return normalize_parsed_event(parse_event(raw), fallback_timestamp)

@@ -18,6 +18,7 @@ import com.sun.net.httpserver.HttpServer;
 import io.trino.gateway.ha.handler.schema.RoutingDestination;
 import io.trino.gateway.ha.router.RoutingGroupSelector;
 import io.trino.gateway.ha.router.schema.RoutingSelectorResponse;
+import io.trino.gateway.proxyserver.MultiReadHttpServletRequest;
 import io.trino.gateway.proxyserver.extension.ProxyRequestInterceptor.InterceptResult;
 import io.trino.gateway.uqp.UqpTestSupport.RecordingAuditPublisher;
 import io.trino.gateway.uqp.auth.UqpAuthService;
@@ -45,12 +46,15 @@ import io.trino.gateway.uqp.config.UqpModels.TableGrantResult;
 import io.trino.gateway.uqp.config.UqpModels.TenantAccount;
 import io.trino.gateway.uqp.config.UqpModels.TenantConcurrencyPolicy;
 import io.trino.gateway.uqp.config.UqpModels.TenantEngine;
+import io.trino.gateway.uqp.config.UqpModels.TenantGatewayMeta;
 import io.trino.gateway.uqp.config.UqpModels.TenantMember;
 import io.trino.gateway.uqp.config.UqpModels.TenantMemberKind;
 import io.trino.gateway.uqp.config.UqpModels.TenantMeta;
+import io.trino.gateway.uqp.config.UqpModels.TrinoRoutingPolicyMeta;
 import io.trino.gateway.uqp.policy.ExternalSqlParserClient;
 import io.trino.gateway.uqp.policy.ExternalSqlParserClient.ExternalParseResult;
 import io.trino.gateway.uqp.policy.ExternalSqlParserClient.ParsedTable;
+import io.trino.gateway.uqp.policy.TrinoSqlAnalyzer;
 import io.trino.gateway.uqp.quota.RedisQuotaManager;
 import io.trino.gateway.uqp.quota.RedisQuotaManager.AcquireResult;
 import io.trino.gateway.uqp.quota.RedisQuotaManager.TenantQuota;
@@ -156,6 +160,8 @@ class TestUqpProxyInterceptor
                 inv.getArgument(0), inv.getArgument(1), "E1", List.of("D0"), null, null, "ADHOC", Set.of("r_analyst"), Map.of()));
         when(authorizer.authorizeTables(any(), anyList())).thenAnswer(inv -> allow(inv.getArgument(1)));
         parser = mock(ExternalSqlParserClient.class);
+        when(parser.analyze(anyString(), anyString(), any(), any()))
+                .thenAnswer(inv -> parser.analyze(inv.getArgument(0), inv.getArgument(1), inv.getArgument(2)));
         quota = mock(RedisQuotaManager.class);
         when(quota.acquireSlot(anyString(), any(), anyString(), any(), any(), anyInt(), anyString()))
                 .thenReturn(new AcquireResult(true, false, null, 0, 0, 0));
@@ -227,6 +233,7 @@ class TestUqpProxyInterceptor
         InterceptResult trino = interceptor.beforeRoute(request("DELETE", "/v1/statement/queued/20261201_000000_00002_trino/xyz/1", "", Map.of()));
         assertThat(trino.directDestination()).isEmpty();
         assertThat(trino.abortNotFoundOnMissingQueryId()).isTrue();
+        assertThat(trino.headersToRemove()).contains("X-Trino-Routing-Group");
         verifyNoInteractions(authService);
     }
 
@@ -611,6 +618,45 @@ class TestUqpProxyInterceptor
         assertThat(errorMessage(submit("x".repeat(512 * 1024 + 1), Map.of()))).startsWith("[SQL_TOO_LONG]");
         assertThat(audit.records("REJECTED").getLast()).containsEntry("reason", "SQL_TOO_LONG");
 
+        // Streaming body > 2 MiB fails before consuming arbitrary memory
+        HttpServletRequest huge = submit("x".repeat(512 * 1024 * 4 + 1024), Map.of());
+        when(huge.getContentLengthLong()).thenReturn(-1L);
+        assertThat(errorMessage(huge)).startsWith("[SQL_TOO_LONG]");
+
+        // Runtime owner_tenant check blocks another tenant from using a dedicated adapter pool
+        AdapterGroupMeta dedicatedDb = new AdapterGroupMeta("db-bi-dedicated", "dbbi1", "DB", "analytic", null,
+                "uqp-db-adapter-bi", "uqp-db-adapter-bi.uqp.svc.cluster.local", 8080, SelectionStrategy.ROUND_ROBIN, "bi");
+        DataSourceMeta biMysql = new DataSourceMeta("49", "bi_mysql", EngineType.MYSQL,
+                List.of(), "db-bi-dedicated", null, null, true);
+        AnalyticSnapshot dedicatedSnap = new AnalyticSnapshot(
+                Map.of("10", TRINO_10, "48", MYSQL_48, "49", biMysql),
+                Map.of(),
+                Map.of("db-analytic-g1", DB_GROUP, "db-bi-dedicated", dedicatedDb),
+                Map.of(),
+                Map.of("pool-a", SPARK_GROUP),
+                Map.of(),
+                Set.of(), Map.of(), Map.of(),
+                Map.of("rg_default", RG_DEFAULT),
+                List.of(), List.of(),
+                Map.of("pool-a", 4), Map.of(), List.of(), List.of("0.0.0.0/0"),
+                Map.of(), Map.of(), CEILING, TenantConcurrencyPolicy.EMPTY, TrinoRoutingPolicyMeta.DEFAULT,
+                Map.of("public", Set.of("other_group")), Map.of());
+        when(store.getSnapshot()).thenReturn(dedicatedSnap);
+        when(parser.analyze(eq("mysql"), anyString(), any())).thenReturn(parsed(true, "SELECT", new ParsedTable("s", "t", false)));
+        doAnswer(inv -> allow(inv.getArgument(1))).when(authorizer).authorizeTables(any(), anyList());
+        assertThatThrownBy(() -> interceptor.beforeRoute(submit("SELECT * FROM t", Map.of("X-Uqp-Data-Source", List.of("49"), "X-Trino-Schema", List.of("s")))))
+                .isInstanceOfSatisfying(WebApplicationException.class, e -> {
+                    assertThat(e.getResponse().getStatus()).isEqualTo(403);
+                    assertThat(body(e)).containsEntry("code", "ADAPTER_POOL_FORBIDDEN");
+                });
+        // Runtime uqp_tenant_allow check blocks Trino forwarding group not in allow-list
+        assertThatThrownBy(() -> interceptor.beforeRoute(submit("SELECT * FROM tpch.tiny.nation", Map.of())))
+                .isInstanceOfSatisfying(WebApplicationException.class, e -> {
+                    assertThat(e.getResponse().getStatus()).isEqualTo(403);
+                    assertThat(body(e)).containsEntry("code", "TENANT_GROUP_FORBIDDEN");
+                });
+        when(store.getSnapshot()).thenReturn(snapshot(Map.of("rg_default", RG_DEFAULT), List.of(), Map.of()));
+
         doAnswer(inv -> allow(inv.getArgument(1))).when(authorizer).authorizeTables(any(), anyList());
         doReturn(Optional.empty()).when(discovery).selectHealthyInstance(any());
         when(parser.analyze(eq("mysql"), anyString(), any())).thenReturn(parsed(true, "SELECT", new ParsedTable("s", "t", false)));
@@ -767,6 +813,23 @@ class TestUqpProxyInterceptor
                     assertThat(e.getResponse().getStatus()).isEqualTo(429);
                     assertThat(e.getResponse().getHeaderString("Retry-After")).isEqualTo("5");
                     assertThat(body(e)).doesNotContainKey("resetAt");
+                    assertThat(String.valueOf(body(e).get("message"))).contains("Trino Engine");
+                });
+
+        when(quota.acquireSlot(anyString(), any(), anyString(), any(), any(), anyInt(), anyString()))
+                .thenReturn(new AcquireResult(false, false, "CONCURRENCY_GROUP", 2, 2, 0));
+        when(parser.analyze(eq("spark"), anyString(), any())).thenReturn(parsed(true, "SELECT", new ParsedTable("s", "t", false)));
+        assertThatThrownBy(() -> interceptor.beforeRoute(submit("SELECT * FROM t", Map.of("X-Uqp-Data-Source", List.of("30"), "X-Trino-Schema", List.of("s")))))
+                .isInstanceOfSatisfying(WebApplicationException.class, e -> {
+                    assertThat(e.getResponse().getStatus()).isEqualTo(429);
+                    assertThat(String.valueOf(body(e).get("message"))).contains("Spark Engine");
+                });
+
+        when(parser.analyze(eq("mysql"), anyString(), any())).thenReturn(parsed(true, "SELECT", new ParsedTable("s", "t", false)));
+        assertThatThrownBy(() -> interceptor.beforeRoute(submit("SELECT * FROM t", Map.of("X-Uqp-Data-Source", List.of("48"), "X-Trino-Schema", List.of("s")))))
+                .isInstanceOfSatisfying(WebApplicationException.class, e -> {
+                    assertThat(e.getResponse().getStatus()).isEqualTo(429);
+                    assertThat(String.valueOf(body(e).get("message"))).contains("DB Proxy");
                 });
     }
 
@@ -1073,6 +1136,28 @@ class TestUqpProxyInterceptor
         assertThat(UqpProxyInterceptor.gatewaySessionLimits(tight, MYSQL_48, withValues, DB_GROUP, "ADHOC")).containsEntry("query_max_run_time", "300s");
         AnalyticSnapshot oneMinute = snapshot(Map.of(), List.of(), Map.of(), Map.of(), Map.of(), Map.of(), new QueryCeiling(60, 60));
         assertThat(UqpProxyInterceptor.gatewaySessionLimits(oneMinute, MYSQL_48, withValues, DB_GROUP, "ADHOC")).containsEntry("query_max_run_time", "300s");
+
+        // Tenant-level query ceiling overrides global ceiling (supports stricter or VIP-relaxed + partial inheritance)
+        AnalyticSnapshot withTenantCeiling = new AnalyticSnapshot(
+                Map.of(), Map.of(), Map.of(), Map.of(), Map.of(), Map.of(), Set.of(), Map.of(), Map.of(),
+                Map.of(), List.of(), List.of(), Map.of(), Map.of(),
+                List.of(
+                        new GuardRuleMeta("*", "48", "ADHOC", 60, 10_000L, 1_000L, 4),
+                        new GuardRuleMeta("bi", "*", "*", 180, 200_000L, 2_000L, 8)),
+                List.of(), Map.of(), Map.of(),
+                new QueryCeiling(3_600, 10_800),
+                TenantConcurrencyPolicy.EMPTY,
+                TrinoRoutingPolicyMeta.DEFAULT,
+                Map.of(),
+                Map.of(),
+                Map.of("bi", new QueryCeiling(14_400, null)));
+        ResourceGroupMeta biGroup = resourceGroup("bi_default", "bi", true, "adhoc", null, null);
+        // BI gets tenant Trino override (14400s) and inherits global Spark ceiling (10800s)
+        assertThat(UqpProxyInterceptor.gatewaySessionLimits(withTenantCeiling, TRINO_10, biGroup, null, "ADHOC")).containsEntry("query_max_run_time", "14400s");
+        assertThat(UqpProxyInterceptor.gatewaySessionLimits(withTenantCeiling, SPARK_30, biGroup, SPARK_GROUP, "ADHOC")).containsEntry("query_max_run_time", "10800s");
+        // BI guard rule (* wildcard under tenant bi) beats global (*, 48, ADHOC), whereas public falls back to global (*, 48, ADHOC)
+        assertThat(UqpProxyInterceptor.gatewaySessionLimits(withTenantCeiling, MYSQL_48, biGroup, DB_GROUP, "ADHOC")).containsEntry("query_max_run_time", "180s");
+        assertThat(UqpProxyInterceptor.gatewaySessionLimits(withTenantCeiling, MYSQL_48, empty, DB_GROUP, "ADHOC")).containsEntry("query_max_run_time", "60s");
     }
 
     @Test
@@ -1165,6 +1250,237 @@ class TestUqpProxyInterceptor
         assertThat(mysqlResult.directDestination()).isPresent();
         assertThat(sparkResult.directDestination()).isPresent();
         assertThat(selectorCalls.get()).isZero();
+    }
+
+    @Test
+    void showAndDescribeBypassTableAuthzWhileExplicitDatasourceStillValidatesSessionCatalog()
+            throws Exception
+    {
+        // SHOW / DESCRIBE metadata browsing does not invoke table authorization or take a slot
+        when(authorizer.authorizeTables(any(), anyList())).thenReturn(new AuthzDecision(false, List.of(), List.of("tpch.tiny.nation(READ)")));
+        assertThat(interceptor.beforeRoute(submit("DESCRIBE tpch.tiny.nation", Map.of())).routingGroupOverride()).hasValue("adhoc");
+        assertThat(interceptor.beforeRoute(submit("SHOW CREATE TABLE tpch.tiny.nation", Map.of())).routingGroupOverride()).hasValue("adhoc");
+        assertThat(interceptor.beforeRoute(submit("SHOW COLUMNS FROM tpch.tiny.nation", Map.of())).routingGroupOverride()).hasValue("adhoc");
+        assertThat(interceptor.beforeRoute(submit("SHOW FUNCTIONS", Map.of())).routingGroupOverride()).hasValue("adhoc");
+        verify(authorizer, never()).authorizeTables(any(), anyList());
+
+        // Non-Trino DESCRIBE / SHOW also bypasses table authz
+        when(parser.analyze(eq("mysql"), eq("DESCRIBE sales.orders"), any())).thenReturn(parsed(true, "DESCRIBE"));
+        assertThat(interceptor.beforeRoute(submit("DESCRIBE sales.orders", Map.of("X-Uqp-Data-Source", List.of("48")))).directDestination()).isPresent();
+        verify(authorizer, never()).authorizeTables(any(), anyList());
+
+        // Explicit X-Uqp-Data-Source for Trino still validates X-Trino-Catalog ownership
+        assertThat(errorMessage(submit("SELECT 1", Map.of("X-Uqp-Data-Source", List.of("10"), "X-Trino-Catalog", List.of("c48")))))
+                .startsWith("[CROSS_DATASOURCE]");
+        assertThat(queryError(submit("SELECT 1", Map.of("X-Uqp-Data-Source", List.of("10"), "X-Trino-Catalog", List.of("unregistered_cat")))))
+                .containsEntry("errorName", "CATALOG_NOT_FOUND");
+    }
+
+    @Test
+    void duplicateConflictingHeadersAreRejectedAndTenantGuardCapIsNeverLoosened()
+            throws Exception
+    {
+        assertThat(errorMessage(submit("SELECT 1", Map.of("X-Trino-Catalog", List.of("tpch", "memory")))))
+                .startsWith("[DUPLICATE_HEADER]");
+        assertThat(errorMessage(submit("SELECT 1", Map.of("X-Trino-Schema", List.of("tiny", "sf1")))))
+                .startsWith("[DUPLICATE_HEADER]");
+        assertThat(errorMessage(submit("SELECT 1", Map.of("X-Uqp-Data-Source", List.of("10", "48")))))
+                .startsWith("[DUPLICATE_HEADER]");
+
+        // Identical duplicate headers are accepted and normalized to a single override value
+        InterceptResult dup = interceptor.beforeRoute(submit("SELECT 1", Map.of("X-Trino-Catalog", List.of("tpch", "tpch"))));
+        assertThat(dup.headerOverrides()).containsEntry("X-Trino-Catalog", "tpch");
+
+        // Tenant-specific guard rule maxConcurrencyPerInstance (2) must not be loosened by a higher adapter cap (8)
+        List<GuardRuleMeta> tenantRules = List.of(
+                new GuardRuleMeta("*", "48", "ADHOC", 60, 10_000L, 1_000L, 10),
+                new GuardRuleMeta("bi", "48", "ADHOC", 60, 10_000L, 1_000L, 2));
+        AnalyticSnapshot snap = snapshot(Map.of("bi_default", BI_DEFAULT), tenantRules, Map.of("db-analytic-g1:48", 8));
+        assertThat(UqpProxyInterceptor.gatewaySessionLimits(snap, MYSQL_48, BI_DEFAULT, DB_GROUP, "ADHOC"))
+                .containsEntry("uqp_max_concurrency_per_instance", "2");
+        // Lower adapter cap (1) still tightens the tenant rule (2)
+        AnalyticSnapshot tighterCap = snapshot(Map.of("bi_default", BI_DEFAULT), tenantRules, Map.of("db-analytic-g1:48", 1));
+        assertThat(UqpProxyInterceptor.gatewaySessionLimits(tighterCap, MYSQL_48, BI_DEFAULT, DB_GROUP, "ADHOC"))
+                .containsEntry("uqp_max_concurrency_per_instance", "1");
+    }
+
+    @Test
+    void expensiveTablelessQueriesAndZeroQuotaTenantsTakeSlots()
+            throws Exception
+    {
+        for (String sql : List.of(
+                "SELECT * FROM UNNEST(ARRAY[1, 2, 3])",
+                "WITH RECURSIVE t(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM t WHERE n < 5) SELECT * FROM t",
+                "SELECT repeat('a', 100)")) {
+            HttpServletRequest req = submit(sql, Map.of());
+            interceptor.beforeRoute(req);
+            assertThat(req.getAttribute("uqp.pendingSlotId")).as(sql).isNotNull();
+        }
+
+        // Zero-quota tenant on Trino (lab: trinoQuota=0) cannot bypass quota with table-less SELECT 1
+        tenancy(Map.of(new TenantMember(TenantMemberKind.PERSON, "alice"), "lab"), Map.of());
+        when(quota.acquireSlot(anyString(), any(), anyString(), any(), any(), anyInt(), anyString()))
+                .thenReturn(new AcquireResult(false, false, RedisQuotaManager.TENANT_QUOTA_FULL, 0, 0, 0));
+        assertThatThrownBy(() -> interceptor.beforeRoute(submit("SELECT 1", Map.of())))
+                .isInstanceOfSatisfying(WebApplicationException.class, e -> {
+                    assertThat(e.getResponse().getStatus()).isEqualTo(429);
+                    assertThat(body(e)).containsEntry("code", RedisQuotaManager.TENANT_QUOTA_FULL);
+                });
+    }
+
+    @Test
+    void dedicatedAnalyticGatewayAdmitsOwnerTenantAndRejectsOtherTenants()
+            throws Exception
+    {
+        tenancy(Map.of(
+                new TenantMember(TenantMemberKind.PERSON, "alice"), "bi",
+                new TenantMember(TenantMemberKind.PERSON, "bob"), "ops"), Map.of());
+        UqpProxyInterceptor dedicatedBi = interceptor(UqpConfig.fromProperties(Map.of("uqp.owner-tenant", "bi")));
+
+        // Owner tenant (bi) is admitted for queries, SHOW CATALOGS and USE
+        assertThat(dedicatedBi.beforeRoute(submit("SELECT * FROM tpch.tiny.nation", Map.of())).routingGroupOverride()).hasValue("bi_trino");
+        assertThat(local(dedicatedBi, submit("SHOW CATALOGS", Map.of())).getStatus()).isEqualTo(200);
+        assertThat(local(dedicatedBi, submit("USE tpch.tiny", Map.of())).getStatus()).isEqualTo(200);
+
+        // Other tenant (ops) is rejected with 403 TENANT_GATEWAY_MISMATCH and audited
+        caller = new AuthenticatedIdentity("bob", AccountType.PERSON, "ADHOC", "standard", null, "10.0.0.5");
+        assertThatThrownBy(() -> dedicatedBi.beforeRoute(submit("SELECT * FROM tpch.tiny.nation", Map.of())))
+                .isInstanceOfSatisfying(WebApplicationException.class, e -> {
+                    assertThat(e.getResponse().getStatus()).isEqualTo(403);
+                    assertThat(body(e))
+                            .containsEntry("code", "TENANT_GATEWAY_MISMATCH")
+                            .containsEntry("ownerTenant", "bi")
+                            .containsEntry("tenant", "ops");
+                });
+        assertThat(audit.records("REJECTED").getLast())
+                .containsEntry("stage", "AUTH")
+                .containsEntry("reason", "TENANT_GATEWAY_MISMATCH")
+                .containsEntry("httpStatus", 403)
+                .containsEntry("tenant", "ops");
+
+        // SHOW CATALOGS and USE also enforce dedicated gateway isolation for non-owner tenants
+        caller = new AuthenticatedIdentity("carol", AccountType.PERSON, "ADHOC", "standard", null, "10.0.0.5");
+        assertThatThrownBy(() -> dedicatedBi.beforeRoute(submit("SHOW CATALOGS", Map.of())))
+                .isInstanceOfSatisfying(WebApplicationException.class, e -> {
+                    assertThat(e.getResponse().getStatus()).isEqualTo(403);
+                    assertThat(body(e))
+                            .containsEntry("code", "TENANT_GATEWAY_MISMATCH")
+                            .containsEntry("ownerTenant", "bi")
+                            .containsEntry("tenant", PUBLIC);
+                });
+        assertThat(audit.records("REJECTED").getLast())
+                .containsEntry("stage", "AUTH")
+                .containsEntry("reason", "TENANT_GATEWAY_MISMATCH")
+                .containsEntry("tenant", PUBLIC);
+        assertThatThrownBy(() -> dedicatedBi.beforeRoute(submit("USE tpch.tiny", Map.of())))
+                .isInstanceOfSatisfying(WebApplicationException.class, e -> {
+                    assertThat(e.getResponse().getStatus()).isEqualTo(403);
+                    assertThat(body(e)).containsEntry("code", "TENANT_GATEWAY_MISMATCH");
+                });
+    }
+
+    @Test
+    void sharedAnalyticGatewayRedirectsTenantsWithDedicatedGatewayAndAdmitsOthers()
+            throws Exception
+    {
+        Map<String, ResourceGroupMeta> groups = Map.of(
+                "rg_default", RG_DEFAULT,
+                "bi_default", BI_DEFAULT,
+                "ops_default", resourceGroup("ops_default", "ops", true, "ops_trino", 120, 180));
+        Map<String, TenantMeta> tenants = Map.of(
+                PUBLIC, new TenantMeta(PUBLIC, 10, 10),
+                "bi", new TenantMeta("bi", 4, 0),
+                "ops", new TenantMeta("ops", 5, 5));
+        Map<TenantMember, String> members = Map.of(
+                new TenantMember(TenantMemberKind.PERSON, "alice"), "bi",
+                new TenantMember(TenantMemberKind.PERSON, "bob"), "ops");
+        String biEndpoint = "https://trino-bi.uqp.local:8443";
+        AnalyticSnapshot base = snapshot(groups, List.of(), Map.of(), tenants, members, Map.of(), CEILING);
+        AnalyticSnapshot withDedicated = new AnalyticSnapshot(
+                base.dataSourcesByCid(), base.dataSourcesByCatalog(), base.adapterGroupsByName(), base.adapterGroupsBySlug(),
+                base.adapterGroupsBySparkPool(), base.serviceAccounts(), base.revokedJtis(), base.tokenLevelsByJti(),
+                base.personRevokedBefore(), base.resourceGroups(), base.rgRules(), base.quotaOverrides(),
+                base.sparkPoolMaxConcurrency(), base.adapterCaps(), base.guardRules(), base.allowedNetworksAnalytic(),
+                base.tenants(), base.tenantMembers(), base.queryCeiling(), base.tenantConcurrency(),
+                base.trinoRoutingPolicy(), base.tenantAllowedTrinoGroups(), base.tenantAllowedSparkPools(),
+                base.tenantQueryCeilings(), base.tenantAllowLoaded(),
+                Map.of("bi", new TenantGatewayMeta("bi", "analytic", "uqp-gateway-analytic-bi", biEndpoint)));
+        when(store.getSnapshot()).thenReturn(withDedicated);
+
+        // Tenant bi has a dedicated analytic gateway: shared gateway rejects with 403 USE_DEDICATED_GATEWAY + dedicatedUrl and audits
+        assertThatThrownBy(() -> interceptor.beforeRoute(submit("SELECT * FROM tpch.tiny.nation", Map.of())))
+                .isInstanceOfSatisfying(WebApplicationException.class, e -> {
+                    assertThat(e.getResponse().getStatus()).isEqualTo(403);
+                    assertThat(body(e))
+                            .containsEntry("code", "USE_DEDICATED_GATEWAY")
+                            .containsEntry("dedicatedUrl", biEndpoint)
+                            .containsEntry("tenant", "bi");
+                    assertThat(String.valueOf(body(e).get("message"))).contains(biEndpoint);
+                });
+        assertThat(audit.records("REJECTED").getLast())
+                .containsEntry("stage", "AUTH")
+                .containsEntry("reason", "USE_DEDICATED_GATEWAY")
+                .containsEntry("httpStatus", 403)
+                .containsEntry("tenant", "bi");
+
+        // SHOW CATALOGS is also rejected on the shared gateway for tenant bi
+        assertThatThrownBy(() -> interceptor.beforeRoute(submit("SHOW CATALOGS", Map.of())))
+                .isInstanceOfSatisfying(WebApplicationException.class, e -> {
+                    assertThat(e.getResponse().getStatus()).isEqualTo(403);
+                    assertThat(body(e))
+                            .containsEntry("code", "USE_DEDICATED_GATEWAY")
+                            .containsEntry("dedicatedUrl", biEndpoint)
+                            .containsEntry("tenant", "bi");
+                });
+
+        // Other tenants (ops and public) continue to use the shared analytic gateway normally
+        caller = new AuthenticatedIdentity("bob", AccountType.PERSON, "ADHOC", "standard", null, "10.0.0.5");
+        assertThat(interceptor.beforeRoute(submit("SELECT * FROM tpch.tiny.nation", Map.of())).routingGroupOverride()).hasValue("ops_trino");
+        assertThat(local(submit("SHOW CATALOGS", Map.of())).getStatus()).isEqualTo(200);
+
+        caller = new AuthenticatedIdentity("carol", AccountType.PERSON, "ADHOC", "standard", null, "10.0.0.5");
+        assertThat(interceptor.beforeRoute(submit("SELECT * FROM tpch.tiny.nation", Map.of())).routingGroupOverride()).hasValue("adhoc");
+    }
+
+    @Test
+    void nonTrinoQueriesSkipTrinoParserAndReuseMultiReadBody()
+            throws Exception
+    {
+        TrinoSqlAnalyzer.clearCacheForTesting();
+        String mysqlSql = "SELECT `id` FROM `sales`.`orders` WHERE `dt` = '2026-12-01'";
+        when(parser.analyze("mysql", mysqlSql, null)).thenReturn(parsed(true, "SELECT", new ParsedTable("sales", "orders", false)));
+
+        long parsesBefore = TrinoSqlAnalyzer.parseInvocationCountForTesting();
+        HttpServletRequest baseReq = mock(HttpServletRequest.class);
+        when(baseReq.getMethod()).thenReturn("POST");
+        when(baseReq.getRequestURI()).thenReturn("/v1/statement");
+        when(baseReq.getRemoteAddr()).thenReturn("10.0.0.5");
+        when(baseReq.getHeaders("X-Uqp-Data-Source")).thenAnswer(_ -> Collections.enumeration(List.of("48")));
+        when(baseReq.getHeaders(anyString())).thenAnswer(inv -> "X-Uqp-Data-Source".equalsIgnoreCase(inv.getArgument(0))
+                ? Collections.enumeration(List.of("48"))
+                : Collections.emptyEnumeration());
+        Map<String, Object> attrs = new HashMap<>();
+        when(baseReq.getAttribute(anyString())).thenAnswer(inv -> attrs.get(inv.<String>getArgument(0)));
+        doAnswer(inv -> attrs.put(inv.getArgument(0), inv.getArgument(1))).when(baseReq).setAttribute(anyString(), any());
+        // MultiReadHttpServletRequest supplies body directly without touching getInputStream()
+        HttpServletRequest wrapped = new MultiReadHttpServletRequest(baseReq, mysqlSql);
+
+        InterceptResult res = interceptor.beforeRoute(wrapped);
+        assertThat(res.directDestination()).isPresent();
+        assertThat(TrinoSqlAnalyzer.parseInvocationCountForTesting()).isEqualTo(parsesBefore);
+        verify(baseReq, never()).getInputStream();
+
+        // Comment-prefixed USE / SHOW CATALOGS and JDBC system.jdbc probes still work identically
+        Response useResp = local(submit("/* comment */ USE tpch.tiny", Map.of()));
+        assertThat(useResp.getStatus()).isEqualTo(200);
+        assertThat(useResp.getHeaderString("X-Trino-Set-Catalog")).isEqualTo("tpch");
+
+        Response showResp = local(submit("-- lead\nSHOW CATALOGS", Map.of()));
+        assertThat(showResp.getStatus()).isEqualTo(200);
+
+        InterceptResult probe = interceptor.beforeRoute(submit("SELECT * FROM system.jdbc.tables", Map.of("X-Uqp-Data-Source", List.of("48"))));
+        assertThat(probe.routingGroupOverride()).hasValue("adhoc");
+        assertThat(probe.headersToRemove()).contains("X-Trino-Catalog", "X-Trino-Schema");
     }
 
     // Tenants (Trino/Spark quota, default group on its forwarding group): public (10/10, rg_default on adhoc),

@@ -22,11 +22,13 @@ import io.trino.gateway.uqp.policy.LexicalReadOnlyGuard;
 import io.trino.gateway.uqp.policy.LexicalReadOnlyGuard.GuardResult;
 import io.trino.gateway.uqp.policy.TrinoSqlAnalyzer;
 import io.trino.gateway.uqp.policy.TrinoSqlAnalyzer.AnalysisResult;
+import io.trino.gateway.uqp.policy.TrinoSqlAnalyzer.RawTableRef;
 import io.trino.gateway.uqp.routing.HeadlessAdapterDiscovery;
 import io.trino.gateway.uqp.routing.HeadlessAdapterDiscovery.AdapterInstance;
 import jakarta.annotation.Nullable;
 
 import java.util.LinkedHashMap;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
@@ -133,6 +135,20 @@ public final class ServingAdmission
             @Nullable String sessionSchema,
             HeadlessAdapterDiscovery discovery)
     {
+        return admit(snapshot, account, cid, sql, sessionCatalog, sessionSchema, discovery, null, 65_536);
+    }
+
+    public static Admitted admit(
+            ServingSnapshot snapshot,
+            String account,
+            @Nullable String cid,
+            String sql,
+            @Nullable String sessionCatalog,
+            @Nullable String sessionSchema,
+            HeadlessAdapterDiscovery discovery,
+            @Nullable String sqlHash,
+            int maxCacheSqlChars)
+    {
         if (cid == null || cid.isBlank()) {
             throw new Refusal("PARSE", "INVALID_CID", 400, "CATALOG_NOT_FOUND", 44,
                     "网站入口需要指明数据源：请求头 X-Uqp-Data-Source 写数据源编号，或 catalog 写成 c<编号>");
@@ -151,13 +167,46 @@ public final class ServingAdmission
         }
         if (datasource.engine() == EngineType.TRINO) {
             // Trino has no read-only database account behind it, so its SQL must also parse as a read-only statement
-            AnalysisResult parsed = TrinoSqlAnalyzer.analyze(sql, sessionCatalog, sessionSchema);
+            AnalysisResult parsed = TrinoSqlAnalyzer.analyzeCached(sql, sessionCatalog, sessionSchema, sqlHash, maxCacheSqlChars);
             if (!parsed.ok()) {
                 boolean syntax = "SYNTAX_ERROR".equals(parsed.errorCode());
                 throw new Refusal("PARSE", syntax ? "SQL_SYNTAX_ERROR" : parsed.errorCode(), 400, syntax ? "SYNTAX_ERROR" : "NOT_SUPPORTED", syntax ? 1 : 13, parsed.errorMessage());
             }
             if (!parsed.readOnly()) {
                 throw new Refusal("PARSE", "READ_ONLY_MODE", 400, "NOT_SUPPORTED", 13, "网站入口只允许只读查询");
+            }
+            if (parsed.useInfo() != null) {
+                throw new Refusal("PARSE", "UNSUPPORTED_STATEMENT", 400, "NOT_SUPPORTED", 13,
+                        "在线入口不支持 " + parsed.statementType() + " 语句");
+            }
+            // Fail closed on Trino catalog boundary: an empty catalog list permits no non-system catalog access
+            Set<String> allowedCatalogs = datasource.catalogs();
+            if (sessionCatalog != null && !sessionCatalog.isBlank() && !"system".equalsIgnoreCase(sessionCatalog)) {
+                String sessionCat = sessionCatalog.toLowerCase(Locale.ENGLISH);
+                if (!allowedCatalogs.contains(sessionCat)) {
+                    throw new Refusal("PERMISSION", "CROSS_DATASOURCE", 403, "PERMISSION_DENIED", 4,
+                            "网站入口数据源 cid=" + cid + " 不允许访问 catalog " + sessionCatalog);
+                }
+            }
+            for (RawTableRef ref : parsed.tables()) {
+                String cat = ref.catalog() == null ? "" : ref.catalog().toLowerCase(Locale.ENGLISH);
+                if ("system".equals(cat)) {
+                    continue;
+                }
+                if (!allowedCatalogs.contains(cat)) {
+                    throw new Refusal("PERMISSION", "CROSS_DATASOURCE", 403, "PERMISSION_DENIED", 4,
+                            "网站入口数据源 cid=" + cid + " 不允许访问 catalog " + ref.catalog());
+                }
+            }
+            for (String targetCat : parsed.targetCatalogs()) {
+                String cat = targetCat == null ? "" : targetCat.toLowerCase(Locale.ENGLISH);
+                if ("system".equals(cat)) {
+                    continue;
+                }
+                if (!allowedCatalogs.contains(cat)) {
+                    throw new Refusal("PERMISSION", "CROSS_DATASOURCE", 403, "PERMISSION_DENIED", 4,
+                            "网站入口数据源 cid=" + cid + " 不允许访问 catalog " + targetCat);
+                }
             }
         }
         ServingGuardRule guardRule = guardRule(snapshot, cid);

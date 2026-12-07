@@ -360,4 +360,48 @@ class ResourceGroupMatcherTest
         assertEquals(Reason.NONE, m.reason());
         assertNull(m.effective());
     }
+
+    @Test
+    void perEngineOverridesTargetIndividualEnginesWhileLegacyOverridesApplyToAll()
+    {
+        ResourceGroup base = new ResourceGroup("rg_bi", "bi", true, 20, 6,
+                3600L, 14400L, 1200L, 4800L,
+                3600L, 14400L, 1200L, 4800L,
+                120, 60, 1L << 30, 1L << 29, 180, "adhoc", "pool-a",
+                15, 5, 4, 2, 20, 6);
+
+        // Per-engine override touches only Trino and Spark; DB remains at base.
+        QuotaOverride perEngine = new QuotaOverride(1, "rg_bi", null, null, null,
+                null, null, null, null, LATER,
+                30, 10, 8, 3, null, null);
+        ResourceGroup e1 = ResourceGroupMatcher.applyOverrides(base, List.of(perEngine), null, NOON).effective();
+        assertEquals(30, e1.effectiveTrinoMaxConcurrency());
+        assertEquals(10, e1.effectiveTrinoMaxConcurrencyPerAccount());
+        assertEquals(8, e1.effectiveSparkMaxConcurrency());
+        assertEquals(3, e1.effectiveSparkMaxConcurrencyPerAccount());
+        assertEquals(20, e1.effectiveDbMaxConcurrency());
+        assertEquals(6, e1.effectiveDbMaxConcurrencyPerAccount());
+
+        // Legacy maxConcurrency override applies to every engine where the per-engine override is null.
+        QuotaOverride legacy = new QuotaOverride(2, "rg_bi", null, 25, 9,
+                null, null, null, null, LATER,
+                null, null, 6, null, null, null);
+        ResourceGroup e2 = ResourceGroupMatcher.applyOverrides(base, List.of(legacy), null, NOON).effective();
+        assertEquals(25, e2.effectiveTrinoMaxConcurrency());
+        assertEquals(9, e2.effectiveTrinoMaxConcurrencyPerAccount());
+        assertEquals(6, e2.effectiveSparkMaxConcurrency(), "explicit per-engine override beats legacy in same record");
+        assertEquals(9, e2.effectiveSparkMaxConcurrencyPerAccount());
+        assertEquals(25, e2.effectiveDbMaxConcurrency());
+        assertEquals(9, e2.effectiveDbMaxConcurrencyPerAccount());
+
+        // Ordering: later override by id wins per engine; explicit 0 means unlimited.
+        QuotaOverride laterDb = new QuotaOverride(3, "rg_bi", null, null, null,
+                null, null, null, null, LATER,
+                null, null, null, null, 0, 4);
+        ResourceGroup e3 = ResourceGroupMatcher.applyOverrides(base, List.of(laterDb, legacy), null, NOON).effective();
+        assertEquals(25, e3.effectiveTrinoMaxConcurrency());
+        assertEquals(6, e3.effectiveSparkMaxConcurrency());
+        assertEquals(0, e3.effectiveDbMaxConcurrency());
+        assertEquals(4, e3.effectiveDbMaxConcurrencyPerAccount());
+    }
 }

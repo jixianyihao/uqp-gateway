@@ -1,0 +1,246 @@
+{{- $monitoring := .Values.monitoring | default dict -}}
+{{- $podMonitor := $monitoring.podMonitor | default dict -}}
+{{- $prometheusRule := $monitoring.prometheusRule | default dict -}}
+{{- $interval := $monitoring.interval | default "30s" -}}
+{{- $extraLabels := $monitoring.labels | default dict -}}
+{{- if $podMonitor.enabled }}
+{{- $gwApps := list "uqp-gateway" "uqp-gateway-serving" -}}
+{{- range (.Values.dedicatedGateways | default (list)) -}}
+  {{- $gwApps = append $gwApps (printf "uqp-gateway-%s" .name) -}}
+{{- end -}}
+{{- $quotedGwApps := list -}}
+{{- range $gwApps -}}
+  {{- $quotedGwApps = append $quotedGwApps (quote .) -}}
+{{- end }}
+---
+apiVersion: monitoring.coreos.com/v1
+kind: PodMonitor
+metadata:
+  name: uqp-gateway
+  namespace: {{ .Release.Namespace | quote }}
+  labels:
+    app.kubernetes.io/name: uqp-gateway
+    app.kubernetes.io/instance: {{ .Release.Name | quote }}
+    {{- range $k, $v := $extraLabels }}
+    {{ $k }}: {{ $v | quote }}
+    {{- end }}
+spec:
+  selector:
+    matchExpressions:
+      - key: app
+        operator: In
+        values: [{{ join ", " $quotedGwApps }}]
+  podMetricsEndpoints:
+    - port: metrics
+      path: /metrics
+      interval: {{ $interval | quote }}
+---
+apiVersion: monitoring.coreos.com/v1
+kind: PodMonitor
+metadata:
+  name: uqp-console
+  namespace: {{ .Release.Namespace | quote }}
+  labels:
+    app.kubernetes.io/name: uqp-console
+    app.kubernetes.io/instance: {{ .Release.Name | quote }}
+    {{- range $k, $v := $extraLabels }}
+    {{ $k }}: {{ $v | quote }}
+    {{- end }}
+spec:
+  selector:
+    matchLabels:
+      app: uqp-console
+  podMetricsEndpoints:
+    - port: https
+      path: /metrics
+      scheme: https
+      {{- $consoleTls := $podMonitor.consoleTls | default dict }}
+      {{- $caMap := $consoleTls.caConfigMap | default "" }}
+      {{- $caKey := $consoleTls.caConfigMapKey | default "ca.crt" }}
+      {{- $insecure := not $caMap }}
+      {{- if hasKey $consoleTls "insecureSkipVerify" }}
+        {{- $insecure = $consoleTls.insecureSkipVerify }}
+      {{- end }}
+      {{- $serverName := $consoleTls.serverName | default (printf "uqp-console.%s.svc" .Release.Namespace) }}
+      tlsConfig:
+        insecureSkipVerify: {{ $insecure }}
+        {{- if not $insecure }}
+        {{- if $serverName }}
+        serverName: {{ $serverName | quote }}
+        {{- end }}
+        {{- if $caMap }}
+        ca:
+          configMap:
+            name: {{ $caMap | quote }}
+            key: {{ $caKey | quote }}
+        {{- end }}
+        {{- end }}
+      interval: {{ $interval | quote }}
+---
+apiVersion: monitoring.coreos.com/v1
+kind: PodMonitor
+metadata:
+  name: uqp-adapters
+  namespace: {{ .Release.Namespace | quote }}
+  labels:
+    app.kubernetes.io/name: uqp-adapters
+    app.kubernetes.io/instance: {{ .Release.Name | quote }}
+    {{- range $k, $v := $extraLabels }}
+    {{ $k }}: {{ $v | quote }}
+    {{- end }}
+spec:
+  selector:
+    matchExpressions:
+      - key: app
+        operator: In
+        values: ["uqp-db-adapter-analytic", "uqp-db-adapter-serving", "uqp-spark-adapter"]
+  podMetricsEndpoints:
+    - port: metrics
+      path: /metrics
+      interval: {{ $interval | quote }}
+---
+apiVersion: monitoring.coreos.com/v1
+kind: PodMonitor
+metadata:
+  name: uqp-usage-meter
+  namespace: {{ .Release.Namespace | quote }}
+  labels:
+    app.kubernetes.io/name: uqp-usage-meter
+    app.kubernetes.io/instance: {{ .Release.Name | quote }}
+    {{- range $k, $v := $extraLabels }}
+    {{ $k }}: {{ $v | quote }}
+    {{- end }}
+spec:
+  selector:
+    matchLabels:
+      app: uqp-usage-meter
+  podMetricsEndpoints:
+    - port: health
+      path: /metrics
+      interval: {{ $interval | quote }}
+{{- end }}
+{{- if $prometheusRule.enabled }}
+---
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: uqp-alerts
+  namespace: {{ .Release.Namespace | quote }}
+  labels:
+    app.kubernetes.io/name: uqp-alerts
+    app.kubernetes.io/instance: {{ .Release.Name | quote }}
+    {{- range $k, $v := $extraLabels }}
+    {{ $k }}: {{ $v | quote }}
+    {{- end }}
+spec:
+  groups:
+    - name: uqp.availability
+      rules:
+        - alert: UqpPodScrapeDown
+          expr: up{namespace={{ .Release.Namespace | quote }},pod=~"uqp-(gateway|console|usage-meter|db-adapter|spark-adapter).*"} == 0
+          for: 2m
+          labels:
+            severity: critical
+          annotations:
+            summary: "UQP pod target {{`{{ $labels.pod }}`}} scrape is down"
+        - alert: UqpConsoleDatabaseDown
+          expr: uqp_console_db_ready{namespace={{ .Release.Namespace | quote }}} == 0
+          for: 1m
+          labels:
+            severity: critical
+          annotations:
+            summary: "UQP Console PostgreSQL readiness is down"
+        - alert: UqpConsoleHttp5xxBurst
+          expr: sum(rate(uqp_console_http_requests_total{namespace={{ .Release.Namespace | quote }},status_class="5xx"}[5m])) > 0.1
+          for: 3m
+          labels:
+            severity: warning
+          annotations:
+            summary: "UQP Console elevated 5xx error rate"
+        - alert: UqpConsoleLoginRateLimitSpike
+          expr: increase(uqp_console_login_rate_limited_total{namespace={{ .Release.Namespace | quote }}}[5m]) > 10
+          for: 2m
+          labels:
+            severity: warning
+          annotations:
+            summary: "Repeated Console login rate-limit rejections detected"
+        - alert: UqpUsageMeterLagHigh
+          expr: max(uqp_usage_meter_lag_seconds{namespace={{ .Release.Namespace | quote }}}) > 30
+          for: 3m
+          labels:
+            severity: warning
+          annotations:
+            summary: "UQP Usage Meter Kafka consumption lag exceeds 30s"
+        - alert: UqpUsageMeterRedisRetries
+          expr: sum(increase(uqp_usage_meter_redis_retries_total{namespace={{ .Release.Namespace | quote }}}[5m])) > 0
+          for: 2m
+          labels:
+            severity: warning
+          annotations:
+            summary: "UQP Usage Meter is rewinding batches due to Redis unavailability"
+        - alert: UqpUsageMeterErrors
+          expr: sum(increase(uqp_usage_meter_processed_total{namespace={{ .Release.Namespace | quote }},result=~"parse_error|redis_error"}[5m])) > 0
+          for: 2m
+          labels:
+            severity: warning
+          annotations:
+            summary: "UQP Usage Meter encountered malformed records or Redis data errors"
+        - alert: UqpAdapterRejectionsIncreasing
+          expr: sum(increase(uqp_adapter_rejected_total{namespace={{ .Release.Namespace | quote }}}[5m])) > 0
+          for: 2m
+          labels:
+            severity: warning
+          annotations:
+            summary: "UQP Adapter is rejecting queries (capacity or guard limits)"
+        - alert: UqpDeliveryPendingApprovalsStale
+          expr: max(uqp_console_approvals_delivery_pending{namespace={{ .Release.Namespace | quote }}}) > 0
+          for: 1h
+          labels:
+            severity: info
+          annotations:
+            summary: "Approved UQP capacity/isolation requests awaiting Helm/GitOps delivery"
+    - name: uqp.dataplane
+      rules:
+        - alert: UqpGatewayConfigReloadFailing
+          expr: sum(increase(uqp_config_reload_failures_total{namespace={{ .Release.Namespace | quote }}}[5m])) > 0
+          for: 2m
+          labels:
+            severity: critical
+          annotations:
+            summary: "UQP Gateway config reload failures detected (gateway continuing on last good snapshot)"
+        - alert: UqpGatewayConfigProblems
+          expr: max(uqp_config_problems{namespace={{ .Release.Namespace | quote }}}) > 0
+          for: 5m
+          labels:
+            severity: warning
+          annotations:
+            summary: "UQP Gateway skipped invalid config rows during reload"
+        - alert: UqpServingSnapshotStale
+          expr: max(uqp_serving_snapshot_age_seconds{namespace={{ .Release.Namespace | quote }}}) > 120
+          for: 3m
+          labels:
+            severity: warning
+          annotations:
+            summary: "UQP Serving Gateway snapshot age exceeds 120s"
+        - alert: UqpGatewaySlotBypassed
+          expr: sum(increase(uqp_slot_bypassed_total{namespace={{ .Release.Namespace | quote }}}[5m])) > 0
+          for: 1m
+          labels:
+            severity: warning
+          annotations:
+            summary: "UQP Gateway bypassed Redis concurrency quota slots (Redis degraded)"
+        - alert: UqpGatewayAuditDropped
+          expr: sum(increase(uqp_audit_dropped_total{namespace={{ .Release.Namespace | quote }}}[5m])) > 0
+          for: 2m
+          labels:
+            severity: warning
+          annotations:
+            summary: "UQP Gateway dropped audit records (Kafka unavailable or queue full)"
+        - alert: UqpAdapterUsageReceiptFailed
+          expr: sum(increase(uqp_usage_receipt_failed_total{namespace={{ .Release.Namespace | quote }}}[5m])) > 0
+          for: 3m
+          labels:
+            severity: warning
+          annotations:
+            summary: "UQP Adapter failed to emit usage receipts"
+{{- end }}

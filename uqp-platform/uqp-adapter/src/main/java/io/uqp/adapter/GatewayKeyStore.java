@@ -3,6 +3,7 @@ package io.uqp.adapter;
 import com.auth0.jwt.JWT;
 import com.auth0.jwt.algorithms.Algorithm;
 import com.auth0.jwt.interfaces.DecodedJWT;
+import com.auth0.jwt.interfaces.JWTVerifier;
 import org.bouncycastle.asn1.x509.SubjectPublicKeyInfo;
 import org.bouncycastle.openssl.PEMParser;
 import org.bouncycastle.openssl.jcajce.JcaPEMKeyConverter;
@@ -16,9 +17,11 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.security.KeyException;
 import java.security.interfaces.RSAPublicKey;
+import java.time.Instant;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicLong;
 
 /**
@@ -29,10 +32,17 @@ final class GatewayKeyStore
 {
     private static final Logger log = LoggerFactory.getLogger(GatewayKeyStore.class);
     private static final long ON_DEMAND_RELOAD_GAP_MS = 5_000L;
+    private static final long CLOCK_LEEWAY_SECONDS = 30L;
+    private static final int MAX_VERIFIED_TOKEN_CACHE = 4_096;
+
+    private record KeyVerifier(RSAPublicKey publicKey, JWTVerifier verifier) {}
+
+    private record CachedJwt(String kid, RSAPublicKey publicKey, DecodedJWT jwt, Instant expiresAt, Instant notBefore, Instant issuedAt) {}
 
     private final Path dir;
     private final AtomicLong lastOnDemandReload = new AtomicLong();
-    private volatile Map<String, RSAPublicKey> keys = Map.of();
+    private volatile Map<String, KeyVerifier> keys = Map.of();
+    private final ConcurrentHashMap<String, CachedJwt> verifiedCache = new ConcurrentHashMap<>();
 
     GatewayKeyStore(Path dir)
     {
@@ -53,11 +63,18 @@ final class GatewayKeyStore
             log.warn("Cannot read gateway key directory {}; keeping {} keys: {}", dir, keys.size(), e.toString());
             return keys.size();
         }
-        Map<String, RSAPublicKey> fresh = new HashMap<>();
+        Map<String, KeyVerifier> fresh = new HashMap<>();
         for (Path p : files) {
             String name = p.getFileName().toString();
             try {
-                fresh.put(name.substring(0, name.length() - 4), readPublicKey(p));
+                RSAPublicKey key = readPublicKey(p);
+                JWTVerifier verifier = JWT.require(Algorithm.RSA256(key, null))
+                        .withIssuer("uqp-gateway")
+                        .withAudience("uqp-backend")
+                        .withClaimPresence("exp")
+                        .acceptLeeway(CLOCK_LEEWAY_SECONDS)
+                        .build();
+                fresh.put(name.substring(0, name.length() - 4), new KeyVerifier(key, verifier));
             }
             catch (Exception e) {
                 log.warn("Skipping unreadable gateway public key {}: {}", p, e.toString());
@@ -67,6 +84,7 @@ final class GatewayKeyStore
             log.info("Gateway forward-JWT keys now {} (were {})", fresh.keySet(), keys.keySet());
         }
         keys = Map.copyOf(fresh);
+        verifiedCache.clear();
         return fresh.size();
     }
 
@@ -76,26 +94,47 @@ final class GatewayKeyStore
         if (token == null || token.isBlank()) {
             return null;
         }
+        CachedJwt cached = verifiedCache.get(token);
+        if (cached != null) {
+            KeyVerifier current = keys.get(cached.kid());
+            if (current != null && current.publicKey() == cached.publicKey()) {
+                Instant now = Instant.now();
+                long safeLeeway = CLOCK_LEEWAY_SECONDS - 2;
+                boolean expOk = cached.expiresAt() != null && cached.expiresAt().plusSeconds(safeLeeway).isAfter(now);
+                boolean nbfOk = cached.notBefore() == null || !cached.notBefore().isAfter(now.plusSeconds(safeLeeway));
+                boolean iatOk = cached.issuedAt() == null || !cached.issuedAt().isAfter(now.plusSeconds(safeLeeway));
+                if (expOk && nbfOk && iatOk) {
+                    return cached.jwt();
+                }
+            }
+            verifiedCache.remove(token, cached);
+        }
         try {
-            String kid = JWT.decode(token).getKeyId();
+            DecodedJWT decoded = JWT.decode(token);
+            String kid = decoded.getKeyId();
             if (kid == null || kid.isBlank()) {
                 return null;
             }
-            RSAPublicKey key = keys.get(kid);
-            if (key == null && reloadAllowed()) {
+            KeyVerifier kv = keys.get(kid);
+            if (kv == null && reloadAllowed()) {
                 reload();
-                key = keys.get(kid);
+                kv = keys.get(kid);
             }
-            if (key == null) {
+            if (kv == null) {
                 return null;
             }
-            return JWT.require(Algorithm.RSA256(key, null))
-                    .withIssuer("uqp-gateway")
-                    .withAudience("uqp-backend")
-                    .withClaimPresence("exp")
-                    .acceptLeeway(30)
-                    .build()
-                    .verify(token);
+            DecodedJWT verified = kv.verifier().verify(decoded);
+            if (verifiedCache.size() >= MAX_VERIFIED_TOKEN_CACHE) {
+                verifiedCache.clear();
+            }
+            verifiedCache.put(token, new CachedJwt(
+                    kid,
+                    kv.publicKey(),
+                    verified,
+                    verified.getExpiresAtAsInstant(),
+                    verified.getNotBeforeAsInstant(),
+                    verified.getIssuedAtAsInstant()));
+            return verified;
         }
         catch (Exception e) {
             log.debug("Gateway JWT rejected: {}", e.getMessage());

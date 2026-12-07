@@ -60,6 +60,8 @@ public record TrinoType(TrinoType.Kind kind, int precision, int scale)
     private static final ObjectMapper JSON = new ObjectMapper().enable(JsonGenerator.Feature.WRITE_BIGDECIMAL_AS_PLAIN);
     private static final int DEFAULT_FRACTION_DIGITS = 3;
     private static final int MAX_FRACTION_DIGITS = 9;
+    static final int MAX_LOB_BYTES = 16 << 20;
+    static final int MAX_CLOB_CHARS = 16 << 20;
 
     public static TrinoType decimal(int precision, int scale)
     {
@@ -431,10 +433,25 @@ public record TrinoType(TrinoType.Kind kind, int precision, int scale)
         }
         if (v instanceof Blob blob) {
             try {
-                return blob.getBytes(1, (int) blob.length());
+                long length = blob.length();
+                if (length < 0) {
+                    throw new IllegalStateException("Cannot read BLOB value: invalid length " + length);
+                }
+                if (length > MAX_LOB_BYTES) {
+                    throw new IllegalStateException("BLOB value size " + length + " bytes exceeds maximum " + MAX_LOB_BYTES + " bytes");
+                }
+                return length == 0 ? new byte[0] : blob.getBytes(1, (int) length);
             }
             catch (SQLException e) {
                 throw new IllegalStateException("Cannot read BLOB value: " + e.getMessage(), e);
+            }
+            finally {
+                try {
+                    blob.free();
+                }
+                catch (SQLException | RuntimeException ignored) {
+                    // best effort; some JDBC drivers do not implement Blob.free()
+                }
             }
         }
         return text(v).getBytes(StandardCharsets.UTF_8);
@@ -469,10 +486,25 @@ public record TrinoType(TrinoType.Kind kind, int precision, int scale)
         }
         if (v instanceof Clob clob) {
             try {
-                return clob.getSubString(1, (int) clob.length());
+                long length = clob.length();
+                if (length < 0) {
+                    throw new IllegalStateException("Cannot read CLOB value: invalid length " + length);
+                }
+                if (length > MAX_CLOB_CHARS) {
+                    throw new IllegalStateException("CLOB value length " + length + " chars exceeds maximum " + MAX_CLOB_CHARS + " chars");
+                }
+                return length == 0 ? "" : clob.getSubString(1, (int) length);
             }
             catch (SQLException e) {
                 throw new IllegalStateException("Cannot read CLOB value: " + e.getMessage(), e);
+            }
+            finally {
+                try {
+                    clob.free();
+                }
+                catch (SQLException | RuntimeException ignored) {
+                    // best effort; some JDBC drivers do not implement Clob.free()
+                }
             }
         }
         if (v instanceof InetAddress address) {

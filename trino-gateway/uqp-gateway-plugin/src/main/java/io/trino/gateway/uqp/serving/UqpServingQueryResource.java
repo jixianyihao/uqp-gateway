@@ -20,6 +20,7 @@ import io.airlift.log.Logger;
 import io.trino.gateway.uqp.auth.UqpAuthService;
 import io.trino.gateway.uqp.auth.UqpAuthService.AuthFailureException;
 import io.trino.gateway.uqp.auth.UqpForwardJwtSigner;
+import io.trino.gateway.uqp.config.PemTrust;
 import io.trino.gateway.uqp.config.UqpConfig;
 import io.trino.gateway.uqp.config.UqpConfig.Mode;
 import io.trino.gateway.uqp.config.UqpModels.AuthenticatedIdentity;
@@ -48,7 +49,9 @@ import jakarta.ws.rs.core.Response;
 import javax.crypto.Mac;
 import javax.crypto.spec.SecretKeySpec;
 
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.io.InputStream;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
@@ -65,6 +68,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.Semaphore;
 
 import static java.util.Objects.requireNonNull;
 
@@ -84,6 +88,11 @@ public class UqpServingQueryResource
     private static final String CURSOR_TOKEN = "cursor-v2";
     private static final Duration MAX_POLL_WAIT = Duration.ofSeconds(30);
     private static final String BACKEND_UNAVAILABLE_MESSAGE = "后端暂时不可用，请稍后重试";
+    static final int MAX_SQL_CHARS = 512 * 1024;
+    static final int MAX_BACKEND_PAGE_BYTES = 4 * 1024 * 1024;
+    static final long DEFAULT_SYNC_MAX_ROWS = 100_000L;
+    static final long DEFAULT_SYNC_MAX_BYTES = 16L * 1024 * 1024;
+    static final int DEFAULT_MAX_CONCURRENT_SYNC = 64;
 
     private final UqpConfig config;
     private final UqpAuthService authService;
@@ -94,6 +103,10 @@ public class UqpServingQueryResource
     private final AuditPublisher auditPublisher;
     private final HttpClient backendClient;
     private final byte[] hmacKeyBytes;
+    private final Semaphore syncPermits;
+    private final int maxBackendPageBytes;
+    private final long defaultSyncMaxRows;
+    private final long defaultSyncMaxBytes;
 
     @Inject
     public UqpServingQueryResource(
@@ -104,14 +117,45 @@ public class UqpServingQueryResource
             HeadlessAdapterDiscovery adapterDiscovery,
             AuditPublisher auditPublisher)
     {
+        this(
+                config,
+                authService,
+                jwtSigner,
+                snapshotStore,
+                adapterDiscovery,
+                auditPublisher,
+                PemTrust.DEFAULT_CA_BUNDLE,
+                DEFAULT_MAX_CONCURRENT_SYNC,
+                MAX_BACKEND_PAGE_BYTES,
+                DEFAULT_SYNC_MAX_ROWS,
+                DEFAULT_SYNC_MAX_BYTES);
+    }
+
+    UqpServingQueryResource(
+            UqpConfig config,
+            UqpAuthService authService,
+            UqpForwardJwtSigner jwtSigner,
+            @Nullable UqpServingSnapshotStore snapshotStore,
+            HeadlessAdapterDiscovery adapterDiscovery,
+            AuditPublisher auditPublisher,
+            java.nio.file.Path caBundle,
+            int maxConcurrentSync,
+            int maxBackendPageBytes,
+            long defaultSyncMaxRows,
+            long defaultSyncMaxBytes)
+    {
         this.config = requireNonNull(config, "config is null");
         this.authService = requireNonNull(authService, "authService is null");
         this.jwtSigner = requireNonNull(jwtSigner, "jwtSigner is null");
         this.snapshotStore = snapshotStore;
         this.adapterDiscovery = requireNonNull(adapterDiscovery, "adapterDiscovery is null");
         this.auditPublisher = requireNonNull(auditPublisher, "auditPublisher is null");
-        this.backendClient = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(3)).build();
+        this.backendClient = PemTrust.configureTls(HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(3)), caBundle).build();
         this.hmacKeyBytes = loadHmacKey(config.servingHmacKeyFile());
+        this.syncPermits = new Semaphore(Math.max(1, maxConcurrentSync));
+        this.maxBackendPageBytes = Math.max(1024, maxBackendPageBytes);
+        this.defaultSyncMaxRows = Math.max(1L, defaultSyncMaxRows);
+        this.defaultSyncMaxBytes = Math.max(1024L, defaultSyncMaxBytes);
         if (enabled() && hmacKeyBytes.length == 0) {
             log.warn("No serving query id HMAC key in %s; async queries are unavailable", config.servingHmacKeyFile());
         }
@@ -139,67 +183,85 @@ public class UqpServingQueryResource
             authService.publishRejected(servletReq, e);
             return authError(e);
         }
-        Sent sent;
+        if (!syncPermits.tryAcquire()) {
+            return err(429, "SYNC_CONCURRENCY_FULL", "同步查询并发已满，请稍后重试", null);
+        }
         try {
-            sent = submit(servletReq, identity, req, 200);
-        }
-        catch (ApiError e) {
-            return e.response;
-        }
-        Target target = sent.admitted().target();
-        JsonNode page = sent.firstPage();
-        String nativeQueryId = page.path("id").asText("");
-        List<Map<String, Object>> columns = extractColumns(page);
-        List<Object> rows = new ArrayList<>();
-        appendRows(page, rows);
+            Sent sent;
+            try {
+                sent = submit(servletReq, identity, req, 200);
+            }
+            catch (ApiError e) {
+                return e.response;
+            }
+            Target target = sent.admitted().target();
+            JsonNode page = sent.firstPage();
+            String nativeQueryId = page.path("id").asText("");
+            long maxRows = sent.admitted().guardRule().maxRows() != null ? sent.admitted().guardRule().maxRows() : defaultSyncMaxRows;
+            long maxBytes = sent.admitted().guardRule().maxBytes() != null ? sent.admitted().guardRule().maxBytes() : defaultSyncMaxBytes;
+            List<Map<String, Object>> columns = extractColumns(page);
+            List<Object> rows = new ArrayList<>();
+            long totalBytes = appendRowsBounded(page, rows, maxRows, maxBytes, 0L);
 
-        long deadlineMs = startMs + sent.timeoutSec() * 1000L;
-        String nextUri = page.path("nextUri").asText("");
-        try {
-            while (!nextUri.isBlank()) {
-                long remainingMs = deadlineMs - System.currentTimeMillis();
-                if (remainingMs <= 0) {
-                    cancelQuietly(target, nextUri);
+            long deadlineMs = startMs + sent.timeoutSec() * 1000L;
+            String nextUri = page.path("nextUri").asText("");
+            if (totalBytes < 0) {
+                cancelQuietly(target, nextUri);
+                return err(422, "EXCEEDED_RESULT_LIMIT", "同步查询结果超过上限（最多 " + maxRows + " 行 / " + maxBytes + " 字节）", nativeQueryId);
+            }
+            try {
+                while (!nextUri.isBlank()) {
+                    long remainingMs = deadlineMs - System.currentTimeMillis();
+                    if (remainingMs <= 0) {
+                        cancelQuietly(target, nextUri);
+                        return err(504, "QUERY_TIMEOUT", "同步查询超过了 " + sent.timeoutSec() + " 秒", nativeQueryId);
+                    }
+                    // one poll never outlasts the caller's deadline
+                    page = pollBackendUri(resolveAbsoluteNextUri(target.baseUrl(), nextUri), Duration.ofMillis(Math.min(MAX_POLL_WAIT.toMillis(), remainingMs)));
+                    if (columns.isEmpty()) {
+                        columns = extractColumns(page);
+                    }
+                    if (page.hasNonNull("error")) {
+                        return mapBackendError(page.path("error"), nativeQueryId);
+                    }
+                    nextUri = page.path("nextUri").asText("");
+                    totalBytes = appendRowsBounded(page, rows, maxRows, maxBytes, totalBytes);
+                    if (totalBytes < 0) {
+                        cancelQuietly(target, nextUri);
+                        return err(422, "EXCEEDED_RESULT_LIMIT", "同步查询结果超过上限（最多 " + maxRows + " 行 / " + maxBytes + " 字节）", nativeQueryId);
+                    }
+                }
+            }
+            catch (BackendHttpException e) {
+                cancelQuietly(target, nextUri);
+                return err(e.statusCode, e.code, e.getMessage(), nativeQueryId);
+            }
+            catch (Exception e) {
+                // The backend query would otherwise run on to its own limit
+                cancelQuietly(target, nextUri);
+                if (System.currentTimeMillis() >= deadlineMs) {
                     return err(504, "QUERY_TIMEOUT", "同步查询超过了 " + sent.timeoutSec() + " 秒", nativeQueryId);
                 }
-                // one poll never outlasts the caller's deadline
-                page = pollBackendUri(resolveAbsoluteNextUri(target.baseUrl(), nextUri), Duration.ofMillis(Math.min(MAX_POLL_WAIT.toMillis(), remainingMs)));
-                if (columns.isEmpty()) {
-                    columns = extractColumns(page);
-                }
-                appendRows(page, rows);
-                if (page.hasNonNull("error")) {
-                    return mapBackendError(page.path("error"), nativeQueryId);
-                }
-                nextUri = page.path("nextUri").asText("");
+                log.warn(e, "Serving sync query %s failed", nativeQueryId);
+                return err(503, "BACKEND_UNAVAILABLE", BACKEND_UNAVAILABLE_MESSAGE, nativeQueryId);
             }
-        }
-        catch (BackendHttpException e) {
-            cancelQuietly(target, nextUri);
-            return err(e.statusCode, e.code, e.getMessage(), nativeQueryId);
-        }
-        catch (Exception e) {
-            // The backend query would otherwise run on to its own limit
-            cancelQuietly(target, nextUri);
-            if (System.currentTimeMillis() >= deadlineMs) {
-                return err(504, "QUERY_TIMEOUT", "同步查询超过了 " + sent.timeoutSec() + " 秒", nativeQueryId);
+            if (page.hasNonNull("error")) {
+                return mapBackendError(page.path("error"), nativeQueryId);
             }
-            log.warn(e, "Serving sync query %s failed", nativeQueryId);
-            return err(503, "BACKEND_UNAVAILABLE", BACKEND_UNAVAILABLE_MESSAGE, nativeQueryId);
-        }
-        if (page.hasNonNull("error")) {
-            return mapBackendError(page.path("error"), nativeQueryId);
-        }
 
-        Map<String, Object> resp = new LinkedHashMap<>();
-        resp.put("queryId", nativeQueryId);
-        resp.put("state", "FINISHED");
-        resp.put("cid", sent.admitted().cid());
-        resp.put("columns", columns);
-        resp.put("rows", rows);
-        resp.put("rowCount", rows.size());
-        resp.put("elapsedMs", System.currentTimeMillis() - startMs);
-        return Response.ok(resp).build();
+            Map<String, Object> resp = new LinkedHashMap<>();
+            resp.put("queryId", nativeQueryId);
+            resp.put("state", "FINISHED");
+            resp.put("cid", sent.admitted().cid());
+            resp.put("columns", columns);
+            resp.put("rows", rows);
+            resp.put("rowCount", rows.size());
+            resp.put("elapsedMs", System.currentTimeMillis() - startMs);
+            return Response.ok(resp).build();
+        }
+        finally {
+            syncPermits.release();
+        }
     }
 
     @POST
@@ -382,6 +444,9 @@ public class UqpServingQueryResource
         if (req == null || req.sql() == null || req.sql().isBlank()) {
             throw new ApiError(reject(servletReq, identity, req, "PARSE", "INVALID_CID", err(400, "INVALID_CID", "cid 和 sql 都必须填写", null)));
         }
+        if (req.sql().length() > MAX_SQL_CHARS) {
+            throw new ApiError(reject(servletReq, identity, req, "PARSE", "SQL_TOO_LONG", err(400, "SQL_TOO_LONG", "SQL 超过 512KB 上限", null)));
+        }
         ServingSnapshot snap = snapshotStore.getSnapshot();
         Admitted admitted;
         try {
@@ -433,11 +498,12 @@ public class UqpServingQueryResource
         if (req.params() != null && !req.params().isEmpty()) {
             builder.header("X-Uqp-Params", Base64.getEncoder().encodeToString(MAPPER.writeValueAsBytes(req.params())));
         }
-        HttpResponse<String> resp = backendClient.send(
+        HttpResponse<InputStream> resp = backendClient.send(
                 builder.POST(HttpRequest.BodyPublishers.ofString(req.sql(), StandardCharsets.UTF_8)).build(),
-                HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
-        checkBackendStatus(resp, "submit");
-        return MAPPER.readTree(resp.body());
+                HttpResponse.BodyHandlers.ofInputStream());
+        String body = readBoundedBody(resp, maxBackendPageBytes);
+        checkBackendStatus(resp.statusCode(), body, "submit");
+        return MAPPER.readTree(body);
     }
 
     private JsonNode pollBackendUri(String uri, Duration wait)
@@ -449,36 +515,61 @@ public class UqpServingQueryResource
                 .header("X-Forwarded-Proto", "https")
                 .GET()
                 .build();
-        HttpResponse<String> resp = backendClient.send(req, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
-        if (resp.statusCode() == 410 && hasBackendCode(resp, "ADAPTER_OWNER_GONE")) {
+        HttpResponse<InputStream> resp = backendClient.send(req, HttpResponse.BodyHandlers.ofInputStream());
+        String body = readBoundedBody(resp, maxBackendPageBytes);
+        if (resp.statusCode() == 410 && hasBackendCode(body, "ADAPTER_OWNER_GONE")) {
             throw new BackendHttpException(410, "ADAPTER_OWNER_GONE", "原 Adapter 进程已失效");
         }
         if (resp.statusCode() == 404 || resp.statusCode() == 410) {
             throw new BackendHttpException(404, "QUERY_NOT_FOUND", "查询不存在或已结束");
         }
-        checkBackendStatus(resp, "poll");
-        return MAPPER.readTree(resp.body());
+        checkBackendStatus(resp.statusCode(), body, "poll");
+        return MAPPER.readTree(body);
+    }
+
+    private static String readBoundedBody(HttpResponse<InputStream> resp, int maxBytes)
+            throws IOException, BackendHttpException
+    {
+        try (InputStream in = resp.body()) {
+            long declared = resp.headers().firstValueAsLong("Content-Length").orElse(-1L);
+            if (declared > maxBytes) {
+                throw new BackendHttpException(502, "BACKEND_RESPONSE_TOO_LARGE", "后端单页响应超过大小上限");
+            }
+            int initial = declared > 0 && declared <= maxBytes ? (int) declared : 4096;
+            ByteArrayOutputStream out = new ByteArrayOutputStream(initial);
+            byte[] buf = new byte[8192];
+            int total = 0;
+            int read;
+            while ((read = in.read(buf)) != -1) {
+                total += read;
+                if (total > maxBytes) {
+                    throw new BackendHttpException(502, "BACKEND_RESPONSE_TOO_LARGE", "后端单页响应超过大小上限");
+                }
+                out.write(buf, 0, read);
+            }
+            return out.toString(StandardCharsets.UTF_8);
+        }
     }
 
     // a busy adapter is 429 with Retry-After; anything else is the backend's trouble, not the caller's request
-    private static void checkBackendStatus(HttpResponse<String> resp, String what)
+    private static void checkBackendStatus(int statusCode, String body, String what)
             throws BackendHttpException
     {
-        if (resp.statusCode() == 200) {
+        if (statusCode == 200) {
             return;
         }
-        if (resp.statusCode() == 429) {
+        if (statusCode == 429) {
             throw new BackendHttpException(429, "ADAPTER_FULL", "数据源并发已满，请稍后重试");
         }
-        String body = resp.body() == null ? "" : resp.body();
-        log.warn("Backend %s answered HTTP %s: %s", what, resp.statusCode(), body.length() > 500 ? body.substring(0, 500) : body);
+        String safeBody = body == null ? "" : body;
+        log.warn("Backend %s answered HTTP %s: %s", what, statusCode, safeBody.length() > 500 ? safeBody.substring(0, 500) : safeBody);
         throw new BackendHttpException(503, "BACKEND_UNAVAILABLE", BACKEND_UNAVAILABLE_MESSAGE);
     }
 
-    private static boolean hasBackendCode(HttpResponse<String> response, String code)
+    private static boolean hasBackendCode(String rawBody, String code)
     {
         try {
-            JsonNode body = MAPPER.readTree(response.body());
+            JsonNode body = MAPPER.readTree(rawBody);
             return body != null && code.equals(body.path("code").asText());
         }
         catch (IOException e) {
@@ -710,6 +801,53 @@ public class UqpServingQueryResource
         }
     }
 
+    // Returns updated totalBytes, or -1 if row or byte cap is exceeded.
+    private static long appendRowsBounded(JsonNode page, List<Object> target, long maxRows, long maxBytes, long currentBytes)
+    {
+        long totalBytes = currentBytes;
+        if (page.has("data") && page.get("data").isArray()) {
+            for (JsonNode row : page.get("data")) {
+                if (target.size() >= maxRows) {
+                    return -1L;
+                }
+                totalBytes += estimateJsonBytes(row);
+                if (totalBytes > maxBytes) {
+                    return -1L;
+                }
+                target.add(MAPPER.convertValue(row, List.class));
+            }
+        }
+        return totalBytes;
+    }
+
+    private static long estimateJsonBytes(JsonNode node)
+    {
+        if (node == null || node.isNull()) {
+            return 4L;
+        }
+        if (node.isTextual()) {
+            return node.asText().getBytes(StandardCharsets.UTF_8).length + 2L;
+        }
+        if (node.isNumber() || node.isBoolean()) {
+            return 8L;
+        }
+        if (node.isArray()) {
+            long sum = 2L;
+            for (JsonNode child : node) {
+                sum += estimateJsonBytes(child) + 1L;
+            }
+            return sum;
+        }
+        if (node.isObject()) {
+            long sum = 2L;
+            for (Map.Entry<String, JsonNode> entry : node.properties()) {
+                sum += entry.getKey().getBytes(StandardCharsets.UTF_8).length + 3L + estimateJsonBytes(entry.getValue());
+            }
+            return sum;
+        }
+        return 8L;
+    }
+
     private static Response mapBackendError(JsonNode errNode, String queryId)
     {
         String errName = errNode.path("errorName").asText("BACKEND_ERROR");
@@ -741,13 +879,7 @@ public class UqpServingQueryResource
 
     private static Response authError(AuthFailureException e)
     {
-        Response.ResponseBuilder b = Response.status(e.httpStatus())
-                .type(MediaType.APPLICATION_JSON_TYPE)
-                .entity(Map.of("code", e.reason(), "message", e.getMessage(), "clientIp", e.clientIp()));
-        if (e.httpStatus() == 401) {
-            b.header("WWW-Authenticate", "Bearer");
-        }
-        return b.build();
+        return e.toResponse();
     }
 
     private static String sha256(String text)

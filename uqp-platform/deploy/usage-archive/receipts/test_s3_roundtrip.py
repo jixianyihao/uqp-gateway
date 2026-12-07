@@ -30,21 +30,21 @@ class RealStorageTest(unittest.TestCase):
         line = b'{"fixture":true}\n'
         key = directory + "/" + hashlib.sha256(line).hexdigest() + ".jsonl"
         store.put(line)
-        self.assertEqual(operations, ["GetObject", "PutObject"])
+        self.assertEqual(operations, ["PutObject"])
         operations.clear()
         store.put(line)
-        self.assertEqual(operations, ["GetObject"])
+        self.assertEqual(operations, ["PutObject", "GetObject"])
 
         # Simulate a privileged external writer corrupting one isolated fixture key.
         client.put_object(Bucket=bucket, Key=key, Body=b"conflicting bytes")
         operations.clear()
         with self.assertRaises(ReceiptConflictError):
             store.put(line)
-        self.assertEqual(operations, ["GetObject"])
+        self.assertEqual(operations, ["PutObject", "GetObject"])
         with client.get_object(Bucket=bucket, Key=key)["Body"] as body:
             self.assertEqual(body.read(), b"conflicting bytes")
 
-        # The preflight GET is correctly signed. Only the subsequent PUT is denied.
+        # Denied PUT surfaces 403 directly without an unnecessary preflight GET.
         def invalidate_signature(request, **kwargs):
             header = request.headers["Authorization"]
             request.headers["Authorization"] = header[:-64] + b"0" * 64
@@ -54,7 +54,7 @@ class RealStorageTest(unittest.TestCase):
         with self.assertRaises(ClientError) as denied:
             store.put(other)
         self.assertEqual(denied.exception.response["ResponseMetadata"]["HTTPStatusCode"], 403)
-        self.assertEqual(operations, ["GetObject", "PutObject"])
+        self.assertEqual(operations, ["PutObject"])
         other_key = directory + "/" + hashlib.sha256(other).hexdigest() + ".jsonl"
         with self.assertRaises(ClientError) as missing:
             client.head_object(Bucket=bucket, Key=other_key)

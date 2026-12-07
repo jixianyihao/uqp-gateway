@@ -4,4 +4,5 @@ COPY uqp-console/target/uqp-console-1.0.0-SNAPSHOT.jar /app/uqp-console.jar
 # Runs as a fixed non-root user; the root filesystem can be read-only (the JVM only writes to /tmp).
 USER 10001:10001
 EXPOSE 8443
-ENTRYPOINT ["java", "-XX:+UseG1GC", "-XX:MaxRAMPercentage=75.0", "-XX:+ExitOnOutOfMemoryError", "-jar", "/app/uqp-console.jar"]
+ENV JAVA_TOOL_OPTIONS="-XX:InitialRAMPercentage=25.0 -XX:MaxRAMPercentage=60.0 -XX:MaxGCPauseMillis=100"
+ENTRYPOINT ["java", "-XX:+UseG1GC", "-XX:+ExplicitGCInvokesConcurrent", "-XX:+UseStringDeduplication", "-XX:+ExitOnOutOfMemoryError", "-Djava.io.tmpdir=/tmp", "-jar", "/app/uqp-console.jar"]

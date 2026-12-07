@@ -24,10 +24,14 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.concurrent.Semaphore;
+import java.util.concurrent.TimeUnit;
+import java.util.function.Supplier;
 import java.util.stream.Collectors;
 
 import static io.uqp.console.http.Router.Access.ADMIN;
@@ -41,7 +45,7 @@ public final class OverviewHandler
 {
     private static final Logger log = LoggerFactory.getLogger(OverviewHandler.class);
 
-    private record Data(
+    record Data(
             List<Tenant> tenants,
             Map<String, ResourceGroup> groups,
             List<QuotaOverride> overrides,
@@ -51,9 +55,17 @@ public final class OverviewHandler
 
     private record Answer(JsonNode json, String error) {}
 
+    private record CachedOverview(long expiresAtNanos, Map<String, Object> payload) {}
+
+    private static final long CACHE_TTL_NS = TimeUnit.SECONDS.toNanos(5);
+    private static final int MAX_CACHE_ENTRIES = 64;
+    private static final int MAX_GATEWAY_CONCURRENCY = 8;
+
     private final Jdbi jdbi;
     private final GatewayClient gateway;
     private final int reloadSeconds;
+    private final ConcurrentHashMap<String, CachedOverview> cache = new ConcurrentHashMap<>();
+    private final Semaphore gatewayPermits = new Semaphore(MAX_GATEWAY_CONCURRENCY);
 
     /**
      * @param reloadSeconds how often the gateways re-read the configuration, shown as "保存后约 N 秒生效"
@@ -70,11 +82,25 @@ public final class OverviewHandler
         router.get("/api/v1/overview", ADMIN, this::overview);
     }
 
+    static String cacheKey(ConsoleUser user, String only)
+    {
+        if (user.platformAdmin()) {
+            return "P:" + (only == null ? "*" : only);
+        }
+        String tenants = user.tenants().stream().sorted().collect(Collectors.joining(","));
+        return "T:" + user.account() + ":[" + tenants + "]:" + (only == null ? "*" : only);
+    }
+
     private Object overview(Request req)
     {
         ConsoleUser user = req.user();
         String only = user.listFilter(req.query("tenant"));
-        Data data = jdbi.withHandle(h -> {
+        return overview(user, only, () -> loadData(user, only));
+    }
+
+    private Data loadData(ConsoleUser user, String only)
+    {
+        return jdbi.withHandle(h -> {
             List<Tenant> tenants = Tenants.all(h).stream()
                     .filter(t -> user.canSee(t.id()) && (only == null || only.equals(t.id())))
                     .toList();
@@ -94,6 +120,17 @@ public final class OverviewHandler
                     counts(h, user.platformAdmin() && only == null ? null : ids),
                     routingMode);
         });
+    }
+
+    Map<String, Object> overview(ConsoleUser user, String only, Supplier<Data> dataLoader)
+    {
+        String cacheKey = cacheKey(user, only);
+        long nowNs = System.nanoTime();
+        CachedOverview cached = cache.get(cacheKey);
+        if (cached != null && nowNs < cached.expiresAtNanos()) {
+            return cached.payload();
+        }
+        Data data = dataLoader.get();
         Instant now = Instant.now();
         List<ResourceGroup> groups = new ArrayList<>(data.groups().values());
         groups.sort(Comparator.comparing(ResourceGroup::tenant).thenComparing((ResourceGroup g) -> !g.isDefault()).thenComparing(ResourceGroup::name));
@@ -101,25 +138,29 @@ public final class OverviewHandler
         List<Map<String, Object>> tenantRows = new ArrayList<>();
         List<Map<String, Object>> groupRows = new ArrayList<>();
         List<Map<String, Object>> poolRows = new ArrayList<>();
+        boolean hadUsageError = false;
         try (ExecutorService calls = Executors.newVirtualThreadPerTaskExecutor()) {
             Map<String, Future<GatewayClient.Result>> tenantUsage = new LinkedHashMap<>();
             for (Tenant t : data.tenants()) {
-                tenantUsage.put(t.id(), calls.submit(() -> gateway.get("/uqp/v1/usage?tenant=" + GatewayClient.encode(t.id()))));
+                tenantUsage.put(t.id(), calls.submit(() -> boundedGatewayGet("/uqp/v1/usage?tenant=" + GatewayClient.encode(t.id()))));
             }
             Map<String, Future<GatewayClient.Result>> groupUsage = new LinkedHashMap<>();
             for (ResourceGroup g : groups) {
-                groupUsage.put(g.name(), calls.submit(() -> gateway.get("/uqp/v1/usage?rg=" + GatewayClient.encode(g.name()))));
+                groupUsage.put(g.name(), calls.submit(() -> boundedGatewayGet("/uqp/v1/usage?rg=" + GatewayClient.encode(g.name()))));
             }
             Map<String, Future<GatewayClient.Result>> poolUsage = new LinkedHashMap<>();
             for (Map<String, Object> pool : data.sparkPools()) {
                 String name = pool.get("name").toString();
-                poolUsage.put(name, calls.submit(() -> gateway.get("/uqp/v1/usage?sparkPool=" + GatewayClient.encode(name))));
+                poolUsage.put(name, calls.submit(() -> boundedGatewayGet("/uqp/v1/usage?sparkPool=" + GatewayClient.encode(name))));
             }
 
             for (Tenant t : data.tenants()) {
                 Answer answer = await(tenantUsage.get(t.id()));
                 JsonNode json = answer.json();
                 boolean known = json != null && json.has("trinoConcurrency") && json.has("sparkConcurrency");
+                if (answer.error() != null || !known) {
+                    hadUsageError = true;
+                }
                 Map<String, Object> row = new LinkedHashMap<>();
                 row.put("id", t.id());
                 row.put("name", t.name());
@@ -135,10 +176,14 @@ public final class OverviewHandler
             for (ResourceGroup g : groups) {
                 ResourceGroupMatcher.Applied applied = ResourceGroupMatcher.applyOverrides(g, data.overrides(), null, now);
                 Answer answer = await(groupUsage.get(g.name()));
+                if (answer.error() != null) {
+                    hadUsageError = true;
+                }
                 Map<String, Object> row = new LinkedHashMap<>();
                 row.put("name", g.name());
                 row.put("tenant", g.tenant());
                 row.put("isDefault", g.isDefault());
+                row.put("sparkPool", g.sparkPool());
                 row.put("limits", Governance.limitsJson(g));
                 row.put("effectiveLimits", Governance.limitsJson(applied.effective()));
                 row.put("activeOverrideIds", applied.overrideIds());
@@ -149,6 +194,9 @@ public final class OverviewHandler
             for (Map<String, Object> pool : data.sparkPools()) {
                 String name = pool.get("name").toString();
                 Answer answer = await(poolUsage.get(name));
+                if (answer.error() != null) {
+                    hadUsageError = true;
+                }
                 int max = Rows.intOr(pool.get("max_concurrency"), 0);
                 Map<String, Object> row = new LinkedHashMap<>();
                 row.put("name", name);
@@ -167,8 +215,33 @@ public final class OverviewHandler
         out.put("sparkPools", poolRows);
         out.put("counts", data.counts());
         out.put("pendingApprovals", data.counts().get("pendingApprovals"));
+        out.put("deliveryPendingApprovals", data.counts().get("deliveryPendingApprovals"));
         out.put("trinoRoutingMode", data.trinoRoutingMode());
+        if (!hadUsageError) {
+            if (cache.size() >= MAX_CACHE_ENTRIES) {
+                long t = System.nanoTime();
+                cache.entrySet().removeIf(e -> t >= e.getValue().expiresAtNanos());
+                if (cache.size() >= MAX_CACHE_ENTRIES) {
+                    cache.clear();
+                }
+            }
+            cache.put(cacheKey, new CachedOverview(System.nanoTime() + CACHE_TTL_NS, out));
+        }
         return out;
+    }
+
+    private GatewayClient.Result boundedGatewayGet(String path)
+            throws IOException, InterruptedException
+    {
+        if (!gatewayPermits.tryAcquire(2, TimeUnit.SECONDS)) {
+            throw new IOException("网关用量探测并发已达上限，请稍后再试");
+        }
+        try {
+            return gateway.get(path);
+        }
+        finally {
+            gatewayPermits.release();
+        }
     }
 
     /** Counts of the whole platform (tenants null), or of the given tenants' accounts and raises. */
@@ -185,8 +258,9 @@ public final class OverviewHandler
                   (SELECT COUNT(*) FROM uqp_datasource) AS data_sources,
                   (SELECT COUNT(*) FROM uqp_quota_override o LEFT JOIN uqp_resource_group g ON g.name = o.resource_group
                     WHERE o.expires_at > (CURRENT_TIMESTAMP(3) AT TIME ZONE 'UTC')%s) AS active_overrides,
-                  (SELECT COUNT(*) FROM uqp_approval_request a WHERE a.status = 'PENDING'%s) AS pending_approvals
-                """.formatted(accounts, accounts, raises, approvals));
+                  (SELECT COUNT(*) FROM uqp_approval_request a WHERE a.status = 'PENDING'%s) AS pending_approvals,
+                  (SELECT COUNT(*) FROM uqp_approval_request a WHERE a.status = 'DELIVERY_PENDING'%s) AS delivery_pending_approvals
+                """.formatted(accounts, accounts, raises, approvals, approvals));
         if (tenants != null) {
             query.bindList("t", tenants.isEmpty() ? List.of("") : List.copyOf(tenants));
         }
@@ -197,6 +271,7 @@ public final class OverviewHandler
         counts.put("dataSources", Rows.longOrNull(row.get("data_sources")));
         counts.put("activeOverrides", Rows.longOrNull(row.get("active_overrides")));
         counts.put("pendingApprovals", Rows.longOrNull(row.get("pending_approvals")));
+        counts.put("deliveryPendingApprovals", Rows.longOrNull(row.get("delivery_pending_approvals")));
         return counts;
     }
 
@@ -204,6 +279,9 @@ public final class OverviewHandler
     {
         Map<String, Object> m = new LinkedHashMap<>();
         m.put("concurrency", json.path("groupConcurrency").asLong(0));
+        m.put("trinoConcurrency", json.path("trinoGroupConcurrency").asLong(0));
+        m.put("sparkConcurrency", json.path("sparkGroupConcurrency").asLong(0));
+        m.put("dbConcurrency", json.path("dbGroupConcurrency").asLong(0));
         m.put("cpu1dMs", json.path("cpu1dMs").asLong(0));
         m.put("cpu7dMs", json.path("cpu7dMs").asLong(0));
         m.put("spark1dMs", json.path("spark1dMs").asLong(0));

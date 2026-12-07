@@ -19,7 +19,6 @@ import org.junit.jupiter.api.io.TempDir;
 
 import java.io.IOException;
 import java.net.URI;
-import java.net.URISyntaxException;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
@@ -42,15 +41,15 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
- * Every API call the UI makes (in app.js and the modules it loads) must reach a route of the real console with the same method, and only
+ * Every API call the UI makes (in web/src/App.tsx and the modules it loads) must reach a route of the real console with the same method, and only
  * routes a console session may call: the pages work against the final API, never against an internal endpoint.
  */
 class UiApiContractTest
 {
-    private static final Pattern API_CALL = Pattern.compile("api\\.(get|post|put|del)\\(\\s*(['`])((?:(?!\\2).)*)\\2");
-    private static final Pattern RAW_CALL = Pattern.compile("request\\(\\s*'(GET|POST|PUT|DELETE)'\\s*,\\s*(['`])((?:(?!\\2).)*)\\2");
-    /** {@code import ... from './x.js'} and {@code import('./pages/x.js')}. */
-    private static final Pattern IMPORT = Pattern.compile("(?:\\bfrom\\s*|\\bimport\\s*\\(\\s*)'(\\.{1,2}/[^']+\\.js)'");
+    private static final Pattern API_CALL = Pattern.compile("api\\.(get|post|put|del)(?:<[^>()]*>)?\\(\\s*(['`])((?:(?!\\2).)*)\\2");
+    private static final Pattern RAW_CALL = Pattern.compile("request(?:<[^>()]*>)?\\(\\s*'(GET|POST|PUT|DELETE)'\\s*,\\s*(['`])((?:(?!\\2).)*)\\2");
+    /** {@code import ... from './x'} and {@code import('./pages/XPage')}. */
+    private static final Pattern IMPORT = Pattern.compile("(?:\\bfrom\\s*|\\bimport\\s*\\(\\s*)'(\\.{1,2}/[^']+)'");
     private static final HttpClient CLIENT = HttpClient.newBuilder().version(HttpClient.Version.HTTP_1_1).build();
 
     @TempDir
@@ -82,15 +81,48 @@ class UiApiContractTest
                 HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
     }
 
+    static Path uiSourceRoot()
+    {
+        for (Path candidate : List.of(Path.of("web/src"), Path.of("uqp-console/web/src"))) {
+            if (Files.isDirectory(candidate)) {
+                return candidate.toAbsolutePath().normalize();
+            }
+        }
+        throw new IllegalStateException("Cannot locate React web/src directory from " + Path.of("").toAbsolutePath());
+    }
+
+    private static Path resolveModule(Path fromFile, String specifier)
+    {
+        if (specifier.endsWith(".css")) {
+            return null;
+        }
+        Path base = fromFile.getParent().resolve(specifier).normalize();
+        if (Files.isRegularFile(base)) {
+            return base;
+        }
+        for (String ext : List.of(".tsx", ".ts")) {
+            Path withExt = fromFile.getParent().resolve(specifier + ext).normalize();
+            if (Files.isRegularFile(withExt)) {
+                return withExt;
+            }
+        }
+        for (String idx : List.of("index.tsx", "index.ts")) {
+            Path idxPath = base.resolve(idx).normalize();
+            if (Files.isRegularFile(idxPath)) {
+                return idxPath;
+            }
+        }
+        throw new AssertionError(fromFile + " imports a missing module " + specifier);
+    }
+
     /**
-     * The modules the UI can load: app.js and everything it imports, statically or as a page. A page that app.js does
-     * not route to yet makes no calls, so it is checked once it is wired in.
+     * The modules the UI can load: App.tsx and everything it imports, statically or as a lazy page.
      */
-    static List<Path> uiModules(Path ui)
+    static List<Path> uiModules(Path src)
             throws IOException
     {
         Set<Path> seen = new TreeSet<>();
-        Deque<Path> todo = new ArrayDeque<>(List.of(ui.resolve("app.js").normalize()));
+        Deque<Path> todo = new ArrayDeque<>(List.of(src.resolve("App.tsx").normalize()));
         while (!todo.isEmpty()) {
             Path file = todo.poll();
             if (!seen.add(file)) {
@@ -98,23 +130,24 @@ class UiApiContractTest
             }
             Matcher m = IMPORT.matcher(Files.readString(file, StandardCharsets.UTF_8));
             while (m.find()) {
-                Path target = file.getParent().resolve(m.group(1)).normalize();
-                assertTrue(Files.isRegularFile(target), file + " imports a missing module " + m.group(1));
-                todo.add(target);
+                Path target = resolveModule(file, m.group(1));
+                if (target != null) {
+                    todo.add(target);
+                }
             }
         }
         return List.copyOf(seen);
     }
 
     static List<Call> uiCalls()
-            throws IOException, URISyntaxException
+            throws IOException
     {
-        Path ui = Path.of(UiApiContractTest.class.getClassLoader().getResource("ui").toURI());
+        Path src = uiSourceRoot();
         List<Call> calls = new ArrayList<>();
-        for (Path file : uiModules(ui)) {
-            String js = Files.readString(file, StandardCharsets.UTF_8);
-            String name = ui.relativize(file).toString().replace('\\', '/');
-            Matcher m = API_CALL.matcher(js);
+        for (Path file : uiModules(src)) {
+            String tsx = Files.readString(file, StandardCharsets.UTF_8);
+            String name = src.relativize(file).toString().replace('\\', '/');
+            Matcher m = API_CALL.matcher(tsx);
             while (m.find()) {
                 String method = switch (m.group(1)) {
                     case "get" -> "GET";
@@ -124,7 +157,7 @@ class UiApiContractTest
                 };
                 calls.add(new Call(name, method, path(m.group(3))));
             }
-            Matcher raw = RAW_CALL.matcher(js);
+            Matcher raw = RAW_CALL.matcher(tsx);
             while (raw.find()) {
                 calls.add(new Call(name, raw.group(1), path(raw.group(3))));
             }
@@ -218,7 +251,7 @@ class UiApiContractTest
             }
             HttpResponse<String> index = send(client.getOrigin(), "GET", "/ui/");
             assertEquals(200, index.statusCode());
-            assertTrue(index.body().contains("<script type=\"module\" src=\"app.js\">"), index.body());
+            assertTrue(index.body().contains("<script type=\"module\"") && index.body().contains("/ui/assets/"), index.body());
             assertEquals(200, send(client.getOrigin(), "GET", "/healthz").statusCode());
             // An anonymous caller reaches neither the API nor the internal endpoints.
             assertEquals("LOGIN_REQUIRED", Json.tryParse(send(client.getOrigin(), "GET", "/api/v1/tenants").body()).path("code").asText());
@@ -230,28 +263,30 @@ class UiApiContractTest
     void theScanCoversEveryPageTheAppRoutesTo()
             throws Exception
     {
-        Path ui = Path.of(UiApiContractTest.class.getClassLoader().getResource("ui").toURI());
-        List<Path> modules = uiModules(ui);
-        Matcher page = Pattern.compile("import\\('\\./(pages/[^']+\\.js)'\\)").matcher(Files.readString(ui.resolve("app.js"), StandardCharsets.UTF_8));
+        Path src = uiSourceRoot();
+        List<Path> modules = uiModules(src);
+        Matcher page = Pattern.compile("import\\('\\./(pages/[^']+)'\\)").matcher(Files.readString(src.resolve("App.tsx"), StandardCharsets.UTF_8));
         int pages = 0;
         while (page.find()) {
             pages++;
-            assertTrue(modules.contains(ui.resolve(page.group(1)).normalize()), page.group(1) + " is routed but not scanned");
+            Path target = resolveModule(src.resolve("App.tsx"), "./" + page.group(1));
+            assertTrue(modules.contains(target), page.group(1) + " is routed but not scanned");
         }
-        assertTrue(pages >= 12, "the console's pages are routed from app.js: " + pages);
-        assertTrue(modules.contains(ui.resolve("components/form.js").normalize()), "modules the pages import are scanned too");
+        assertTrue(pages >= 18, "the console's pages are routed from App.tsx: " + pages);
+        assertTrue(modules.contains(src.resolve("components/FormFields.tsx").normalize()), "modules the pages import are scanned too");
     }
 
     @Test
     void theUiBuildsNoHtmlFromStrings()
             throws Exception
     {
-        Path ui = Path.of(UiApiContractTest.class.getClassLoader().getResource("ui").toURI());
-        try (Stream<Path> files = Files.walk(ui)) {
-            for (Path file : files.filter(f -> f.toString().endsWith(".js")).toList()) {
-                String js = Files.readString(file, StandardCharsets.UTF_8);
-                assertTrue(!js.contains(".innerHTML") && !js.contains(".outerHTML") && !js.contains("insertAdjacentHTML("),
-                        file + " must build the DOM with textContent / nodes only");
+        Path src = uiSourceRoot();
+        try (Stream<Path> files = Files.walk(src)) {
+            for (Path file : files.filter(f -> f.toString().endsWith(".ts") || f.toString().endsWith(".tsx")).toList()) {
+                String code = Files.readString(file, StandardCharsets.UTF_8);
+                assertTrue(!code.contains(".innerHTML") && !code.contains(".outerHTML") && !code.contains("insertAdjacentHTML(")
+                                && !code.contains("dangerouslySetInnerHTML"),
+                        file + " must build the UI with React JSX / text nodes only");
             }
         }
     }

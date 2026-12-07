@@ -47,11 +47,15 @@ class GatewayKeyStoreTest
         current.writePublicKey(dir);
         GatewayKeyStore store = new GatewayKeyStore(dir);
         assertEquals(2, store.reload());
-        assertNotNull(store.verify(old.sign("alice")));
+        String oldToken = old.sign("alice");
+        assertNotNull(store.verify(oldToken));
+        // Repeated verification hits the verified-token cache
+        assertEquals("alice", store.verify(oldToken).getSubject());
 
         Files.delete(dir.resolve("k1.pem"));
         assertEquals(1, store.reload());
-        assertNull(store.verify(old.sign("alice")));
+        // Cache is invalidated when keys reload so retired keys are rejected immediately
+        assertNull(store.verify(oldToken));
         assertNotNull(store.verify(current.sign("alice")));
     }
 

@@ -43,10 +43,11 @@ public class JdbcConnectionManager
 
     private static final int OAUTH2_ROUTING_SWEEP_BATCH_SIZE = 10_000;
     private static final int OAUTH2_ROUTING_SWEEP_MAX_BATCHES = 100;
+    static final int DEFAULT_MAX_POOL_SIZE = 20;
+    static final long DEFAULT_CONNECTION_TIMEOUT_MS = 3_000L;
     // Default of http-server.authentication.oauth2.challenge-timeout in Trino
     private static final Duration TRINO_OAUTH2_CHALLENGE_TIMEOUT = new Duration(15, TimeUnit.MINUTES);
 
-    private final Jdbi jdbi;
     private final DataStoreConfiguration configuration;
     @Nullable
     private final JdbcUrlDialect oauth2RoutingDialect;
@@ -75,19 +76,14 @@ public class JdbcConnectionManager
         this.configuration = requireNonNull(configuration, "configuration is null");
         // Only resolved when OAuth2 routing is enabled, so other JDBC URLs still work with migrations disabled
         oauth2RoutingDialect = oauth2RoutingEnabled ? JdbcUrlDialect.forJdbcUrl(configuration.getJdbcUrl()) : null;
-        jdbi = Jdbi.create(configuration.getJdbcUrl(), configuration.getUser(), configuration.getPassword())
-                .installPlugin(new SqlObjectPlugin())
-                .registerRowMapper(new RecordAndAnnotatedConstructorMapper());
         cleanupTask = startCleanUps();
         oauth2RoutingSweepTask = oauth2RoutingEnabled ? startOAuth2RoutingSweep() : null;
     }
 
     public Jdbi getJdbi()
     {
-        Integer maxPoolSize = configuration.getMaxPoolSize();
-        if (maxPoolSize == null) {
-            return jdbi;
-        }
+        Integer configuredMaxPoolSize = configuration.getMaxPoolSize();
+        int maxPoolSize = configuredMaxPoolSize != null ? configuredMaxPoolSize : DEFAULT_MAX_POOL_SIZE;
 
         return Jdbi.create(getOrCreateDataSource(maxPoolSize))
                 .installPlugin(new SqlObjectPlugin())
@@ -186,10 +182,11 @@ public class JdbcConnectionManager
         hikariConfig.setJdbcUrl(configuration.getJdbcUrl());
         hikariConfig.setUsername(configuration.getUser());
         hikariConfig.setPassword(configuration.getPassword());
-        if (configuration.getDriver() != null) {
+        if (configuration.getDriver() != null && !configuration.getDriver().isBlank()) {
             hikariConfig.setDriverClassName(configuration.getDriver());
         }
         hikariConfig.setMaximumPoolSize(maxPoolSize);
+        hikariConfig.setConnectionTimeout(DEFAULT_CONNECTION_TIMEOUT_MS);
         if (configuration.getKeepaliveTime() != null) {
             hikariConfig.setKeepaliveTime(configuration.getKeepaliveTime().toMillis());
         }
@@ -199,6 +196,12 @@ public class JdbcConnectionManager
         hikariConfig.setPoolName("trino-gateway");
 
         dataSource = new HikariDataSource(hikariConfig);
+        return dataSource;
+    }
+
+    @VisibleForTesting
+    synchronized HikariDataSource getDataSource()
+    {
         return dataSource;
     }
 

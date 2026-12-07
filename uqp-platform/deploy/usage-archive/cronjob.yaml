@@ -10,6 +10,7 @@ spec:
   jobTemplate:
     spec:
       backoffLimit: 2
+      activeDeadlineSeconds: 1800
       template:
         metadata:
           labels:
@@ -34,6 +35,8 @@ spec:
                 - local[2]
                 - --driver-memory
                 - 1536m
+                - --conf
+                - spark.driver.extraJavaOptions=-XX:+UseG1GC -XX:+ExitOnOutOfMemoryError
                 - --properties-file
                 - /etc/uqp/archive/spark-defaults.conf
                 - --conf
@@ -81,5 +84,7 @@ spec:
             - name: settings
               secret:
                 secretName: uqp-usage-archive-config
+                defaultMode: 0440
             - name: scratch
-              emptyDir: {}
+              emptyDir:
+                sizeLimit: 2Gi

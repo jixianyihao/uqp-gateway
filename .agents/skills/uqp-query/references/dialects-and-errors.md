@@ -10,7 +10,7 @@
 | --- | --- | --- | --- |
 | **Trino**（`trino`） | `SHOW CATALOGS`、`SHOW SCHEMAS FROM <cat>`、`SHOW TABLES FROM <cat>.<sch>`、`DESCRIBE <cat>.<sch>.<tbl>`、`system.jdbc` / `system.metadata` | `catalog.schema.table` 或配合 `--cid`/`--schema` | `--agent`/`--read-only` 拒一切写语句；不支持跨数据源（不同 `cid`）联查（`CROSS_DATASOURCE`）；客户端不可调高网关下发的 `X-Trino-Session` 上限 |
 | **MySQL / Doris**（`mysql` / `doris`） | `SHOW DATABASES`、`SHOW SCHEMAS`、`SHOW TABLES FROM <db>`、`SHOW COLUMNS FROM <db>.<tbl>`、`SHOW CREATE TABLE <db>.<tbl>`、`DESCRIBE <db>.<tbl>`、`SELECT ... FROM information_schema.tables/columns` | **必须**写 `<db>.<table>` 或传 `--schema <db>` | 拒绝 `SHOW TABLES IN <db>`（改用 `FROM`）；拒绝 `USE`、`SET`、`TABLE t`；拒绝访问系统库 `mysql`/`performance_schema`/`sys`/`__internal_schema`；拒绝查 `information_schema.processlist`、`user_privileges` 等敏感视图 |
-| **Spark**（`spark`） | `DESCRIBE <db>.<table>`、`EXPLAIN SELECT ...` | **必须**写 `<db>.<table>` 或传 `--schema <db>` | `SHOW DATABASES`/`SHOW TABLES` 在 sqlglot Spark 解析下为 `Command` 会报 `UNSUPPORTED_STATEMENT`；拒绝 `USE`、`SET`、`TABLE t`、会话级临时表/临时视图 |
+| **Spark**（`spark`） | `SHOW DATABASES`、`SHOW TABLES`、`DESCRIBE <db>.<table>` | **必须**写 `<db>.<table>` 或传 `--schema <db>` | 拒绝 `EXPLAIN SELECT ...`（`UNSUPPORTED_STATEMENT`）、`USE`、`SET`、`TABLE t`、会话级临时表/临时视图 |
 | **ClickHouse**（`clickhouse`） | `DESCRIBE <db>.<table>`、`SELECT ... FROM information_schema.tables` | **必须**写 `<db>.<table>` 或传 `--schema <db>` | 拒绝访问 `system` 库；拒绝 `x IN t` / `x IN f(...)`（需改写为 `x IN (SELECT ... FROM db.t)`）；拒绝 `USE`、`SET` |
 
 **所有非 Trino 引擎通用限制**：
@@ -31,6 +31,7 @@
 | `BD_CLI_SERVER` | UQP 分析网关 HTTPS 地址 |
 | `BD_CLI_TOKEN` | 访问 Token（个人 SSO Token 或服务账号 Token） |
 | `BD_CLI_CA_FILE` | 额外信任的 PEM CA 文件路径（默认自动加载内置 CA 及 `/etc/uqp/ca/ca.crt`） |
+| `BD_CLI_MAX_SPILL_BYTES` | `--agent` 结果溢写文件上限（默认 `16 MiB`，超限时自动取消查询并置 `rowCount: null`） |
 
 ### 常用查询选项
 | 选项 | 说明 |
@@ -50,9 +51,9 @@
 - `bd-cli history --output-format JSON [--cid <cid>] [--status ok|fail] [--search <words>] [--limit 20]`
 - `bd-cli history top --output-format JSON [--cid <cid>] [--table <table>] [--days 30] [--limit 10]`
 - `bd-cli history export <file>` / `bd-cli history import <file>`
-- `bd-cli save <name> --from <id>` 或 `bd-cli save <name> --sql "<SQL>" [--cid <cid>] [--schema <db>] [--desc "..."] [--tags "..."]`
-- `bd-cli run <name> [--var k=v ...] [--dry-run] --agent`
-- `bd-cli rerun <id> [--dry-run] --agent`
+- `bd-cli save <name> --from <id>` 或 `bd-cli save <name> --sql '<SQL>' [--cid <cid> | --catalog <cat>] [--schema <db>] [--desc "..."] [--tags "..."]`
+- `bd-cli run <name> [--cid <cid> | --catalog <cat>] [--var k=v ...] [--dry-run] --agent`
+- `bd-cli rerun <id> [--cid <cid> | --catalog <cat>] [--dry-run] --agent`
 
 ---
 
@@ -65,7 +66,7 @@
 | `PARSE_INCOMPLETE`（400） | 表未写库名且无 `--schema`，或语句无法完整解析 | 补全 `<db>.<table>` 或加 `--schema <db>` 后重试 |
 | `PARSE_ERROR`（400） | SQL 语法不符合目标引擎方言 | 对照 `bd-cli catalogs` 里的 `dialect` 修正语法（如 MySQL 用 `SHOW TABLES FROM <db>`） |
 | `MULTI_STATEMENT`（400） | 一次提交了多条 SQL | 拆分成多次单独 `--execute` 调用 |
-| `UNSUPPORTED_STATEMENT`（400） | 语句类型被网关安全策略拒绝（如 Spark `SHOW DATABASES`、非 Trino `USE`/`SET`） | 改用允许的元数据查询或 `--cid`/`--schema` 参数 |
+| `UNSUPPORTED_STATEMENT`（400） | 语句类型被网关安全策略拒绝（如 Spark `EXPLAIN SELECT`、非 Trino `USE`/`SET`） | 改用允许的只读/元数据查询或 `--cid`/`--schema` 参数 |
 | `SYSTEM_TABLE_DENIED`（400） | 访问了被禁系统库或敏感 `information_schema` 视图 | 改查业务表或允许的 `information_schema.tables` / `columns` |
 | `CROSS_DATASOURCE`（400） | 一条 SQL 跨了不同 `cid` 的 catalog | 拆分到各自 `cid` 分别查询，在本地/应用层关联 |
 | `CATALOG_NOT_FOUND`（400） | `cid` 或 catalog 未登记/已停用 | 重跑 `bd-cli catalogs --output-format JSON` 核对有效 `cid` |

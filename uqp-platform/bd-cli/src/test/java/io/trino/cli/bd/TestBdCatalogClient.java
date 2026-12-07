@@ -9,7 +9,10 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
+import java.io.ByteArrayInputStream;
+import java.io.IOException;
 import java.net.URI;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
@@ -18,6 +21,7 @@ import java.util.Optional;
 import java.util.function.Supplier;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class TestBdCatalogClient
 {
@@ -141,6 +145,27 @@ class TestBdCatalogClient
         Path plain = BdCatalogClient.cacheFile(URI.create("http://analytics.example"));
         assertThat(BdCatalogClient.cacheFile(URI.create("http://ANALYTICS.EXAMPLE:80/"))).isEqualTo(plain);
         assertThat(plain).isNotEqualTo(secure);
+    }
+
+    @Test
+    void readBodyAndFetchCapResponseSize()
+            throws Exception
+    {
+        byte[] exact = "abcd".getBytes(StandardCharsets.UTF_8);
+        assertThat(BdCatalogClient.readBody(new ByteArrayInputStream(exact), exact.length, 4)).isEqualTo("abcd");
+        assertThatThrownBy(() -> BdCatalogClient.readBody(new ByteArrayInputStream(exact), 5, 4))
+                .isInstanceOf(IOException.class)
+                .hasMessageContaining("过大");
+        assertThatThrownBy(() -> BdCatalogClient.readBody(new ByteArrayInputStream("abcde".getBytes(StandardCharsets.UTF_8)), -1, 4))
+                .isInstanceOf(IOException.class)
+                .hasMessageContaining("过大");
+
+        try (FakeGateway gateway = new FakeGateway()) {
+            gateway.catalogsBody = "[" + " ".repeat(BdCatalogClient.MAX_RESPONSE_BYTES + 16) + "]";
+            assertThatThrownBy(() -> BdCatalogClient.fetch(uri(gateway)))
+                    .isInstanceOf(IOException.class)
+                    .hasMessageContaining("过大");
+        }
     }
 
     private static TrinoUri uri(FakeGateway gateway)

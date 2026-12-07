@@ -20,9 +20,12 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Clock;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 import java.util.Set;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
@@ -64,13 +67,31 @@ class StaticFilesTest
             assertEquals("DENY", index.headers().firstValue("X-Frame-Options").orElse(""));
             assertEquals("nosniff", index.headers().firstValue("X-Content-Type-Options").orElse(""));
 
-            for (String js : List.of("/ui/app.js", "/ui/pages/overview.js", "/ui/components/form.js")) {
+            Matcher scripts = Pattern.compile("<script[^>]+src=\"(/ui/assets/[^\"]+\\.js)\"").matcher(index.body());
+            List<String> jsPaths = new ArrayList<>();
+            while (scripts.find()) {
+                jsPaths.add(scripts.group(1));
+            }
+            assertTrue(!jsPaths.isEmpty(), "index.html should reference at least one built JS bundle");
+            for (String js : jsPaths) {
                 HttpResponse<String> r = get(client.getOrigin(), js);
                 assertEquals(200, r.statusCode(), js);
                 assertEquals("text/javascript;charset=utf-8", r.headers().firstValue("Content-Type").orElse("").replace(" ", "").toLowerCase(Locale.ROOT), js);
                 assertEquals("no-cache", r.headers().firstValue("Cache-Control").orElse(""), js);
             }
-            assertEquals("text/css;charset=utf-8", get(client.getOrigin(), "/ui/app.css").headers().firstValue("Content-Type").orElse("").replace(" ", "").toLowerCase(Locale.ROOT));
+
+            Matcher styles = Pattern.compile("<link[^>]+href=\"(/ui/assets/[^\"]+\\.css)\"").matcher(index.body());
+            List<String> cssPaths = new ArrayList<>();
+            while (styles.find()) {
+                cssPaths.add(styles.group(1));
+            }
+            assertTrue(!cssPaths.isEmpty(), "index.html should reference at least one built CSS bundle");
+            for (String css : cssPaths) {
+                HttpResponse<String> r = get(client.getOrigin(), css);
+                assertEquals(200, r.statusCode(), css);
+                assertEquals("text/css;charset=utf-8", r.headers().firstValue("Content-Type").orElse("").replace(" ", "").toLowerCase(Locale.ROOT), css);
+                assertEquals("no-cache", r.headers().firstValue("Cache-Control").orElse(""), css);
+            }
         });
     }
 

@@ -85,7 +85,7 @@ class TestUsageStore
         return new MeterEvent(queryId, MeterEvent.CPU, "rg_default", "alice", "", ms, end);
     }
 
-    // Seeds what the gateway's bind leaves behind for a running query, as written before tenants.
+    // Seeds what the gateway's bind leaves behind for a running query, as written before per-engine keys.
     private void bindLikeTheGateway(String queryId, String rg, String account, String pool)
     {
         redis.hset(slotKey(queryId), Map.of("rg", rg, "acct", account, "pool", pool));
@@ -96,10 +96,21 @@ class TestUsageStore
         }
     }
 
-    // Same, with the tenant and the engine whose quota the query counts against (trino or spark).
-    private void bindLikeTheGateway(String queryId, String rg, String account, String tenant, String engine, String pool)
+    // Seeds what the per-engine gateway bind writes for a running query.
+    private void bindPerEngine(String queryId, String rg, String rgEngine, String account, String pool)
     {
-        bindLikeTheGateway(queryId, rg, account, pool);
+        redis.hset(slotKey(queryId), Map.of("rg", rg, "acct", account, "pool", pool, "rgEngine", rgEngine));
+        redis.zadd(rgSetKey(rg, rgEngine), SLOT_EXPIRY, queryId);
+        redis.zadd(accountSetKey(rg, rgEngine, account), SLOT_EXPIRY, queryId);
+        if (!pool.isEmpty()) {
+            redis.zadd(poolSetKey(pool), SLOT_EXPIRY, queryId);
+        }
+    }
+
+    // Same, with the tenant and the engine whose quota the query counts against (trino or spark).
+    private void bindPerEngine(String queryId, String rg, String rgEngine, String account, String tenant, String engine, String pool)
+    {
+        bindPerEngine(queryId, rg, rgEngine, account, pool);
         redis.hset(slotKey(queryId), Map.of("tenant", tenant, "engine", engine));
         redis.zadd(tenantSetKey(tenant, engine), SLOT_EXPIRY, queryId);
     }
@@ -228,8 +239,8 @@ class TestUsageStore
     @Test
     void releasesTheSlotTheGatewayHolds()
     {
-        bindLikeTheGateway("q2", "rg_default", "alice", "pool-b");
-        bindLikeTheGateway("q-other", "rg_default", "alice", "pool-b");
+        bindPerEngine("q2", "rg_default", "spark", "alice", "pool-b");
+        bindPerEngine("q-other", "rg_default", "spark", "alice", "pool-b");
         redis.zadd(poolSetKey("pool-a"), SLOT_EXPIRY, "q2-not-here");
 
         MeterEvent spark = new MeterEvent("q2", MeterEvent.SPARK, "rg_default", "alice", "", 7_200_000, NOW);
@@ -237,7 +248,7 @@ class TestUsageStore
 
         assertEquals(UsageStore.Status.METERED, r.status());
         assertTrue(r.slotReleased());
-        for (String set : List.of(rgSetKey("rg_default"), accountSetKey("rg_default", "alice"), poolSetKey("pool-b"))) {
+        for (String set : List.of(rgSetKey("rg_default", "spark"), accountSetKey("rg_default", "spark", "alice"), poolSetKey("pool-b"))) {
             assertNull(redis.zscore(set, "q2"), set);
             assertNotNull(redis.zscore(set, "q-other"), set);
         }
@@ -263,11 +274,12 @@ class TestUsageStore
     @Test
     void dbAdapterRecordsReleaseWithoutUsage()
     {
-        bindLikeTheGateway("q4", "rg_default", "alice", "");
+        bindPerEngine("q4", "rg_default", "db", "alice", "");
         UsageStore.Result r = apply(new MeterEvent("q4", MeterEvent.NONE, "rg_default", "alice", "", 0, NOW));
 
         assertTrue(r.slotReleased());
-        assertNull(redis.zscore(rgSetKey("rg_default"), "q4"));
+        assertNull(redis.zscore(rgSetKey("rg_default", "db"), "q4"));
+        assertNull(redis.zscore(accountSetKey("rg_default", "db", "alice"), "q4"));
         assertTrue(redis.keys("uqp:usage:*").isEmpty());
         assertTrue(redis.keys("uqp:metered:*").isEmpty());
     }
@@ -285,12 +297,12 @@ class TestUsageStore
     void completionWithoutTheSlotRecordReleasesTheEventSets()
     {
         MeterEvent spark = new MeterEvent("q6", MeterEvent.SPARK, "rg_default", "alice", "pool-c", 1_000, NOW);
-        bindLikeTheGateway("q6", "rg_default", "alice", "pool-c");
+        bindPerEngine("q6", "rg_default", "spark", "alice", "pool-c");
         redis.del(slotKey("q6"));
 
         assertEquals(UsageStore.Status.METERED, apply(spark).status());
-        assertNull(redis.zscore(rgSetKey("rg_default"), "q6"));
-        assertNull(redis.zscore(accountSetKey("rg_default", "alice"), "q6"));
+        assertNull(redis.zscore(rgSetKey("rg_default", "spark"), "q6"));
+        assertNull(redis.zscore(accountSetKey("rg_default", "spark", "alice"), "q6"));
         assertNull(redis.zscore(poolSetKey("pool-c"), "q6"));
 
         assertEquals(UsageStore.Status.DUPLICATE, apply(spark).status());
@@ -303,11 +315,11 @@ class TestUsageStore
     {
         String qid = "q-retry";
         MeterEvent event = cpu(qid, usageMs, NOW);
-        bindLikeTheGateway(qid, "rg_vip", "bob", "bi", "spark", "pool-b");
+        bindPerEngine(qid, "rg_vip", "spark", "bob", "bi", "spark", "pool-b");
         redis.expire(slotKey(qid), 360);
         String tenantSet = tenantSetKey("bi", "spark");
-        String eventGroup = rgSetKey(event.resourceGroup());
-        String eventAccount = accountSetKey(event.resourceGroup(), event.account());
+        String eventGroup = rgSetKey(event.resourceGroup(), "trino");
+        String eventAccount = accountSetKey(event.resourceGroup(), "trino", event.account());
         redis.zadd(eventGroup, SLOT_EXPIRY, qid);
         redis.zadd(eventAccount, SLOT_EXPIRY, qid);
 
@@ -325,7 +337,7 @@ class TestUsageStore
             UsageStore firstAttempt = new UsageStore(interrupted);
             assertThrows(JedisConnectionException.class, () -> firstAttempt.apply(event, TODAY, expireAt(TODAY, CST)));
         }
-        assertEquals(Map.of("rg", "rg_vip", "acct", "bob", "pool", "pool-b", "tenant", "bi", "engine", "spark", "releasing", "1"),
+        assertEquals(Map.of("rg", "rg_vip", "acct", "bob", "pool", "pool-b", "tenant", "bi", "engine", "spark", "rgEngine", "spark", "releasing", "1"),
                 redis.hgetAll(slotKey(qid)));
         assertEquals(360, redis.ttl(slotKey(qid)));
         assertEquals("1", redis.get(tombstoneKey(qid)));
@@ -334,7 +346,7 @@ class TestUsageStore
 
         UsageStore.Status status = usageMs == 0 ? UsageStore.Status.NOT_METERED : UsageStore.Status.METERED;
         assertEquals(new UsageStore.Result(status, true), apply(event));
-        for (String set : List.of(tenantSet, poolSetKey("pool-b"), rgSetKey("rg_vip"), accountSetKey("rg_vip", "bob"), eventGroup, eventAccount)) {
+        for (String set : List.of(tenantSet, poolSetKey("pool-b"), rgSetKey("rg_vip", "spark"), accountSetKey("rg_vip", "spark", "bob"), eventGroup, eventAccount)) {
             assertNull(redis.zscore(set, qid), set);
         }
         assertFalse(redis.exists(slotKey(qid)));
@@ -347,7 +359,7 @@ class TestUsageStore
     {
         String qid = "q-race";
         MeterEvent event = new MeterEvent(qid, MeterEvent.SPARK, "rg_default", "alice", "pool-c", 42, NOW);
-        bindLikeTheGateway(qid, "rg_default", "alice", "");
+        bindPerEngine(qid, "rg_default", "spark", "alice", "");
         redis.zadd(poolSetKey("pool-c"), SLOT_EXPIRY, qid);
         // The old hash names no tenant or pool. Both finishers must clean the pool from the event.
         try (JedisPooled interleaved = new JedisPooled(server.getHost(), server.getBindPort()) {
@@ -373,7 +385,7 @@ class TestUsageStore
     void finishingASlowReleaseRefreshesTheTombstoneForLateBinds()
     {
         String qid = "q-slow";
-        bindLikeTheGateway(qid, "rg_default", "alice", "pool-c");
+        bindPerEngine(qid, "rg_default", "trino", "alice", "pool-c");
         try (JedisPooled delayed = new JedisPooled(server.getHost(), server.getBindPort()) {
             @Override
             public long zrem(String key, String... members)
@@ -401,14 +413,15 @@ class TestUsageStore
         assertNull(redis.zscore(poolSetKey("pool-x"), "q7"));
     }
 
-    // A Trino query leaves its tenant's Trino set; the tenant's Spark set and other tenants are untouched.
+    // A Trino query leaves its tenant's Trino set and its RG's Trino set; Spark and other tenants are untouched.
     @Test
     void releasesTheTenantQuotaOfATrinoQuery()
     {
-        bindLikeTheGateway("q10", "rg_default", "alice", "bi", "trino", "");
-        bindLikeTheGateway("q10-other", "rg_default", "alice", "bi", "trino", "");
-        bindLikeTheGateway("q10-spark", "rg_default", "alice", "bi", "spark", "pool-b");
-        bindLikeTheGateway("q10-ops", "rg_ops", "carol", "ops", "trino", "");
+        bindPerEngine("q10", "rg_default", "trino", "alice", "bi", "trino", "");
+        bindPerEngine("q10-other", "rg_default", "trino", "alice", "bi", "trino", "");
+        bindPerEngine("q10-spark", "rg_default", "spark", "alice", "bi", "spark", "pool-b");
+        bindPerEngine("q10-db", "rg_default", "db", "alice", "");
+        bindPerEngine("q10-ops", "rg_ops", "trino", "carol", "ops", "trino", "");
 
         UsageStore.Result r = apply(cpu("q10", 10, NOW));
 
@@ -417,29 +430,33 @@ class TestUsageStore
         assertNotNull(redis.zscore(tenantSetKey("bi", "trino"), "q10-other"));
         assertNotNull(redis.zscore(tenantSetKey("bi", "spark"), "q10-spark"));
         assertNotNull(redis.zscore(tenantSetKey("ops", "trino"), "q10-ops"));
-        assertNull(redis.zscore(rgSetKey("rg_default"), "q10"));
-        assertNull(redis.zscore(accountSetKey("rg_default", "alice"), "q10"));
+        assertNull(redis.zscore(rgSetKey("rg_default", "trino"), "q10"));
+        assertNull(redis.zscore(accountSetKey("rg_default", "trino", "alice"), "q10"));
+        assertNotNull(redis.zscore(rgSetKey("rg_default", "trino"), "q10-other"));
+        assertNotNull(redis.zscore(rgSetKey("rg_default", "spark"), "q10-spark"));
+        assertNotNull(redis.zscore(rgSetKey("rg_default", "db"), "q10-db"));
         assertNotNull(redis.zscore(poolSetKey("pool-b"), "q10-spark"));
         assertFalse(redis.exists(slotKey("q10")));
     }
 
-    // A Spark query leaves its tenant's Spark set and the pool total.
+    // A Spark query leaves its tenant's Spark set, its RG's Spark set, and the pool total.
     @Test
     void releasesTheTenantQuotaOfASparkQuery()
     {
-        bindLikeTheGateway("q11", "rg_default", "alice", "bi", "spark", "pool-b");
-        bindLikeTheGateway("q11-other", "rg_default", "alice", "bi", "spark", "pool-b");
-        bindLikeTheGateway("q11-trino", "rg_default", "alice", "bi", "trino", "");
+        bindPerEngine("q11", "rg_default", "spark", "alice", "bi", "spark", "pool-b");
+        bindPerEngine("q11-other", "rg_default", "spark", "alice", "bi", "spark", "pool-b");
+        bindPerEngine("q11-trino", "rg_default", "trino", "alice", "bi", "trino", "");
 
         UsageStore.Result r = apply(new MeterEvent("q11", MeterEvent.SPARK, "rg_default", "alice", "pool-b", 3_000, NOW));
 
         assertTrue(r.slotReleased());
         assertEquals(UsageStore.Status.METERED, r.status());
-        for (String set : List.of(tenantSetKey("bi", "spark"), poolSetKey("pool-b"), rgSetKey("rg_default"))) {
+        for (String set : List.of(tenantSetKey("bi", "spark"), poolSetKey("pool-b"), rgSetKey("rg_default", "spark"), accountSetKey("rg_default", "spark", "alice"))) {
             assertNull(redis.zscore(set, "q11"), set);
             assertNotNull(redis.zscore(set, "q11-other"), set);
         }
         assertNotNull(redis.zscore(tenantSetKey("bi", "trino"), "q11-trino"));
+        assertNotNull(redis.zscore(rgSetKey("rg_default", "trino"), "q11-trino"));
     }
 
     // Records written before tenants, with '' for what does not apply, or naming only one of tenant and
@@ -474,14 +491,31 @@ class TestUsageStore
     @Test
     void withoutTheSlotRecordTheTenantQuotaIsLeftToExpire()
     {
-        bindLikeTheGateway("q17", "rg_default", "alice", "bi", "spark", "pool-c");
+        bindPerEngine("q17", "rg_default", "spark", "alice", "bi", "spark", "pool-c");
         redis.del(slotKey("q17"));
 
         apply(new MeterEvent("q17", MeterEvent.SPARK, "rg_default", "alice", "pool-c", 1_000, NOW));
 
         assertNull(redis.zscore(poolSetKey("pool-c"), "q17"));
-        assertNull(redis.zscore(rgSetKey("rg_default"), "q17"));
+        assertNull(redis.zscore(rgSetKey("rg_default", "spark"), "q17"));
+        assertNull(redis.zscore(accountSetKey("rg_default", "spark", "alice"), "q17"));
         assertEquals((double) SLOT_EXPIRY, redis.zscore(tenantSetKey("bi", "spark"), "q17"));
+    }
+
+    @Test
+    void perEngineSlotReleaseCleansMismatchingEngineAndLegacySlots()
+    {
+        // Mismatched rgEngine between slot record and event: slot's recorded engine set is still freed
+        bindPerEngine("q-mismatch", "rg_default", "db", "alice", "");
+        assertTrue(apply(cpu("q-mismatch", 500, NOW)).slotReleased());
+        assertNull(redis.zscore(rgSetKey("rg_default", "db"), "q-mismatch"));
+        assertNull(redis.zscore(accountSetKey("rg_default", "db", "alice"), "q-mismatch"));
+
+        // Legacy pre-upgrade slot without rgEngine: still freed from legacy rg/acct sets
+        bindLikeTheGateway("q-legacy", "rg_default", "alice", "");
+        assertTrue(apply(cpu("q-legacy", 500, NOW)).slotReleased());
+        assertNull(redis.zscore(rgSetKey("rg_default"), "q-legacy"));
+        assertNull(redis.zscore(accountSetKey("rg_default", "alice"), "q-legacy"));
     }
 
     @Test
@@ -500,7 +534,13 @@ class TestUsageStore
         assertEquals("uqp:slot:q:{q1}", slotKey("q1"));
         assertEquals("uqp:done:{q1}", tombstoneKey("q1"));
         assertEquals("uqp:conc:rg_z:{rg_default}", rgSetKey("rg_default"));
+        assertEquals("uqp:conc:rg_z:{rg_default}:trino", rgSetKey("rg_default", "trino"));
+        assertEquals("uqp:conc:rg_z:{rg_default}:spark", rgSetKey("rg_default", "spark"));
+        assertEquals("uqp:conc:rg_z:{rg_default}:db", rgSetKey("rg_default", "db"));
         assertEquals("uqp:conc:acct_z:{rg_default}:alice", accountSetKey("rg_default", "alice"));
+        assertEquals("uqp:conc:acct_z:{rg_default}:trino:alice", accountSetKey("rg_default", "trino", "alice"));
+        assertEquals("uqp:conc:acct_z:{rg_default}:spark:alice", accountSetKey("rg_default", "spark", "alice"));
+        assertEquals("uqp:conc:acct_z:{rg_default}:db:alice", accountSetKey("rg_default", "db", "alice"));
         assertEquals("uqp:conc:pool_z:{pool-a}", poolSetKey("pool-a"));
         assertEquals("uqp:conc:tenant_z:{bi}:trino", tenantSetKey("bi", "trino"));
         assertEquals("uqp:conc:tenant_z:{bi}:spark", tenantSetKey("bi", "spark"));
@@ -510,23 +550,38 @@ class TestUsageStore
 
         assertOneSlot(UsageStore.claimKeys("20261202_010000_00001_abcde"));
         MeterEvent e = new MeterEvent("20261202_010000_00001_abcde", MeterEvent.SPARK, "rg_default", "alice", "pool-a", 5, NOW);
-        assertOneSlot(UsageStore.usageKeys(e, TODAY, true));
-        assertEquals(5, UsageStore.usageKeys(e, TODAY, true).size());
+        List<String> meteredUsageKeys = UsageStore.usageKeys(e, TODAY, true);
+        assertOneSlot(meteredUsageKeys);
+        assertEquals(5, meteredUsageKeys.size());
+        assertEquals("uqp:conc:rg_z:{rg_default}:spark", meteredUsageKeys.get(0));
+        assertEquals("uqp:conc:acct_z:{rg_default}:spark:alice", meteredUsageKeys.get(1));
         assertEquals(2, UsageStore.usageKeys(e, TODAY, false).size());
 
         // A tenant's sets for both engines sit in the {tenant} slot.
         assertOneSlot(List.of(tenantSetKey("bi", "trino"), tenantSetKey("bi", "spark"), "{bi}"));
 
-        // Sets freed from the slot record, one ZREM each: the tenant's set first, then the pool, then a differing group.
-        UsageStore.Slot trino = new UsageStore.Slot("rg_vip", "bob", "", "bi", "trino");
-        UsageStore.Slot spark = new UsageStore.Slot("rg_vip", "bob", "pool-a", "bi", "spark");
+        // Sets freed from the slot record, one ZREM each: the tenant's set first, then the pool, then a differing or legacy group.
+        UsageStore.Slot legacyTrino = new UsageStore.Slot("rg_vip", "bob", "", "bi", "trino");
+        UsageStore.Slot legacySpark = new UsageStore.Slot("rg_vip", "bob", "pool-a", "bi", "spark");
         assertEquals(List.of("uqp:conc:tenant_z:{bi}:trino", "uqp:conc:rg_z:{rg_vip}", "uqp:conc:acct_z:{rg_vip}:bob"),
-                releaseSets(trino, e));
+                releaseSets(legacyTrino, e));
         assertEquals(List.of("uqp:conc:tenant_z:{bi}:spark", "uqp:conc:pool_z:{pool-a}", "uqp:conc:rg_z:{rg_vip}", "uqp:conc:acct_z:{rg_vip}:bob"),
-                releaseSets(spark, e));
-        assertEquals(List.of("uqp:conc:pool_z:{pool-a}"), releaseSets(new UsageStore.Slot("rg_default", "alice", "pool-a", "", ""), e));
-        assertEquals(List.of(), releaseSets(new UsageStore.Slot("rg_default", "alice", "", "bi", ""), e));
-        assertEquals(List.of(), releaseSets(new UsageStore.Slot("rg_default", "alice", "", "", "trino"), e));
+                releaseSets(legacySpark, e));
+        // Legacy slot with matching rg/account still frees legacy keys during rolling upgrades
+        assertEquals(List.of("uqp:conc:pool_z:{pool-a}", "uqp:conc:rg_z:{rg_default}", "uqp:conc:acct_z:{rg_default}:alice"),
+                releaseSets(new UsageStore.Slot("rg_default", "alice", "pool-a", "", ""), e));
+        // Per-engine slot matching rg/account/engine lets RECORD_USAGE free the {rg} keys without extra ZREMs
+        assertEquals(List.of("uqp:conc:pool_z:{pool-a}"),
+                releaseSets(new UsageStore.Slot("rg_default", "alice", "pool-a", "", "", false, "spark"), e));
+        assertEquals(List.of(),
+                releaseSets(new UsageStore.Slot("rg_default", "alice", "", "bi", "", false, "spark"), e));
+        assertEquals(List.of(),
+                releaseSets(new UsageStore.Slot("rg_default", "alice", "", "", "trino", false, "spark"), e));
+        // Per-engine slot with differing rgEngine frees the recorded engine keys explicitly
+        assertEquals(List.of("uqp:conc:rg_z:{rg_default}:trino", "uqp:conc:acct_z:{rg_default}:trino:alice"),
+                releaseSets(new UsageStore.Slot("rg_default", "alice", "", "", "", false, "trino"), e));
+        assertEquals(List.of("uqp:conc:tenant_z:{bi}:trino", "uqp:conc:rg_z:{rg_vip}:trino", "uqp:conc:acct_z:{rg_vip}:trino:bob"),
+                releaseSets(new UsageStore.Slot("rg_vip", "bob", "", "bi", "trino", false, "trino"), e));
     }
 
     private static void assertOneSlot(List<String> keys)

@@ -13,12 +13,24 @@
  */
 package io.trino.gateway.ha.persistence;
 
+import com.zaxxer.hikari.HikariDataSource;
 import io.trino.gateway.ha.config.DataStoreConfiguration;
 import io.trino.gateway.ha.config.HaGatewayConfiguration;
 import org.junit.jupiter.api.Test;
 
+import java.sql.Connection;
+import java.sql.Driver;
+import java.sql.DriverManager;
+import java.sql.DriverPropertyInfo;
+import java.sql.SQLException;
+import java.util.Properties;
+import java.util.logging.Logger;
+
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.ArgumentMatchers.anyInt;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 
 final class TestJdbcConnectionManager
 {
@@ -54,6 +66,34 @@ final class TestJdbcConnectionManager
                 .hasMessage("Invalid JDBC URL: jdbc:h2:mem:test. Only PostgreSQL, MySQL, and Oracle are supported.");
     }
 
+    @Test
+    void testNullMaxPoolSizeDefaultsToBoundedHikariPool()
+            throws Exception
+    {
+        Driver fakeDriver = new FakeDriver();
+        DriverManager.registerDriver(fakeDriver);
+        try {
+            try (JdbcConnectionManager defaultPool = new JdbcConnectionManager(dataStoreConfig("jdbc:uqp-fake:mem"), gatewayConfig(false))) {
+                assertThat(defaultPool.getJdbi()).isNotNull();
+                HikariDataSource ds = defaultPool.getDataSource();
+                assertThat(ds).isNotNull();
+                assertThat(ds.getMaximumPoolSize()).isEqualTo(JdbcConnectionManager.DEFAULT_MAX_POOL_SIZE);
+                assertThat(ds.getConnectionTimeout()).isEqualTo(JdbcConnectionManager.DEFAULT_CONNECTION_TIMEOUT_MS);
+            }
+            DataStoreConfiguration explicit = new DataStoreConfiguration("jdbc:uqp-fake:mem", "sa", "sa", "", true, 4, true, 7);
+            try (JdbcConnectionManager explicitPool = new JdbcConnectionManager(explicit, gatewayConfig(false))) {
+                assertThat(explicitPool.getJdbi()).isNotNull();
+                HikariDataSource ds = explicitPool.getDataSource();
+                assertThat(ds).isNotNull();
+                assertThat(ds.getMaximumPoolSize()).isEqualTo(7);
+                assertThat(ds.getConnectionTimeout()).isEqualTo(JdbcConnectionManager.DEFAULT_CONNECTION_TIMEOUT_MS);
+            }
+        }
+        finally {
+            DriverManager.deregisterDriver(fakeDriver);
+        }
+    }
+
     private static DataStoreConfiguration dataStoreConfig(String jdbcUrl)
     {
         return new DataStoreConfiguration(jdbcUrl, "sa", "sa", "", true, 4, true, null);
@@ -64,5 +104,60 @@ final class TestJdbcConnectionManager
         HaGatewayConfiguration configuration = new HaGatewayConfiguration();
         configuration.getRouting().setOauth2RoutingEnabled(oauth2RoutingEnabled);
         return configuration;
+    }
+
+    private static final class FakeDriver
+            implements Driver
+    {
+        @Override
+        public Connection connect(String url, Properties info)
+                throws SQLException
+        {
+            if (!acceptsURL(url)) {
+                return null;
+            }
+            Connection conn = mock(Connection.class);
+            when(conn.isValid(anyInt())).thenReturn(true);
+            when(conn.isClosed()).thenReturn(false);
+            when(conn.getAutoCommit()).thenReturn(true);
+            when(conn.getTransactionIsolation()).thenReturn(Connection.TRANSACTION_READ_COMMITTED);
+            return conn;
+        }
+
+        @Override
+        public boolean acceptsURL(String url)
+        {
+            return url != null && url.startsWith("jdbc:uqp-fake:");
+        }
+
+        @Override
+        public DriverPropertyInfo[] getPropertyInfo(String url, Properties info)
+        {
+            return new DriverPropertyInfo[0];
+        }
+
+        @Override
+        public int getMajorVersion()
+        {
+            return 1;
+        }
+
+        @Override
+        public int getMinorVersion()
+        {
+            return 0;
+        }
+
+        @Override
+        public boolean jdbcCompliant()
+        {
+            return false;
+        }
+
+        @Override
+        public Logger getParentLogger()
+        {
+            return Logger.getGlobal();
+        }
     }
 }

@@ -3,6 +3,7 @@ package io.uqp.console.auth;
 import io.javalin.http.Context;
 import io.javalin.http.NotFoundResponse;
 import io.uqp.console.auth.InternalTokens.Caller;
+import io.uqp.console.auth.SessionService.Session;
 import io.uqp.console.http.ApiException;
 import io.uqp.console.http.Request;
 import io.uqp.console.http.Router.Access;
@@ -10,35 +11,46 @@ import io.uqp.console.http.Router.Access;
 import java.util.Optional;
 import java.util.Set;
 import java.util.function.Function;
+import java.util.function.Predicate;
 
 /**
  * Decides who is calling and whether he may call the matched route: a console user through the session cookie
- * ({@code /api/**} only), with his roles read now, or a platform service through its own internal token
- * ({@code /internal/**} only, each token on its own paths). Runs after a route matched, before its handler.
+ * ({@code /api/**} only), with his roles read now and person revocation verified, or a platform service through its
+ * own internal token ({@code /internal/**} only, each token on its own paths). Runs after a route matched, before its
+ * handler.
  */
 public final class AccessGuard
 {
     private final SessionService sessions;
     private final InternalTokens tokens;
     private final Function<String, ConsoleUser> users;
+    private final Predicate<Session> revokedCheck;
 
     /**
      * @param users the roles of a signed-in account, read on every request (platform admin list, uqp_tenant_admin)
      */
     public AccessGuard(SessionService sessions, InternalTokens tokens, Function<String, ConsoleUser> users)
     {
+        this(sessions, tokens, users, _ -> false);
+    }
+
+    public AccessGuard(SessionService sessions, InternalTokens tokens, Function<String, ConsoleUser> users, Predicate<Session> revokedCheck)
+    {
         this.sessions = sessions;
         this.tokens = tokens;
         this.users = users;
+        this.revokedCheck = revokedCheck == null ? _ -> false : revokedCheck;
     }
 
     /**
-     * The signed-in console user of a session cookie with the roles he holds now, or empty when the cookie is missing
-     * or not valid. A user without any role (no longer an admin) is returned too, so the answer can say so.
+     * The signed-in console user of a session cookie with the roles he holds now, or empty when the cookie is missing,
+     * not valid, or revoked. A user without any role (no longer an admin) is returned too, so the answer can say so.
      */
     public Optional<ConsoleUser> user(String sessionCookie)
     {
-        return sessions.verify(sessionCookie).map(s -> users.apply(s.account()));
+        return sessions.verify(sessionCookie)
+                .filter(s -> !revokedCheck.test(s))
+                .map(s -> users.apply(s.account()));
     }
 
     /** The platform services whose internal token is this {@code Authorization} header (empty when none matches). */

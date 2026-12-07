@@ -130,7 +130,8 @@ public class UqpPathGuardFilter
     private static Access analyticAccess(String method, String path)
     {
         // These endpoints authenticate the caller themselves
-        if ("POST".equals(method) && ("/uqp/v1/token".equals(path) || "/uqp/v1/usage/reset".equals(path) || "/uqp/v1/slots/release".equals(path))) {
+        if ("POST".equals(method) && ("/uqp/v1/token".equals(path) || "/uqp/v1/usage/reset".equals(path)
+                || "/uqp/v1/slots/release".equals(path) || "/uqp/v1/queries/cancel".equals(path))) {
             return Access.OPEN;
         }
         if ("GET".equals(method) && ("/uqp/v1/catalogs".equals(path) || "/uqp/v1/usage".equals(path))) {

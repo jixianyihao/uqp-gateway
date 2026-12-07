@@ -3,13 +3,17 @@
 import argparse
 import hashlib
 import json
+import logging
 import os
 import posixpath
 import re
+import uuid
 from pathlib import Path
 from urllib.parse import urlsplit
 
 from usage_events import RESOURCE_FIELDS
+
+LOG = logging.getLogger("uqp.usage_archive")
 
 KEY = ("source_id", "engine", "query_id")
 NEW_COLUMNS = {"entry": "STRING", "backend_query_id": "STRING", "jdbc_trace_id": "STRING",
@@ -59,6 +63,8 @@ def parse_args(argv=None):
     kafka.add_argument("--topics", default="uqp-audit-trino,uqp-audit-adapter")
     kafka.add_argument("--max-files", type=int, default=1000, help="repair files per microbatch")
     kafka.add_argument("--reconcile-dir", help="also consume immutable native completion JSONL files")
+    kafka.add_argument("--quarantine-malformed", action="store_true",
+                       help="skip and count malformed completion records instead of failing the batch")
     kafka.add_argument("--profile-plan", type=Path, default=os.getenv("UQP_ARCHIVE_PROFILE_PLAN") or None,
                        help="mounted JSON list of engine profiles to apply after consuming available events")
     kafka.add_argument("--stage-cpu-table", type=table_name, default=os.getenv("UQP_STAGE_CPU_TABLE") or None,
@@ -73,6 +79,8 @@ def parse_args(argv=None):
     cpu.set_defaults(reconcile_dir=None)
     repair = modes.add_parser("reconcile", parents=[shared], help="offline repair with the regular writer stopped")
     repair.add_argument("--input", required=True, help="native completion JSONL file or directory")
+    repair.add_argument("--quarantine-malformed", action="store_true",
+                        help="skip and count malformed completion records instead of failing the batch")
     profile = argparse.ArgumentParser(parents=[shared], add_help=False)
     profile.add_argument("--cid", required=True, help="data source CID matching the engine log")
     jdbc = modes.add_parser("jdbc-profile", parents=[profile], help="enrich JDBC queries from engine profiles")
@@ -156,11 +164,23 @@ def bind_checkpoint(spark, args):
         raise ValueError("existing nonempty checkpoint has no archive identity; use a fresh checkpoint")
     if not fs.mkdirs(root):
         raise OSError("cannot create archive checkpoint directory")
-    out = fs.create(marker, False)
+    payload = bytearray((json.dumps(identity, sort_keys=True) + "\n").encode("utf-8"))
+    temp = path(root, f"._uqp_archive_identity.{uuid.uuid4().hex}.tmp")
     try:
-        out.write(bytearray((json.dumps(identity, sort_keys=True) + "\n").encode("utf-8")))
-    finally:
-        out.close()
+        out = fs.create(temp, False)
+        try:
+            out.write(payload)
+        finally:
+            out.close()
+        if not fs.rename(temp, marker):
+            raise OSError("cannot commit archive identity marker")
+    except Exception:
+        try:
+            if fs.exists(temp):
+                fs.delete(temp, False)
+        except Exception:
+            pass
+        raise
 
 
 def ensure_table(spark, table):
@@ -198,22 +218,34 @@ def ensure_table(spark, table):
     spark.sql(f"ALTER TABLE {table} SET TBLPROPERTIES ('{ARCHIVE_VERSION}'='2')")
 
 
-def merge_rows(batch, source_id, table):
-    from pyspark.sql import functions as F
+def normalize_records(records, source_id, quarantine_malformed=False, malformed_counter=None):
     from usage_events import normalize_event
 
+    for record in records:
+        try:
+            event = normalize_event(record.value, record.timestamp_ms)
+            if event is not None:
+                event["source_id"] = source_id
+                yield tuple(event[name] for name in FIELDS)
+        except (KeyError, TypeError, ValueError) as exc:
+            if quarantine_malformed:
+                # Report only the retrievable position and error summary, never raw SQL or event payloads.
+                LOG.warning("Quarantining malformed completion at %s: %s", record.location, exc)
+                if malformed_counter is not None:
+                    malformed_counter.add(1)
+                continue
+            # Report a retrievable source position without logging the original SQL or event.
+            raise ValueError(f"unusable completion at {record.location}: {exc}") from exc
+
+
+def merge_rows(batch, source_id, table, quarantine_malformed=False):
+    from pyspark.sql import functions as F
+
     spark = batch.sparkSession
+    malformed = spark.sparkContext.accumulator(0) if quarantine_malformed else None
 
     def normalize_partition(records):
-        for record in records:
-            try:
-                event = normalize_event(record.value, record.timestamp_ms)
-                if event is not None:
-                    event["source_id"] = source_id
-                    yield tuple(event[name] for name in FIELDS)
-            except (KeyError, TypeError, ValueError) as exc:
-                # Report a retrievable source position without logging the original SQL or event.
-                raise ValueError(f"unusable completion at {record.location}: {exc}") from exc
+        return normalize_records(records, source_id, quarantine_malformed=quarantine_malformed, malformed_counter=malformed)
 
     rows = spark.createDataFrame(batch.rdd.mapPartitions(normalize_partition), SCHEMA)
     attributes = [name for name in FIELDS if name not in KEY]
@@ -247,6 +279,8 @@ def merge_rows(batch, source_id, table):
             WHEN NOT MATCHED THEN INSERT ({columns}) VALUES ({values})
         """)
     finally:
+        if malformed is not None and malformed.value > 0:
+            LOG.warning("Quarantined %d malformed completion record(s) in batch for %s", malformed.value, table)
         source.unpersist()
         spark.catalog.dropTempView(view)
 
@@ -284,7 +318,8 @@ def archive_available(spark, args):
         incoming = incoming.unionByName(files.withColumn("value", F.encode("value", "UTF-8")))
 
     def write_batch(batch, _batch_id):
-        merge_rows(batch, args.source_id, args.table)
+        merge_rows(batch, args.source_id, args.table,
+                   quarantine_malformed=getattr(args, "quarantine_malformed", False))
 
     consume_available(incoming, args.checkpoint, write_batch)
 
@@ -387,7 +422,8 @@ def main(argv=None):
         else:
             ensure_table(spark, args.table)
             if args.mode == "reconcile":
-                merge_rows(jsonl_source(spark.read, args.input), args.source_id, args.table)
+                merge_rows(jsonl_source(spark.read, args.input), args.source_id, args.table,
+                           quarantine_malformed=getattr(args, "quarantine_malformed", False))
             else:
                 run_profile(spark, args)
     finally:

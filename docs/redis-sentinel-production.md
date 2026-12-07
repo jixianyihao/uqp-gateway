@@ -1,8 +1,8 @@
 # UQP 的 Redis Sentinel 生产部署与恢复
 
-适用于一个环境独占的一主二从、三个 Sentinel 和零 PVC 的 Redis。三个 Pod 分别落在三台 Kubernetes 节点上。Gateway 在转发需要占位的查询前、Meter 在提交计量事件的 Kafka 位点前，都要求同一 Redis 连接上的写入至少获得一个副本确认。在旧主独自存活、另外两台可通信的分区中，少数侧确认不足时停止新的配额放行和计量提交，多数侧选主且副本跟上后可继续服务。托管 Redis 固定可写地址仍可沿用原接入方式。[应用发布配置](../uqp-platform/deploy/k8s-production/README.md) · [Redis WAIT 的保证范围](https://redis.io/docs/latest/commands/wait/)
+适用于一个环境独占的一主二从、三个 Sentinel 和零 PVC 的 Redis。三个 Pod 分别落在三台 Kubernetes 节点上。分析网关（`uqp-gateway`）在转发需要占位的查询前、Meter 在提交计量事件的 Kafka 位点前，都要求同一 Redis 连接上的写入至少获得一个副本确认。在旧主独自存活、另外两台可通信的分区中，少数侧确认不足时停止新的配额放行和计量提交，多数侧选主且副本跟上后可继续服务。托管 Redis 固定可写地址仍可沿用原接入方式。[应用发布配置](../uqp-platform/deploy/k8s-production/README.md) · [Redis WAIT 的保证范围](https://redis.io/docs/latest/commands/wait/)
 
-**上线判定。** 在“旧主与两个副本断开”的实测中，开启副本确认后，五个限额各为 1 的组只运行了五条 SQL。另一次实验中，只有一个 Gateway 长时间连不到 Redis，它仍能为在途查询正常翻页。经过完整的 360 秒租约周期，另一个健康 Gateway 又放行一条，PostgreSQL 同时执行两条同租户 SQL。健康对照组同期续租并持续返回 429。对合同约定任何故障下都不能超放的租户，应在持久准入与引擎终态核实接入前暂缓上线。出现长期续租异常时，暂停受影响租户所有入口的新提交，保留分页和取消，从引擎核对在途记录并排空后再开放。
+**上线判定。** 在“旧主与两个副本断开”的实测中，开启副本确认后，五个限额各为 1 的组只运行了五条 SQL。另一次实验中，只有一个分析网关实例长时间连不到 Redis，它仍能为在途查询正常翻页。经过完整的 360 秒租约周期，另一个健康分析网关实例又放行一条，PostgreSQL 同时执行两条同租户 SQL。健康对照组同期续租并持续返回 429。对合同约定任何故障下都不能超放的租户，应在持久准入与引擎终态核实接入前暂缓上线。出现长期续租异常时，暂停受影响租户所有入口的新提交，保留分页和取消，从引擎核对在途记录并排空后再开放。
 
 ## 准备资源和凭据
 
@@ -38,17 +38,17 @@ kubectl --context "$CTX" get nodes -L topology.kubernetes.io/zone
 
 - **容量。** 生产起配为每个 Redis `maxmemory=12gb`、`noeviction`、容器内存 request 和 limit 各 `32Gi`。三个实例存储相同数据，每台节点另外留足 Sentinel、系统和其他工作负载空间。按 10 万条样本测得的每个去重键约 127–191 字节、每天 400 万条、保留 9 天计算，仅去重键就约需 **4.3–6.4 GiB/实例**。还要算入日用量、账号哈希、在途槽、复制缓冲和内存碎片；全量重同步时可能同时保留新旧数据。故障和内存压力演练使用 Redis `maxmemory=128mb`（128 MiB）。12gb/32Gi 配置已通过 Helm 渲染校验，尚未按生产规模压测；上线前用现场峰值负载至少覆盖一次全量重同步，记录 RSS 峰值、确认延迟和拒写率，再决定现场上限。
 - **故障域。** chart 强制不同节点、优先跨可用区；需要承受整区故障时，确认三个实例分散在三个真实可用区。允许三个实例互连 6379/26379、应用访问这两个 TLS 端口以及 Pod DNS 解析。PDB `minAvailable: 2` 用于计划驱逐。资源和网络由现场平台预检。
-- **镜像。** UQP 应用使用已包含 Sentinel 建池、证书主机名验证、Gateway 与 Meter 副本确认的不可变镜像。Helm 发布版本与镜像 digest 分别核对。旧二进制只认识固定 URI，在滚动期间可能连到过期主地址或绕过副本确认。
-- **Kafka 与时间。** 确认 Trino、Adapter 的完成事件均能到达现场配置的全部输入主题，包括启用的补录主题；核对自然日偏移 `UQP_USAGE_DAY_OFFSET`。准备可描述主题/组、核实保留窗口和各分区位点的运维账号。回放需要一个从未使用的消费组名称及该组的读取权限。
+- **镜像。** UQP 应用使用已包含 Sentinel 建池、证书主机名验证、分析网关与 Meter 副本确认的不可变镜像。Helm 发布版本与镜像 digest 分别核对。旧二进制只认识固定 URI，在滚动期间可能连到过期主地址或绕过副本确认。
+- **Kafka 与时间。** 确认 Trino Engine、Proxy 组的完成事件均能到达现场配置的全部输入主题，包括启用的补录主题；核对自然日偏移 `UQP_USAGE_DAY_OFFSET`。准备可描述主题/组、核实保留窗口和各分区位点的运维账号。回放需要一个从未使用的消费组名称及该组的读取权限。
 
 按以下分工通过现场密钥管理系统交付，所有 Redis 密码各自独立且至少为 32 位十六进制。应用各数据 URI 采用 `rediss://<ACL用户>:<已编码密码>@<数据Pod完整域名>:6379/0`，所有角色使用相同库号；启用 Sentinel 后客户端从三个发现地址取得当前主库。避免将 URI、私钥、Secret 导出或带有密码的命令写入工单和日志。
 
 | 放置位置 | 必备内容 |
 |---|---|
-| Redis 端 Secret `redis-sentinel-auth` | `redis-password`、`sentinel-password` 是内部管理凭据。数据角色用 `quota-password`（供分析 Gateway 与 Meter 使用），发现角色用 `discovery-password`。 |
+| Redis 端 Secret `redis-sentinel-auth` | `redis-password`、`sentinel-password` 是内部管理凭据。数据角色用 `quota-password`（供分析网关 `uqp-gateway` 与 Meter 使用），发现角色用 `discovery-password`。 |
 | Redis 端 Secret `redis-sentinel-tls` | PEM 格式 `ca.crt`、`tls.crt`、`tls.key`。证书应覆盖 `uqp-redis-0.uqp-redis-headless.uqp-prod.svc.cluster.local` 以及对应的 1、2 号完整 DNS 名，含 `127.0.0.1` IP SAN。若用 EKU 限制用途，节点证书须同时包含 `serverAuth` 和 `clientAuth`，供入站 TLS、复制和 Sentinel 对等连接使用。 |
 | UQP 端 ConfigMap `uqp-redis-ca` | `ca.crt` 为应用信任的 Redis/Sentinel CA 公钥证书。 |
-| UQP 端 Secret `uqp-redis-secret` | `uri` 使用 `uqp-quota`（仅注入分析 Gateway 和 Meter；网站 Gateway 与三个 Adapter 池不连接 Redis）。另外配置 `sentinel-user=uqp-discovery`，**应用 Secret 的 `sentinel-password` 取服务端的 `discovery-password`**。 |
+| UQP 端 Secret `uqp-redis-secret` | `uri` 使用 `uqp-quota`（仅注入分析网关 `uqp-gateway` 和 Meter；在线网关 `uqp-gateway-serving` 与三个 Proxy 组不连接 Redis）。另外配置 `sentinel-user=uqp-discovery`，**应用 Secret 的 `sentinel-password` 取服务端的 `discovery-password`**。 |
 
 [完整 ACL 与证书约定](../uqp-platform/deploy/examples/redis-sentinel/README.md) · [UQP Sentinel overlay](../uqp-platform/deploy/k8s-production/redis-sentinel.example.yaml)
 
@@ -112,7 +112,7 @@ python3 "$CHECK" --context "$CTX" --namespace "$NS" --release "$REDIS_RELEASE" \
 
 ## 全新上线和从现有 Redis 切换
 
-**全新环境**确认没有已在跑的查询和本窗口内历史用量、已创建现场应用 Secret、CA 和其余 UQP 发布依赖后，执行以下命令。保持分析入口关闭，直到 Meter 和分析 Gateway 上线并通过下文的测试租户检查（网站 Gateway 与三个 Adapter 池不连接 Redis）。
+**全新环境**确认没有已在跑的查询和本窗口内历史用量、已创建现场应用 Secret、CA 和其余 UQP 发布依赖后，执行以下命令。保持分析入口关闭，直到 Meter 和分析网关（`uqp-gateway`）上线并通过下文的测试租户检查（在线网关 `uqp-gateway-serving` 与三个 Proxy 组不连接 Redis）。
 
 ```bash
 "${H[@]}" upgrade --install "$UQP_RELEASE" "$APP_CHART" \
@@ -122,8 +122,8 @@ python3 "$CHECK" --context "$CTX" --namespace "$NS" --release "$REDIS_RELEASE" \
 
 **已有外部 Redis 或本窗口内存在业务历史**时，按以下顺序切换。
 
-1. **冻结新准入、管理变更和自动发布。** 暂停 GitOps 自动回滚、定时提交、所有能提交新查询的入口（包括集群内直连）和用量清零等写操作。旧 Gateway、Adapter、Meter 暂时保留，让已有查询能够取页、取消、上报完成。记录旧 release revision、镜像 digest、Secret 版本、Kafka 组/主题/时区和目标变更。备份留在现场密钥系统。
-2. **排空实际执行并建立旧库基准。** 从 Trino、Spark 和各 Adapter 验证无排队或运行查询，Adapter 的 `activeQueries` 和 `cachedResultBytes` 已归零。等待完成事件全部发布，旧 Meter 在每个输入分区的已提交位点追至记录的截止位点；再次检查迟到事件和消费错误。记录有效 7 个自然日内**全部**资源组及账号的 CPU/Spark 日桶、去重标记和并发占位状态，并保存人工清零/修正审计。可对静止旧库用限速 `SCAN` 按 `uqp:usage:rg:*`、`uqp:usage:acct:*` 取 `GET`/分批 `HSCAN` 结果，同步记录键的到期时间。避免在生产用 `KEYS *`。旧库和其发布配置保留至迁移验收结束。
+1. **冻结新准入、管理变更和自动发布。** 暂停 GitOps 自动回滚、定时提交、所有能提交新查询的入口（包括集群内直连）和用量清零等写操作。旧分析网关、Proxy 组、Meter 暂时保留，让已有查询能够取页、取消、上报完成。记录旧 release revision、镜像 digest、Secret 版本、Kafka 组/主题/时区和目标变更。备份留在现场密钥系统。
+2. **排空实际执行并建立旧库基准。** 从 Trino Engine、Spark Engine 和各 Proxy 组验证无排队或运行查询，Proxy 实例的 `activeQueries` 和 `cachedResultBytes` 已归零。等待完成事件全部发布，旧 Meter 在每个输入分区的已提交位点追至记录的截止位点；再次检查迟到事件和消费错误。记录有效 7 个自然日内**全部**资源组及账号的 CPU/Spark 日桶、去重标记和并发占位状态，并保存人工清零/修正审计。可对静止旧库用限速 `SCAN` 按 `uqp:usage:rg:*`、`uqp:usage:acct:*` 取 `GET`/分批 `HSCAN` 结果，同步记录键的到期时间。避免在生产用 `KEYS *`。旧库和其发布配置保留至迁移验收结束。
 3. **确认能重建整个有效窗口。** 对每个分区记录 Kafka 最早、最新及截止位点，证明完整覆盖今天和之前六个自然日所需的完成记录、迟到记录及历史补录。保留不足时先从可信审计归档补齐并核对；结算窗口内有人工清零时，完成事件本身无法还原清零后的实际余额。以冻结旧库的日桶和重置审计逐项对账，对未能解释的差额保持入口关闭。[补录与历史归档](../uqp-platform/deploy/usage-archive/README.md)
 4. **停旧 Meter，启动独立新消费组。** 记录完截止位点后将旧 Meter 缩至零并确认旧 Pod 已退出。从此刻起保持旧库只读。用现场发布流程把 `uqp-redis-secret` 的 `uri` 和发现凭据切到新库、创建应用 CA ConfigMap，并在 `uqp-production-settings` 中把 `UQP_KAFKA_GROUP_ID` 设为新建的组，保留所有输入主题及原日偏移。所有新 Meter 副本使用这同一个组。首次消费从保留的最早位点开始，Meter 跳过超出 7 日窗口的记录。
 
@@ -141,7 +141,7 @@ python3 "$CHECK" --context "$CTX" --namespace "$NS" --release "$REDIS_RELEASE" \
    "${K[@]}" rollout status deployment/uqp-usage-meter --timeout=10m
    ```
 
-   若 UQP Pod 模板或镜像未变化，Secret/ConfigMap 注入的环境变量会继续使用旧值；在入口关闭、查询已排空期间重启相应 Deployments，核对所有新 Pod 的 UID、镜像和非敏感 Sentinel 配置。在线运行保留新组，使正常消费沿用本次已验证的位点。
+   若 UQP Pod 模板或镜像未变化，Secret/ConfigMap 注入的环境变量会继续使用旧值；在入口关闭、查询已排空期间重启相应 Deployments，核对所有新 Pod 的 UID、镜像和非敏感 Sentinel 配置。正常运行保留新组，使正常消费沿用本次已验证的位点。
 5. **验账再放量。** 在 Kafka 运维机对每个输入分区确认新组已越过截止位点且 lag 归零，无计量解析/数据错误。按原时区逐 RG、逐账号、逐引擎与两个库的日桶核对，再核对 1 日/7 日合计。已知清零、迟到事件、跨午夜和恢复主题重复投递要逐笔解释；有缺失或重置历史时保留隔离，依据旧库有效日桶和授权审计修复后重验。确认新库无残留活跃占位，再受控放行测试租户，实跑并发上限、预期 429、异常 503、重复完成只计一次以及分页/取消。确认实际业务结果后分批恢复入口与自动发布。
 
    ```bash
@@ -168,6 +168,6 @@ python3 "$CHECK" --context "$CTX" --namespace "$NS" --release "$REDIS_RELEASE" \
 
 ## 全冷恢复与保证范围
 
-当三个数据实例都丢失，保持新准入和管理写关闭，先检查幸存 Redis、真实后端查询、未发布的完成事件及可用审计材料。确认剩余查询已完成或确已取消，明确接受从空库重建，再按安装章节授权一次性空主，并以全新 Kafka 组执行整个有效窗口的回放和对账。既有消费组的 committed offset 不会随 Redis 丢库自动倒退。分页结果依赖原 Adapter 进程，无法从 Kafka 重建；需要由调用方确认查询结果后决定是否重新提交。
+当三个数据实例都丢失，保持新准入和管理写关闭，先检查幸存 Redis、真实后端查询、未发布的完成事件及可用审计材料。确认剩余查询已完成或确已取消，明确接受从空库重建，再按安装章节授权一次性空主，并以全新 Kafka 组执行整个有效窗口的回放和对账。既有消费组的 committed offset 不会随 Redis 丢库自动倒退。分页结果依赖原 Proxy 实例进程（`uqp-spark-adapter` / `uqp-db-adapter`），无法从 Kafka 重建；需要由调用方确认查询结果后决定是否重新提交。
 
 服务的恢复时间由检测、选举、首个健康副本、客户端重连及业务重试共同决定，现场以故障到**首笔成功准入/可核对的计量提交**衡量。单次演练的秒数不能代替生产 RTO。Redis 异步复制和 `WAIT 1` 无法提供所有故障下 RPO=0；整集群内存丢失的恢复边界取决于完整事件、已确认的管理变更和后端状态。pending 占位 60 秒，已绑定占位 360 秒并按查询访问续租，完成墓碑 60 秒；长时间无法绑定或续租的后端查询可能继续运行。计量按结束时间计入自然日，窗口 7 天，日桶和去重标记在事件日后第 9 天的起始时刻到期。对任何故障下都要求绝不突破的硬上限，需要事务化的持久准入记录和后端终态核实。[准入与租约实现](../trino-gateway/uqp-gateway-plugin/src/main/java/io/trino/gateway/uqp/quota/RedisQuotaManager.java) · [计量窗口与去重](../uqp-platform/uqp-usage-meter/src/main/java/io/uqp/meter/UsageStore.java)

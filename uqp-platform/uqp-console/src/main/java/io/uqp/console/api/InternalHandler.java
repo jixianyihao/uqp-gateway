@@ -3,12 +3,14 @@ package io.uqp.console.api;
 import com.fasterxml.jackson.core.type.TypeReference;
 import io.uqp.console.SecretCrypto;
 import io.uqp.console.auth.InternalTokens;
+import io.uqp.console.db.Rows;
 import io.uqp.console.db.Sql;
 import io.uqp.console.http.ApiException;
 import io.uqp.console.http.Json;
 import io.uqp.console.http.Request;
 import io.uqp.console.http.Response;
 import io.uqp.console.http.Router;
+import org.jdbi.v3.core.Handle;
 import org.jdbi.v3.core.Jdbi;
 
 import java.nio.ByteBuffer;
@@ -87,20 +89,21 @@ public final class InternalHandler
         if (!"analytic".equals(usage) && !"serving".equals(usage)) {
             throw new ApiException(400, "INVALID_USAGE", "usage 只能是 analytic 或 serving");
         }
-        String poolName = resolveAdapterPool(req);
-        if (poolName != null) {
-            enforcePoolAccess(cid, poolName);
-        }
-        Stored stored = jdbi.withHandle(h -> h.createQuery("""
-                        SELECT d.engine, s.key_version, s.secret_version, s.ciphertext
-                        FROM uqp_datasource d JOIN uqp_datasource_secret s ON d.cid = s.cid
-                        WHERE d.cid = :cid AND d.status = 'ACTIVE' AND s.usage_type = :usage
-                        """)
-                .bind("cid", cid)
-                .bind("usage", usage)
-                .map((rs, _) -> new Stored(rs.getString("engine"), rs.getInt("key_version"), rs.getInt("secret_version"), rs.getBytes("ciphertext")))
-                .findOne()
-                .orElse(null));
+        String boundPool = boundAdapterPool(req);
+        String headerPool = headerAdapterPool(req);
+        Stored stored = jdbi.withHandle(h -> {
+            enforcePoolAccess(h, cid, usage, boundPool, headerPool);
+            return h.createQuery("""
+                            SELECT d.engine, s.key_version, s.secret_version, s.ciphertext
+                            FROM uqp_datasource d JOIN uqp_datasource_secret s ON d.cid = s.cid
+                            WHERE d.cid = :cid AND d.status = 'ACTIVE' AND s.usage_type = :usage
+                            """)
+                    .bind("cid", cid)
+                    .bind("usage", usage)
+                    .map((rs, _) -> new Stored(rs.getString("engine"), rs.getInt("key_version"), rs.getInt("secret_version"), rs.getBytes("ciphertext")))
+                    .findOne()
+                    .orElse(null);
+        });
         if (stored == null) {
             throw new ApiException(404, "CONNECTION_NOT_FOUND", "数据源 " + cid + " 没有启用，或没有 " + usage + " 用的连接凭据");
         }
@@ -123,49 +126,130 @@ public final class InternalHandler
         return Response.json(200, out).header("ETag", etag).header("Cache-Control", "no-store");
     }
 
-    private String resolveAdapterPool(Request req)
+    private String boundAdapterPool(Request req)
     {
-        if (internalTokens != null) {
-            String bound = internalTokens.adapterPoolOf(req.header("Authorization")).orElse(null);
-            if (bound != null) {
-                return bound;
-            }
+        if (internalTokens == null) {
+            return null;
         }
+        return internalTokens.adapterPoolOf(req.header("Authorization")).orElse(null);
+    }
+
+    private static String headerAdapterPool(Request req)
+    {
         String header = req.header("X-Uqp-Adapter-Pool");
         return header == null || header.isBlank() ? null : header.trim();
     }
 
-    private void enforcePoolAccess(String cid, String poolName)
+    record PoolInfo(boolean exists, String ownerTenant)
     {
-        jdbi.useHandle(h -> {
-            if (!Sql.tableExists(h, "uqp_datasource_tenant_grant")) {
-                return;
+        boolean dedicated()
+        {
+            return exists && ownerTenant != null && !ownerTenant.isBlank();
+        }
+    }
+
+    interface PoolLookup
+    {
+        String configuredPool(String cid, String usage);
+
+        PoolInfo pool(String poolName);
+
+        boolean tenantGrantAllowed(String cid, String ownerTenant);
+    }
+
+    static void enforcePoolAccess(Handle h, String cid, String usage, String boundPool, String headerPool)
+    {
+        enforcePoolAccess(cid, usage, boundPool, headerPool, new PoolLookup()
+        {
+            @Override
+            public String configuredPool(String c, String u)
+            {
+                Map<String, Object> dsRow = h.createQuery("""
+                                SELECT adapter_group_analytic, adapter_group_serving
+                                FROM uqp_datasource WHERE cid = :cid AND status = 'ACTIVE'
+                                """)
+                        .bind("cid", c)
+                        .mapToMap()
+                        .findOne()
+                        .orElse(null);
+                if (dsRow == null) {
+                    return null;
+                }
+                return Rows.text(dsRow.get("serving".equals(u) ? "adapter_group_serving" : "adapter_group_analytic"));
             }
-            String ownerTenant = h.createQuery("SELECT owner_tenant FROM uqp_adapter_group WHERE name = :pool")
-                    .bind("pool", poolName)
-                    .mapTo(String.class)
-                    .findOne()
-                    .orElse(null);
-            if (ownerTenant == null || ownerTenant.isBlank()) {
-                return;
+
+            @Override
+            public PoolInfo pool(String poolName)
+            {
+                return h.createQuery("SELECT owner_tenant FROM uqp_adapter_group WHERE name = :pool")
+                        .bind("pool", poolName)
+                        .mapToMap()
+                        .findOne()
+                        .map(r -> new PoolInfo(true, Rows.text(r.get("owner_tenant"))))
+                        .orElse(new PoolInfo(false, null));
             }
-            int grantCount = h.createQuery("SELECT COUNT(*) FROM uqp_datasource_tenant_grant WHERE cid = :cid")
-                    .bind("cid", cid)
-                    .mapTo(Integer.class)
-                    .one();
-            if (grantCount == 0) {
-                return;
-            }
-            int allowed = h.createQuery("SELECT COUNT(*) FROM uqp_datasource_tenant_grant WHERE cid = :cid AND tenant = :tenant")
-                    .bind("cid", cid)
-                    .bind("tenant", ownerTenant)
-                    .mapTo(Integer.class)
-                    .one();
-            if (allowed == 0) {
-                throw new ApiException(403, "POOL_DATASOURCE_DENIED",
-                        "独占池 " + poolName + "（所属租户 " + ownerTenant + "）无权读取数据源 " + cid + " 的连接凭据");
+
+            @Override
+            public boolean tenantGrantAllowed(String c, String ownerTenant)
+            {
+                if (!Sql.tableExists(h, "uqp_datasource_tenant_grant")) {
+                    return true;
+                }
+                int grantCount = h.createQuery("SELECT COUNT(*) FROM uqp_datasource_tenant_grant WHERE cid = :cid")
+                        .bind("cid", c)
+                        .mapTo(Integer.class)
+                        .one();
+                if (grantCount == 0) {
+                    return true;
+                }
+                int allowed = h.createQuery("SELECT COUNT(*) FROM uqp_datasource_tenant_grant WHERE cid = :cid AND tenant = :tenant")
+                        .bind("cid", c)
+                        .bind("tenant", ownerTenant)
+                        .mapTo(Integer.class)
+                        .one();
+                return allowed > 0;
             }
         });
+    }
+
+    /**
+     * Fail-closed, usage-scope-aware pool isolation for adapter credential lookup.
+     * Untrusted {@code X-Uqp-Adapter-Pool} headers can only narrow shared-token access, never bypass dedicated-pool isolation.
+     */
+    static void enforcePoolAccess(String cid, String usage, String boundPool, String headerPool, PoolLookup lookup)
+    {
+        String configuredPool = lookup.configuredPool(cid, usage);
+
+        if (boundPool != null) {
+            PoolInfo pool = lookup.pool(boundPool);
+            if (!pool.exists()) {
+                throw new ApiException(403, "POOL_DATASOURCE_DENIED",
+                        "Proxy 组 " + boundPool + " 未登记，拒绝读取数据源 " + cid + " 的连接凭据");
+            }
+            if (!boundPool.equals(configuredPool)) {
+                throw new ApiException(403, "POOL_DATASOURCE_DENIED",
+                        "数据源 " + cid + "（" + usage + "）未绑定 Proxy 组 " + boundPool + "，拒绝读取连接凭据");
+            }
+            if (pool.dedicated() && !lookup.tenantGrantAllowed(cid, pool.ownerTenant())) {
+                throw new ApiException(403, "POOL_DATASOURCE_DENIED",
+                        "独占 Proxy 组 " + boundPool + "（所属租户 " + pool.ownerTenant() + "）无权读取数据源 " + cid + " 的连接凭据");
+            }
+            return;
+        }
+
+        // Shared adapter token: never allow reading credentials bound to a dedicated pool, regardless of X-Uqp-Adapter-Pool.
+        if (configuredPool != null && lookup.pool(configuredPool).dedicated()) {
+            throw new ApiException(403, "POOL_TOKEN_REQUIRED",
+                    "数据源 " + cid + "（" + usage + "）绑定了独占 Proxy 组 " + configuredPool + "，必须使用专属内部 token 读取连接凭据");
+        }
+        if (headerPool != null && lookup.pool(headerPool).dedicated()) {
+            throw new ApiException(403, "POOL_TOKEN_REQUIRED",
+                    "独占 Proxy 组 " + headerPool + " 必须使用专属内部 token，不能使用共享 Proxy 内部 token");
+        }
+        if (headerPool != null && configuredPool != null && !headerPool.equals(configuredPool)) {
+            throw new ApiException(403, "POOL_DATASOURCE_DENIED",
+                    "数据源 " + cid + "（" + usage + "）不属于 Proxy 组 " + headerPool + "，拒绝读取连接凭据");
+        }
     }
 
     /**

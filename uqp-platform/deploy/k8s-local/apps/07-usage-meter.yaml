@@ -17,15 +17,17 @@ spec:
         prometheus.io/port: "8081"
         prometheus.io/path: /metrics
     spec:
+      automountServiceAccountToken: false
       securityContext:
         runAsNonRoot: true
         runAsUser: 10001
         runAsGroup: 10001
+        fsGroup: 10001
         seccompProfile:
           type: RuntimeDefault
       containers:
         - name: usage-meter
-          image: uqp-usage-meter:local   # tag set by deploy.ps1
+          image: uqp-usage-meter:local   # tag set by deploy.sh
           imagePullPolicy: IfNotPresent
           env:
             - name: UQP_KAFKA_BOOTSTRAP_SERVERS
@@ -45,6 +47,8 @@ spec:
               value: "+08:00"
             - name: UQP_HEALTH_PORT
               value: "8081"
+            - name: JAVA_TOOL_OPTIONS
+              value: "-XX:InitialRAMPercentage=30.0 -XX:MaxRAMPercentage=55.0 -XX:MaxGCPauseMillis=100"
           ports:
             - containerPort: 8081
               name: health
@@ -75,10 +79,10 @@ spec:
           resources:
             requests:
               cpu: 100m
-              memory: 192Mi
+              memory: 256Mi
             limits:
               cpu: 500m
-              memory: 384Mi
+              memory: 512Mi
       volumes:
         - name: tmp
           emptyDir:

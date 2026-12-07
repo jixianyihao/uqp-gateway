@@ -28,9 +28,11 @@ import io.trino.gateway.uqp.config.UqpConfig.TrinoRoutingSelectorMode;
 import io.trino.gateway.uqp.config.UqpModels.AnalyticSnapshot;
 import io.trino.gateway.uqp.config.UqpModels.QueryCeiling;
 import io.trino.gateway.uqp.config.UqpModels.ResourceGroupMeta;
+import io.trino.gateway.uqp.config.UqpModels.TenantConcurrencyPolicy;
 import io.trino.gateway.uqp.config.UqpModels.TrinoRoutingPolicyMeta;
 import io.trino.gateway.uqp.routing.TrinoRoutingPolicyAdapter.Context;
 import io.trino.gateway.uqp.routing.TrinoRoutingPolicyAdapter.Selection;
+import jakarta.servlet.http.Cookie;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.ws.rs.WebApplicationException;
 import jakarta.ws.rs.core.Response;
@@ -42,6 +44,8 @@ import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.time.ZonedDateTime;
+import java.time.format.DateTimeFormatter;
 import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -59,6 +63,7 @@ import static io.trino.gateway.ha.handler.HttpUtils.TRINO_REQUEST_USER;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.reset;
 import static org.mockito.Mockito.when;
 
 class TestTrinoRoutingPolicyAdapter
@@ -410,10 +415,13 @@ class TestTrinoRoutingPolicyAdapter
                         "risk_default", rg("risk_default", "risk", "risk_dedicated"),
                         "pub_default", rg("pub_default", "public", "adhoc")),
                 List.of(), List.of(), Map.of(), Map.of(), List.of(), List.of(),
-                Map.of(), Map.of(), QueryCeiling.NONE);
+                Map.of(), Map.of(), QueryCeiling.NONE,
+                TenantConcurrencyPolicy.EMPTY, TrinoRoutingPolicyMeta.DEFAULT,
+                Map.of("bi", Set.of("bi_fast", "bi_heavy", "bi_vip_pool")),
+                Map.of());
 
         assertThat(TrinoRoutingPolicyAdapter.allowedTrinoGroups(snap, "bi", "bi_fast"))
-                .containsExactlyInAnyOrder("bi_fast", "bi_heavy");
+                .containsExactlyInAnyOrder("bi_fast", "bi_heavy", "bi_vip_pool");
         assertThat(TrinoRoutingPolicyAdapter.allowedTrinoGroups(snap, "risk", "risk_dedicated"))
                 .containsExactly("risk_dedicated");
     }
@@ -458,6 +466,147 @@ class TestTrinoRoutingPolicyAdapter
         finally {
             adapter.shutdown();
             server.stop(0);
+        }
+    }
+
+    @Test
+    void offModeWithInvalidExternalUrlNeverInitializesSelector()
+    {
+        TrinoRoutingPolicyAdapter adapter = new TrinoRoutingPolicyAdapter(UqpConfig.fromProperties(Map.of()), null);
+        try {
+            TrinoRoutingPolicyMeta offPolicy = new TrinoRoutingPolicyMeta(
+                    TrinoRoutingSelectorMode.OFF,
+                    0,
+                    "://not-a-valid-uri",
+                    1000);
+            Context ctx = new Context(
+                    mockRequest(Map.of(), Map.of()),
+                    "alice", "bi", "ADHOC", "10", "bi_default", "bi_fast",
+                    Set.of("bi_fast", "bi_heavy"),
+                    List.of("uqp.rg=bi_default"),
+                    Map.of("query_max_run_time", "120s"),
+                    offPolicy,
+                    null);
+
+            Selection result = adapter.select(ctx);
+
+            assertThat(result.outcome()).isEqualTo("OFF");
+            assertThat(result.applied()).isFalse();
+            assertThat(result.trinoGroup()).isEqualTo("bi_fast");
+            assertThat(adapter.fallbacks()).isZero();
+        }
+        finally {
+            adapter.shutdown();
+        }
+    }
+
+    @Test
+    void invalidDynamicExternalUrlFallsBackSafelyWithoutCrashing()
+    {
+        TrinoRoutingPolicyAdapter adapter = new TrinoRoutingPolicyAdapter(UqpConfig.fromProperties(Map.of()), null);
+        try {
+            TrinoRoutingPolicyMeta badPolicy = new TrinoRoutingPolicyMeta(
+                    TrinoRoutingSelectorMode.ACTIVE,
+                    100,
+                    "http://[::1/bad url",
+                    1000);
+            Context ctx = new Context(
+                    mockRequest(Map.of(), Map.of()),
+                    "alice", "bi", "ADHOC", "10", "bi_default", "bi_fast",
+                    Set.of("bi_fast", "bi_heavy"),
+                    List.of("uqp.rg=bi_default"),
+                    Map.of("query_max_run_time", "120s"),
+                    badPolicy,
+                    null);
+
+            Selection result = adapter.select(ctx);
+
+            assertThat(result.outcome()).isEqualTo("FALLBACK_ERROR");
+            assertThat(result.applied()).isFalse();
+            assertThat(result.trinoGroup()).isEqualTo("bi_fast");
+            assertThat(adapter.fallbacks()).isEqualTo(1);
+        }
+        finally {
+            adapter.shutdown();
+        }
+    }
+
+    @Test
+    void sanitizedRequestSnapshotsMetadataAndBlocksCookiesAndBodyAfterReset()
+            throws Exception
+    {
+        String rfc1123 = "Wed, 21 Oct 2015 07:28:00 GMT";
+        HttpServletRequest raw = mockRequest(
+                Map.of(
+                        "Authorization", List.of("Bearer secret"),
+                        "Cookie", List.of("sid=secret"),
+                        "X-Custom-Int", List.of("42"),
+                        "If-Modified-Since", List.of(rfc1123)),
+                Map.of());
+        when(raw.getCookies()).thenReturn(new Cookie[] {new Cookie("sid", "secret")});
+        when(raw.getScheme()).thenReturn("https");
+        when(raw.getServerName()).thenReturn("gw.internal");
+        when(raw.getServerPort()).thenReturn(8443);
+        when(raw.getRequestURL()).thenReturn(new StringBuffer("https://gw.internal:8443/v1/statement"));
+        when(raw.isSecure()).thenReturn(true);
+
+        CountDownLatch proceed = new CountDownLatch(1);
+        CountDownLatch inspected = new CountDownLatch(1);
+        AtomicReference<Throwable> error = new AtomicReference<>();
+        AtomicReference<HttpServletRequest> captured = new AtomicReference<>();
+
+        RoutingGroupSelector selector = req -> {
+            try {
+                if (!proceed.await(5, TimeUnit.SECONDS)) {
+                    throw new AssertionError("timed out waiting for servlet reset");
+                }
+                captured.set(req);
+                assertThat(req.getCookies()).isNull();
+                assertThat(req.getScheme()).isEqualTo("https");
+                assertThat(req.getServerName()).isEqualTo("gw.internal");
+                assertThat(req.getServerPort()).isEqualTo(8443);
+                assertThat(req.isSecure()).isTrue();
+                assertThat(req.getRequestURL().toString()).isEqualTo("https://gw.internal:8443/v1/statement");
+                assertThat(req.getIntHeader("X-Custom-Int")).isEqualTo(42);
+                assertThat(req.getIntHeader("Authorization")).isEqualTo(-1);
+                assertThat(req.getDateHeader("If-Modified-Since"))
+                        .isEqualTo(ZonedDateTime.parse(rfc1123, DateTimeFormatter.RFC_1123_DATE_TIME).toInstant().toEpochMilli());
+                assertThat(req.getDateHeader("Cookie")).isEqualTo(-1L);
+                assertThat(req.getInputStream().read()).isEqualTo(-1);
+                assertThat(req.getReader().readLine()).isNull();
+            }
+            catch (Throwable t) {
+                error.set(t);
+            }
+            finally {
+                inspected.countDown();
+            }
+            return new RoutingSelectorResponse("bi_heavy");
+        };
+
+        UqpConfig config = UqpConfig.fromProperties(Map.of("uqp.trino.routing-selector.mode", "shadow"));
+        TrinoRoutingPolicyAdapter adapter = new TrinoRoutingPolicyAdapter(config, selector);
+        try {
+            Selection result = adapter.select(context(raw));
+            assertThat(result.outcome()).isEqualTo("SHADOW");
+
+            // Simulate Jetty recycling the servlet request before the async shadow thread runs
+            reset(raw);
+            when(raw.getScheme()).thenThrow(new IllegalStateException("recycled"));
+            when(raw.getServerName()).thenThrow(new IllegalStateException("recycled"));
+            when(raw.getServerPort()).thenThrow(new IllegalStateException("recycled"));
+            when(raw.getCookies()).thenThrow(new IllegalStateException("recycled"));
+            when(raw.getHeader(anyString())).thenThrow(new IllegalStateException("recycled"));
+            when(raw.getInputStream()).thenThrow(new IllegalStateException("recycled"));
+            when(raw.getReader()).thenThrow(new IllegalStateException("recycled"));
+
+            proceed.countDown();
+            assertThat(inspected.await(5, TimeUnit.SECONDS)).isTrue();
+            assertThat(error.get()).isNull();
+            assertThat(captured.get()).isNotNull();
+        }
+        finally {
+            adapter.shutdown();
         }
     }
 

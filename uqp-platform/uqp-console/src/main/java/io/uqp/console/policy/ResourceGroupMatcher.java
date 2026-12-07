@@ -197,9 +197,26 @@ public final class ResourceGroupMatcher
                     curr.trinoMaxMemoryBytes(),
                     curr.sparkMaxRunTimeSec(),
                     curr.trinoGroup(),
-                    curr.sparkPool());
+                    curr.sparkPool(),
+                    resolveEngineCap(ov.trinoMaxConcurrency(), ov.maxConcurrency(), curr.trinoMaxConcurrency()),
+                    resolveEngineCap(ov.trinoMaxConcurrencyPerAccount(), ov.maxConcurrencyPerAccount(), curr.trinoMaxConcurrencyPerAccount()),
+                    resolveEngineCap(ov.sparkMaxConcurrency(), ov.maxConcurrency(), curr.sparkMaxConcurrency()),
+                    resolveEngineCap(ov.sparkMaxConcurrencyPerAccount(), ov.maxConcurrencyPerAccount(), curr.sparkMaxConcurrencyPerAccount()),
+                    resolveEngineCap(ov.dbMaxConcurrency(), ov.maxConcurrency(), curr.dbMaxConcurrency()),
+                    resolveEngineCap(ov.dbMaxConcurrencyPerAccount(), ov.maxConcurrencyPerAccount(), curr.dbMaxConcurrencyPerAccount()));
             applied.add(ov.id());
         }
         return new Applied(curr, List.copyOf(applied));
+    }
+
+    private static Integer resolveEngineCap(Integer engineOverride, Integer legacyOverride, Integer currentEngine)
+    {
+        if (engineOverride != null) {
+            return engineOverride;
+        }
+        if (legacyOverride != null) {
+            return legacyOverride;
+        }
+        return currentEngine;
     }
 }

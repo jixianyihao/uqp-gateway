@@ -186,6 +186,19 @@ public final class Validation
         return h1 != h2 || m1 != m2;
     }
 
+    /** Rejects path-traversal segments and slashes in account parameters before passing them to upstream directory URLs. */
+    public static void requireSafeAccount(String field, String account)
+    {
+        if (account == null || account.isBlank()) {
+            throw ApiException.invalid(field, "账号不能为空");
+        }
+        String trimmed = account.trim();
+        if (".".equals(trimmed) || "..".equals(trimmed)
+                || trimmed.indexOf('/') >= 0 || trimmed.indexOf('\\') >= 0) {
+            throw ApiException.invalid(field, "账号格式不合法，不能为 . / .. 或包含路径分隔符");
+        }
+    }
+
     // ---------------------------------------------------------------- internals
 
     private static ApiException mappingFailure(JsonMappingException e, String fieldPrefix)

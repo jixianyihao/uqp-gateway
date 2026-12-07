@@ -1,4 +1,4 @@
-# Serving DB Adapter: Deployment with a headless Service (publishNotReadyAddresses=true for draining pagination)
+# Serving DB Proxy (uqp-db-adapter): Deployment with a headless Service (publishNotReadyAddresses=true for draining pagination)
 apiVersion: v1
 kind: Service
 metadata:
@@ -37,16 +37,18 @@ spec:
         app: uqp-db-adapter-serving
         uqp.io/adapter-controller: deployment
     spec:
+      automountServiceAccountToken: false
       terminationGracePeriodSeconds: 180   # LLD 8.2: the drain below plus a minute
       securityContext:
         runAsNonRoot: true
         runAsUser: 10001
         runAsGroup: 10001
+        fsGroup: 10001
         seccompProfile:
           type: RuntimeDefault
       containers:
         - name: adapter
-          image: uqp-adapter:local   # tag set by deploy.ps1
+          image: uqp-adapter:local   # tag set by deploy.sh
           imagePullPolicy: IfNotPresent
           env:
             - name: POD_NAME
@@ -63,7 +65,7 @@ spec:
               value: "serving"
             - name: UQP_GROUP_SLUG
               value: "dbsg1"
-            - name: UQP_MAX_CONCURRENCY   # 12 fit the 512Mi limit (about 384 MiB heap)
+            - name: UQP_MAX_CONCURRENCY   # 12 fit the 768Mi limit (60% heap ~460 MiB)
               value: "12"
             - name: UQP_CONSOLE_URL   # credentials over HTTPS; the CA is /etc/uqp/ca/ca.crt
               value: "https://uqp-console.uqp.svc.cluster.local:8443"
@@ -71,6 +73,8 @@ spec:
               value: "uqp-kafka.uqp.svc.cluster.local:9092"
             - name: UQP_AUDIT_TOPIC
               value: "uqp-audit-adapter"
+            - name: JAVA_TOOL_OPTIONS
+              value: "-XX:InitialRAMPercentage=30.0 -XX:MaxRAMPercentage=60.0 -XX:MaxGCPauseMillis=50 -XX:MaxDirectMemorySize=128m"
           ports:
             - containerPort: 8080
               name: http
@@ -106,10 +110,10 @@ spec:
           resources:
             requests:
               cpu: 100m
-              memory: 256Mi
+              memory: 384Mi
             limits:
               cpu: 500m
-              memory: 512Mi
+              memory: 768Mi
       volumes:
         - name: tmp
           emptyDir:
@@ -117,9 +121,11 @@ spec:
         - name: gateway-keys
           secret:
             secretName: uqp-forward-sign-public
+            defaultMode: 0440
         - name: internal-token   # only the adapter key of uqp-internal-tokens
           secret:
             secretName: uqp-internal-tokens
+            defaultMode: 0440
             items:
               - key: adapter
                 path: token
@@ -127,7 +133,7 @@ spec:
           configMap:
             name: uqp-ca-bundle
 ---
-# Analytic DB Adapter: Deployment with a headless Service (publishNotReadyAddresses=true)
+# Analytic DB Proxy (uqp-db-adapter): Deployment with a headless Service (publishNotReadyAddresses=true)
 apiVersion: v1
 kind: Service
 metadata:
@@ -166,16 +172,18 @@ spec:
         app: uqp-db-adapter-analytic
         uqp.io/adapter-controller: deployment
     spec:
+      automountServiceAccountToken: false
       terminationGracePeriodSeconds: 180   # LLD 8.2: the drain below plus a minute
       securityContext:
         runAsNonRoot: true
         runAsUser: 10001
         runAsGroup: 10001
+        fsGroup: 10001
         seccompProfile:
           type: RuntimeDefault
       containers:
         - name: adapter
-          image: uqp-adapter:local   # tag set by deploy.ps1
+          image: uqp-adapter:local   # tag set by deploy.sh
           imagePullPolicy: IfNotPresent
           env:
             - name: POD_NAME
@@ -200,6 +208,8 @@ spec:
               value: "uqp-kafka.uqp.svc.cluster.local:9092"
             - name: UQP_AUDIT_TOPIC
               value: "uqp-audit-adapter"
+            - name: JAVA_TOOL_OPTIONS
+              value: "-XX:InitialRAMPercentage=30.0 -XX:MaxRAMPercentage=60.0 -XX:MaxGCPauseMillis=100 -XX:MaxDirectMemorySize=128m"
           ports:
             - containerPort: 8080
               name: http
@@ -235,10 +245,10 @@ spec:
           resources:
             requests:
               cpu: 100m
-              memory: 256Mi
+              memory: 384Mi
             limits:
               cpu: 500m
-              memory: 512Mi
+              memory: 768Mi
       volumes:
         - name: tmp
           emptyDir:
@@ -246,9 +256,11 @@ spec:
         - name: gateway-keys
           secret:
             secretName: uqp-forward-sign-public
+            defaultMode: 0440
         - name: internal-token   # only the adapter key of uqp-internal-tokens
           secret:
             secretName: uqp-internal-tokens
+            defaultMode: 0440
             items:
               - key: adapter
                 path: token

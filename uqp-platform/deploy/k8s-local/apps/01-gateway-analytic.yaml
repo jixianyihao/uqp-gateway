@@ -88,15 +88,18 @@ spec:
         prometheus.io/port: "9404"
         prometheus.io/path: /metrics
     spec:
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 45   # preStop 25s + Jetty drain + Kafka flush
       securityContext:
         runAsNonRoot: true
         runAsUser: 10001
         runAsGroup: 10001
+        fsGroup: 10001
         seccompProfile:
           type: RuntimeDefault
       containers:
         - name: gateway
-          image: uqp-gateway:local   # tag set by deploy.ps1
+          image: uqp-gateway:local   # tag set by deploy.sh
           imagePullPolicy: IfNotPresent
           env:
             - name: POD_NAME
@@ -115,6 +118,8 @@ spec:
                   key: password
             - name: UQP_REDIS_URI
               value: "redis://default:$(UQP_REDIS_PASSWORD)@uqp-redis.uqp.svc.cluster.local:6379/0"
+            - name: JAVA_TOOL_OPTIONS
+              value: "-XX:InitialRAMPercentage=30.0 -XX:MaxRAMPercentage=60.0 -XX:MaxGCPauseMillis=100 -XX:MaxDirectMemorySize=128m"
           ports:
             - containerPort: 8443
               name: https
@@ -165,11 +170,11 @@ spec:
             periodSeconds: 5
           resources:
             requests:
-              cpu: 100m
-              memory: 384Mi
+              cpu: 200m
+              memory: 512Mi
             limits:
               cpu: "1"
-              memory: 768Mi
+              memory: 1Gi
       volumes:
         - name: tmp
           emptyDir:
@@ -183,12 +188,15 @@ spec:
         - name: tls
           secret:
             secretName: uqp-gateway-tls
+            defaultMode: 0440
         - name: sign-keys
           secret:
             secretName: uqp-forward-sign-private
+            defaultMode: 0440
         - name: console-keys
           secret:
             secretName: uqp-console-sign-public
+            defaultMode: 0440
         - name: ca-bundle
           configMap:
             name: uqp-ca-bundle

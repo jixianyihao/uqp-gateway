@@ -1,4 +1,4 @@
-# Run by deploy.ps1 once Kafka is up, before Trino and the platform services (it deletes the previous job first).
+# Run by deploy.sh once Kafka is up, before Trino and the platform services (it deletes the previous job first).
 # Creates the three audit topics of LLD 4.4 and (re)applies their settings, so a re-run is harmless:
 # max.message.bytes 5 MiB (producers send up to max.request.size 5242880) and 7 days of retention, which the
 # usage meter needs to rebuild usage after a Redis loss. Broker auto-creation is off (03-kafka.yaml).

@@ -327,19 +327,34 @@ class TestUqpProxyInterceptorServing
         InterceptResult unknown = interceptor.beforeRoute(request("GET", trinoPage, "", Map.of()));
         assertThat(unknown.directDestination()).isEmpty();
         assertThat(unknown.abortNotFoundOnMissingQueryId()).isTrue();
+        assertThat(unknown.headersToRemove()).contains("X-Trino-Routing-Group");
+    }
+
+    @Test
+    void rejectsConflictingDuplicateHeadersOnServingEntry()
+            throws Exception
+    {
+        assertRefused(submit("SELECT 1", Map.of("X-Uqp-Data-Source", List.of("10", "48"))), "NOT_SUPPORTED", "DUPLICATE_HEADER", "PARSE");
+        assertRefused(submit("SELECT 1", Map.of("X-Uqp-Data-Source", List.of("10"), "X-Trino-Catalog", List.of("tpch", "memory"))),
+                "NOT_SUPPORTED", "DUPLICATE_HEADER", "PARSE");
+        // Forbidden session property is still blocked while normal client memory hint is allowed when unset on RG
+        assertRefused(submit("SELECT 1", Map.of("X-Uqp-Data-Source", List.of("10"), "X-Trino-Session", List.of("query_max_run_time=10h"))),
+                "NOT_SUPPORTED", "SESSION_PROPERTY_DENIED", "PARSE");
+        InterceptResult allowed = interceptor.beforeRoute(submit("SELECT 1", Map.of("X-Uqp-Data-Source", List.of("10"), "X-Trino-Session", List.of("query_max_memory=2GB"))));
+        assertThat(allowed.headerOverrides().get("X-Trino-Session")).contains("query_max_memory=2GB").contains("query_max_run_time=5s");
     }
 
     // svc_web_portal may use 10 (Trino), 48 and 49 (MySQL) and 30 (Spark); 50 exists but is not granted
     private static ServingSnapshot snapshot(Map<String, String> trinoBackends)
     {
         Map<String, ServingDataSource> datasources = new HashMap<>(Map.of(
-                "10", new ServingDataSource(EngineType.TRINO, null, "trino-local-1"),
+                "10", new ServingDataSource(EngineType.TRINO, null, "trino-local-1", Set.of("tpch", "memory")),
                 "30", new ServingDataSource(EngineType.SPARK, "spark-serving-g1", null),
                 "48", new ServingDataSource(EngineType.MYSQL, "db-serving-g1", null),
                 "49", new ServingDataSource(EngineType.MYSQL, "db-serving-g1", null),
                 "50", new ServingDataSource(EngineType.MYSQL, "db-serving-g1", null)));
         if (trinoBackends.containsKey("trino-local-2")) {
-            datasources.put("11", new ServingDataSource(EngineType.TRINO, null, "trino-local-2"));
+            datasources.put("11", new ServingDataSource(EngineType.TRINO, null, "trino-local-2", Set.of("tpch")));
         }
         return new ServingSnapshot(
                 "live-1",

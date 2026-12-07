@@ -25,6 +25,7 @@ import com.auth0.jwt.exceptions.SignatureVerificationException;
 import com.auth0.jwt.exceptions.TokenExpiredException;
 import com.auth0.jwt.interfaces.Claim;
 import com.auth0.jwt.interfaces.DecodedJWT;
+import com.auth0.jwt.interfaces.JWTVerifier;
 import com.github.benmanes.caffeine.cache.Cache;
 import com.github.benmanes.caffeine.cache.Caffeine;
 import io.airlift.log.Logger;
@@ -37,6 +38,7 @@ import io.trino.gateway.uqp.config.UqpModels.AuthenticatedIdentity;
 import io.trino.gateway.uqp.config.UqpModels.ServiceAccountMeta;
 import io.trino.gateway.uqp.config.UqpModels.ServingAccount;
 import io.trino.gateway.uqp.config.UqpModels.ServingSnapshot;
+import io.trino.gateway.uqp.config.UqpModels.TenantGatewayMeta;
 import io.trino.gateway.uqp.config.UqpServingSnapshotStore;
 import io.trino.gateway.uqp.spi.UqpSpis.AuditPublisher;
 import io.trino.gateway.uqp.spi.UqpSpis.PersonTokenValidation;
@@ -58,6 +60,9 @@ import java.time.Duration;
 import java.time.Instant;
 import java.time.LocalDateTime;
 import java.time.ZoneOffset;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.Enumeration;
 import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -70,7 +75,6 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
-import java.util.stream.Stream;
 
 import static java.util.Objects.requireNonNull;
 
@@ -94,13 +98,28 @@ public class UqpAuthService
         private final int httpStatus;
         private final String reason;
         private final String clientIp;
+        private final Map<String, Object> extra;
 
         public AuthFailureException(int httpStatus, String reason, String message, String clientIp)
+        {
+            this(httpStatus, reason, message, clientIp, Map.of());
+        }
+
+        public AuthFailureException(int httpStatus, String reason, String message, String clientIp, Map<String, Object> extra)
         {
             super(message);
             this.httpStatus = httpStatus;
             this.reason = reason;
             this.clientIp = clientIp;
+            Map<String, Object> cleaned = new LinkedHashMap<>();
+            if (extra != null) {
+                extra.forEach((k, v) -> {
+                    if (k != null && v != null) {
+                        cleaned.put(k, v);
+                    }
+                });
+            }
+            this.extra = Collections.unmodifiableMap(cleaned);
         }
 
         public int httpStatus()
@@ -118,6 +137,11 @@ public class UqpAuthService
             return clientIp;
         }
 
+        public Map<String, Object> extra()
+        {
+            return extra;
+        }
+
         /**
          * The JSON error answer for this failure; a 401 also carries {@code WWW-Authenticate: Bearer}.
          */
@@ -127,6 +151,11 @@ public class UqpAuthService
             body.put("code", reason);
             body.put("message", getMessage());
             body.put("clientIp", clientIp);
+            extra.forEach((k, v) -> {
+                if (v != null) {
+                    body.put(k, v);
+                }
+            });
             Response.ResponseBuilder builder = Response.status(httpStatus)
                     .type(MediaType.APPLICATION_JSON_TYPE)
                     .entity(body);
@@ -147,6 +176,16 @@ public class UqpAuthService
     /** A person token's mapping in {@code uqp_token_map}: valid from first verification for the configured TTL. */
     record PersonTokenWindow(String account, Instant firstVerifiedAt, Instant validUntil) {}
 
+    private record ConsoleKeyVerifier(RSAPublicKey publicKey, JWTVerifier verifier) {}
+
+    private record VerifiedServiceJwt(
+            String kid,
+            RSAPublicKey publicKey,
+            DecodedJWT jwt,
+            Instant expiresAt,
+            @Nullable Instant notBefore,
+            @Nullable Instant issuedAt) {}
+
     private final UqpConfig config;
     @Nullable
     private final UqpAnalyticConfigStore analyticStore;
@@ -156,7 +195,8 @@ public class UqpAuthService
     private final TokenAuthenticator tokenAuthenticator;
     private final AuditPublisher auditPublisher;
 
-    private final AtomicReference<Map<String, RSAPublicKey>> consolePublicKeys = new AtomicReference<>(Map.of());
+    private final AtomicReference<Map<String, ConsoleKeyVerifier>> consoleVerifiers = new AtomicReference<>(Map.of());
+    private final Cache<String, VerifiedServiceJwt> verifiedServiceJwtCache;
     private final Cache<String, PersonTokenWindow> personTokenCache;
     private final ScheduledExecutorService keyReloader = Executors.newSingleThreadScheduledExecutor(r -> {
         Thread t = new Thread(r, "uqp-console-key-reload");
@@ -176,6 +216,10 @@ public class UqpAuthService
         this.servingStore = servingStore;
         this.tokenAuthenticator = tokenAuthenticator;
         this.auditPublisher = requireNonNull(auditPublisher, "auditPublisher is null");
+        this.verifiedServiceJwtCache = Caffeine.newBuilder()
+                .maximumSize(config.authCacheSize())
+                .expireAfterWrite(Duration.ofMinutes(2))
+                .build();
         this.personTokenCache = Caffeine.newBuilder()
                 .maximumSize(config.authCacheSize())
                 .expireAfterWrite(Duration.ofMinutes(5))
@@ -199,31 +243,75 @@ public class UqpAuthService
     {
         Map<String, RSAPublicKey> loaded = PemKeyLoader.loadPublicKeys(config.serviceTokenKeyDir());
         if (!loaded.isEmpty()) {
-            consolePublicKeys.set(loaded);
+            Map<String, ConsoleKeyVerifier> built = LinkedHashMap.newLinkedHashMap(loaded.size());
+            loaded.forEach((kid, key) -> built.put(kid, new ConsoleKeyVerifier(key, buildConsoleVerifier(key))));
+            consoleVerifiers.set(Collections.unmodifiableMap(built));
+            verifiedServiceJwtCache.invalidateAll();
         }
+    }
+
+    private static JWTVerifier buildConsoleVerifier(RSAPublicKey publicKey)
+    {
+        return JWT.require(Algorithm.RSA256(publicKey, null))
+                .withIssuer(CONSOLE_ISSUER)
+                .withAudience(GATEWAY_AUDIENCE)
+                .withClaimPresence(RegisteredClaims.EXPIRES_AT)
+                .withClaimPresence(RegisteredClaims.JWT_ID)
+                .acceptLeeway(CLOCK_LEEWAY_SECONDS)
+                .build();
     }
 
     public boolean hasConsolePublicKeys()
     {
-        return !consolePublicKeys.get().isEmpty();
+        return !consoleVerifiers.get().isEmpty();
     }
 
     /**
-     * The source IP to check: the TCP peer, or the relay's {@code X-Real-IP} when the peer is a trusted relay.
-     * A header value that is not an IP literal gives an empty address, which no allowed network matches.
+     * The source IP to check: the TCP peer, or the rightmost untrusted IP in the relay's {@code clientIpHeader} when
+     * the peer is a trusted proxy. When the peer is a trusted proxy and the header is missing, blank, or malformed,
+     * returns an empty address (fail closed; never falls back to the proxy's address).
      */
     public String extractClientIp(HttpServletRequest request)
     {
         String remoteAddr = request.getRemoteAddr();
         if (CidrMatcher.matchesAny(remoteAddr, config.trustedProxyCidrs())) {
-            String forwarded = request.getHeader(config.clientIpHeader());
-            if (forwarded != null && !forwarded.isBlank()) {
-                int comma = forwarded.indexOf(',');
-                String first = (comma < 0 ? forwarded : forwarded.substring(0, comma)).trim();
-                return CidrMatcher.parseIp(first).isPresent() ? first : "";
+            List<String> hops = new ArrayList<>();
+            Enumeration<String> headerValues = request.getHeaders(config.clientIpHeader());
+            if (headerValues != null && headerValues.hasMoreElements()) {
+                while (headerValues.hasMoreElements()) {
+                    addCommaSeparated(headerValues.nextElement(), hops);
+                }
             }
+            else {
+                addCommaSeparated(request.getHeader(config.clientIpHeader()), hops);
+            }
+            if (hops.isEmpty()) {
+                return "";
+            }
+            String lastTrusted = "";
+            for (int i = hops.size() - 1; i >= 0; i--) {
+                String hop = hops.get(i);
+                if (CidrMatcher.parseIp(hop).isEmpty()) {
+                    return "";
+                }
+                if (!CidrMatcher.matchesAny(hop, config.trustedProxyCidrs())) {
+                    return hop;
+                }
+                lastTrusted = hop;
+            }
+            return lastTrusted;
         }
         return remoteAddr != null ? remoteAddr : "";
+    }
+
+    private static void addCommaSeparated(@Nullable String headerValue, List<String> hops)
+    {
+        if (headerValue == null || headerValue.isBlank()) {
+            return;
+        }
+        for (String part : headerValue.split(",", -1)) {
+            hops.add(part.trim());
+        }
     }
 
     /**
@@ -274,7 +362,11 @@ public class UqpAuthService
     {
         String clientIp = extractClientIp(request);
         String rawToken = bearerToken(request, clientIp);
-        boolean consoleToken = isConsoleToken(rawToken);
+        // Fast path: a cached cryptographically verified service JWT skips Base64/JSON decode and RSA verify;
+        // live exp/nbf/iat, active key-id, revocation, account status, and network ACLs are still checked every time.
+        DecodedJWT cachedVerified = lookupCachedVerifiedJwt(rawToken);
+        DecodedJWT decodedConsoleJwt = cachedVerified != null ? cachedVerified : tryDecodeConsoleJwt(rawToken);
+        boolean consoleToken = decodedConsoleJwt != null;
         AuthenticatedIdentity identity;
         if (purpose == Purpose.ADMIN) {
             if (config.mode() != Mode.ANALYTIC) {
@@ -283,14 +375,16 @@ public class UqpAuthService
             if (!consoleToken) {
                 throw new AuthFailureException(403, "ADMIN_ONLY", ADMIN_ONLY_MESSAGE, clientIp);
             }
-            identity = authenticateServiceJwt(rawToken, clientIp);
+            identity = authenticateServiceJwt(rawToken, decodedConsoleJwt, cachedVerified != null, clientIp);
             if (!CONSOLE_ACCOUNT.equals(identity.account())) {
                 throw new AuthFailureException(403, "ADMIN_ONLY", ADMIN_ONLY_MESSAGE, clientIp);
             }
             // The entry's network list is for query callers: narrowing it must not lock the console out of the admin API
             return identity;
         }
-        identity = consoleToken ? authenticateServiceJwt(rawToken, clientIp) : authenticatePersonToken(rawToken, clientIp);
+        identity = consoleToken
+                ? authenticateServiceJwt(rawToken, decodedConsoleJwt, cachedVerified != null, clientIp)
+                : authenticatePersonToken(rawToken, clientIp);
         checkQueryWorkload(identity);
         verifySourceNetwork(identity, request);
         return identity;
@@ -309,23 +403,62 @@ public class UqpAuthService
         return rawToken;
     }
 
-    // LLD 2.2: a three-part JWT issued by the console is a service-account token; anything else is a person token
-    private static boolean isConsoleToken(String rawToken)
+    @Nullable
+    private DecodedJWT lookupCachedVerifiedJwt(String rawToken)
     {
-        if (rawToken.chars().filter(c -> c == '.').count() != 2) {
-            return false;
+        VerifiedServiceJwt cached = verifiedServiceJwtCache.getIfPresent(rawToken);
+        if (cached == null) {
+            return null;
+        }
+        ConsoleKeyVerifier current = consoleVerifiers.get().get(cached.kid());
+        if (current == null || current.publicKey() != cached.publicKey()) {
+            verifiedServiceJwtCache.invalidate(rawToken);
+            return null;
+        }
+        // Leave a 2-second margin around leeway boundaries so auth0-jwt produces exact edge errors on expiry/clock skew
+        Instant now = Instant.now();
+        long safeLeeway = CLOCK_LEEWAY_SECONDS - 2;
+        if (cached.expiresAt() == null || !cached.expiresAt().plusSeconds(safeLeeway).isAfter(now)) {
+            return null;
+        }
+        if (cached.notBefore() != null && cached.notBefore().isAfter(now.plusSeconds(safeLeeway))) {
+            return null;
+        }
+        if (cached.issuedAt() != null && cached.issuedAt().isAfter(now.plusSeconds(safeLeeway))) {
+            return null;
+        }
+        return cached.jwt();
+    }
+
+    // LLD 2.2: a three-part JWT issued by the console is a service-account token; anything else is a person token
+    @Nullable
+    private static DecodedJWT tryDecodeConsoleJwt(String rawToken)
+    {
+        if (!hasExactlyTwoDots(rawToken)) {
+            return null;
         }
         try {
-            return CONSOLE_ISSUER.equals(JWT.decode(rawToken).getIssuer());
+            DecodedJWT decoded = JWT.decode(rawToken);
+            return CONSOLE_ISSUER.equals(decoded.getIssuer()) ? decoded : null;
         }
         catch (JWTDecodeException _) {
-            return false;
+            return null;
         }
     }
 
-    private AuthenticatedIdentity authenticateServiceJwt(String rawToken, String clientIp)
+    private static boolean hasExactlyTwoDots(String text)
     {
-        DecodedJWT verified = verifyConsoleJwt(rawToken, clientIp);
+        int first = text.indexOf('.');
+        if (first < 0) {
+            return false;
+        }
+        int second = text.indexOf('.', first + 1);
+        return second >= 0 && text.indexOf('.', second + 1) < 0;
+    }
+
+    private AuthenticatedIdentity authenticateServiceJwt(String rawToken, DecodedJWT decoded, boolean alreadyVerified, String clientIp)
+    {
+        DecodedJWT verified = alreadyVerified ? decoded : verifyConsoleJwt(rawToken, decoded, clientIp);
         String account = verified.getSubject();
         if (account == null || account.isBlank()) {
             throw new AuthFailureException(401, "BAD_TOKEN", "token 里没有账号（sub）", clientIp);
@@ -341,30 +474,26 @@ public class UqpAuthService
         return analyticServiceIdentity(account, jti, clientIp);
     }
 
-    private DecodedJWT verifyConsoleJwt(String rawToken, String clientIp)
+    private DecodedJWT verifyConsoleJwt(String rawToken, DecodedJWT decoded, String clientIp)
     {
-        String kid;
-        try {
-            kid = JWT.decode(rawToken).getKeyId();
-        }
-        catch (JWTDecodeException _) {
-            throw new AuthFailureException(401, "BAD_TOKEN", "token 格式不对", clientIp);
-        }
-        RSAPublicKey publicKey = kid != null ? consolePublicKeys.get().get(kid) : null;
-        if (publicKey == null) {
+        String kid = decoded.getKeyId();
+        ConsoleKeyVerifier kv = kid != null ? consoleVerifiers.get().get(kid) : null;
+        if (kv == null) {
             throw new AuthFailureException(401, "BAD_TOKEN", "不认识 token 的签名密钥：" + kid, clientIp);
         }
         try {
-            return JWT.require(Algorithm.RSA256(publicKey, null))
-                    .withIssuer(CONSOLE_ISSUER)
-                    .withAudience(GATEWAY_AUDIENCE)
-                    .withClaimPresence(RegisteredClaims.EXPIRES_AT)
-                    .withClaimPresence(RegisteredClaims.JWT_ID)
-                    .acceptLeeway(CLOCK_LEEWAY_SECONDS)
-                    .build()
-                    .verify(rawToken);
+            DecodedJWT verified = kv.verifier().verify(decoded);
+            verifiedServiceJwtCache.put(rawToken, new VerifiedServiceJwt(
+                    kid,
+                    kv.publicKey(),
+                    verified,
+                    verified.getExpiresAtAsInstant(),
+                    verified.getNotBeforeAsInstant(),
+                    verified.getIssuedAtAsInstant()));
+            return verified;
         }
         catch (TokenExpiredException _) {
+            verifiedServiceJwtCache.invalidate(rawToken);
             throw new AuthFailureException(401, "TOKEN_EXPIRED", "服务账号 token 已过期", clientIp);
         }
         catch (MissingClaimException e) {
@@ -398,18 +527,41 @@ public class UqpAuthService
             throw new AuthFailureException(401, "REVOKED", "服务账号 token 已被吊销", clientIp);
         }
         // LLD 2.2: the website entry takes only SERVING accounts; the console writes the workload as "workload" and "wl"
-        List<String> workloads = Stream.of("workload", "wl")
-                .map(verified::getClaim)
-                .filter(claim -> !claim.isMissing() && !claim.isNull())
-                .map(Claim::asString)
-                .toList();
-        if (workloads.isEmpty() || !workloads.stream().allMatch("SERVING"::equalsIgnoreCase)) {
+        Claim workloadClaim = verified.getClaim("workload");
+        Claim wlClaim = verified.getClaim("wl");
+        boolean hasWorkload = !workloadClaim.isMissing() && !workloadClaim.isNull();
+        boolean hasWl = !wlClaim.isMissing() && !wlClaim.isNull();
+        if ((!hasWorkload && !hasWl)
+                || (hasWorkload && !"SERVING".equalsIgnoreCase(workloadClaim.asString()))
+                || (hasWl && !"SERVING".equalsIgnoreCase(wlClaim.asString()))) {
             throw new AuthFailureException(403, "WRONG_ENTRY", "网站入口只接受负载类型为 SERVING 的服务账号", clientIp);
         }
         // The snapshot lists only ACTIVE SERVING accounts, so a disabled or deleted account stops at once
         ServingAccount registered = snap.serviceAccounts().get(account);
         if (registered == null || !registered.isActiveServing()) {
             throw new AuthFailureException(401, "REVOKED", "服务账号 " + account + " 不是在用的网站账号（没有登记、已停用或已改成其他负载类型）", clientIp);
+        }
+        String tenant = registered.tenant();
+        if (config.isDedicated()) {
+            if (!config.ownerTenant().equals(tenant)) {
+                throw new AuthFailureException(
+                        403,
+                        "TENANT_GATEWAY_MISMATCH",
+                        "当前为租户 " + config.ownerTenant() + " 的独占在线网关，租户 " + tenant + " 无权访问，请改连对应入口",
+                        clientIp,
+                        Map.of("ownerTenant", config.ownerTenant(), "tenant", tenant));
+            }
+        }
+        else {
+            TenantGatewayMeta dedicated = snap.dedicatedGateways().get(tenant);
+            if (dedicated != null) {
+                throw new AuthFailureException(
+                        403,
+                        "USE_DEDICATED_GATEWAY",
+                        "租户 " + tenant + " 已启用独占在线网关，请改连 " + dedicated.endpointUrl(),
+                        clientIp,
+                        Map.of("dedicatedUrl", dedicated.endpointUrl(), "tenant", tenant));
+            }
         }
         return new AuthenticatedIdentity(account, AccountType.SERVICE, "SERVING", "standard", jti, clientIp);
     }
@@ -479,7 +631,10 @@ public class UqpAuthService
             if (!val.active() || val.account() == null || val.account().isBlank()) {
                 throw new AuthFailureException(401, "BAD_TOKEN", "统一登录 token 无效或已过期", clientIp);
             }
-            mapped = upsertPersonTokenDb(tokenHash, val.account(), clientIp);
+            if (val.expiresAt() != null && !val.expiresAt().isAfter(Instant.now())) {
+                throw new AuthFailureException(401, "TOKEN_EXPIRED", "统一登录 token 已过期，请重新获取", clientIp);
+            }
+            mapped = upsertPersonTokenDb(tokenHash, val.account(), val.expiresAt(), clientIp);
         }
         personTokenCache.put(tokenHash, mapped);
 
@@ -508,19 +663,35 @@ public class UqpAuthService
         }
     }
 
-    private PersonTokenWindow upsertPersonTokenDb(String tokenHash, String account, String clientIp)
+    private PersonTokenWindow upsertPersonTokenDb(String tokenHash, String account, @Nullable Instant tokenExpiresAt, String clientIp)
     {
+        if (tokenExpiresAt != null && !tokenExpiresAt.isAfter(Instant.now())) {
+            throw new AuthFailureException(401, "TOKEN_EXPIRED", "统一登录 token 已过期，请重新获取", clientIp);
+        }
         long ttlSec = config.personTokenTtl().toSeconds();
         try {
             return analyticStore.getJdbi().withHandle(h -> {
-                h.createUpdate("INSERT INTO uqp_token_map(token_hash, account, first_verified_at, valid_until) "
-                                + "VALUES (:h, :a, CURRENT_TIMESTAMP(3) AT TIME ZONE 'UTC', "
-                                + "(CURRENT_TIMESTAMP(3) AT TIME ZONE 'UTC') + (:ttl * INTERVAL '1 second')) "
-                                + "ON CONFLICT (token_hash) DO NOTHING")
-                        .bind("h", tokenHash)
-                        .bind("a", account)
-                        .bind("ttl", ttlSec)
-                        .execute();
+                if (tokenExpiresAt != null) {
+                    h.createUpdate("INSERT INTO uqp_token_map(token_hash, account, first_verified_at, valid_until) "
+                                    + "VALUES (:h, :a, CURRENT_TIMESTAMP(3) AT TIME ZONE 'UTC', "
+                                    + "LEAST((CURRENT_TIMESTAMP(3) AT TIME ZONE 'UTC') + (:ttl * INTERVAL '1 second'), :tokenExp)) "
+                                    + "ON CONFLICT (token_hash) DO NOTHING")
+                            .bind("h", tokenHash)
+                            .bind("a", account)
+                            .bind("ttl", ttlSec)
+                            .bind("tokenExp", LocalDateTime.ofInstant(tokenExpiresAt, ZoneOffset.UTC))
+                            .execute();
+                }
+                else {
+                    h.createUpdate("INSERT INTO uqp_token_map(token_hash, account, first_verified_at, valid_until) "
+                                    + "VALUES (:h, :a, CURRENT_TIMESTAMP(3) AT TIME ZONE 'UTC', "
+                                    + "(CURRENT_TIMESTAMP(3) AT TIME ZONE 'UTC') + (:ttl * INTERVAL '1 second')) "
+                                    + "ON CONFLICT (token_hash) DO NOTHING")
+                            .bind("h", tokenHash)
+                            .bind("a", account)
+                            .bind("ttl", ttlSec)
+                            .execute();
+                }
                 return h.createQuery("SELECT account, first_verified_at, valid_until FROM uqp_token_map WHERE token_hash = :h")
                         .bind("h", tokenHash)
                         .map((rs, _) -> readPersonTokenWindow(rs))

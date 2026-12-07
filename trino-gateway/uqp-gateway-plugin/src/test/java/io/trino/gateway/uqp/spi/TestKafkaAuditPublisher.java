@@ -27,6 +27,9 @@ import org.junit.jupiter.api.io.TempDir;
 import java.io.UncheckedIOException;
 import java.nio.file.Path;
 import java.util.Map;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.TimeUnit;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -100,6 +103,37 @@ class TestKafkaAuditPublisher
 
         assertThat(publisher.getDroppedCount()).isZero();
         publisher.stop();
+    }
+
+    @Test
+    void asyncQueueSaturationDropsWithoutBlockingCaller()
+            throws Exception
+    {
+        CountDownLatch blockSender = new CountDownLatch(1);
+        CountDownLatch firstStarted = new CountDownLatch(1);
+        MockProducer<String, byte[]> kafka = new MockProducer<>(true, new StringSerializer(), new ByteArraySerializer());
+        KafkaAuditPublisher publisher = publisherWith(kafka);
+        ExecutorService exec = KafkaAuditPublisher.newAsyncExecutor(1);
+        publisher.useExecutor(exec);
+        // Occupy single worker thread so queue (capacity 1) saturates immediately
+        exec.execute(() -> {
+            firstStarted.countDown();
+            try {
+                blockSender.await(5, TimeUnit.SECONDS);
+            }
+            catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+        });
+        assertThat(firstStarted.await(5, TimeUnit.SECONDS)).isTrue();
+
+        publisher.publish("t", "k1", Map.of("recordType", "SUBMITTED"));
+        publisher.publish("t", "k2", Map.of("recordType", "SUBMITTED"));
+        assertThat(publisher.getDroppedCount()).isEqualTo(1);
+
+        blockSender.countDown();
+        publisher.stop();
+        assertThat(kafka.history()).hasSize(1);
     }
 
     private static KafkaAuditPublisher publisherWith(MockProducer<String, byte[]> kafka)

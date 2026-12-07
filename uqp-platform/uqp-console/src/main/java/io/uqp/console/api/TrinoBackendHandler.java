@@ -32,7 +32,7 @@ import java.util.Optional;
 import static io.uqp.console.http.Router.Access.PLATFORM_ADMIN;
 
 /**
- * Trino 转发组 (platform admins only): the Trino clusters behind each routing group, managed through trino-gateway's own
+ * Trino 路由组 (platform admins only): the Trino engines behind each routing group, managed through trino-gateway's own
  * backend API on the analytic gateway ({@code /gateway/backend/*}), so the gateway's health checks and routing stay
  * upstream's. Registering a cluster reads its {@code environment} from its {@code GET /v1/info} and writes its own
  * resource groups (LLD 8.3) before the gateway sends it any query: the numbers come from the request, else the tree
@@ -51,7 +51,7 @@ public final class TrinoBackendHandler
             @NotBlank(message = "名称不能为空")
             @Pattern(regexp = Validation.BACKEND_NAME_REGEX, message = "名称以字母或数字开头，只能用字母、数字、下划线和短横线，最多 64 个字符")
             String name,
-            @NotBlank(message = "请填 Trino 转发组：资源组按这个名字把查询发到这个后端")
+            @NotBlank(message = "请填 Trino 路由组：资源组按这个名字把查询发到这个 Trino Engine")
             String routingGroup) {}
 
     private record BackendInput(
@@ -62,9 +62,9 @@ public final class TrinoBackendHandler
             @Size(max = 512, message = "对外地址最多 512 个字符")
             @HttpUrl(message = "对外地址要写成 http://主机:端口 这样的地址")
             String externalUrl,
-            @NotBlank(message = "转发组不能为空")
-            @Size(max = 64, message = "转发组最多 64 个字符")
-            @Pattern(regexp = Validation.ROUTING_GROUP_REGEX, message = "转发组只能用字母、数字、点、下划线和短横线，最多 64 个字符")
+            @NotBlank(message = "路由组不能为空")
+            @Size(max = 64, message = "路由组最多 64 个字符")
+            @Pattern(regexp = Validation.ROUTING_GROUP_REGEX, message = "路由组只能用字母、数字、点、下划线和短横线，最多 64 个字符")
             String routingGroup,
             @NotNull(message = "是否启用要填 true 或 false")
             Boolean active) {}
@@ -114,7 +114,7 @@ public final class TrinoBackendHandler
             requireSameCluster(name, proxyTo);
         }
         String path = existing == null ? "/gateway/backend/modify/add" : "/gateway/backend/modify/update";
-        String what = existing == null ? "添加 Trino 集群" : "修改 Trino 集群";
+        String what = existing == null ? "添加 Trino Engine" : "修改 Trino Engine";
         GatewayClient.Result result = call(what, () -> gateway.postJson(path, Json.write(merged)));
         if (!result.ok()) {
             throw GatewayClient.failed(what, result);
@@ -146,8 +146,8 @@ public final class TrinoBackendHandler
                 parts = TrinoBackstop.suggested(TrinoBackstopHandler.memoryMb(body.get("memoryMb").asText()));
             }
             else {
-                throw ApiException.invalid("memoryMb", "Trino 资源组库里还没有这个集群（environment " + environment
-                        + "）的资源组。请填它能给查询用的内存（MB），控制台按它生成整集群兜底的数值，登记后可在「Trino 集群兜底」里改");
+                throw ApiException.invalid("memoryMb", "Trino 资源组库里还没有这个 Trino Engine（environment " + environment
+                        + "）的资源组。请填它能给查询用的内存（MB），控制台按它生成整个 Trino Engine 兜底的数值，登记后可在「资源池管理」里改");
             }
         }
         Map<Part, Numbers> numbers = parts;
@@ -169,12 +169,12 @@ public final class TrinoBackendHandler
         }
         String expected = stored.get().environment();
         if (expected == null) {
-            throw ApiException.conflict("BACKSTOP_INCOMPLETE", "集群各层兜底配置的 environment 不一致，请先按当前集群的实际环境修复");
+            throw ApiException.conflict("BACKSTOP_INCOMPLETE", "Trino Engine 各层兜底配置的 environment 不一致，请先按当前 Trino Engine 的实际环境修复");
         }
         String environment = backstop.probe(name, proxyTo).environment();
         if (!environment.equals(expected)) {
-            throw new ApiException(409, "ENVIRONMENT_CHANGED", "新地址上的 Trino 集群 environment 是 " + environment + "，和登记时的 "
-                    + expected + " 不一样，是另一个集群。请把它当新的 Trino 集群登记", "proxyTo", Map.of());
+            throw new ApiException(409, "ENVIRONMENT_CHANGED", "新地址上的 Trino Engine environment 是 " + environment + "，和登记时的 "
+                    + expected + " 不一样，是另一个 Trino Engine。请把它当新的 Trino Engine 登记", "proxyTo", Map.of());
         }
     }
 
@@ -223,7 +223,7 @@ public final class TrinoBackendHandler
     {
         String name = req.path("name");
         JsonNode existing = require(name);
-        String what = active ? "启用 Trino 集群" : "停用 Trino 集群";
+        String what = active ? "启用 Trino Engine" : "停用 Trino Engine";
         GatewayClient.Result result = call(what, () -> gateway.postText(
                 "/gateway/backend/" + (active ? "activate/" : "deactivate/") + GatewayClient.encode(name), ""));
         if (!result.ok()) {
@@ -241,9 +241,9 @@ public final class TrinoBackendHandler
     {
         String name = req.path("name");
         JsonNode existing = require(name);
-        GatewayClient.Result result = call("删除 Trino 集群", () -> gateway.postText("/gateway/backend/modify/delete", name));
+        GatewayClient.Result result = call("删除 Trino Engine", () -> gateway.postText("/gateway/backend/modify/delete", name));
         if (!result.ok()) {
-            throw GatewayClient.failed("删除 Trino 集群", result);
+            throw GatewayClient.failed("删除 Trino Engine", result);
         }
         record(req.operator(), "DELETE", name, AuditLog.change(json(existing), null));
         // Its stored backstop numbers go too, so the environment can be registered again; Trino's own tree stays.
@@ -262,10 +262,10 @@ public final class TrinoBackendHandler
 
     private List<JsonNode> all()
     {
-        GatewayClient.Result result = call("读取 Trino 转发组", () -> gateway.get("/gateway/backend/all"));
+        GatewayClient.Result result = call("读取 Trino 路由组", () -> gateway.get("/gateway/backend/all"));
         JsonNode json = result.json();
         if (!result.ok() || json == null || !json.isArray()) {
-            throw GatewayClient.failed("读取 Trino 转发组", result);
+            throw GatewayClient.failed("读取 Trino 路由组", result);
         }
         List<JsonNode> out = new ArrayList<>();
         json.forEach(out::add);
@@ -281,7 +281,7 @@ public final class TrinoBackendHandler
     {
         JsonNode existing = find(name);
         if (existing == null) {
-            throw ApiException.notFound("没有名为 " + name + " 的 Trino 集群");
+            throw ApiException.notFound("没有名为 " + name + " 的 Trino Engine");
         }
         return existing;
     }

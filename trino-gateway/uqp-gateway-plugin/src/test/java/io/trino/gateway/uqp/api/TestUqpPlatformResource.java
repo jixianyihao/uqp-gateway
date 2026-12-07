@@ -13,13 +13,17 @@
  */
 package io.trino.gateway.uqp.api;
 
+import com.sun.net.httpserver.HttpServer;
+import io.trino.gateway.ha.router.QueryHistoryManager;
 import io.trino.gateway.uqp.UqpTestSupport.RecordingAuditPublisher;
 import io.trino.gateway.uqp.UqpTestSupport.TestingKeys;
 import io.trino.gateway.uqp.auth.UqpAuthService;
+import io.trino.gateway.uqp.auth.UqpForwardJwtSigner;
 import io.trino.gateway.uqp.config.UqpAnalyticConfigStore;
 import io.trino.gateway.uqp.config.UqpConfig;
 import io.trino.gateway.uqp.config.UqpModels.AnalyticSnapshot;
 import io.trino.gateway.uqp.quota.RedisQuotaManager;
+import io.trino.gateway.uqp.routing.HeadlessAdapterDiscovery;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.ws.rs.core.Response;
 import org.junit.jupiter.api.BeforeAll;
@@ -27,10 +31,16 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
+import java.net.InetAddress;
+import java.net.InetSocketAddress;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static io.trino.gateway.uqp.UqpTestSupport.analyticSnapshot;
 import static io.trino.gateway.uqp.UqpTestSupport.bearer;
@@ -209,6 +219,82 @@ class TestUqpPlatformResource
 
         assertThat(audit.records("REJECTED")).extracting(r -> r.get("reason")).containsExactly("MISSING_TOKEN", "ADMIN_ONLY");
         verifyNoInteractions(quota);
+    }
+
+    @Test
+    void cancelQueryStopsAdapterOrTrinoBackendAndReleasesSlot()
+            throws Exception
+    {
+        UqpConfig config = UqpConfig.fromProperties(Map.of(
+                "uqp.auth.service-token.key-dir", keys.consoleKeyDir().toString(),
+                "uqp.forward-sign.key-dir", keys.signKeyDir().toString()));
+        AnalyticSnapshot snapshot = analyticSnapshot(
+                Map.of("svc_uqp_console", serviceAccount("svc_uqp_console", "CONSOLE", true), "svc_etl", serviceAccount("svc_etl", "ETL", true)),
+                Set.of(), Map.of(), Map.of(), List.of("0.0.0.0/0"));
+        UqpAnalyticConfigStore store = mock(UqpAnalyticConfigStore.class);
+        when(store.getSnapshot()).thenReturn(snapshot);
+        HeadlessAdapterDiscovery discovery = mock(HeadlessAdapterDiscovery.class);
+        QueryHistoryManager history = mock(QueryHistoryManager.class);
+        UqpForwardJwtSigner signer = new UqpForwardJwtSigner(config);
+        UqpPlatformResource full = new UqpPlatformResource(
+                new UqpAuthService(config, store, null, null, audit),
+                store, quota, discovery, history, signer);
+
+        HttpServer server = HttpServer.create(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0), 0);
+        AtomicInteger trinoDeletes = new AtomicInteger();
+        server.createContext("/internal/v1/queries/q_adapter/cancel", exchange -> {
+            byte[] bytes = "{\"canceled\":true}".getBytes(StandardCharsets.UTF_8);
+            exchange.getResponseHeaders().add("Content-Type", "application/json");
+            exchange.sendResponseHeaders(200, bytes.length);
+            exchange.getResponseBody().write(bytes);
+            exchange.close();
+        });
+        server.createContext("/v1/query/q_trino", exchange -> {
+            if ("DELETE".equals(exchange.getRequestMethod())) {
+                trinoDeletes.incrementAndGet();
+            }
+            exchange.sendResponseHeaders(204, -1);
+            exchange.close();
+        });
+        server.start();
+        try {
+            String baseUrl = "http://127.0.0.1:" + server.getAddress().getPort();
+            when(quota.isEnabled()).thenReturn(true);
+            when(quota.releaseSlot("q_adapter", false)).thenReturn(true);
+            when(discovery.resolveDirectPodUrlByQueryId("q_adapter")).thenReturn(Optional.of(baseUrl));
+
+            Response adapterResp = full.cancelQuery(console("/uqp/v1/queries/cancel"), Map.of("queryId", "q_adapter"));
+            assertThat(adapterResp.getStatus()).isEqualTo(200);
+            assertThat(entity(adapterResp))
+                    .containsEntry("target", "adapter")
+                    .containsEntry("backendCanceled", true)
+                    .containsEntry("slotReleased", true);
+
+            when(discovery.resolveDirectPodUrlByQueryId("q_trino")).thenReturn(Optional.empty());
+            when(history.getBackendForQueryId("q_trino")).thenReturn(baseUrl);
+            when(quota.releaseSlot("q_trino", false)).thenReturn(false);
+
+            Response trinoResp = full.cancelQuery(console("/uqp/v1/queries/cancel"), Map.of("queryId", "q_trino"));
+            assertThat(trinoResp.getStatus()).isEqualTo(200);
+            assertThat(entity(trinoResp))
+                    .containsEntry("target", "trino")
+                    .containsEntry("backendCanceled", true);
+            assertThat(trinoDeletes.get()).isEqualTo(1);
+
+            assertError(full.cancelQuery(console("/uqp/v1/queries/cancel"), Map.of("queryId", "p_pending")), 400, "BAD_REQUEST");
+        }
+        finally {
+            server.stop(0);
+        }
+    }
+
+    @Test
+    void defaultCancelClientHandlesMissingOrInvalidCaBundleGracefully()
+            throws Exception
+    {
+        assertThat(UqpPlatformResource.defaultCancelClient(tempDir.resolve("nonexistent-ca.crt"))).isNotNull();
+        Path badPem = Files.writeString(tempDir.resolve("bad-ca.crt"), "not-a-valid-pem", StandardCharsets.UTF_8);
+        assertThat(UqpPlatformResource.defaultCancelClient(badPem)).isNotNull();
     }
 
     private static HttpServletRequest console(String path)

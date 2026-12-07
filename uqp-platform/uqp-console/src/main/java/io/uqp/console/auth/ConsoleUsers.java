@@ -36,6 +36,9 @@ public final class ConsoleUsers
     /** {@code [{id, name}]} of the tenants the user may see: all for a platform admin, his own for a tenant admin. */
     public List<Map<String, Object>> visibleTenants(ConsoleUser user)
     {
+        if (jdbi == null) {
+            return List.of();
+        }
         List<Map<String, Object>> out = new ArrayList<>();
         jdbi.useHandle(h -> h.createQuery("SELECT id, name FROM uqp_tenant ORDER BY CASE WHEN id = 'public' THEN 0 ELSE 1 END, id")
                 .mapToMap()

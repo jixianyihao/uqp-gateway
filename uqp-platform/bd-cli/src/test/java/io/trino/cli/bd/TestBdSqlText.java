@@ -37,6 +37,35 @@ class TestBdSqlText
     }
 
     @Test
+    void substituteAllowsSafeValuesAndRejectsSqlInjectionTokens()
+    {
+        assertThat(BdSqlText.substitute("SELECT * FROM ${tbl} WHERE dt = ${dt} AND n = ${n}",
+                Map.of("tbl", "uqp_biz.daily_sales", "dt", "'2026-11-30'", "n", "42")))
+                .isEqualTo("SELECT * FROM uqp_biz.daily_sales WHERE dt = '2026-11-30' AND n = 42");
+        assertThat(BdSqlText.substitute("SELECT * FROM t WHERE note = ${note}",
+                Map.of("note", "'it''s ok'")))
+                .isEqualTo("SELECT * FROM t WHERE note = 'it''s ok'");
+
+        for (String bad : new String[] {
+                "2026-11-30; DROP TABLE t",
+                "2026-11-30 -- comment",
+                "2026-11-30 /* comment */",
+                "2026-11-30 */",
+                "2026-11-30\nDROP TABLE t",
+                "2026-11-30\rSELECT 1",
+                "2026-11-30\0",
+                "2026-11-30' OR '1'='1"
+        }) {
+            assertThatThrownBy(() -> BdSqlText.substitute("SELECT * FROM t WHERE dt = '${dt}'", Map.of("dt", bad)))
+                    .isInstanceOf(IllegalArgumentException.class)
+                    .hasMessageContaining("dt");
+        }
+        assertThatThrownBy(() -> BdSqlText.substitute("SELECT * FROM t WHERE dt = ${dt}", Map.of("dt", "'a' OR '1'='1'")))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("dt");
+    }
+
+    @Test
     void hashIgnoresWhitespaceAndTrailingSemicolons()
     {
         assertThat(BdSqlText.hash("SELECT  1\n FROM t;")).isEqualTo(BdSqlText.hash("SELECT 1 FROM t"));

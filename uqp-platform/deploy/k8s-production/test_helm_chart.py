@@ -97,17 +97,29 @@ class ProductionHelm(unittest.TestCase):
         self.assertEqual(meta["version"], "0.3.0")
         self.assertFalse(meta.get("dependencies"))
         expected = indexed(render(self.release))
-        self.assert_base_equal(self.template(config, ns), expected)
+        rendered = self.template(config, ns)
+        self.assert_base_equal(rendered, expected)
         self.assert_base_equal(self.template(config, ns, package), expected)
+        for (kind, name), obj in rendered.items():
+            if kind == "Deployment":
+                pod = obj["spec"]["template"]["spec"]
+                self.assertIs(pod.get("automountServiceAccountToken"), False, name)
+                if name in (GATEWAY, SERVING):
+                    self.assertEqual(pod.get("terminationGracePeriodSeconds"), 45, name)
+            elif kind == "NetworkPolicy":
+                self.assertEqual(obj["spec"]["policyTypes"], ["Ingress"], name)
+                self.assertNotIn("egress", obj["spec"], name)
 
     def test_namespaces_replicas_proxies_and_per_workload_resources(self):
         ns = "team-warehouse"
         self.release.update(namespace=ns, trustedProxyCidrs={"analytic": ["192.0.2.0/24"], "serving": ["2001:db8::/48"]},
                             redisRequireReplicaAck=True)
         self.release["replicas"].update({GATEWAY: 3, DB_ANALYTIC: 1})
-        expected = indexed(render(self.release))
         resource_limits = {"requests": {"cpu": "375m"}, "limits": {"memory": "2Gi"}}
-        config = {**self.release, "resources": {GATEWAY: resource_limits}, "imagePullSecrets": ["registry-only"]}
+        custom_jvm = "-XX:InitialRAMPercentage=50.0 -XX:MaxRAMPercentage=70.0"
+        expected = indexed(render({**self.release, "jvmOptions": {GATEWAY: custom_jvm}}))
+        config = {**self.release, "resources": {GATEWAY: resource_limits},
+                  "jvmOptions": {GATEWAY: custom_jvm}, "imagePullSecrets": ["registry-only"]}
         actual = self.template(config, ns)
         for (kind, name), obj in expected.items():
             if kind == "Deployment":
@@ -156,9 +168,11 @@ class ProductionHelm(unittest.TestCase):
                 spec = job["spec"]
                 self.assertEqual((job["metadata"]["namespace"], spec["concurrencyPolicy"], spec["schedule"]),
                                  (ns, "Forbid", "7 * * * *"))
+                self.assertEqual(spec["jobTemplate"]["spec"]["activeDeadlineSeconds"], 1800)
                 pod = spec["jobTemplate"]["spec"]["template"]["spec"]
                 container, = pod["containers"]
                 self.assertEqual(container["image"], image)
+                self.assertIn("spark.driver.extraJavaOptions=-XX:+UseG1GC -XX:+ExitOnOutOfMemoryError", container["args"])
                 self.assertNotIn("--reconcile-dir", container["args"])
                 self.assertIn("kafka", container["args"])
                 self.assertNotIn("envFrom", container)
@@ -175,6 +189,36 @@ class ProductionHelm(unittest.TestCase):
                 self.assertEqual({env[k]["secretKeyRef"]["name"] for k in ("AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY")}, {s3})
                 config_volume, = [v["name"] for v in pod["volumes"] if v.get("secret", {}).get("secretName") == secret]
                 self.assertIn({"name": config_volume, "mountPath": "/etc/uqp/archive", "readOnly": True}, container["volumeMounts"])
+                scratch_volume = next(v for v in pod["volumes"] if v["name"] == "scratch")
+                self.assertEqual(scratch_volume["emptyDir"], {"sizeLimit": "2Gi"})
+
+        reconcile_opts = {"enabled": True, "image": image, "reconcileDir": "s3a://audit/receipts/prod"}
+        reconcile_job = self.template({**self.release, "archive": reconcile_opts}, ns)["CronJob", "uqp-usage-archive"]
+        reconcile_args = reconcile_job["spec"]["jobTemplate"]["spec"]["template"]["spec"]["containers"][0]["args"]
+        idx = reconcile_args.index("--reconcile-dir")
+        self.assertEqual(reconcile_args[idx + 1], "s3a://audit/receipts/prod")
+
+    def test_serving_snapshot_cache_pvc_options(self):
+        ns = self.release["namespace"]
+        existing = self.template({**self.release, "servingSnapshotCache": {"existingClaim": "precreated-cache"}}, ns)
+        self.assertNotIn(("PersistentVolumeClaim", "uqp-gateway-serving-cache"), existing)
+        serving_vols = {v["name"]: v for v in existing["Deployment", SERVING]["spec"]["template"]["spec"]["volumes"]}
+        self.assertEqual(serving_vols["snapshot-cache"], {"name": "snapshot-cache", "persistentVolumeClaim": {"claimName": "precreated-cache"}})
+
+        managed = self.template({**self.release, "servingSnapshotCache": {
+            "enabled": True, "storageClassName": "rwx-fast", "size": "128Mi",
+        }}, ns)
+        pvc = managed["PersistentVolumeClaim", "uqp-gateway-serving-cache"]
+        self.assertEqual(pvc["metadata"]["namespace"], ns)
+        self.assertEqual(pvc["spec"]["storageClassName"], "rwx-fast")
+        self.assertEqual(pvc["spec"]["accessModes"], ["ReadWriteMany"])
+        self.assertEqual(pvc["spec"]["resources"]["requests"]["storage"], "128Mi")
+        managed_vols = {v["name"]: v for v in managed["Deployment", SERVING]["spec"]["template"]["spec"]["volumes"]}
+        self.assertEqual(managed_vols["snapshot-cache"], {"name": "snapshot-cache", "persistentVolumeClaim": {"claimName": "uqp-gateway-serving-cache"}})
+
+        # Cannot combine existingClaim with managed PVC sizing/storageClass.
+        self.helm("template", "test-uqp", CHART, "--namespace", ns,
+                  "-f", self.values({**self.release, "servingSnapshotCache": {"existingClaim": "x", "size": "128Mi"}}), ok=False)
 
     def test_invalid_images_namespace_and_counts_fail_rendering(self):
         ns = self.release["namespace"]
@@ -191,10 +235,310 @@ class ProductionHelm(unittest.TestCase):
             {**self.release, "redisSentinel": {"masterName": "m", "nodes": ["a:26379", "b:26379", "B.:16379"]}},
             {**self.release, "redisSentinel": {"masterName": "m", "nodes": ["a:26379", "b:26379", "c:65536"]}},
             {**self.release, "redisSentinel": {"masterName": "m", "nodes": ["a:26379", "b:26379", "c:26379"], "caConfigMap": "../ca"}},
+            {**self.release, "jvmOptions": {"uqp-sql-parser": "-Xmx512m"}},
+            {**self.release, "jvmOptions": {GATEWAY: "   "}},
+            {**self.release, "jvmOptions": {GATEWAY: "-Xmx1g\n-Xms1g"}},
+            {**self.release, "monitoring": {"interval": "invalid"}},
         ]
         for values in invalid:
             with self.subTest(values=values):
                 self.helm("template", "test-uqp", CHART, "--namespace", ns, "-f", self.values(values), ok=False)
+
+    def test_monitoring_renders_pod_monitors_and_prometheus_rule(self):
+        ns = self.release["namespace"]
+        opts = {
+            "podMonitor": {"enabled": True},
+            "prometheusRule": {"enabled": True},
+            "interval": "15s",
+            "labels": {"release": "kube-prometheus"},
+        }
+        actual = self.template({**self.release, "monitoring": opts}, ns)
+        monitors = [actual.pop(("PodMonitor", name)) for name in ("uqp-gateway", "uqp-console", "uqp-adapters", "uqp-usage-meter")]
+        alert_rule = actual.pop(("PrometheusRule", "uqp-alerts"))
+        self.assert_base_equal(actual, indexed(render(self.release)))
+        for mon in monitors:
+            self.assertEqual(mon["metadata"]["namespace"], ns)
+            self.assertEqual(mon["metadata"]["labels"]["release"], "kube-prometheus")
+            self.assertEqual(mon["spec"]["podMetricsEndpoints"][0]["interval"], "15s")
+        console_mon = next(m for m in monitors if m["metadata"]["name"] == "uqp-console")
+        self.assertEqual(console_mon["spec"]["podMetricsEndpoints"][0]["scheme"], "https")
+        self.assertEqual(console_mon["spec"]["podMetricsEndpoints"][0]["path"], "/metrics")
+        self.assertEqual(console_mon["spec"]["podMetricsEndpoints"][0]["tlsConfig"], {"insecureSkipVerify": True})
+        for verified_tls in (
+            {"caConfigMap": "uqp-ca-bundle"},
+            {"insecureSkipVerify": False, "caConfigMap": "uqp-ca-bundle"},
+        ):
+            with self.subTest(consoleTls=verified_tls):
+                verified_opts = {**opts, "podMonitor": {"enabled": True, "consoleTls": verified_tls}}
+                verified_mon = self.template({**self.release, "monitoring": verified_opts}, ns)["PodMonitor", "uqp-console"]
+                self.assertEqual(verified_mon["spec"]["podMetricsEndpoints"][0]["tlsConfig"], {
+                    "insecureSkipVerify": False,
+                    "serverName": f"uqp-console.{ns}.svc",
+                    "ca": {"configMap": {"name": "uqp-ca-bundle", "key": "ca.crt"}},
+                })
+        self.assertEqual(alert_rule["metadata"]["namespace"], ns)
+        self.assertEqual(alert_rule["metadata"]["labels"]["release"], "kube-prometheus")
+        rules = {r["alert"]: r["expr"] for r in alert_rule["spec"]["groups"][0]["rules"]}
+        self.assertIn("UqpConsoleDatabaseDown", rules)
+        self.assertIn("uqp_console_db_ready", rules["UqpConsoleDatabaseDown"])
+        self.assertIn("UqpUsageMeterRedisRetries", rules)
+        self.assertIn("uqp_usage_meter_redis_retries_total", rules["UqpUsageMeterRedisRetries"])
+        self.assertIn("UqpUsageMeterErrors", rules)
+        self.assertIn("uqp_usage_meter_processed_total", rules["UqpUsageMeterErrors"])
+
+    def test_dedicated_gateways_render_isolated_workloads_policies_and_monitoring(self):
+        ns = self.release["namespace"]
+        overlay = yaml.safe_load((HERE / "redis-sentinel.example.yaml").read_text(encoding="utf-8"))
+        analytic_gw = {
+            "name": "acme-bi",
+            "tenant": "acme",
+            "mode": "analytic",
+            "replicas": 2,
+            "resources": {"requests": {"cpu": "3", "memory": "6Gi"}, "limits": {"memory": "6Gi"}},
+            "nodeSelector": {"uqp.io/pool": "acme-dedicated"},
+            "tolerations": [{"key": "dedicated", "operator": "Equal", "value": "acme", "effect": "NoSchedule"}],
+            "affinity": {"nodeAffinity": {"requiredDuringSchedulingIgnoredDuringExecution": {
+                "nodeSelectorTerms": [{"matchExpressions": [{"key": "zone", "operator": "In", "values": ["us-east-1a"]}]}],
+            }}},
+            "tlsSecret": "acme-gateway-tls",
+            "trustedProxyCidrs": ["192.0.2.0/24"],
+            "clientNamespaceLabels": {"uqp.io/tenant": "acme", "env": "prod"},
+        }
+        serving_gw = {
+            "name": "beta-api",
+            "tenant": "beta_team",
+            "mode": "serving",
+            "replicas": 1,
+            "jvmOptions": "-XX:InitialRAMPercentage=60.0 -XX:MaxRAMPercentage=60.0",
+        }
+        values = {
+            **self.release,
+            **copy.deepcopy(overlay),
+            "redisRequireReplicaAck": True,
+            "imagePullSecrets": ["registry-only"],
+            "trustedProxyCidrs": {"analytic": ["198.51.100.0/24"], "serving": ["2001:db8::/48"]},
+            "servingSnapshotCache": {"enabled": True},
+            "monitoring": {"podMonitor": {"enabled": True}},
+            "dedicatedGateways": [analytic_gw, serving_gw],
+        }
+        self.helm("lint", CHART, "--strict", "--namespace", ns, "-f", self.values(values))
+        actual = self.template(values, ns)
+
+        # --- Dedicated analytic gateway (replicas=2) ---
+        a_app = "uqp-gateway-acme-bi"
+        a_cm_name = f"{a_app}-config"
+        a_cm = actual["ConfigMap", a_cm_name]
+        self.assertEqual(a_cm["metadata"]["namespace"], ns)
+        self.assertEqual(a_cm["metadata"]["labels"], {
+            "app": a_app, "uqp.io/gateway-mode": "analytic", "uqp.io/owner-tenant": "acme",
+        })
+        a_cfg_text = a_cm["data"]["config.yaml"]
+        a_cfg = yaml.safe_load(a_cfg_text)
+        a_cfg_expanded = yaml.safe_load(re.sub(r"\$\{ENV:\w+}", lambda _: 'synthetic: # [quoted]"', a_cfg_text))
+        self.assertEqual(a_cfg["serverConfig"]["uqp.mode"], "analytic")
+        self.assertEqual(a_cfg["serverConfig"]["uqp.owner-tenant"], "acme")
+        self.assertEqual(a_cfg_expanded["serverConfig"]["uqp.owner-tenant"], "acme")
+        self.assertEqual(a_cfg["serverConfig"]["uqp.access.trusted-proxy-cidrs"], "192.0.2.0/24")
+        self.assertEqual(a_cfg["serverConfig"]["uqp.redis.require-replica-ack"], "true")
+
+        a_dep = actual["Deployment", a_app]
+        self.assertEqual(a_dep["metadata"]["namespace"], ns)
+        self.assertEqual(a_dep["metadata"]["labels"], {
+            "app": a_app, "uqp.io/gateway-mode": "analytic", "uqp.io/owner-tenant": "acme",
+        })
+        self.assertEqual(a_dep["spec"]["replicas"], 2)
+        self.assertEqual(a_dep["spec"]["selector"]["matchLabels"], {"app": a_app})
+        a_pod_meta = a_dep["spec"]["template"]["metadata"]
+        self.assertEqual(a_pod_meta["labels"], {
+            "app": a_app, "uqp.io/gateway-mode": "analytic", "uqp.io/owner-tenant": "acme",
+        })
+        self.assertEqual(
+            a_pod_meta["annotations"]["checksum/uqp-gateway-config"],
+            hashlib.sha256(a_cfg_text.encode()).hexdigest(),
+        )
+        a_pod = a_dep["spec"]["template"]["spec"]
+        self.assertEqual(a_pod["nodeSelector"], analytic_gw["nodeSelector"])
+        self.assertEqual(a_pod["tolerations"], analytic_gw["tolerations"])
+        self.assertEqual(a_pod["affinity"], analytic_gw["affinity"])
+        self.assertEqual(a_pod["imagePullSecrets"], [{"name": "registry-only"}])
+        self.assertEqual(a_pod["topologySpreadConstraints"][0]["labelSelector"]["matchLabels"], {"app": a_app})
+        a_vols = {v["name"]: v for v in a_pod["volumes"]}
+        self.assertEqual(a_vols["config"]["configMap"]["name"], a_cm_name)
+        self.assertEqual(a_vols["tls"]["secret"]["secretName"], "acme-gateway-tls")
+        self.assertEqual(a_vols["redis-ca"]["configMap"]["name"], overlay["redisSentinel"]["caConfigMap"])
+        a_container, = a_pod["containers"]
+        self.assertEqual(a_container["image"], self.release["images"][GATEWAY])
+        self.assertEqual(a_container["resources"]["requests"], {"cpu": "3", "memory": "6Gi"})
+        self.assertEqual(a_container["resources"]["limits"], {"cpu": "4", "memory": "6Gi"})
+        a_env = {e["name"]: e for e in a_container["env"]}
+        self.assertEqual(a_env["UQP_REDIS_SENTINEL_MASTER"]["value"], overlay["redisSentinel"]["masterName"])
+        self.assertEqual(a_env["UQP_REDIS_CA_FILE"]["value"], "/etc/uqp/redis-ca/ca.crt")
+
+        a_svc = actual["Service", a_app]
+        self.assertEqual(a_svc["metadata"]["namespace"], ns)
+        self.assertEqual(a_svc["metadata"]["labels"]["app"], a_app)
+        self.assertEqual(a_svc["spec"]["selector"], {"app": a_app})
+
+        a_pdb = actual["PodDisruptionBudget", a_app]
+        self.assertEqual(a_pdb["metadata"]["namespace"], ns)
+        self.assertEqual(a_pdb["metadata"]["labels"], {
+            "app": a_app, "uqp.io/gateway-mode": "analytic", "uqp.io/owner-tenant": "acme",
+        })
+        self.assertEqual(a_pdb["spec"]["selector"]["matchLabels"], {"app": a_app})
+
+        a_np = actual["NetworkPolicy", a_app]
+        self.assertEqual(a_np["metadata"]["namespace"], ns)
+        self.assertEqual(a_np["spec"]["podSelector"]["matchLabels"], {"app": a_app})
+        self.assertEqual(a_np["spec"]["policyTypes"], ["Ingress"])
+        self.assertNotIn("egress", a_np["spec"])
+        a_https_rule = next(r for r in a_np["spec"]["ingress"] if any(p["port"] == 8443 for p in r["ports"]))
+        self.assertIn({"namespaceSelector": {"matchLabels": {"uqp.io/tenant": "acme", "env": "prod"}}}, a_https_rule["from"])
+        self.assertNotIn({"namespaceSelector": {"matchLabels": {"uqp.io/analytic-client": "true"}}}, a_https_rule["from"])
+        a_metrics_rule = next(r for r in a_np["spec"]["ingress"] if any(p["port"] == 9404 for p in r["ports"]))
+        self.assertEqual(a_metrics_rule["from"], [{"namespaceSelector": {"matchLabels": {"uqp.io/monitoring-client": "true"}}}])
+
+        # --- Dedicated serving gateway (replicas=1) ---
+        s_app = "uqp-gateway-beta-api"
+        s_cm_name = f"{s_app}-config"
+        s_cm = actual["ConfigMap", s_cm_name]
+        self.assertEqual(s_cm["metadata"]["namespace"], ns)
+        self.assertEqual(s_cm["metadata"]["labels"], {
+            "app": s_app, "uqp.io/gateway-mode": "serving", "uqp.io/owner-tenant": "beta_team",
+        })
+        s_cfg_text = s_cm["data"]["config.yaml"]
+        s_cfg = yaml.safe_load(s_cfg_text)
+        self.assertEqual(s_cfg["serverConfig"]["uqp.mode"], "serving")
+        self.assertEqual(s_cfg["serverConfig"]["uqp.owner-tenant"], "beta_team")
+        # Inherits shared serving trustedProxyCidrs when not overridden per gateway.
+        self.assertEqual(s_cfg["serverConfig"]["uqp.access.trusted-proxy-cidrs"], "2001:db8::/48")
+        self.assertNotIn("uqp.redis.require-replica-ack", s_cfg["serverConfig"])
+
+        # PDB must NOT be emitted for replicas=1.
+        self.assertNotIn(("PodDisruptionBudget", s_app), actual)
+
+        s_dep = actual["Deployment", s_app]
+        self.assertEqual(s_dep["spec"]["replicas"], 1)
+        self.assertEqual(s_dep["spec"]["selector"]["matchLabels"], {"app": s_app})
+        self.assertEqual(s_dep["spec"]["template"]["metadata"]["labels"], {
+            "app": s_app, "uqp.io/gateway-mode": "serving", "uqp.io/owner-tenant": "beta_team",
+        })
+        self.assertEqual(
+            s_dep["spec"]["template"]["metadata"]["annotations"]["checksum/uqp-gateway-config"],
+            hashlib.sha256(s_cfg_text.encode()).hexdigest(),
+        )
+        s_pod = s_dep["spec"]["template"]["spec"]
+        self.assertNotIn("nodeSelector", s_pod)
+        self.assertNotIn("tolerations", s_pod)
+        self.assertNotIn("affinity", s_pod)
+        self.assertEqual(s_pod["topologySpreadConstraints"][0]["labelSelector"]["matchLabels"], {"app": s_app})
+        s_vols = {v["name"]: v for v in s_pod["volumes"]}
+        self.assertEqual(s_vols["config"]["configMap"]["name"], s_cm_name)
+        self.assertEqual(s_vols["tls"]["secret"]["secretName"], "uqp-gateway-tls")
+        # Dedicated serving gateway keeps its own emptyDir snapshot-cache (does not share the shared PVC).
+        self.assertIn("emptyDir", s_vols["snapshot-cache"])
+        self.assertNotIn("persistentVolumeClaim", s_vols["snapshot-cache"])
+        s_container, = s_pod["containers"]
+        s_env = {e["name"]: e for e in s_container["env"]}
+        self.assertEqual(s_env["JAVA_TOOL_OPTIONS"]["value"], serving_gw["jvmOptions"])
+
+        s_svc = actual["Service", s_app]
+        self.assertEqual(s_svc["metadata"]["labels"]["app"], s_app)
+        self.assertEqual(s_svc["spec"]["selector"], {"app": s_app})
+
+        s_np = actual["NetworkPolicy", s_app]
+        self.assertEqual(s_np["spec"]["podSelector"]["matchLabels"], {"app": s_app})
+        s_https_rule = next(r for r in s_np["spec"]["ingress"] if any(p["port"] == 8443 for p in r["ports"]))
+        self.assertEqual(s_https_rule["from"], [{"namespaceSelector": {"matchLabels": {"uqp.io/serving-client": "true"}}}])
+
+        # --- Shared NetworkPolicies allow the appropriate dedicated pods ---
+        for np_name, port in (("uqp-sql-parser", 8090), ("uqp-db-adapter-analytic", 8080), ("uqp-spark-adapter", 8080)):
+            np = actual["NetworkPolicy", np_name]
+            rule = next(r for r in np["spec"]["ingress"] if any(p["port"] == port for p in r["ports"]))
+            self.assertIn({"podSelector": {"matchLabels": {"app": a_app}}}, rule["from"], np_name)
+            self.assertNotIn({"podSelector": {"matchLabels": {"app": s_app}}}, rule["from"], np_name)
+            if np_name != "uqp-sql-parser":
+                mon_rule = next(r for r in np["spec"]["ingress"] if any(p["port"] == 8090 for p in r["ports"]))
+                self.assertEqual(mon_rule["from"], [{"namespaceSelector": {"matchLabels": {"uqp.io/monitoring-client": "true"}}}])
+
+        for np_name, port in (("uqp-console", 8443), ("uqp-db-adapter-serving", 8080)):
+            np = actual["NetworkPolicy", np_name]
+            rule = next(r for r in np["spec"]["ingress"] if any(p["port"] == port for p in r["ports"]))
+            self.assertIn({"podSelector": {"matchLabels": {"app": s_app}}}, rule["from"], np_name)
+            self.assertNotIn({"podSelector": {"matchLabels": {"app": a_app}}}, rule["from"], np_name)
+            if np_name == "uqp-db-adapter-serving":
+                mon_rule = next(r for r in np["spec"]["ingress"] if any(p["port"] == 8090 for p in r["ports"]))
+                self.assertEqual(mon_rule["from"], [{"namespaceSelector": {"matchLabels": {"uqp.io/monitoring-client": "true"}}}])
+
+        # --- Shared gateway ConfigMaps do NOT get uqp.owner-tenant ---
+        for shared_cm in ("uqp-gateway-analytic-config", "uqp-gateway-serving-config"):
+            shared_cfg = yaml.safe_load(actual["ConfigMap", shared_cm]["data"]["config.yaml"])
+            self.assertNotIn("uqp.owner-tenant", shared_cfg["serverConfig"])
+
+        # --- PodMonitor uqp-gateway includes both dedicated gateway app names ---
+        gw_mon = actual["PodMonitor", "uqp-gateway"]
+        expr, = gw_mon["spec"]["selector"]["matchExpressions"]
+        self.assertEqual(expr["values"], ["uqp-gateway", "uqp-gateway-serving", a_app, s_app])
+
+        # --- Same tenant across analytic + serving modes succeeds; explicit empty trustedProxyCidrs clears inheritance ---
+        same_tenant = self.template({
+            **self.release,
+            "trustedProxyCidrs": {"analytic": ["198.51.100.0/24"], "serving": ["2001:db8::/48"]},
+            "dedicatedGateways": [
+                {"name": "acme-a", "tenant": "acme", "mode": "analytic", "trustedProxyCidrs": []},
+                {"name": "acme-s", "tenant": "acme", "mode": "serving"},
+            ],
+        }, ns)
+        acme_a_cfg = yaml.safe_load(same_tenant["ConfigMap", "uqp-gateway-acme-a-config"]["data"]["config.yaml"])
+        self.assertNotIn("uqp.access.trusted-proxy-cidrs", acme_a_cfg["serverConfig"])
+        self.assertEqual(same_tenant["Deployment", "uqp-gateway-acme-a"]["spec"]["replicas"], 2)
+        self.assertIn(("PodDisruptionBudget", "uqp-gateway-acme-a"), same_tenant)
+
+    def test_dedicated_gateways_reject_invalid_schema_and_duplicates(self):
+        ns = self.release["namespace"]
+        invalid_cases = [
+            # Reserved / forbidden values
+            [{"name": "acme-a", "tenant": "public", "mode": "analytic"}],
+            [{"name": "serving", "tenant": "acme", "mode": "serving"}],
+            [{"name": "analytic", "tenant": "acme", "mode": "analytic"}],
+            # Duplicate name
+            [
+                {"name": "dup-gw", "tenant": "acme", "mode": "analytic"},
+                {"name": "dup-gw", "tenant": "beta", "mode": "serving"},
+            ],
+            # Duplicate (tenant, mode)
+            [
+                {"name": "acme-1", "tenant": "acme", "mode": "analytic"},
+                {"name": "acme-2", "tenant": "acme", "mode": "analytic"},
+            ],
+            # Schema validation edge cases
+            [{"name": "acme-a", "tenant": "acme", "mode": "invalid"}],
+            [{"name": "acme-a", "tenant": "acme", "mode": "analytic", "replicas": 0}],
+            [{"name": "acme-a", "tenant": "acme", "mode": "analytic", "clientNamespaceLabels": {}}],
+            [{"name": "acme-a", "tenant": "acme", "mode": "analytic", "trustedProxyCidrs": ["0.0.0.0/0"]}],
+            [{"name": "acme-a", "tenant": "acme", "mode": "analytic", "trustedProxyCidrs": ["10.1.2.3/8"]}],
+            [{"name": "acme-a", "tenant": "acme", "mode": "analytic", "unknownField": True}],
+            [{"name": "UpperCase", "tenant": "acme", "mode": "analytic"}],
+        ]
+        for dedicated in invalid_cases:
+            with self.subTest(dedicatedGateways=dedicated):
+                self.helm(
+                    "template", "test-uqp", CHART, "--namespace", ns,
+                    "-f", self.values({**self.release, "dedicatedGateways": dedicated}),
+                    ok=False,
+                )
+
+        # Runtime template validation also catches reserved names / public tenant when schema validation is skipped.
+        for dedicated in (
+            [{"name": "serving", "tenant": "acme", "mode": "serving"}],
+            [{"name": "analytic", "tenant": "acme", "mode": "analytic"}],
+            [{"name": "acme-a", "tenant": "public", "mode": "analytic"}],
+        ):
+            with self.subTest(skip_schema=dedicated):
+                self.helm(
+                    "template", "test-uqp", CHART, "--namespace", ns, "--skip-schema-validation",
+                    "-f", self.values({**self.release, "dedicatedGateways": dedicated}),
+                    ok=False,
+                )
 
 
 if __name__ == "__main__":

@@ -336,19 +336,19 @@ public final class Tenants
     {
         if (TRINO.equals(kind)) {
             if (Sql.tableExists(h, "gateway_backend") && !routingGroups(h).contains(target)) {
-                throw ApiException.invalid(field, "Trino 转发组 " + target + " 里还没有 Trino 集群，请先在「Trino 转发组」页面添加，或换一个");
+                throw ApiException.invalid(field, "Trino 路由组 " + target + " 里还没有 Trino Engine，请先在「资源池管理」页面添加，或换一个");
             }
             return;
         }
         if (!sparkPools(h).contains(target)) {
-            throw ApiException.invalid(field, "Spark 池 " + target + " 不存在，请先在「保护上限」里添加这个池");
+            throw ApiException.invalid(field, "Spark Engine " + target + " 不存在，请先在「资源池管理」里添加这个 Engine");
         }
     }
 
-    /** "Trino 转发组 adhoc" / "Spark 池 pool-a". */
+    /** "Trino 路由组 adhoc" / "Spark Engine pool-a". */
     public static String label(String kind, String target)
     {
-        return (TRINO.equals(kind) ? "Trino 转发组 " : "Spark 池 ") + target;
+        return (TRINO.equals(kind) ? "Trino 路由组 " : "Spark Engine ") + target;
     }
 
     private static String text(Object v)

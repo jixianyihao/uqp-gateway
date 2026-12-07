@@ -39,7 +39,11 @@ public final class QuotaOverrideHandler
     private static final long MIN_TTL_SECONDS = 60;
     private static final long MAX_TTL_SECONDS = 30L * 24 * 3600;
     private static final long DEFAULT_TTL_SECONDS = 3600;
-    private static final Set<String> GROUP_FIELDS = Set.of("resourceGroup", "maxConcurrency", "maxConcurrencyPerAccount",
+    private static final Set<String> GROUP_FIELDS = Set.of(
+            "resourceGroup", "maxConcurrency", "maxConcurrencyPerAccount",
+            "trinoMaxConcurrency", "trinoMaxConcurrencyPerAccount",
+            "sparkMaxConcurrency", "sparkMaxConcurrencyPerAccount",
+            "dbMaxConcurrency", "dbMaxConcurrencyPerAccount",
             "cpu1dSec", "cpu7dSec", "spark1dSec", "spark7dSec");
     private static final Set<String> TENANT_EXTRA_FIELDS = Set.of("tenant", "engine", "account", "extraConcurrency", "ttlSeconds", "reason");
 
@@ -68,6 +72,18 @@ public final class QuotaOverrideHandler
             Integer maxConcurrency,
             @Min(value = 0, message = "每个账号的并发上限不能小于 0")
             Integer maxConcurrencyPerAccount,
+            @Min(value = 0, message = "Trino 全组并发上限不能小于 0")
+            Integer trinoMaxConcurrency,
+            @Min(value = 0, message = "Trino 单账号并发上限不能小于 0")
+            Integer trinoMaxConcurrencyPerAccount,
+            @Min(value = 0, message = "Spark 全组并发上限不能小于 0")
+            Integer sparkMaxConcurrency,
+            @Min(value = 0, message = "Spark 单账号并发上限不能小于 0")
+            Integer sparkMaxConcurrencyPerAccount,
+            @Min(value = 0, message = "直连数据库全组并发上限不能小于 0")
+            Integer dbMaxConcurrency,
+            @Min(value = 0, message = "直连数据库单账号并发上限不能小于 0")
+            Integer dbMaxConcurrencyPerAccount,
             @Min(value = 0, message = "今天的 Trino CPU 用量上限不能小于 0")
             Long cpu1dSec,
             @Min(value = 0, message = "近 7 天的 Trino CPU 用量上限不能小于 0")
@@ -85,6 +101,9 @@ public final class QuotaOverrideHandler
         boolean hasAnyCap()
         {
             return maxConcurrency != null || maxConcurrencyPerAccount != null
+                    || trinoMaxConcurrency != null || trinoMaxConcurrencyPerAccount != null
+                    || sparkMaxConcurrency != null || sparkMaxConcurrencyPerAccount != null
+                    || dbMaxConcurrency != null || dbMaxConcurrencyPerAccount != null
                     || cpu1dSec != null || cpu7dSec != null || spark1dSec != null || spark7dSec != null;
         }
     }
@@ -149,6 +168,12 @@ public final class QuotaOverrideHandler
         m.put("account", Rows.text(row.get("account")));
         m.put("maxConcurrency", Rows.intOrNull(row.get("max_concurrency")));
         m.put("maxConcurrencyPerAccount", Rows.intOrNull(row.get("max_concurrency_per_account")));
+        m.put("trinoMaxConcurrency", Rows.intOrNull(row.get("trino_max_concurrency")));
+        m.put("trinoMaxConcurrencyPerAccount", Rows.intOrNull(row.get("trino_max_concurrency_per_account")));
+        m.put("sparkMaxConcurrency", Rows.intOrNull(row.get("spark_max_concurrency")));
+        m.put("sparkMaxConcurrencyPerAccount", Rows.intOrNull(row.get("spark_max_concurrency_per_account")));
+        m.put("dbMaxConcurrency", Rows.intOrNull(row.get("db_max_concurrency")));
+        m.put("dbMaxConcurrencyPerAccount", Rows.intOrNull(row.get("db_max_concurrency_per_account")));
         m.put("cpu1dSec", Rows.longOrNull(row.get("cpu_1d_sec")));
         m.put("cpu7dSec", Rows.longOrNull(row.get("cpu_7d_sec")));
         m.put("spark1dSec", Rows.longOrNull(row.get("spark_1d_sec")));
@@ -203,14 +228,23 @@ public final class QuotaOverrideHandler
         long id = h.createUpdate("""
                         INSERT INTO uqp_quota_override
                           (resource_group, account, max_concurrency, max_concurrency_per_account,
+                           trino_max_concurrency, trino_max_concurrency_per_account,
+                           spark_max_concurrency, spark_max_concurrency_per_account,
+                           db_max_concurrency, db_max_concurrency_per_account,
                            cpu_1d_sec, cpu_7d_sec, spark_1d_sec, spark_7d_sec, expires_at, reason, created_at)
-                        VALUES (:rg, :account, :mc, :mca, :c1, :c7, :s1, :s7,
+                        VALUES (:rg, :account, :mc, :mca, :tmc, :tmca, :smc, :smca, :dmc, :dmca, :c1, :c7, :s1, :s7,
                                 (CURRENT_TIMESTAMP(3) AT TIME ZONE 'UTC') + (:ttl * INTERVAL '1 second'), :reason, CURRENT_TIMESTAMP(3) AT TIME ZONE 'UTC')
                         """)
                 .bind("rg", in.resourceGroup())
                 .bind("account", in.account())
                 .bind("mc", in.maxConcurrency())
                 .bind("mca", in.maxConcurrencyPerAccount())
+                .bind("tmc", in.trinoMaxConcurrency())
+                .bind("tmca", in.trinoMaxConcurrencyPerAccount())
+                .bind("smc", in.sparkMaxConcurrency())
+                .bind("smca", in.sparkMaxConcurrencyPerAccount())
+                .bind("dmc", in.dbMaxConcurrency())
+                .bind("dmca", in.dbMaxConcurrencyPerAccount())
                 .bind("c1", in.cpu1dSec())
                 .bind("c7", in.cpu7dSec())
                 .bind("s1", in.spark1dSec())
@@ -225,42 +259,234 @@ public final class QuotaOverrideHandler
     }
 
     /**
-     * A tenant admin may redistribute quotas inside the tenant, never above the tenant's own allocated ceiling;
-     * exceeding the tenant quota requires a platform-approved TENANT_EXTRA_CONCURRENCY request.
+     * A tenant admin may redistribute quotas inside the tenant's non-default sub-groups, never on the tenant's default
+     * resource group and never above the tenant's own allocated ceiling; exceeding the tenant quota requires a
+     * platform-approved TENANT_EXTRA_CONCURRENCY request.
      */
     private static void enforceIntraTenantCeiling(Handle h, String tenant, CreateInput in)
     {
         Tenants.Tenant t = Tenants.find(h, tenant).orElseThrow(() -> ApiException.invalid("tenant", "租户 " + tenant + " 不存在"));
-        int tenantMaxConc = Math.max(t.trinoQuota(), t.sparkQuota());
-        if (in.maxConcurrency() != null && tenantMaxConc > 0 && in.maxConcurrency() > tenantMaxConc) {
-            throw ApiException.invalid("maxConcurrency",
-                    "租户内临时调额不能超过租户总并发配额（" + tenantMaxConc + "）；如需突破租户配额，请发起「临时提额审批申请」");
+        Map<String, Object> targetRg = h.createQuery("SELECT * FROM uqp_resource_group WHERE name = :n")
+                .bind("n", in.resourceGroup())
+                .mapToMap()
+                .findOne()
+                .orElseThrow(() -> ApiException.invalid("resourceGroup", "资源组 " + in.resourceGroup() + " 不存在"));
+        Map<String, Object> defaultRg = Tenants.defaultGroup(h, tenant)
+                .flatMap(defName -> h.createQuery("SELECT * FROM uqp_resource_group WHERE name = :n")
+                        .bind("n", defName)
+                        .mapToMap()
+                        .findOne())
+                .orElse(null);
+        checkIntraTenantOverride(t.trinoQuota(), t.sparkQuota(), targetRg, defaultRg, in.account(),
+                in.maxConcurrency(), in.maxConcurrencyPerAccount(),
+                in.trinoMaxConcurrency(), in.trinoMaxConcurrencyPerAccount(),
+                in.sparkMaxConcurrency(), in.sparkMaxConcurrencyPerAccount(),
+                in.dbMaxConcurrency(), in.dbMaxConcurrencyPerAccount(),
+                in.cpu1dSec(), in.cpu7dSec(), in.spark1dSec(), in.spark7dSec());
+    }
+
+    static void checkIntraTenantOverride(
+            int tenantMaxConc,
+            Map<String, Object> targetRg,
+            Map<String, Object> defaultRg,
+            String account,
+            Integer maxConcurrency,
+            Integer maxConcurrencyPerAccount,
+            Long cpu1dSec,
+            Long cpu7dSec,
+            Long spark1dSec,
+            Long spark7dSec)
+    {
+        checkIntraTenantOverride(tenantMaxConc, tenantMaxConc, targetRg, defaultRg, account,
+                maxConcurrency, maxConcurrencyPerAccount,
+                null, null, null, null, null, null,
+                cpu1dSec, cpu7dSec, spark1dSec, spark7dSec);
+    }
+
+    static void checkIntraTenantOverride(
+            int trinoQuota,
+            int sparkQuota,
+            Map<String, Object> targetRg,
+            Map<String, Object> defaultRg,
+            String account,
+            Integer maxConcurrency,
+            Integer maxConcurrencyPerAccount,
+            Integer trinoMaxConcurrency,
+            Integer trinoMaxConcurrencyPerAccount,
+            Integer sparkMaxConcurrency,
+            Integer sparkMaxConcurrencyPerAccount,
+            Integer dbMaxConcurrency,
+            Integer dbMaxConcurrencyPerAccount,
+            Long cpu1dSec,
+            Long cpu7dSec,
+            Long spark1dSec,
+            Long spark7dSec)
+    {
+        if (targetRg != null && Rows.intOr(targetRg.get("is_default"), 0) != 0) {
+            throw ApiException.forbidden("DEFAULT_RG_PROTECTED",
+                    "租户默认资源组配额受平台保护，租户管理员不能对其创建临时提额；如需调额请提交审批申请");
         }
-        if (in.maxConcurrencyPerAccount() != null && in.maxConcurrency() != null && in.maxConcurrencyPerAccount() > in.maxConcurrency()) {
-            throw ApiException.invalid("maxConcurrencyPerAccount", "单账号并发上限不能超过全组并发上限");
+
+        // Trino engine override ceiling (against tenant trino_quota).
+        Integer effTrinoGroup = trinoMaxConcurrency != null ? trinoMaxConcurrency : maxConcurrency;
+        Integer effTrinoPerAcct = trinoMaxConcurrencyPerAccount != null ? trinoMaxConcurrencyPerAccount : maxConcurrencyPerAccount;
+        checkEngineOverride(
+                trinoQuota,
+                effectiveCap(defaultRg, "trino_max_concurrency", "max_concurrency"),
+                effectiveCap(defaultRg, "trino_max_concurrency_per_account", "max_concurrency_per_account"),
+                effectiveCap(targetRg, "trino_max_concurrency", "max_concurrency"),
+                effTrinoGroup,
+                effTrinoPerAcct,
+                trinoMaxConcurrency != null ? "trinoMaxConcurrency" : "maxConcurrency",
+                trinoMaxConcurrencyPerAccount != null ? "trinoMaxConcurrencyPerAccount" : "maxConcurrencyPerAccount",
+                "Trino");
+
+        // Spark engine override ceiling (against tenant spark_quota).
+        boolean sparkEnabled = targetRg != null && Rows.text(targetRg.get("spark_pool")) != null;
+        if (sparkEnabled) {
+            Integer effSparkGroup = sparkMaxConcurrency != null ? sparkMaxConcurrency : maxConcurrency;
+            Integer effSparkPerAcct = sparkMaxConcurrencyPerAccount != null ? sparkMaxConcurrencyPerAccount : maxConcurrencyPerAccount;
+            checkEngineOverride(
+                    sparkQuota,
+                    effectiveCap(defaultRg, "spark_max_concurrency", "max_concurrency"),
+                    effectiveCap(defaultRg, "spark_max_concurrency_per_account", "max_concurrency_per_account"),
+                    effectiveCap(targetRg, "spark_max_concurrency", "max_concurrency"),
+                    effSparkGroup,
+                    effSparkPerAcct,
+                    sparkMaxConcurrency != null ? "sparkMaxConcurrency" : "maxConcurrency",
+                    sparkMaxConcurrencyPerAccount != null ? "sparkMaxConcurrencyPerAccount" : "maxConcurrencyPerAccount",
+                    "Spark");
         }
-        if (in.maxConcurrencyPerAccount() != null && tenantMaxConc > 0 && in.maxConcurrencyPerAccount() > tenantMaxConc) {
-            throw ApiException.invalid("maxConcurrencyPerAccount",
-                    "单账号并发上限不能超过租户总并发配额（" + tenantMaxConc + "）；如需突破配额请发起审批申请");
+        else if (sparkMaxConcurrency != null || sparkMaxConcurrencyPerAccount != null) {
+            checkEngineOverride(
+                    sparkQuota,
+                    effectiveCap(defaultRg, "spark_max_concurrency", "max_concurrency"),
+                    effectiveCap(defaultRg, "spark_max_concurrency_per_account", "max_concurrency_per_account"),
+                    effectiveCap(targetRg, "spark_max_concurrency", "max_concurrency"),
+                    sparkMaxConcurrency,
+                    sparkMaxConcurrencyPerAccount,
+                    "sparkMaxConcurrency",
+                    "sparkMaxConcurrencyPerAccount",
+                    "Spark");
         }
-        Optional<String> defName = Tenants.defaultGroup(h, tenant);
-        if (defName.isPresent()) {
-            h.createQuery("SELECT * FROM uqp_resource_group WHERE name = :n")
-                    .bind("n", defName.get())
-                    .mapToMap()
-                    .findOne()
-                    .ifPresent(row -> {
-                        checkUsageCeiling("cpu1dSec", in.cpu1dSec(), Rows.longOrNull(row.get("cpu_1d_sec")), "当日 Trino CPU 上限");
-                        checkUsageCeiling("cpu7dSec", in.cpu7dSec(), Rows.longOrNull(row.get("cpu_7d_sec")), "近 7 天 Trino CPU 上限");
-                        checkUsageCeiling("spark1dSec", in.spark1dSec(), Rows.longOrNull(row.get("spark_1d_sec")), "当日 Spark 用量上限");
-                        checkUsageCeiling("spark7dSec", in.spark7dSec(), Rows.longOrNull(row.get("spark_7d_sec")), "近 7 天 Spark 用量上限");
-                    });
+
+        // Direct DB proxy override ceiling (against default RG effective DB concurrency cap).
+        int defDbGroup = effectiveCap(defaultRg, "db_max_concurrency", "max_concurrency");
+        int defDbPerAcct = effectiveCap(defaultRg, "db_max_concurrency_per_account", "max_concurrency_per_account");
+        int targetDbGroup = effectiveCap(targetRg, "db_max_concurrency", "max_concurrency");
+        Integer effDbGroup = dbMaxConcurrency != null ? dbMaxConcurrency : maxConcurrency;
+        Integer effDbPerAcct = dbMaxConcurrencyPerAccount != null ? dbMaxConcurrencyPerAccount : maxConcurrencyPerAccount;
+        String dbGroupField = dbMaxConcurrency != null ? "dbMaxConcurrency" : "maxConcurrency";
+        String dbPerAcctField = dbMaxConcurrencyPerAccount != null ? "dbMaxConcurrencyPerAccount" : "maxConcurrencyPerAccount";
+        if (effDbGroup != null && defDbGroup > 0) {
+            if (effDbGroup == 0) {
+                throw ApiException.invalid(dbGroupField,
+                        "不能将直连数据库全组并发上限临时调整为 0（不限）；请填写不超过默认资源组上限（" + defDbGroup + "）的正整数");
+            }
+            if (effDbGroup > defDbGroup) {
+                throw ApiException.invalid(dbGroupField,
+                        "直连数据库全组并发上限不能超过租户默认资源组上限（" + defDbGroup + "）；如需提高请联系平台管理员");
+            }
         }
+        if (effDbPerAcct != null) {
+            if (effDbPerAcct == 0 && (defDbGroup > 0 || defDbPerAcct > 0)) {
+                throw ApiException.invalid(dbPerAcctField,
+                        "不能将直连数据库单账号并发上限临时调整为 0（不限）；请填写不超过全组并发上限的正整数");
+            }
+            if (defDbGroup > 0 && effDbPerAcct > defDbGroup) {
+                throw ApiException.invalid(dbPerAcctField,
+                        "直连数据库单账号并发上限不能超过租户默认资源组上限（" + defDbGroup + "）");
+            }
+            int effectiveDbGroupCap = effDbGroup != null ? effDbGroup : targetDbGroup;
+            if (effectiveDbGroupCap > 0 && effDbPerAcct > effectiveDbGroupCap) {
+                throw ApiException.invalid(dbPerAcctField,
+                        "直连数据库单账号并发上限不能超过全组并发上限（" + effectiveDbGroupCap + "）");
+            }
+        }
+
+        if (defaultRg != null) {
+            boolean accountScoped = account != null && !account.isBlank();
+            checkUsageCeiling("cpu1dSec", cpu1dSec, usageCeiling(defaultRg, accountScoped, "account_cpu_1d_sec", "cpu_1d_sec"),
+                    accountScoped ? "单账号当日 Trino CPU 上限" : "当日 Trino CPU 上限");
+            checkUsageCeiling("cpu7dSec", cpu7dSec, usageCeiling(defaultRg, accountScoped, "account_cpu_7d_sec", "cpu_7d_sec"),
+                    accountScoped ? "单账号近 7 天 Trino CPU 上限" : "近 7 天 Trino CPU 上限");
+            checkUsageCeiling("spark1dSec", spark1dSec, usageCeiling(defaultRg, accountScoped, "account_spark_1d_sec", "spark_1d_sec"),
+                    accountScoped ? "单账号当日 Spark 用量上限" : "当日 Spark 用量上限");
+            checkUsageCeiling("spark7dSec", spark7dSec, usageCeiling(defaultRg, accountScoped, "account_spark_7d_sec", "spark_7d_sec"),
+                    accountScoped ? "单账号近 7 天 Spark 用量上限" : "近 7 天 Spark 用量上限");
+        }
+    }
+
+    private static void checkEngineOverride(
+            int engineQuota,
+            int defaultGroupCap,
+            int defaultPerAcctCap,
+            int targetGroupCap,
+            Integer groupOverride,
+            Integer perAcctOverride,
+            String groupField,
+            String perAcctField,
+            String engineLabel)
+    {
+        if (groupOverride != null) {
+            if (engineQuota == 0 && groupOverride > 0) {
+                throw ApiException.invalid(groupField,
+                        "租户 " + engineLabel + " 并发配额为 0，不能通过临时调额放开并发上限；如需扩大配额请发起审批申请");
+            }
+            if (groupOverride == 0 && (engineQuota > 0 || defaultGroupCap > 0)) {
+                throw ApiException.invalid(groupField,
+                        "不能将 " + engineLabel + " 全组并发上限临时调整为 0（不限）；请填写不超过租户配额的正整数");
+            }
+            if (engineQuota > 0 && groupOverride > engineQuota) {
+                throw ApiException.invalid(groupField,
+                        "租户内临时调额不能超过租户 " + engineLabel + " 并发配额（" + engineQuota + "）；如需突破租户配额，请发起「临时提额审批申请」");
+            }
+        }
+        if (perAcctOverride != null) {
+            if (engineQuota == 0 && perAcctOverride > 0) {
+                throw ApiException.invalid(perAcctField,
+                        "租户 " + engineLabel + " 并发配额为 0，不能通过临时调额放开单账号并发上限；如需扩大配额请发起审批申请");
+            }
+            if (perAcctOverride == 0 && (engineQuota > 0 || defaultGroupCap > 0 || defaultPerAcctCap > 0)) {
+                throw ApiException.invalid(perAcctField,
+                        "不能将 " + engineLabel + " 单账号并发上限临时调整为 0（不限）；请填写不超过全组并发上限的正整数");
+            }
+            if (engineQuota > 0 && perAcctOverride > engineQuota) {
+                throw ApiException.invalid(perAcctField,
+                        engineLabel + " 单账号并发上限不能超过租户 " + engineLabel + " 并发配额（" + engineQuota + "）；如需突破配额请发起审批申请");
+            }
+            int effectiveGroupCap = groupOverride != null ? groupOverride : targetGroupCap;
+            if (effectiveGroupCap > 0 && perAcctOverride > effectiveGroupCap) {
+                throw ApiException.invalid(perAcctField,
+                        engineLabel + " 单账号并发上限不能超过全组并发上限（" + effectiveGroupCap + "）");
+            }
+        }
+    }
+
+    private static int effectiveCap(Map<String, Object> row, String engineCol, String legacyCol)
+    {
+        if (row == null) {
+            return 0;
+        }
+        Integer engineVal = Rows.intOrNull(row.get(engineCol));
+        return engineVal != null ? engineVal : Rows.intOr(row.get(legacyCol), 0);
+    }
+
+    private static Long usageCeiling(Map<String, Object> defaultRg, boolean accountScoped, String accountCol, String groupCol)
+    {
+        Long groupCap = Rows.longOrNull(defaultRg.get(groupCol));
+        if (accountScoped) {
+            Long acctCap = Rows.longOrNull(defaultRg.get(accountCol));
+            if (acctCap != null) {
+                return groupCap != null ? Math.min(acctCap, groupCap) : acctCap;
+            }
+        }
+        return groupCap;
     }
 
     private static void checkUsageCeiling(String field, Long requested, Long ceiling, String label)
     {
-        if (requested != null && ceiling != null && ceiling > 0 && requested > ceiling) {
+        if (requested != null && ceiling != null && ceiling >= 0 && requested > ceiling) {
             throw ApiException.invalid(field, label + "不能超过租户默认上限（" + ceiling + " 秒）；如需提升请提交配额审批申请");
         }
     }
@@ -311,21 +537,46 @@ public final class QuotaOverrideHandler
         }
         String group = value.path("resourceGroup").asText("");
         String tenant = tenantOf(h, user, group);
+        Integer mc = value.hasNonNull("maxConcurrency") ? value.get("maxConcurrency").asInt() : null;
+        Integer mca = value.hasNonNull("maxConcurrencyPerAccount") ? value.get("maxConcurrencyPerAccount").asInt() : null;
+        Integer tmc = value.hasNonNull("trinoMaxConcurrency") ? value.get("trinoMaxConcurrency").asInt() : null;
+        Integer tmca = value.hasNonNull("trinoMaxConcurrencyPerAccount") ? value.get("trinoMaxConcurrencyPerAccount").asInt() : null;
+        Integer smc = value.hasNonNull("sparkMaxConcurrency") ? value.get("sparkMaxConcurrency").asInt() : null;
+        Integer smca = value.hasNonNull("sparkMaxConcurrencyPerAccount") ? value.get("sparkMaxConcurrencyPerAccount").asInt() : null;
+        Integer dmc = value.hasNonNull("dbMaxConcurrency") ? value.get("dbMaxConcurrency").asInt() : null;
+        Integer dmca = value.hasNonNull("dbMaxConcurrencyPerAccount") ? value.get("dbMaxConcurrencyPerAccount").asInt() : null;
+        Long c1 = value.hasNonNull("cpu1dSec") ? value.get("cpu1dSec").asLong() : null;
+        Long c7 = value.hasNonNull("cpu7dSec") ? value.get("cpu7dSec").asLong() : null;
+        Long s1 = value.hasNonNull("spark1dSec") ? value.get("spark1dSec").asLong() : null;
+        Long s7 = value.hasNonNull("spark7dSec") ? value.get("spark7dSec").asLong() : null;
+        if (!user.platformAdmin()) {
+            enforceIntraTenantCeiling(h, tenant, new CreateInput(
+                    group, text(value, "account"), mc, mca, tmc, tmca, smc, smca, dmc, dmca, c1, c7, s1, s7, null, null));
+        }
         h.createUpdate("""
                         INSERT INTO uqp_quota_override
                           (id, resource_group, account, max_concurrency, max_concurrency_per_account,
+                           trino_max_concurrency, trino_max_concurrency_per_account,
+                           spark_max_concurrency, spark_max_concurrency_per_account,
+                           db_max_concurrency, db_max_concurrency_per_account,
                            cpu_1d_sec, cpu_7d_sec, spark_1d_sec, spark_7d_sec, expires_at, reason, created_at)
-                        VALUES (:id, :rg, :account, :mc, :mca, :c1, :c7, :s1, :s7, :exp, :reason, CURRENT_TIMESTAMP(3) AT TIME ZONE 'UTC')
+                        VALUES (:id, :rg, :account, :mc, :mca, :tmc, :tmca, :smc, :smca, :dmc, :dmca, :c1, :c7, :s1, :s7, :exp, :reason, CURRENT_TIMESTAMP(3) AT TIME ZONE 'UTC')
                         """)
                 .bind("id", id)
                 .bind("rg", group)
                 .bind("account", text(value, "account"))
-                .bind("mc", value.hasNonNull("maxConcurrency") ? value.get("maxConcurrency").asInt() : null)
-                .bind("mca", value.hasNonNull("maxConcurrencyPerAccount") ? value.get("maxConcurrencyPerAccount").asInt() : null)
-                .bind("c1", value.hasNonNull("cpu1dSec") ? value.get("cpu1dSec").asLong() : null)
-                .bind("c7", value.hasNonNull("cpu7dSec") ? value.get("cpu7dSec").asLong() : null)
-                .bind("s1", value.hasNonNull("spark1dSec") ? value.get("spark1dSec").asLong() : null)
-                .bind("s7", value.hasNonNull("spark7dSec") ? value.get("spark7dSec").asLong() : null)
+                .bind("mc", mc)
+                .bind("mca", mca)
+                .bind("tmc", tmc)
+                .bind("tmca", tmca)
+                .bind("smc", smc)
+                .bind("smca", smca)
+                .bind("dmc", dmc)
+                .bind("dmca", dmca)
+                .bind("c1", c1)
+                .bind("c7", c7)
+                .bind("s1", s1)
+                .bind("s7", s7)
                 .bind("exp", LocalDateTime.ofInstant(expiresAt, ZoneOffset.UTC))
                 .bind("reason", Objects.toString(text(value, "reason"), ""))
                 .execute();

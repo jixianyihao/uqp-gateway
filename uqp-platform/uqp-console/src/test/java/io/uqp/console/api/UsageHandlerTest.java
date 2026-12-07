@@ -58,4 +58,12 @@ class UsageHandlerTest
             assertEquals("queryId", e.field(), bad);
         }
     }
+
+    @Test
+    void queryCancelAlsoValidatesRunningQueryId()
+    {
+        UsageHandler.checkRelease(Json.tryParse("{\"queryId\":\"20261205_000001_00001_uqpa1234\"}"));
+        ApiException pending = assertThrows(ApiException.class, () -> UsageHandler.checkRelease(Json.tryParse("{\"queryId\":\"p_wait\"}")));
+        assertEquals("queryId", pending.field());
+    }
 }

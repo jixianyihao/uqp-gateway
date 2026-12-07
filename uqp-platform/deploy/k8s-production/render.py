@@ -28,9 +28,52 @@ DB_SERVING = "uqp-db-adapter-serving"
 METER = "uqp-usage-meter"
 ADAPTER_METRICS_PORT = 8090
 WORKLOADS = {GATEWAY, SERVING, CONSOLE, PARSER, SPARK, DB_ANALYTIC, DB_SERVING, METER}
+JVM_WORKLOADS = WORKLOADS - {PARSER}
 KAFKA_FILE = "/etc/uqp/kafka/client.properties"
 SETTINGS = "uqp-production-settings"
 SKIP = {("ConfigMap", "uqp-gateway-serving-seed"), ("PersistentVolumeClaim", "uqp-gateway-serving-cache")}
+
+PRODUCTION_RESOURCES = {
+    GATEWAY: {"requests": {"cpu": "2", "memory": "4Gi"}, "limits": {"cpu": "4", "memory": "4Gi"}},
+    SERVING: {"requests": {"cpu": "1", "memory": "2Gi"}, "limits": {"cpu": "2", "memory": "2Gi"}},
+    CONSOLE: {"requests": {"cpu": "500m", "memory": "1Gi"}, "limits": {"cpu": "2", "memory": "1Gi"}},
+    DB_ANALYTIC: {"requests": {"cpu": "1", "memory": "2Gi"}, "limits": {"cpu": "2", "memory": "2Gi"}},
+    DB_SERVING: {"requests": {"cpu": "1", "memory": "2Gi"}, "limits": {"cpu": "2", "memory": "2Gi"}},
+    SPARK: {"requests": {"cpu": "1", "memory": "3Gi"}, "limits": {"cpu": "2", "memory": "3Gi"}},
+    METER: {"requests": {"cpu": "500m", "memory": "1Gi"}, "limits": {"cpu": "1", "memory": "1Gi"}},
+    PARSER: {"requests": {"cpu": "2", "memory": "1Gi"}, "limits": {"cpu": "2", "memory": "1Gi"}},
+}
+
+PRODUCTION_ENV = {
+    GATEWAY: {
+        "JAVA_TOOL_OPTIONS": "-XX:InitialRAMPercentage=55.0 -XX:MaxRAMPercentage=55.0 -XX:MaxGCPauseMillis=100 -XX:MaxDirectMemorySize=384m",
+    },
+    SERVING: {
+        "JAVA_TOOL_OPTIONS": "-XX:InitialRAMPercentage=55.0 -XX:MaxRAMPercentage=55.0 -XX:MaxGCPauseMillis=50 -XX:MaxDirectMemorySize=256m",
+    },
+    CONSOLE: {
+        "JAVA_TOOL_OPTIONS": "-XX:InitialRAMPercentage=55.0 -XX:MaxRAMPercentage=55.0 -XX:MaxGCPauseMillis=100 -XX:MaxDirectMemorySize=128m",
+    },
+    DB_ANALYTIC: {
+        "JAVA_TOOL_OPTIONS": "-XX:InitialRAMPercentage=55.0 -XX:MaxRAMPercentage=55.0 -XX:MaxGCPauseMillis=100 -XX:MaxDirectMemorySize=256m",
+        "UQP_MAX_CONCURRENCY": "24",
+    },
+    DB_SERVING: {
+        "JAVA_TOOL_OPTIONS": "-XX:InitialRAMPercentage=55.0 -XX:MaxRAMPercentage=55.0 -XX:MaxGCPauseMillis=50 -XX:MaxDirectMemorySize=256m",
+        "UQP_MAX_CONCURRENCY": "24",
+    },
+    SPARK: {
+        "JAVA_TOOL_OPTIONS": "-XX:InitialRAMPercentage=45.0 -XX:MaxRAMPercentage=45.0 -XX:MaxGCPauseMillis=100 -XX:MaxDirectMemorySize=256m",
+        "UQP_ARROW_MEMORY_MB": "384",
+        "UQP_MAX_CONCURRENCY": "16",
+    },
+    METER: {
+        "JAVA_TOOL_OPTIONS": "-XX:InitialRAMPercentage=55.0 -XX:MaxRAMPercentage=55.0 -XX:MaxGCPauseMillis=100 -XX:MaxDirectMemorySize=128m",
+    },
+    PARSER: {
+        "WEB_CONCURRENCY": "2",
+    },
+}
 
 
 class GatewayDumper(yaml.SafeDumper):
@@ -62,8 +105,14 @@ def release_inputs(release):
     proxies = release.get("trustedProxyCidrs", {})
     if not isinstance(proxies, dict) or set(proxies) - {"analytic", "serving"}:
         raise ValueError("trustedProxyCidrs accepts analytic and serving")
-    if set(release) - {"namespace", "images", "trustedProxyCidrs", "replicas", "redisRequireReplicaAck", "redisSentinel"}:
+    if set(release) - {"namespace", "images", "trustedProxyCidrs", "replicas", "redisRequireReplicaAck", "redisSentinel", "jvmOptions"}:
         raise ValueError("unknown release configuration key")
+    jvm_options = release.get("jvmOptions", {})
+    if not isinstance(jvm_options, dict) or set(jvm_options) - JVM_WORKLOADS:
+        raise ValueError(f"jvmOptions accepts JVM workload names: {', '.join(sorted(JVM_WORKLOADS))}")
+    for name, opts in jvm_options.items():
+        if not isinstance(opts, str) or not opts.strip() or "\r" in opts or "\n" in opts:
+            raise ValueError(f"jvmOptions.{name} must be a non-empty single-line string")
     require_ack = release.get("redisRequireReplicaAck", False)
     if not isinstance(require_ack, bool):
         raise ValueError("redisRequireReplicaAck must be a boolean")
@@ -79,7 +128,7 @@ def release_inputs(release):
     for name, count in replicas.items():
         if type(count) is not int or not 1 <= count <= 2_147_483_647:
             raise ValueError(f"replicas.{name} must be a positive Kubernetes int32")
-    return namespace, images, proxies, replicas, require_ack, sentinel_settings(release.get("redisSentinel", {}))
+    return namespace, images, proxies, replicas, require_ack, sentinel_settings(release.get("redisSentinel", {})), jvm_options
 
 
 def sentinel_settings(settings):
@@ -143,7 +192,7 @@ def gateway_config(resource, proxies, namespace, require_ack):
     resource["data"]["config.yaml"] = yaml.dump(config, Dumper=GatewayDumper, sort_keys=False)
 
 
-def configure_workload(resource, images, namespace, replicas, sentinel, require_ack):
+def configure_workload(resource, images, namespace, replicas, sentinel, require_ack, jvm_options):
     name = resource["metadata"]["name"]
     spec = resource["spec"]
     spec["replicas"] = replicas.get(name, 2)
@@ -155,6 +204,14 @@ def configure_workload(resource, images, namespace, replicas, sentinel, require_
     container, = pod["containers"]
     image = container["image"].split(":")[0]
     container["image"] = images[image]
+    container["resources"] = deepcopy(PRODUCTION_RESOURCES[name])
+    if name in JVM_WORKLOADS:
+        container["startupProbe"] = {
+            "httpGet": deepcopy(container["livenessProbe"]["httpGet"]),
+            "periodSeconds": 5,
+            "timeoutSeconds": 3,
+            "failureThreshold": 30,
+        }
     entries = {item["name"]: item for item in container.get("env", [])}
 
     def setting(var, key=None):
@@ -166,7 +223,7 @@ def configure_workload(resource, images, namespace, replicas, sentinel, require_
     if name in {GATEWAY, SERVING, DB_ANALYTIC, DB_SERVING, SPARK, METER}:
         setting("UQP_KAFKA_BOOTSTRAP_SERVERS")
         credential = "meter" if name == METER else "adapter" if image == "uqp-adapter" else "gateway"
-        volume = {"name": "kafka-client", "secret": {"secretName": f"uqp-kafka-{credential}"}}
+        volume = {"name": "kafka-client", "secret": {"secretName": f"uqp-kafka-{credential}", "defaultMode": 0o440}}
         pod["volumes"].append(volume)
         container["volumeMounts"].append({"name": "kafka-client", "mountPath": "/etc/uqp/kafka", "readOnly": True})
         if image != GATEWAY:
@@ -201,6 +258,12 @@ def configure_workload(resource, images, namespace, replicas, sentinel, require_
         setting("UQP_CONSOLE_SIGN_KID")
         value("UQP_GATEWAY_ANALYTIC_URL", f"https://{GATEWAY}.{namespace}.svc:8443")
         value("UQP_SEED_DEMO", "false")
+        spec["template"]["metadata"].setdefault("annotations", {}).update({
+            "prometheus.io/scrape": "true",
+            "prometheus.io/path": "/metrics",
+            "prometheus.io/port": "8443",
+            "prometheus.io/scheme": "https",
+        })
     if image == "uqp-adapter":
         value("UQP_METRICS_PORT", str(ADAPTER_METRICS_PORT))
         container["ports"].append({"name": "metrics", "containerPort": ADAPTER_METRICS_PORT})
@@ -217,7 +280,7 @@ def configure_workload(resource, images, namespace, replicas, sentinel, require_
             entries[var]["valueFrom"]["configMapKeyRef"]["optional"] = True
         value("UQP_USAGE_RECEIPT_TOKEN_FILE", "/etc/uqp/usage-receipt/token")
         pod["volumes"].append({"name": "usage-receipt-token", "secret": {
-            "secretName": "uqp-usage-receipt-adapter", "optional": True}})
+            "secretName": "uqp-usage-receipt-adapter", "optional": True, "defaultMode": 0o440}})
         container["volumeMounts"].append({"name": "usage-receipt-token", "mountPath": "/etc/uqp/usage-receipt", "readOnly": True})
         if name == SPARK:
             setting("UQP_SPARK_CONNECT_URL")
@@ -235,6 +298,10 @@ def configure_workload(resource, images, namespace, replicas, sentinel, require_
         setting("UQP_KAFKA_GROUP_ID")
         setting("UQP_KAFKA_TOPICS")
         entries["UQP_KAFKA_TOPICS"]["valueFrom"]["configMapKeyRef"]["optional"] = True
+    for var, val in PRODUCTION_ENV.get(name, {}).items():
+        value(var, val)
+    if name in jvm_options:
+        value("JAVA_TOOL_OPTIONS", jvm_options[name])
     if entries:
         container["env"] = list(entries.values())
     if "UQP_REDIS_URI" in entries and sentinel.get("caConfigMap"):
@@ -268,7 +335,7 @@ def policies(namespace):
     ingress = {
         GATEWAY: [rule(8443, peer(CONSOLE), clients("analytic")), rule(9404, monitoring)],
         SERVING: [rule(8443, clients("serving")), rule(9404, monitoring)],
-        CONSOLE: [rule(8443, peer(SERVING), peer(DB_ANALYTIC), peer(DB_SERVING), clients("console"))],
+        CONSOLE: [rule(8443, peer(SERVING), peer(DB_ANALYTIC), peer(DB_SERVING), clients("console"), monitoring)],
         PARSER: [rule(8090, peer(GATEWAY))],
         DB_ANALYTIC: [rule(8080, peer(GATEWAY)), rule(ADAPTER_METRICS_PORT, monitoring)],
         DB_SERVING: [rule(8080, peer(SERVING)), rule(ADAPTER_METRICS_PORT, monitoring)],
@@ -282,7 +349,7 @@ def policies(namespace):
 
 
 def render(release):
-    namespace, images, proxies, replicas, require_ack, sentinel = release_inputs(release)
+    namespace, images, proxies, replicas, require_ack, sentinel, jvm_options = release_inputs(release)
     resources = []
     for filename in APPLICATIONS:
         with (BASE / (filename + ".yaml")).open(encoding="utf-8") as stream:
@@ -295,7 +362,7 @@ def render(release):
                 if kind == "ConfigMap":
                     gateway_config(resource, proxies, namespace, require_ack)
                 elif kind == "Deployment":
-                    configure_workload(resource, images, namespace, replicas, sentinel, require_ack)
+                    configure_workload(resource, images, namespace, replicas, sentinel, require_ack, jvm_options)
                     if resource["spec"]["replicas"] >= 2:
                         resources.append({
                             "apiVersion": "policy/v1", "kind": "PodDisruptionBudget",

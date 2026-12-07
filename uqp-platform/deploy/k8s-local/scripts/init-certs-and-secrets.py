@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 Creates the local cluster's keys, certificates, tokens and passwords, and renders them as one Secret bundle
-(.generated/00-secrets.yaml, applied by deploy.ps1).
+(.generated/00-secrets.yaml, applied by deploy.sh).
 
 All material lives in .generated/, which is kept out of git and Docker build contexts. A run only creates what
 is missing, so re-running never replaces a key that stored data or issued tokens depend on. Replacing an item is
@@ -121,13 +121,9 @@ def find_openssl() -> str:
     env_bin = os.environ.get("OPENSSL_BIN")
     if env_bin and Path(env_bin).exists():
         return env_bin
-    for candidate in [
-        shutil.which("openssl"),
-        r"C:\Program Files\Git\usr\bin\openssl.exe",
-        r"C:\Program Files\OpenSSL-Win64\bin\openssl.exe",
-    ]:
-        if candidate and Path(candidate).exists():
-            return candidate
+    candidate = shutil.which("openssl")
+    if candidate and Path(candidate).exists():
+        return candidate
     raise RuntimeError("找不到 openssl：请安装 OpenSSL 或用环境变量 OPENSSL_BIN 指定路径")
 
 
@@ -445,7 +441,7 @@ def main(argv: list[str] | None = None) -> int:
             print(f"  - {note}")
         restarts = sorted(set(gen.restarts))
         if restarts:
-            print("下一步：运行 scripts/deploy.ps1，然后重启用到它的服务：")
+            print("下一步：运行 scripts/deploy.sh，然后重启用到它的服务：")
             print(f"  kubectl --context docker-desktop -n uqp rollout restart {' '.join(restarts)}")
     print(f"Secret 清单：{bundle}")
     if args.check_live:

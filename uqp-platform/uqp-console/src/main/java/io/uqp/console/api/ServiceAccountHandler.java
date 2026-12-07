@@ -33,7 +33,7 @@ import static io.uqp.console.http.Router.Access.ADMIN;
 import static io.uqp.console.http.Router.Access.PLATFORM_ADMIN;
 
 /**
- * 服务账号: registration, tokens (list, issue, revoke) and 网站可用的数据源 (website grants). An account belongs to one
+ * 服务账号: registration, tokens (list, issue, revoke) and 在线入口可用的数据源 (serving grants). An account belongs to one
  * tenant, chosen when it is registered; that tenant must have a default resource group. A tenant admin registers,
  * changes and issues standard tokens only for his tenants' accounts; moving an account to another tenant and the
  * website grants stay with platform admins. The console's own account svc_uqp_console is platform-only.
@@ -72,8 +72,8 @@ public final class ServiceAccountHandler
             @Size(max = 64, message = "所属部门最多 64 个字符")
             String deptId,
             List<String> deptPath,
-            @NotBlank(message = "负载类型只能是 ETL（调度作业）、AGENT（智能体）或 SERVING（网站）")
-            @OneOf(value = {"ETL", "AGENT", "SERVING", "CONSOLE"}, message = "负载类型只能是 ETL（调度作业）、AGENT（智能体）或 SERVING（网站）")
+            @NotBlank(message = "负载类型只能是 ETL（调度作业）、AGENT（智能体）或 SERVING（在线服务）")
+            @OneOf(value = {"ETL", "AGENT", "SERVING", "CONSOLE"}, message = "负载类型只能是 ETL（调度作业）、AGENT（智能体）或 SERVING（在线服务）")
             String workload,
             @NotBlank(message = "状态只能是 ACTIVE、DISABLED")
             @OneOf(value = {"ACTIVE", "DISABLED"}, message = "状态只能是 ACTIVE、DISABLED")
@@ -100,8 +100,8 @@ public final class ServiceAccountHandler
     }
 
     private record WorkloadOnly(
-            @NotBlank(message = "负载类型只能是 ETL（调度作业）、AGENT（智能体）或 SERVING（网站）")
-            @OneOf(value = {"ETL", "AGENT", "SERVING", "CONSOLE"}, message = "负载类型只能是 ETL（调度作业）、AGENT（智能体）或 SERVING（网站）")
+            @NotBlank(message = "负载类型只能是 ETL（调度作业）、AGENT（智能体）或 SERVING（在线服务）")
+            @OneOf(value = {"ETL", "AGENT", "SERVING", "CONSOLE"}, message = "负载类型只能是 ETL（调度作业）、AGENT（智能体）或 SERVING（在线服务）")
             String workload)
     {
         WorkloadOnly
@@ -257,7 +257,7 @@ public final class ServiceAccountHandler
     static void checkWorkload(String account, JsonNode body, Map<String, Object> row)
     {
         if (body.has("workload") && CONSOLE_WORKLOAD.equals(row.get("workload")) && !ServiceTokenService.CONSOLE_ACCOUNT.equals(account)) {
-            throw ApiException.invalid("workload", "负载类型只能是 ETL（调度作业）、AGENT（智能体）或 SERVING（网站）；CONSOLE 只给控制台自己的账号用");
+            throw ApiException.invalid("workload", "负载类型只能是 ETL（调度作业）、AGENT（智能体）或 SERVING（在线服务）；CONSOLE 只给控制台自己的账号用");
         }
     }
 
@@ -530,7 +530,7 @@ public final class ServiceAccountHandler
 
     Map<String, Object> grant(Handle h, ConsoleUser user, String account, String cid)
     {
-        user.requirePlatformAdmin("设置网站账号能查的数据源");
+        user.requirePlatformAdmin("设置在线服务账号能查的数据源");
         String workload = h.createQuery("SELECT workload FROM uqp_service_account WHERE account = :a")
                 .bind("a", account)
                 .mapTo(String.class)
@@ -562,7 +562,7 @@ public final class ServiceAccountHandler
     static void checkGrantable(String account, String workload)
     {
         if (!"SERVING".equalsIgnoreCase(workload == null ? "" : workload.trim())) {
-            throw ApiException.invalid("account", "只有负载类型是 SERVING（网站）的服务账号能走网站入口；先把 " + account + " 的负载类型改成网站");
+            throw ApiException.invalid("account", "只有负载类型是 SERVING（在线服务）的服务账号能走在线入口；先把 " + account + " 的负载类型改成在线服务");
         }
     }
 
@@ -581,13 +581,13 @@ public final class ServiceAccountHandler
 
     Map<String, Object> ungrant(Handle h, ConsoleUser user, String account, String cid)
     {
-        user.requirePlatformAdmin("设置网站账号能查的数据源");
+        user.requirePlatformAdmin("设置在线服务账号能查的数据源");
         int deleted = h.createUpdate("DELETE FROM uqp_serving_grant WHERE account = :a AND cid = :c")
                 .bind("a", account)
                 .bind("c", cid)
                 .execute();
         if (deleted == 0) {
-            throw ApiException.notFound("服务账号 " + account + " 本来就不能在网站入口查数据源 " + cid);
+            throw ApiException.notFound("服务账号 " + account + " 本来就不能通过在线入口查数据源 " + cid);
         }
         audit.record(h, user.account(), "DELETE", GRANT_TARGET, account + "/" + cid, AuditLog.change(grantJson(account, cid), null));
         return Map.of("status", "ok", "account", account, "cid", cid);

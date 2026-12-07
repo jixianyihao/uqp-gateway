@@ -35,6 +35,7 @@ import io.trino.gateway.uqp.config.UqpModels.ServiceAccountMeta;
 import io.trino.gateway.uqp.config.UqpModels.TenantAccount;
 import io.trino.gateway.uqp.config.UqpModels.TenantConcurrencyPolicy;
 import io.trino.gateway.uqp.config.UqpModels.TenantEngine;
+import io.trino.gateway.uqp.config.UqpModels.TenantGatewayMeta;
 import io.trino.gateway.uqp.config.UqpModels.TenantMember;
 import io.trino.gateway.uqp.config.UqpModels.TenantMemberKind;
 import io.trino.gateway.uqp.config.UqpModels.TenantMeta;
@@ -49,6 +50,7 @@ import org.weakref.jmx.MBeanExport;
 import org.weakref.jmx.MBeanExporter;
 import org.weakref.jmx.Managed;
 
+import java.net.URI;
 import java.sql.Timestamp;
 import java.time.Instant;
 import java.time.LocalDateTime;
@@ -98,7 +100,7 @@ public class UqpAnalyticConfigStore
     static {
         Map<String, String> queries = new LinkedHashMap<>();
         queries.put("uqp_datasource", "SELECT cid, name, engine, catalogs_json, adapter_group_analytic, adapter_group_serving, trino_cluster_serving, status FROM uqp_datasource ORDER BY cid");
-        queries.put("uqp_adapter_group", "SELECT name, group_slug, kind, entry, spark_pool, stateful_set, headless_service, port, strategy FROM uqp_adapter_group ORDER BY name");
+        queries.put("uqp_adapter_group", "SELECT * FROM uqp_adapter_group ORDER BY name");
         queries.put("uqp_service_account", "SELECT account, tenant, owner_type, owner_id, dept_id, dept_path, workload, status FROM uqp_service_account");
         queries.put("uqp_sa_token", "SELECT jti, level, revoked_at FROM uqp_sa_token");
         queries.put("uqp_person_revocation", "SELECT account, revoked_before FROM uqp_person_revocation");
@@ -111,7 +113,7 @@ public class UqpAnalyticConfigStore
         queries.put("uqp_query_ceiling", "SELECT trino_max_run_time_sec, spark_max_run_time_sec FROM uqp_query_ceiling WHERE id = 1");
         queries.put("uqp_spark_pool", "SELECT name, max_concurrency FROM uqp_spark_pool");
         queries.put("uqp_adapter_cap", "SELECT adapter_group, data_source, max_concurrency_per_instance FROM uqp_adapter_cap");
-        queries.put("uqp_guard_rule", "SELECT data_source, workload, max_run_time_sec, max_rows, max_bytes, max_concurrency_per_instance FROM uqp_guard_rule");
+        queries.put("uqp_guard_rule", "SELECT * FROM uqp_guard_rule");
         queries.put("uqp_allowed_network", "SELECT cidr FROM uqp_allowed_network WHERE entry = 'analytic' ORDER BY cidr");
         QUERIES = Map.copyOf(queries);
     }
@@ -277,6 +279,12 @@ public class UqpAnalyticConfigStore
 
     static final String OPTIONAL_ROUTING_POLICY_TABLE = "uqp_trino_routing_policy";
     static final String OPTIONAL_ROUTING_POLICY_QUERY = "SELECT mode, canary_percent, external_url, timeout_ms FROM uqp_trino_routing_policy WHERE id = 1";
+    static final String OPTIONAL_TENANT_ALLOW_TABLE = "uqp_tenant_allow";
+    static final String OPTIONAL_TENANT_ALLOW_QUERY = "SELECT tenant, kind, target FROM uqp_tenant_allow";
+    static final String OPTIONAL_TENANT_QUERY_CEILING_TABLE = "uqp_tenant_query_ceiling";
+    static final String OPTIONAL_TENANT_QUERY_CEILING_QUERY = "SELECT tenant, trino_max_run_time_sec, spark_max_run_time_sec FROM uqp_tenant_query_ceiling";
+    static final String OPTIONAL_TENANT_GATEWAY_TABLE = "uqp_tenant_gateway";
+    static final String OPTIONAL_TENANT_GATEWAY_QUERY = "SELECT tenant, mode, gateway_name, endpoint_url FROM uqp_tenant_gateway";
 
     // Per table: its rows, or no entry and an error when the query failed (missing table, timeout, SQL error)
     private static Fetched queryTables(Handle handle)
@@ -284,46 +292,48 @@ public class UqpAnalyticConfigStore
         Map<String, List<Map<String, Object>>> rows = new HashMap<>();
         Map<String, String> errors = new HashMap<>();
         for (Map.Entry<String, String> query : QUERIES.entrySet()) {
-            String sp = "sp_" + query.getKey();
-            handle.savepoint(sp);
-            try {
-                rows.put(query.getKey(), handle.createQuery(query.getValue())
-                        .setQueryTimeout(QUERY_TIMEOUT_SECONDS)
-                        .mapToMap()
-                        .list());
-                handle.releaseSavepoint(sp);
-            }
-            catch (RuntimeException e) {
-                errors.put(query.getKey(), String.valueOf(e.getMessage()));
-                try {
-                    handle.rollbackToSavepoint(sp);
-                    handle.releaseSavepoint(sp);
-                }
-                catch (RuntimeException ignored) {
-                    // Connection lost or non-transactional mock
-                }
-            }
+            queryOptionalOrRequired(handle, query.getKey(), query.getValue(), rows, errors, true);
         }
         // Optional hot-reloaded Trino routing policy table (present once Console V5 migration has run)
-        String spPolicy = "sp_" + OPTIONAL_ROUTING_POLICY_TABLE;
-        handle.savepoint(spPolicy);
+        queryOptionalOrRequired(handle, OPTIONAL_ROUTING_POLICY_TABLE, OPTIONAL_ROUTING_POLICY_QUERY, rows, errors, false);
+        // Optional tenant allow-list enforced at runtime when present
+        queryOptionalOrRequired(handle, OPTIONAL_TENANT_ALLOW_TABLE, OPTIONAL_TENANT_ALLOW_QUERY, rows, errors, false);
+        // Optional tenant-level query runtime ceilings (present once Console V7 migration has run)
+        queryOptionalOrRequired(handle, OPTIONAL_TENANT_QUERY_CEILING_TABLE, OPTIONAL_TENANT_QUERY_CEILING_QUERY, rows, errors, false);
+        // Optional per-tenant dedicated gateway registry (present once Console migration has run)
+        queryOptionalOrRequired(handle, OPTIONAL_TENANT_GATEWAY_TABLE, OPTIONAL_TENANT_GATEWAY_QUERY, rows, errors, false);
+        return new Fetched(rows, errors);
+    }
+
+    private static void queryOptionalOrRequired(
+            Handle handle,
+            String table,
+            String sql,
+            Map<String, List<Map<String, Object>>> rows,
+            Map<String, String> errors,
+            boolean recordError)
+    {
+        String sp = "sp_" + table;
+        handle.savepoint(sp);
         try {
-            rows.put(OPTIONAL_ROUTING_POLICY_TABLE, handle.createQuery(OPTIONAL_ROUTING_POLICY_QUERY)
+            rows.put(table, handle.createQuery(sql)
                     .setQueryTimeout(QUERY_TIMEOUT_SECONDS)
                     .mapToMap()
                     .list());
-            handle.releaseSavepoint(spPolicy);
+            handle.releaseSavepoint(sp);
         }
         catch (RuntimeException e) {
+            if (recordError) {
+                errors.put(table, String.valueOf(e.getMessage()));
+            }
             try {
-                handle.rollbackToSavepoint(spPolicy);
-                handle.releaseSavepoint(spPolicy);
+                handle.rollbackToSavepoint(sp);
+                handle.releaseSavepoint(sp);
             }
             catch (RuntimeException ignored) {
                 // Connection lost or non-transactional mock
             }
         }
-        return new Fetched(rows, errors);
     }
 
     /**
@@ -483,7 +493,13 @@ public class UqpAnalyticConfigStore
                             toLongObj(row.get("trino_max_memory_bytes")),
                             toIntObj(row.get("spark_max_run_time_sec")),
                             strOrNull(row.get("trino_group")),
-                            strOrNull(row.get("spark_pool"))));
+                            strOrNull(row.get("spark_pool")),
+                            toIntObj(row.get("trino_max_concurrency")),
+                            toIntObj(row.get("trino_max_concurrency_per_account")),
+                            toIntObj(row.get("spark_max_concurrency")),
+                            toIntObj(row.get("spark_max_concurrency_per_account")),
+                            toIntObj(row.get("db_max_concurrency")),
+                            toIntObj(row.get("db_max_concurrency_per_account"))));
                 });
             }
             // Every group names a Trino forwarding group (LLD 11.1), with no gateway-side default: a group without one
@@ -578,7 +594,13 @@ public class UqpAnalyticConfigStore
                             secToMs(row.get("cpu_7d_sec")),
                             secToMs(row.get("spark_1d_sec")),
                             secToMs(row.get("spark_7d_sec")),
-                            overrideExpiry(row)));
+                            overrideExpiry(row),
+                            toIntObj(row.get("trino_max_concurrency")),
+                            toIntObj(row.get("trino_max_concurrency_per_account")),
+                            toIntObj(row.get("spark_max_concurrency")),
+                            toIntObj(row.get("spark_max_concurrency_per_account")),
+                            toIntObj(row.get("db_max_concurrency")),
+                            toIntObj(row.get("db_max_concurrency_per_account"))));
                 });
             }
             return List.copyOf(out);
@@ -613,7 +635,10 @@ public class UqpAnalyticConfigStore
         List<GuardRuleMeta> guardRules = b.table("uqp_guard_rule", rows -> {
             List<GuardRuleMeta> out = new ArrayList<>();
             for (Map<String, Object> row : rows) {
-                b.row("uqp_guard_rule", row.get("data_source") + ":" + row.get("workload"), () -> out.add(new GuardRuleMeta(
+                String tenant = str(row.get("tenant"));
+                String scope = (tenant == null || tenant.isBlank()) ? "*" : tenant.trim();
+                b.row("uqp_guard_rule", scope + ":" + row.get("data_source") + ":" + row.get("workload"), () -> out.add(new GuardRuleMeta(
+                        scope,
                         required(row, "data_source"),
                         required(row, "workload").toUpperCase(Locale.ENGLISH),
                         positive(row, "max_run_time_sec"),
@@ -654,6 +679,9 @@ public class UqpAnalyticConfigStore
                             : TrinoRoutingSelectorMode.valueOf(modeText);
                     int canaryPercent = toInt(row.get("canary_percent"), 0);
                     String externalUrl = str(row.get("external_url"));
+                    if (!externalUrl.isEmpty() && !isValidHttpUrl(externalUrl)) {
+                        throw new IllegalArgumentException("invalid external_url (must be an http or https URI): " + externalUrl);
+                    }
                     int timeoutMs = toInt(row.get("timeout_ms"), 150);
                     trinoRoutingPolicy = new TrinoRoutingPolicyMeta(parsedMode, canaryPercent, externalUrl, timeoutMs);
                 }
@@ -661,6 +689,74 @@ public class UqpAnalyticConfigStore
                     b.problem(OPTIONAL_ROUTING_POLICY_TABLE, "1", "row skipped: " + e.getMessage());
                 }
             }
+        }
+
+        Map<String, Set<String>> tenantAllowedTrinoGroups = previous.tenantAllowedTrinoGroups();
+        Map<String, Set<String>> tenantAllowedSparkPools = previous.tenantAllowedSparkPools();
+        boolean tenantAllowLoaded = previous.tenantAllowLoaded();
+        List<Map<String, Object>> allowRows = rowsByTable.get(OPTIONAL_TENANT_ALLOW_TABLE);
+        if (allowRows != null) {
+            tenantAllowLoaded = true;
+            Map<String, Set<String>> trinoByTenant = new HashMap<>();
+            Map<String, Set<String>> sparkByTenant = new HashMap<>();
+            for (Map<String, Object> row : allowRows) {
+                b.row(OPTIONAL_TENANT_ALLOW_TABLE, row.get("tenant"), () -> {
+                    String tenantId = required(row, "tenant");
+                    String kind = required(row, "kind").toUpperCase(Locale.ENGLISH);
+                    String target = required(row, "target");
+                    if ("TRINO".equals(kind)) {
+                        trinoByTenant.computeIfAbsent(tenantId, _ -> new TreeSet<>()).add(target);
+                    }
+                    else if ("SPARK".equals(kind)) {
+                        sparkByTenant.computeIfAbsent(tenantId, _ -> new TreeSet<>()).add(target);
+                    }
+                });
+            }
+            Map<String, Set<String>> frozenTrino = new HashMap<>();
+            trinoByTenant.forEach((k, v) -> frozenTrino.put(k, Set.copyOf(v)));
+            Map<String, Set<String>> frozenSpark = new HashMap<>();
+            sparkByTenant.forEach((k, v) -> frozenSpark.put(k, Set.copyOf(v)));
+            tenantAllowedTrinoGroups = Map.copyOf(frozenTrino);
+            tenantAllowedSparkPools = Map.copyOf(frozenSpark);
+        }
+
+        Map<String, QueryCeiling> tenantQueryCeilings = previous.tenantQueryCeilings();
+        List<Map<String, Object>> tenantCeilingRows = rowsByTable.get(OPTIONAL_TENANT_QUERY_CEILING_TABLE);
+        if (tenantCeilingRows != null) {
+            Map<String, QueryCeiling> parsed = new HashMap<>();
+            for (Map<String, Object> row : tenantCeilingRows) {
+                b.row(OPTIONAL_TENANT_QUERY_CEILING_TABLE, row.get("tenant"), () -> {
+                    String tenantId = required(row, "tenant");
+                    Integer trinoSec = optionalPositiveInt(b, OPTIONAL_TENANT_QUERY_CEILING_TABLE, row, "trino_max_run_time_sec");
+                    Integer sparkSec = optionalPositiveInt(b, OPTIONAL_TENANT_QUERY_CEILING_TABLE, row, "spark_max_run_time_sec");
+                    if (trinoSec != null || sparkSec != null) {
+                        parsed.put(tenantId, new QueryCeiling(trinoSec, sparkSec));
+                    }
+                });
+            }
+            tenantQueryCeilings = Map.copyOf(parsed);
+        }
+
+        Map<String, TenantGatewayMeta> dedicatedAnalyticGateways = previous.dedicatedAnalyticGateways();
+        List<Map<String, Object>> tenantGatewayRows = rowsByTable.get(OPTIONAL_TENANT_GATEWAY_TABLE);
+        if (tenantGatewayRows != null) {
+            Map<String, TenantGatewayMeta> parsed = new HashMap<>();
+            for (Map<String, Object> row : tenantGatewayRows) {
+                b.row(OPTIONAL_TENANT_GATEWAY_TABLE, row.get("tenant"), () -> {
+                    String mode = str(row.get("mode"));
+                    if ("serving".equalsIgnoreCase(mode)) {
+                        return;
+                    }
+                    if (!"analytic".equalsIgnoreCase(mode)) {
+                        throw new IllegalArgumentException("invalid mode " + (mode.isEmpty() ? "(empty)" : mode));
+                    }
+                    String tenantId = required(row, "tenant");
+                    String endpointUrl = required(row, "endpoint_url");
+                    String gatewayName = str(row.get("gateway_name"));
+                    parsed.put(tenantId, new TenantGatewayMeta(tenantId, "analytic", gatewayName, endpointUrl));
+                });
+            }
+            dedicatedAnalyticGateways = Map.copyOf(parsed);
         }
 
         AnalyticSnapshot snapshot = new AnalyticSnapshot(
@@ -685,8 +781,27 @@ public class UqpAnalyticConfigStore
                 queryCeiling,
                 new TenantConcurrencyPolicy(grantsAvailable ? Map.copyOf(grants) : Map.of(), grantsAvailable ? Map.copyOf(sharedGrants) : Map.of(),
                         protectedScopes, protectionLoaded),
-                trinoRoutingPolicy);
+                trinoRoutingPolicy,
+                tenantAllowedTrinoGroups,
+                tenantAllowedSparkPools,
+                tenantQueryCeilings,
+                tenantAllowLoaded,
+                dedicatedAnalyticGateways);
         return new LoadResult(snapshot, List.copyOf(b.failedTables), List.copyOf(b.problems));
+    }
+
+    private static boolean isValidHttpUrl(String url)
+    {
+        try {
+            URI uri = URI.create(url);
+            String scheme = uri.getScheme();
+            return ("http".equalsIgnoreCase(scheme) || "https".equalsIgnoreCase(scheme))
+                    && uri.getHost() != null
+                    && !uri.getHost().isBlank();
+        }
+        catch (IllegalArgumentException e) {
+            return false;
+        }
     }
 
     private static <K> void putGrant(Map<K, ConcurrencyGrant> grants, Set<K> seen, K key, Map<String, Object> row)
@@ -800,7 +915,8 @@ public class UqpAnalyticConfigStore
                 required(row, "stateful_set"),
                 required(row, "headless_service"),
                 toInt(row.get("port"), 8080),
-                strategy);
+                strategy,
+                strOrNull(row.get("owner_tenant")));
     }
 
     private static List<CatalogMeta> catalogs(String json)
@@ -919,10 +1035,23 @@ public class UqpAnalyticConfigStore
     // A ceiling in seconds; anything but a positive number is reported and treated as not set
     private static Integer ceiling(Builder b, Map<String, Object> row, String column)
     {
+        return positiveCeiling(b, "uqp_query_ceiling", row, column);
+    }
+
+    private static Integer optionalPositiveInt(Builder b, String table, Map<String, Object> row, String column)
+    {
+        if (row.get(column) == null) {
+            return null;
+        }
+        return positiveCeiling(b, table, row, column);
+    }
+
+    private static Integer positiveCeiling(Builder b, String table, Map<String, Object> row, String column)
+    {
         if (row.get(column) instanceof Number n && n.longValue() > 0 && n.longValue() <= Integer.MAX_VALUE) {
             return n.intValue();
         }
-        b.problem("uqp_query_ceiling", column, "is not a positive number of seconds (" + row.get(column) + "); not applied");
+        b.problem(table, column, "is not a positive number of seconds (" + row.get(column) + "); not applied");
         return null;
     }
 

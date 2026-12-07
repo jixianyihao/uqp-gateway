@@ -5,4 +5,5 @@ USER 10001:10001
 # /livez and /metrics
 EXPOSE 8081
 # --enable-native-access: the Kafka client's zstd-jni loads a native library (JDK 25 warns, later JDKs refuse)
-ENTRYPOINT ["java", "-XX:+UseG1GC", "-XX:MaxRAMPercentage=75.0", "-XX:+ExitOnOutOfMemoryError", "--enable-native-access=ALL-UNNAMED", "-jar", "/app/uqp-usage-meter.jar"]
+ENV JAVA_TOOL_OPTIONS="-XX:InitialRAMPercentage=25.0 -XX:MaxRAMPercentage=60.0 -XX:MaxGCPauseMillis=100"
+ENTRYPOINT ["java", "-XX:+UseG1GC", "-XX:+ExplicitGCInvokesConcurrent", "-XX:+ExitOnOutOfMemoryError", "-Djava.io.tmpdir=/tmp", "--enable-native-access=ALL-UNNAMED", "-jar", "/app/uqp-usage-meter.jar"]

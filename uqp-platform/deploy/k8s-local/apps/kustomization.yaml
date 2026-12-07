@@ -1,4 +1,4 @@
-# Platform workloads. deploy.ps1 applies them through an overlay that sets each image's tag to the build to
+# Platform workloads. deploy.sh applies them through an overlay that sets each image's tag to the build to
 # deploy, so add any new manifest of this folder here.
 apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization

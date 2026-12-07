@@ -59,7 +59,7 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.net.URI;
 import java.util.Arrays;
-import java.util.HashMap;
+import java.util.Enumeration;
 import java.util.List;
 import java.util.Locale;
 import java.util.Optional;
@@ -100,7 +100,6 @@ import static jakarta.ws.rs.core.Response.Status.OK;
 import static jakarta.ws.rs.core.Response.Status.SERVICE_UNAVAILABLE;
 import static jakarta.ws.rs.core.Response.Status.UNAUTHORIZED;
 import static java.nio.charset.StandardCharsets.UTF_8;
-import static java.util.Collections.list;
 import static java.util.Objects.requireNonNull;
 import static java.util.concurrent.Executors.newCachedThreadPool;
 
@@ -109,6 +108,10 @@ public class ProxyRequestHandler
     private static final Logger log = Logger.get(ProxyRequestHandler.class);
     private static final ObjectMapper OBJECT_MAPPER = new ObjectMapper();
     private static final String PARTIAL_CANCEL_SEGMENT = "/partialCancel/";
+    private static final HeaderName CONNECTION_HEADER = HeaderName.of(CONNECTION);
+    private static final HeaderName CONTENT_LENGTH_HEADER = HeaderName.of(CONTENT_LENGTH);
+    private static final HeaderName WWW_AUTHENTICATE_HEADER = HeaderName.of(WWW_AUTHENTICATE);
+    private static final Splitter CONNECTION_OPTION_SPLITTER = Splitter.on(',').trimResults().omitEmptyStrings();
     private static final List<String> PRESERVED_HEADERS_TO_SKIP = List.of(
             "Accept-Encoding",
             "Host");
@@ -248,29 +251,37 @@ public class ProxyRequestHandler
             AsyncResponse asyncResponse,
             Request.Builder requestBuilder)
     {
-        URI remoteUri = routingDestination.clusterUri();
-        requestBuilder.setUri(remoteUri);
-
-        setupRequestHeaders(servletRequest, requestBuilder);
-
-        ImmutableList.Builder<NewCookie> cookieBuilder = ImmutableList.builder();
-        cookieBuilder.addAll(getOAuth2GatewayCookie(remoteUri, servletRequest));
-
-        Request request = requestBuilder
-                .setFollowRedirects(false)
-                .build();
-
-        String method = request.getMethod();
-        boolean submission = isStatementSubmission(method, servletRequest.getRequestURI());
-        Optional<String> queryId = submission ? Optional.empty() : statementQueryId(servletRequest.getRequestURI());
-        boolean cancel = queryId.isPresent() && HttpMethod.DELETE.equals(method) && !servletRequest.getRequestURI().contains(PARTIAL_CANCEL_SEGMENT);
-        // Callbacks may run after the client was answered, so they get a copy of the request
-        HttpServletRequest callbackRequest = submission || cancel ? DetachedServletRequest.of(servletRequest) : servletRequest;
         // Exactly one of onQuerySubmitted and onQuerySubmitFailed per submission
         AtomicBoolean submissionReported = new AtomicBoolean();
+        boolean submission = isStatementSubmission(servletRequest.getMethod(), servletRequest.getRequestURI());
+        HttpServletRequest callbackRequest = servletRequest;
 
+        URI remoteUri;
+        ImmutableList.Builder<NewCookie> cookieBuilder = ImmutableList.builder();
+        Request request;
+        String method;
+        Optional<String> queryId;
+        boolean cancel;
         FluentFuture<ProxyResponse> future;
         try {
+            remoteUri = routingDestination.clusterUri();
+            requestBuilder.setUri(remoteUri);
+
+            setupRequestHeaders(servletRequest, requestBuilder);
+
+            cookieBuilder.addAll(getOAuth2GatewayCookie(remoteUri, servletRequest));
+
+            request = requestBuilder
+                    .setFollowRedirects(false)
+                    .build();
+
+            method = request.getMethod();
+            submission = isStatementSubmission(method, servletRequest.getRequestURI());
+            queryId = submission ? Optional.empty() : statementQueryId(servletRequest.getRequestURI());
+            cancel = queryId.isPresent() && HttpMethod.DELETE.equals(method) && !servletRequest.getRequestURI().contains(PARTIAL_CANCEL_SEGMENT);
+            // Callbacks may run after the client was answered, so they get a copy of the request
+            callbackRequest = submission || cancel ? DetachedServletRequest.of(servletRequest) : servletRequest;
+
             future = executeHttp(request);
         }
         catch (RuntimeException e) {
@@ -284,10 +295,11 @@ public class ProxyRequestHandler
             future = future.transform(response -> recordOAuth2Challenge(remoteUri, response), executor);
         }
 
+        HttpServletRequest finalCallbackRequest = callbackRequest;
         if (submission) {
             TrinoRequestUser requestUser = (TrinoRequestUser) servletRequest.getAttribute(TRINO_REQUEST_USER);
             Optional<String> username = requestUser != null ? requestUser.getUser() : Optional.empty();
-            future = future.transform(response -> handleStatementSubmission(callbackRequest, request, response, username, routingDestination, submissionReported), executor);
+            future = future.transform(response -> handleStatementSubmission(finalCallbackRequest, request, response, username, routingDestination, submissionReported), executor);
             if (includeClusterInfoInResponse) {
                 cookieBuilder.add(new NewCookie.Builder("trinoClusterHost").value(remoteUri.getHost()).build());
             }
@@ -297,7 +309,7 @@ public class ProxyRequestHandler
             String id = queryId.get();
             future = future.transform(response -> {
                 if (response.statusCode() >= 200 && response.statusCode() < 300) {
-                    notifyQueryCanceled(callbackRequest, id);
+                    notifyQueryCanceled(finalCallbackRequest, id);
                 }
                 return response;
             }, executor);
@@ -319,7 +331,7 @@ public class ProxyRequestHandler
             responseFuture.addListener(() -> {
                 Optional<Throwable> failure = failureOf(responseFuture);
                 if (failure.isPresent() && submissionReported.compareAndSet(false, true)) {
-                    notifySubmitFailed(callbackRequest, routingDestination, failure.get());
+                    notifySubmitFailed(finalCallbackRequest, routingDestination, failure.get());
                 }
             }, directExecutor());
         }
@@ -484,7 +496,7 @@ public class ProxyRequestHandler
 
     private static long declaredContentLength(io.airlift.http.client.Response response)
     {
-        List<String> values = response.getHeaders().get(HeaderName.of(CONTENT_LENGTH));
+        List<String> values = response.getHeaders().get(CONTENT_LENGTH_HEADER);
         if (values.isEmpty()) {
             return -1;
         }
@@ -506,19 +518,28 @@ public class ProxyRequestHandler
         }
     }
 
+    private static Set<String> connectionOptions(com.google.common.collect.ListMultimap<HeaderName, String> headers)
+    {
+        List<String> values = headers.get(CONNECTION_HEADER);
+        if (values.isEmpty()) {
+            return Set.of();
+        }
+        return values.stream()
+                .flatMap(CONNECTION_OPTION_SPLITTER::splitToStream)
+                .map(option -> option.toLowerCase(Locale.ENGLISH))
+                .collect(toImmutableSet());
+    }
+
     private static Response.ResponseBuilder buildStreamingHeaders(
             Response.ResponseBuilder builder,
             com.google.common.collect.ListMultimap<HeaderName, String> headers,
             ImmutableList<NewCookie> cookies)
     {
-        Set<String> connectionOptions = headers.get(HeaderName.of(CONNECTION)).stream()
-                .flatMap(value -> Splitter.on(',').trimResults().omitEmptyStrings().splitToStream(value))
-                .map(option -> option.toLowerCase(Locale.ENGLISH))
-                .collect(toImmutableSet());
+        Set<String> connectionOptions = connectionOptions(headers);
         headers.forEach((headerName, value) -> {
             String name = headerName.toString().toLowerCase(Locale.ENGLISH);
             boolean skip = HOP_BY_HOP_HEADERS.contains(name)
-                    || connectionOptions.contains(name)
+                    || (!connectionOptions.isEmpty() && connectionOptions.contains(name))
                     || name.equals("content-length");
             if (!skip) {
                 builder.header(headerName.toString(), value);
@@ -536,11 +557,12 @@ public class ProxyRequestHandler
             RoutingDestination routingDestination,
             AtomicBoolean submissionReported)
     {
+        // Parse the submission answer once and share queryId between query-history recording and interceptor callbacks
+        SubmissionAnswer answer = SubmissionAnswer.of(response);
         ProxyResponse result = interceptor.shouldRecordQueryHistory(routingDestination)
-                ? recordBackendForQueryId(request, response, username, routingDestination)
+                ? recordBackendForQueryId(request, response, username, routingDestination, answer.queryId())
                 : response;
         if (submissionReported.compareAndSet(false, true)) {
-            SubmissionAnswer answer = SubmissionAnswer.of(response);
             try {
                 interceptor.onQuerySubmitted(callbackRequest, routingDestination, response.statusCode(), answer.queryId(), answer.hasNextUri());
             }
@@ -656,16 +678,29 @@ public class ProxyRequestHandler
 
     private boolean isStatementSubmission(String method, String path)
     {
-        return HttpMethod.POST.equals(method) && path != null && statementPaths.stream().anyMatch(path::startsWith);
+        if (!HttpMethod.POST.equals(method) || path == null) {
+            return false;
+        }
+        for (String statementPath : statementPaths) {
+            if (path.startsWith(statementPath)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     // The query a statement-path request acts on, read from the path only: a query string cannot point callbacks elsewhere
     private Optional<String> statementQueryId(String path)
     {
-        if (path == null || statementPaths.stream().noneMatch(path::startsWith)) {
+        if (path == null) {
             return Optional.empty();
         }
-        return ProxyUtils.extractQueryIdIfPresent(path, null, statementPaths);
+        for (String statementPath : statementPaths) {
+            if (path.startsWith(statementPath)) {
+                return ProxyUtils.extractQueryIdIfPresent(path, null, statementPaths);
+            }
+        }
+        return Optional.empty();
     }
 
     private ImmutableList<NewCookie> getOAuth2GatewayCookie(URI remoteUri, HttpServletRequest servletRequest)
@@ -703,14 +738,11 @@ public class ProxyRequestHandler
         // or with both Content-Length and Transfer-Encoding, which strict clients reject.
         // A HEAD response has no body, so its Content-Length is the size of the resource and is kept.
         // Headers named in the Connection header are hop-by-hop as well (RFC 9110 section 7.6.1).
-        Set<String> connectionOptions = response.headers().get(HeaderName.of(CONNECTION)).stream()
-                .flatMap(value -> Splitter.on(',').trimResults().omitEmptyStrings().splitToStream(value))
-                .map(option -> option.toLowerCase(Locale.ENGLISH))
-                .collect(toImmutableSet());
+        Set<String> connectionOptions = connectionOptions(response.headers());
         response.headers().forEach((headerName, value) -> {
             String name = headerName.toString().toLowerCase(Locale.ENGLISH);
             boolean skip = HOP_BY_HOP_HEADERS.contains(name)
-                    || connectionOptions.contains(name)
+                    || (!connectionOptions.isEmpty() && connectionOptions.contains(name))
                     || (name.equals("content-length") && !headRequest);
             if (!skip) {
                 builder.header(headerName.toString(), value);
@@ -794,24 +826,36 @@ public class ProxyRequestHandler
             Optional<String> username,
             RoutingDestination routingDestination)
     {
+        return recordBackendForQueryId(request, response, username, routingDestination, SubmissionAnswer.of(response).queryId());
+    }
+
+    private ProxyResponse recordBackendForQueryId(
+            Request request,
+            ProxyResponse response,
+            Optional<String> username,
+            RoutingDestination routingDestination,
+            Optional<String> parsedQueryId)
+    {
         if (log.isDebugEnabled()) {
             log.debug("For Request [%s] got Response [%s]", redactUriForLog(request.getUri()), response.bodyForLogging());
         }
 
         QueryHistoryManager.QueryDetail queryDetail = getQueryDetailsFromRequest(request, username);
 
-        log.debug("Extracting proxy destination : [%s] for request : [%s]", queryDetail.getBackendUrl(), redactUriForLog(request.getUri()));
+        if (log.isDebugEnabled()) {
+            log.debug("Extracting proxy destination : [%s] for request : [%s]", queryDetail.getBackendUrl(), redactUriForLog(request.getUri()));
+        }
 
         if (response.statusCode() == OK.getStatusCode()) {
-            try {
-                HashMap<String, String> results = OBJECT_MAPPER.readValue(response.body(), HashMap.class);
-                queryDetail.setQueryId(results.get("id"));
-                routingManager.setBackendForQueryId(queryDetail.getQueryId(), queryDetail.getBackendUrl());
-                routingManager.setRoutingGroupForQueryId(queryDetail.getQueryId(), routingDestination.routingGroup());
-                routingManager.setExternalUrlForQueryId(queryDetail.getQueryId(), routingDestination.externalUrl());
-                log.debug("QueryId [%s] mapped with proxy [%s]", queryDetail.getQueryId(), queryDetail.getBackendUrl());
+            if (parsedQueryId.isPresent()) {
+                String queryId = parsedQueryId.get();
+                queryDetail.setQueryId(queryId);
+                routingManager.setBackendForQueryId(queryId, queryDetail.getBackendUrl());
+                routingManager.setRoutingGroupForQueryId(queryId, routingDestination.routingGroup());
+                routingManager.setExternalUrlForQueryId(queryId, routingDestination.externalUrl());
+                log.debug("QueryId [%s] mapped with proxy [%s]", queryId, queryDetail.getBackendUrl());
             }
-            catch (IOException e) {
+            else {
                 log.error("Failed to get QueryId from response [%s] , Status code [%s]", response.bodyForLogging(), response.statusCode());
             }
         }
@@ -845,7 +889,7 @@ public class ProxyRequestHandler
         if (!oauth2RoutingEnabled || response.statusCode() != UNAUTHORIZED.getStatusCode()) {
             return response;
         }
-        Optional<String> pinKey = response.headers().get(HeaderName.of(WWW_AUTHENTICATE)).stream()
+        Optional<String> pinKey = response.headers().get(WWW_AUTHENTICATE_HEADER).stream()
                 .flatMap(header -> OAuth2RoutingUtils.pinKeyFromChallenge(header).stream())
                 .findFirst();
         if (pinKey.isEmpty()) {
@@ -873,15 +917,23 @@ public class ProxyRequestHandler
 
     private void setupRequestHeaders(HttpServletRequest servletRequest, Request.Builder requestBuilder)
     {
-        for (String name : list(servletRequest.getHeaderNames())) {
-            if (shouldForwardHeader(name)) {
-                for (String value : list(servletRequest.getHeaders(name))) {
-                    requestBuilder.addHeader(HeaderName.of(name), value);
+        Enumeration<String> headerNames = servletRequest.getHeaderNames();
+        if (headerNames != null) {
+            while (headerNames.hasMoreElements()) {
+                String name = headerNames.nextElement();
+                if (shouldForwardHeader(name)) {
+                    HeaderName headerName = HeaderName.of(name);
+                    Enumeration<String> values = servletRequest.getHeaders(name);
+                    if (values != null) {
+                        while (values.hasMoreElements()) {
+                            requestBuilder.addHeader(headerName, values.nextElement());
+                        }
+                    }
                 }
             }
         }
 
-        requestBuilder.addHeader(VIA, "%s TrinoGateway".formatted(servletRequest.getProtocol()));
+        requestBuilder.addHeader(VIA, servletRequest.getProtocol() + " TrinoGateway");
 
         if (forwardedHeadersEnabled) {
             addForwardedHeaders(servletRequest, requestBuilder);

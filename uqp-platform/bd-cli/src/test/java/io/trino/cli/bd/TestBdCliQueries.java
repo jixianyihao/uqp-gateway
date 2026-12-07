@@ -2,13 +2,20 @@ package io.trino.cli.bd;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import io.trino.cli.ClientOptions.OutputFormat;
+import io.trino.cli.NullPrinter;
+import io.trino.cli.OutputPrinter;
+import io.trino.client.ClientTypeSignature;
+import io.trino.client.Column;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 import java.io.ByteArrayInputStream;
+import java.io.IOException;
 import java.io.InputStream;
+import java.io.Writer;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.FileSystems;
 import java.nio.file.Files;
@@ -18,10 +25,12 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /** bd-cli end to end against an HTTPS Trino-protocol gateway: what is sent, printed, saved and cancelled. */
 class TestBdCliQueries
@@ -510,5 +519,125 @@ class TestBdCliQueries
             assertThat(mode(temp.resolve("home").resolve("history.db"))).isEqualTo("rw-------");
             assertThat(mode(temp.resolve("home"))).isEqualTo("rwx------");
         }
+    }
+
+    @Test
+    void agentSpillCapStopsWritingAndCancelsRunawayQuery()
+            throws Exception
+    {
+        env.put(BdEnv.MAX_SPILL_BYTES, "400");
+        gateway.pages = 10;
+        gateway.slowFromPage = 4;
+        CliRun result = run("--cid", "48", "--agent", "--max-rows", "3", "--execute", "SELECT * FROM runaway");
+        assertThat(result.code).as(result.toString()).isZero();
+        assertThat(gateway.calls("DELETE")).hasSize(1);
+        List<String> lines = result.lines();
+        JsonNode summary = MAPPER.readTree(lines.get(lines.size() - 1));
+        assertThat(summary.get("truncated").asBoolean()).isTrue();
+        assertThat(summary.get("rowCount").isNull()).isTrue();
+        assertThat(summary.get("warning").asText()).contains("临时结果文件已达上限", "查询已取消");
+        if (!summary.get("outputFile").isNull()) {
+            Path spill = Path.of(summary.get("outputFile").asText());
+            assertThat(Files.size(spill)).isLessThanOrEqualTo(400L);
+            for (String line : Files.readAllLines(spill, StandardCharsets.UTF_8)) {
+                assertThat(MAPPER.readTree(line).has("id")).isTrue();
+            }
+        }
+    }
+
+    @Test
+    void initialStatusAdvanceErrorSurfacesGatewayReason()
+            throws Exception
+    {
+        gateway.pages = 2;
+        gateway.omitInitialData = true;
+        gateway.nextPageStatus = 403;
+        gateway.nextPageBody = "{\"code\":\"TABLE_DENIED\",\"message\":\"无权访问敏感表\"}";
+        CliRun result = run("--cid", "48", "--progress=false", "--execute", "SELECT * FROM secret");
+        assertThat(result.code).isEqualTo(1);
+        assertThat(result.stderr)
+                .contains("网关拒绝了请求（HTTP 403 TABLE_DENIED）：无权访问敏感表")
+                .doesNotContain("Query is gone");
+        BdHistoryStore.Entry entry = history().get(0);
+        assertThat(entry.status).isEqualTo(BdHistoryStore.FAILED);
+        assertThat(entry.errorCode).isEqualTo("TABLE_DENIED");
+    }
+
+    @Test
+    void warnsWhenConfigFileIsReadableByGroupOrOthers()
+            throws Exception
+    {
+        if (!posix()) {
+            return;
+        }
+        Path config = temp.resolve("permissive.properties");
+        Files.writeString(config, "server=" + gateway.url() + "\naccess-token=secret-token\n");
+        Files.setPosixFilePermissions(config, PosixFilePermissions.fromString("rw-r--r--"));
+        env.put(BdEnv.CONFIG, config.toString());
+
+        CliRun loose = run("--cid", "spark_default", "--execute", "SELECT 1");
+        assertThat(loose.code).isZero();
+        assertThat(loose.stderr).contains("权限过于宽松", "chmod 600");
+
+        Files.setPosixFilePermissions(config, PosixFilePermissions.fromString("rw-------"));
+        CliRun tight = run("--cid", "spark_default", "--execute", "SELECT 1");
+        assertThat(tight.code).isZero();
+        assertThat(tight.stderr).doesNotContain("权限过于宽松");
+    }
+
+    @Test
+    void bdFilesRejectsSymlinksAndTightensExistingFileMode()
+            throws Exception
+    {
+        if (!posix()) {
+            return;
+        }
+        Path targetDir = Files.createDirectories(temp.resolve("real-dir"));
+        Path dirLink = Files.createSymbolicLink(temp.resolve("dir-link"), targetDir);
+        assertThatThrownBy(() -> BdFiles.directory(dirLink))
+                .isInstanceOf(IOException.class)
+                .hasMessageContaining("符号链接");
+
+        Path targetFile = Files.writeString(temp.resolve("real-file.txt"), "hello");
+        Path fileLink = Files.createSymbolicLink(temp.resolve("file-link.txt"), targetFile);
+        assertThatThrownBy(() -> BdFiles.newWriter(fileLink))
+                .isInstanceOf(IOException.class)
+                .hasMessageContaining("符号链接");
+
+        Files.setPosixFilePermissions(targetFile, PosixFilePermissions.fromString("rw-r--r--"));
+        try (Writer writer = BdFiles.newWriter(targetFile)) {
+            writer.write("updated");
+        }
+        assertThat(mode(targetFile)).isEqualTo("rw-------");
+    }
+
+    @Test
+    void closeFullAlwaysClosesWriterWhenFinishThrows()
+            throws Exception
+    {
+        Path out = temp.resolve("out.jsonl");
+        BdSettings settings = new BdSettings(false, 0, 0, 0, Optional.of(out), Optional.empty(), false, false);
+        BdAgentGuard guard = new BdAgentGuard(settings, null, "SELECT 1", null, Optional.empty(), Optional.empty());
+        AtomicReference<Writer> capturedWriter = new AtomicReference<>();
+        OutputPrinter guarded = guard.wrap(new NullPrinter(), OutputFormat.JSON, List.of(new Column("a", "bigint", new ClientTypeSignature("bigint"))), writer -> {
+            capturedWriter.set(writer);
+            return new OutputPrinter()
+            {
+                @Override
+                public void printRows(List<List<?>> rows, boolean complete) {}
+
+                @Override
+                public void finish()
+                        throws IOException
+                {
+                    throw new IOException("finish boom");
+                }
+            };
+        });
+        assertThatThrownBy(guarded::finish)
+                .isInstanceOf(IOException.class)
+                .hasMessage("finish boom");
+        assertThatThrownBy(() -> capturedWriter.get().write("after close"))
+                .isInstanceOf(IOException.class);
     }
 }

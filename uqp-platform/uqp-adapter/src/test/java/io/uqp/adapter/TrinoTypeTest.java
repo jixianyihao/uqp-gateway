@@ -8,6 +8,8 @@ import org.junit.jupiter.api.Test;
 import java.math.BigDecimal;
 import java.math.BigInteger;
 import java.net.InetAddress;
+import java.sql.Blob;
+import java.sql.Clob;
 import java.sql.Timestamp;
 import java.sql.Types;
 import java.time.LocalDate;
@@ -19,10 +21,12 @@ import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class TrinoTypeTest
 {
@@ -203,5 +207,74 @@ class TrinoTypeTest
         List<Object> row = Arrays.asList("abc", "中文", null, 12L, true, "a\"b", 1.5d);
         assertEquals(new ObjectMapper().writeValueAsBytes(row).length, TrinoType.jsonBytes(row));
         assertEquals(2, TrinoType.jsonBytes(List.of()));
+    }
+
+    @Test
+    void blobAndClobAreCappedAndAlwaysFreed()
+    {
+        AtomicBoolean blobFreed = new AtomicBoolean();
+        assertEquals("AQI=", TrinoType.VARBINARY.encode(fakeBlob(2L, new byte[] {1, 2}, blobFreed)));
+        assertTrue(blobFreed.get());
+
+        AtomicBoolean emptyBlobFreed = new AtomicBoolean();
+        assertEquals("", TrinoType.VARBINARY.encode(fakeBlob(0L, new byte[0], emptyBlobFreed)));
+        assertTrue(emptyBlobFreed.get());
+
+        AtomicBoolean largeBlobFreed = new AtomicBoolean();
+        assertThrows(IllegalStateException.class,
+                () -> TrinoType.VARBINARY.encode(fakeBlob(TrinoType.MAX_LOB_BYTES + 1L, null, largeBlobFreed)));
+        assertTrue(largeBlobFreed.get(), "oversized BLOB must still be freed");
+
+        // > Integer.MAX_VALUE length must not overflow (int) length()
+        AtomicBoolean hugeBlobFreed = new AtomicBoolean();
+        assertThrows(IllegalStateException.class,
+                () -> TrinoType.VARBINARY.encode(fakeBlob(3_000_000_000L, null, hugeBlobFreed)));
+        assertTrue(hugeBlobFreed.get(), "huge BLOB must still be freed");
+
+        AtomicBoolean clobFreed = new AtomicBoolean();
+        assertEquals("hello", TrinoType.VARCHAR.encode(fakeClob(5L, "hello", clobFreed)));
+        assertTrue(clobFreed.get());
+
+        AtomicBoolean emptyClobFreed = new AtomicBoolean();
+        assertEquals("", TrinoType.VARCHAR.encode(fakeClob(0L, "", emptyClobFreed)));
+        assertTrue(emptyClobFreed.get());
+
+        AtomicBoolean largeClobFreed = new AtomicBoolean();
+        assertThrows(IllegalStateException.class,
+                () -> TrinoType.VARCHAR.encode(fakeClob(TrinoType.MAX_CLOB_CHARS + 1L, null, largeClobFreed)));
+        assertTrue(largeClobFreed.get(), "oversized CLOB must still be freed");
+
+        AtomicBoolean hugeClobFreed = new AtomicBoolean();
+        assertThrows(IllegalStateException.class,
+                () -> TrinoType.VARCHAR.encode(fakeClob(3_000_000_000L, null, hugeClobFreed)));
+        assertTrue(hugeClobFreed.get(), "huge CLOB must still be freed");
+    }
+
+    private static Blob fakeBlob(long length, byte[] data, AtomicBoolean freed)
+    {
+        return (Blob) java.lang.reflect.Proxy.newProxyInstance(TrinoTypeTest.class.getClassLoader(), new Class<?>[] {Blob.class},
+                (proxy, method, args) -> switch (method.getName()) {
+                    case "length" -> length;
+                    case "getBytes" -> data;
+                    case "free" -> {
+                        freed.set(true);
+                        yield null;
+                    }
+                    default -> null;
+                });
+    }
+
+    private static Clob fakeClob(long length, String data, AtomicBoolean freed)
+    {
+        return (Clob) java.lang.reflect.Proxy.newProxyInstance(TrinoTypeTest.class.getClassLoader(), new Class<?>[] {Clob.class},
+                (proxy, method, args) -> switch (method.getName()) {
+                    case "length" -> length;
+                    case "getSubString" -> data;
+                    case "free" -> {
+                        freed.set(true);
+                        yield null;
+                    }
+                    default -> null;
+                });
     }
 }

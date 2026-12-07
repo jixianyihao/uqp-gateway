@@ -20,7 +20,6 @@ import io.airlift.units.Duration;
 import java.net.URLDecoder;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
-import java.util.Collections;
 import java.util.Enumeration;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -39,6 +38,8 @@ public final class SessionProperties
             "query_max_run_time",
             "query_max_execution_time",
             "query_max_planning_time",
+            "query_max_total_memory",
+            "query_max_memory_per_node",
             "resource_overcommit",
             "retry_policy");
     private static final String DURATION_PROPERTY = "query_max_cpu_time";
@@ -84,9 +85,13 @@ public final class SessionProperties
      */
     public static List<Property> parse(Enumeration<String> headers)
     {
-        List<Property> out = new ArrayList<>();
-        for (String header : headers == null ? List.<String>of() : Collections.list(headers)) {
-            if (header == null) {
+        if (headers == null || !headers.hasMoreElements()) {
+            return List.of();
+        }
+        List<Property> out = null;
+        while (headers.hasMoreElements()) {
+            String header = headers.nextElement();
+            if (header == null || header.isBlank()) {
                 continue;
             }
             for (String item : ITEM_SPLITTER.split(header)) {
@@ -99,10 +104,13 @@ public final class SessionProperties
                 if (isForbidden(name)) {
                     throw new InvalidSessionException("不允许客户端设置会话属性 " + name + "，单查询上限由资源组决定");
                 }
+                if (out == null) {
+                    out = new ArrayList<>();
+                }
                 out.add(new Property(name, nameValue.get(1)));
             }
         }
-        return List.copyOf(out);
+        return out == null ? List.of() : List.copyOf(out);
     }
 
     /**
@@ -112,17 +120,39 @@ public final class SessionProperties
      */
     public static String merge(List<Property> client, Map<String, String> gateway)
     {
-        Map<String, String> merged = new LinkedHashMap<>();
-        for (Property p : client) {
-            merged.put(p.name(), p.rawValue());
+        if (client.isEmpty()) {
+            if (gateway.isEmpty()) {
+                return "";
+            }
+            StringBuilder sb = new StringBuilder(gateway.size() * 32);
+            for (Map.Entry<String, String> entry : gateway.entrySet()) {
+                if (!sb.isEmpty()) {
+                    sb.append(',');
+                }
+                sb.append(entry.getKey()).append('=').append(entry.getValue());
+            }
+            return sb.toString();
         }
-        gateway.forEach((name, value) -> {
-            String clientValue = merged.get(name);
-            merged.put(name, clientValue != null && isLowerLimit(name, clientValue, value) ? clientValue : value);
-        });
-        List<String> items = new ArrayList<>();
-        merged.forEach((name, value) -> items.add(name + "=" + value));
-        return String.join(",", items);
+        Map<String, Property> merged = LinkedHashMap.newLinkedHashMap(client.size() + gateway.size());
+        for (Property p : client) {
+            merged.put(normalizedName(p.name()), p);
+        }
+        for (Map.Entry<String, String> entry : gateway.entrySet()) {
+            String name = entry.getKey();
+            String value = entry.getValue();
+            String key = normalizedName(name);
+            Property existing = merged.get(key);
+            String chosen = existing != null && isLowerLimit(key, existing.rawValue(), value) ? existing.rawValue() : value;
+            merged.put(key, new Property(name, chosen));
+        }
+        StringBuilder sb = new StringBuilder(merged.size() * 32);
+        for (Property p : merged.values()) {
+            if (!sb.isEmpty()) {
+                sb.append(',');
+            }
+            sb.append(p.name()).append('=').append(p.rawValue());
+        }
+        return sb.toString();
     }
 
     private static boolean isLowerLimit(String name, String clientRawValue, String gatewayValue)
@@ -150,6 +180,9 @@ public final class SessionProperties
     // Trino URL-decodes session values; a malformed escape is kept as written
     private static String decode(String text)
     {
+        if (text.indexOf('%') < 0 && text.indexOf('+') < 0) {
+            return text.trim();
+        }
         try {
             return URLDecoder.decode(text, StandardCharsets.UTF_8).trim();
         }

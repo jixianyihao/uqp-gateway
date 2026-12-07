@@ -94,6 +94,10 @@ class TestUqpPathGuardFilter
             assertAccess(mode, "GET", "/v1/statement/executing/", DENIED);
             assertAccess(mode, "GET", "/v1/statement/other/" + QUERY_ID + "/y0f3a9c/2", DENIED);
             assertAccess(mode, "GET", "/v1/statement/executing/q.1/y0f3a9c/2", DENIED);
+            assertAccess(mode, "GET", "/v1/statement/executing/foo", DENIED);
+            assertAccess(mode, "GET", "/v1/statement/executing/" + QUERY_ID, DENIED);
+            assertAccess(mode, "GET", "/v1/statement/executing/" + QUERY_ID + "/y0f3a9c/abc", DENIED);
+            assertAccess(mode, "DELETE", "/v1/statement/executing/partialCancel/" + QUERY_ID + "/y0f3a9c/2", DENIED);
             // Probes and the version endpoint
             assertAccess(mode, "GET", "/v1/info", OPEN);
             assertAccess(mode, "GET", "/uqp/readyz", OPEN);
@@ -163,6 +167,8 @@ class TestUqpPathGuardFilter
         assertAccess(SERVING, "GET", "/uqp/v1/catalogs", DENIED);
         assertAccess(SERVING, "GET", "/uqp/v1/usage", DENIED);
         assertAccess(SERVING, "POST", "/uqp/v1/usage/reset", DENIED);
+        assertAccess(SERVING, "POST", "/uqp/v1/queries/cancel", DENIED);
+        assertAccess(ANALYTIC, "POST", "/uqp/v1/queries/cancel", OPEN);
     }
 
     @Test

@@ -1,4 +1,4 @@
-# Maven build image used by scripts/build.ps1 (tag uqp-maven-builder:25).
+# Maven build image used by scripts/build.sh (tag uqp-maven-builder:25).
 FROM amazoncorretto:25@sha256:d4b9047349107b5c5a3c67f89853c48a83d4c769d4196a03f675a4c365737f7b
 
 ARG MAVEN_VERSION=3.9.9

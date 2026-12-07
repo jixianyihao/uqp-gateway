@@ -84,6 +84,15 @@ class ReleaseTest(unittest.TestCase):
             release.remove_scratch(self.root, self.root, "uqp-release-work-")
         self.assertTrue(self.root.exists())
 
+    def test_stock_build_uses_linux_shell_script(self):
+        repo_root = Path(__file__).resolve().parents[3]
+        build_script = repo_root / release.STOCK_BUILD_SCRIPT
+        self.assertTrue(build_script.is_file(), f"Missing {build_script}")
+        self.assertTrue((build_script.stat().st_mode & 0o111) != 0, f"Not executable: {build_script}")
+        source = Path(release.__file__).read_text(encoding="utf-8")
+        self.assertNotIn("build.ps1", source)
+        self.assertNotIn("pwsh", source)
+
 
 if __name__ == "__main__":
     unittest.main()

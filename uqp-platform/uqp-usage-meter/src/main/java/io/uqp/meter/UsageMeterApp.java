@@ -5,8 +5,10 @@ import com.sun.net.httpserver.HttpServer;
 import io.uqp.redis.RedisClients;
 import io.prometheus.metrics.exporter.httpserver.MetricsHandler;
 import org.apache.commons.pool2.impl.GenericObjectPoolConfig;
+import org.apache.kafka.clients.consumer.Consumer;
 import org.apache.kafka.clients.consumer.ConsumerConfig;
 import org.apache.kafka.clients.consumer.KafkaConsumer;
+import org.apache.kafka.common.errors.WakeupException;
 import org.apache.kafka.common.serialization.StringDeserializer;
 import org.apache.kafka.common.utils.Utils;
 import org.slf4j.Logger;
@@ -37,6 +39,7 @@ import java.util.concurrent.TimeUnit;
 public final class UsageMeterApp
 {
     private static final Logger log = LoggerFactory.getLogger(UsageMeterApp.class);
+    static final Duration CONSUMER_CLOSE_TIMEOUT = Duration.ofSeconds(5);
 
     private UsageMeterApp() {}
 
@@ -73,7 +76,7 @@ public final class UsageMeterApp
         Runtime.getRuntime().addShutdownHook(new Thread(() -> {
             loop.stop();
             try {
-                closed.await(10, TimeUnit.SECONDS);
+                closed.await(20, TimeUnit.SECONDS);
             }
             catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
@@ -92,7 +95,7 @@ public final class UsageMeterApp
             log.error("Consumer loop died; exiting so that Kubernetes restarts the meter", t);
         }
         finally {
-            closeQuietly(() -> consumer.close(Duration.ofSeconds(5)));
+            closeConsumer(consumer);
             closeQuietly(redis);
             closed.countDown();
         }
@@ -152,6 +155,25 @@ public final class UsageMeterApp
         ex.sendResponseHeaders(healthy ? 200 : 503, bytes.length);
         try (OutputStream os = ex.getResponseBody()) {
             os.write(bytes);
+        }
+    }
+
+    static void closeConsumer(Consumer<?, ?> consumer)
+    {
+        try {
+            consumer.close(CONSUMER_CLOSE_TIMEOUT);
+        }
+        catch (WakeupException e) {
+            // stop() may arm wakeup while the loop is paused or exiting; the first WakeupException clears it so a retry completes LeaveGroup.
+            try {
+                consumer.close(CONSUMER_CLOSE_TIMEOUT);
+            }
+            catch (Exception retryFailure) {
+                log.warn("Consumer close retry failed: {}", retryFailure.toString());
+            }
+        }
+        catch (Exception e) {
+            log.warn("Consumer close failed: {}", e.toString());
         }
     }
 

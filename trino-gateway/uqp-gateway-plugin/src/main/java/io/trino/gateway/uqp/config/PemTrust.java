@@ -13,11 +13,14 @@
  */
 package io.trino.gateway.uqp.config;
 
+import io.airlift.log.Logger;
+
 import javax.net.ssl.SSLContext;
 import javax.net.ssl.TrustManagerFactory;
 
 import java.io.IOException;
 import java.io.InputStream;
+import java.net.http.HttpClient;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.security.GeneralSecurityException;
@@ -28,14 +31,19 @@ import java.util.Collection;
 import java.util.HashSet;
 import java.util.Set;
 
-final class PemTrust
+public final class PemTrust
 {
+    private static final Logger log = Logger.get(PemTrust.class);
+
+    /** The platform CA bundle ({@code uqp-ca-bundle}); it may hold two roots while the CA rotates. */
+    public static final Path DEFAULT_CA_BUNDLE = Path.of("/etc/uqp/ca/ca.crt");
+
     private PemTrust() {}
 
     /**
      * Trusts every certificate in the bundle, so both roots work while the platform CA rotates (LLD 8.4).
      */
-    static SSLContext from(Path caBundle)
+    public static SSLContext from(Path caBundle)
             throws IOException, GeneralSecurityException
     {
         Collection<? extends Certificate> certificates;
@@ -59,5 +67,21 @@ final class PemTrust
         SSLContext context = SSLContext.getInstance("TLS");
         context.init(null, factory.getTrustManagers(), null);
         return context;
+    }
+
+    /**
+     * Configures {@code builder} to trust {@code caBundle} when the file exists on disk.
+     */
+    public static HttpClient.Builder configureTls(HttpClient.Builder builder, Path caBundle)
+    {
+        if (caBundle != null && Files.isRegularFile(caBundle)) {
+            try {
+                builder.sslContext(from(caBundle));
+            }
+            catch (Exception e) {
+                log.warn(e, "Cannot read the CA bundle %s; internal TLS certificates may not be trusted", caBundle);
+            }
+        }
+        return builder;
     }
 }

@@ -1,5 +1,6 @@
 package io.uqp.console.api;
 
+import io.uqp.console.ConsoleMetrics;
 import io.uqp.console.auth.ConsoleUser;
 import io.uqp.console.auth.ConsoleUsers;
 import io.uqp.console.auth.SessionService;
@@ -12,14 +13,22 @@ import io.uqp.console.http.Router;
 import io.uqp.console.validation.Validation;
 import jakarta.validation.constraints.NotBlank;
 import jakarta.validation.constraints.Size;
+import org.jdbi.v3.core.Jdbi;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.io.IOException;
+import java.time.Clock;
 import java.time.ZoneOffset;
+import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.Deque;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.Predicate;
 
 import static io.uqp.console.http.Router.Access.PUBLIC;
 
@@ -32,27 +41,109 @@ import static io.uqp.console.http.Router.Access.PUBLIC;
 public final class SessionHandler
 {
     private static final Logger log = LoggerFactory.getLogger(SessionHandler.class);
+    private static final int DEFAULT_MAX_LOGIN_ATTEMPTS = 20;
+    private static final long WINDOW_MS = 60_000L;
+    private static final int DEFAULT_MAX_TRACKED_IPS = 4096;
+
+    private record IpLastSeen(String ip, long lastTs) {}
 
     private final SessionService sessions;
     private final ConsoleUsers users;
     private final SsoClient sso;
     private final int reloadSeconds;
     private final ZoneOffset dayOffset;
+    private final ConsoleMetrics metrics;
+    private final Clock clock;
+    private final int maxLoginAttempts;
+    private final int maxTrackedIps;
+    private final Predicate<Session> revokedCheck;
+    private final ConcurrentHashMap<String, Deque<Long>> attemptsByIp = new ConcurrentHashMap<>();
 
     public SessionHandler(SessionService sessions, ConsoleUsers users, SsoClient sso, int reloadSeconds, ZoneOffset dayOffset)
+    {
+        this(sessions, users, sso, reloadSeconds, dayOffset, null, Clock.systemUTC(), DEFAULT_MAX_LOGIN_ATTEMPTS, DEFAULT_MAX_TRACKED_IPS, _ -> false);
+    }
+
+    public SessionHandler(
+            SessionService sessions,
+            ConsoleUsers users,
+            SsoClient sso,
+            int reloadSeconds,
+            ZoneOffset dayOffset,
+            ConsoleMetrics metrics)
+    {
+        this(sessions, users, sso, reloadSeconds, dayOffset, metrics, Clock.systemUTC(), DEFAULT_MAX_LOGIN_ATTEMPTS, DEFAULT_MAX_TRACKED_IPS, _ -> false);
+    }
+
+    public SessionHandler(
+            SessionService sessions,
+            ConsoleUsers users,
+            SsoClient sso,
+            int reloadSeconds,
+            ZoneOffset dayOffset,
+            ConsoleMetrics metrics,
+            Jdbi jdbi)
+    {
+        this(sessions, users, sso, reloadSeconds, dayOffset, metrics, Clock.systemUTC(), DEFAULT_MAX_LOGIN_ATTEMPTS, DEFAULT_MAX_TRACKED_IPS,
+                s -> SessionService.isRevoked(jdbi, s));
+    }
+
+    public SessionHandler(
+            SessionService sessions,
+            ConsoleUsers users,
+            SsoClient sso,
+            int reloadSeconds,
+            ZoneOffset dayOffset,
+            ConsoleMetrics metrics,
+            Clock clock,
+            int maxLoginAttempts)
+    {
+        this(sessions, users, sso, reloadSeconds, dayOffset, metrics, clock, maxLoginAttempts, DEFAULT_MAX_TRACKED_IPS, _ -> false);
+    }
+
+    public SessionHandler(
+            SessionService sessions,
+            ConsoleUsers users,
+            SsoClient sso,
+            int reloadSeconds,
+            ZoneOffset dayOffset,
+            ConsoleMetrics metrics,
+            Clock clock,
+            int maxLoginAttempts,
+            Predicate<Session> revokedCheck)
+    {
+        this(sessions, users, sso, reloadSeconds, dayOffset, metrics, clock, maxLoginAttempts, DEFAULT_MAX_TRACKED_IPS, revokedCheck);
+    }
+
+    SessionHandler(
+            SessionService sessions,
+            ConsoleUsers users,
+            SsoClient sso,
+            int reloadSeconds,
+            ZoneOffset dayOffset,
+            ConsoleMetrics metrics,
+            Clock clock,
+            int maxLoginAttempts,
+            int maxTrackedIps,
+            Predicate<Session> revokedCheck)
     {
         this.sessions = sessions;
         this.users = users;
         this.sso = sso;
         this.reloadSeconds = reloadSeconds;
         this.dayOffset = dayOffset;
+        this.metrics = metrics;
+        this.clock = clock;
+        this.maxLoginAttempts = maxLoginAttempts;
+        this.maxTrackedIps = maxTrackedIps;
+        this.revokedCheck = revokedCheck == null ? _ -> false : revokedCheck;
     }
 
     public void register(Router router)
     {
         router.post("/api/v1/session", PUBLIC, this::login)
                 .get("/api/v1/session", PUBLIC, this::current)
-                .delete("/api/v1/session", PUBLIC, _ -> Response.noContent().header("Set-Cookie", SessionService.clearCookieHeader()));
+                .delete("/api/v1/session", PUBLIC, this::logout);
     }
 
     private record LoginInput(
@@ -63,6 +154,7 @@ public final class SessionHandler
     private Object login(Request req)
             throws IOException
     {
+        enforceRateLimit(req.ip());
         String token = Validation.bind(req.json(), LoginInput.class).token();
         SsoClient.Introspection result;
         try {
@@ -89,12 +181,65 @@ public final class SessionHandler
     private Object current(Request req)
     {
         Session session = sessions.verify(req.cookie(SessionService.COOKIE_NAME))
+                .filter(s -> !revokedCheck.test(s))
                 .orElseThrow(() -> ApiException.unauthorized("LOGIN_REQUIRED", "请先登录控制台"));
         ConsoleUser user = users.of(session.account());
         if (!user.hasRole()) {
             throw ApiException.forbidden("NOT_ADMIN", notAdminMessage(session.account()));
         }
         return sessionJson(session, user, users.visibleTenants(user), reloadSeconds, dayOffset);
+    }
+
+    private Object logout(Request req)
+    {
+        return Response.noContent().header("Set-Cookie", SessionService.clearCookieHeader());
+    }
+
+    void enforceRateLimit(String rawIp)
+    {
+        String ip = (rawIp == null || rawIp.isBlank()) ? "unknown" : rawIp.trim();
+        long now = clock.millis();
+        long cutoff = now - WINDOW_MS;
+        if (attemptsByIp.size() >= maxTrackedIps && !attemptsByIp.containsKey(ip)) {
+            attemptsByIp.entrySet().removeIf(entry -> {
+                synchronized (entry.getValue()) {
+                    while (!entry.getValue().isEmpty() && entry.getValue().peekFirst() <= cutoff) {
+                        entry.getValue().pollFirst();
+                    }
+                    return entry.getValue().isEmpty();
+                }
+            });
+            if (attemptsByIp.size() >= maxTrackedIps) {
+                int toEvict = Math.max(1, maxTrackedIps / 10);
+                // Snapshot immutable (ip, lastTs) pairs before sorting so concurrent mutations cannot violate TimSort's comparator contract.
+                List<IpLastSeen> snapshot = new ArrayList<>(attemptsByIp.size());
+                for (Map.Entry<String, Deque<Long>> entry : attemptsByIp.entrySet()) {
+                    long lastTs;
+                    synchronized (entry.getValue()) {
+                        lastTs = entry.getValue().isEmpty() ? 0L : entry.getValue().peekLast();
+                    }
+                    snapshot.add(new IpLastSeen(entry.getKey(), lastTs));
+                }
+                snapshot.stream()
+                        .sorted(Comparator.comparingLong(IpLastSeen::lastTs).thenComparing(IpLastSeen::ip))
+                        .limit(toEvict)
+                        .map(IpLastSeen::ip)
+                        .forEach(attemptsByIp::remove);
+            }
+        }
+        Deque<Long> window = attemptsByIp.computeIfAbsent(ip, _ -> new ArrayDeque<>());
+        synchronized (window) {
+            while (!window.isEmpty() && window.peekFirst() <= cutoff) {
+                window.pollFirst();
+            }
+            if (window.size() >= maxLoginAttempts) {
+                if (metrics != null) {
+                    metrics.recordLoginRateLimited();
+                }
+                throw new ApiException(429, "LOGIN_RATE_LIMITED", "登录尝试过于频繁，请 1 分钟后再试");
+            }
+            window.addLast(now);
+        }
     }
 
     static String notAdminMessage(String account)

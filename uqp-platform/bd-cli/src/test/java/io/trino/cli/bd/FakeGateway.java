@@ -43,6 +43,9 @@ final class FakeGateway
     volatile int textSize = 6;
     volatile int submitStatus = 200;
     volatile String submitBody = "";
+    volatile int nextPageStatus = 200;
+    volatile String nextPageBody = "";
+    volatile boolean omitInitialData;
     volatile String errorName;
     volatile String errorMessage = "line 1:1: mismatched input";
     volatile String catalogsBody = CATALOGS;
@@ -112,6 +115,10 @@ final class FakeGateway
         }
         else if ((method.equals("GET") || method.equals("HEAD")) && path.startsWith("/v1/statement/executing/q1/")) {
             int page = Integer.parseInt(path.substring(path.lastIndexOf('/') + 1));
+            if (nextPageStatus != 200) {
+                send(exchange, nextPageStatus, nextPageBody);
+                return;
+            }
             if (page >= slowFromPage) {
                 try {
                     deleted.await(10, TimeUnit.SECONDS);
@@ -148,6 +155,10 @@ final class FakeGateway
         }
         if (page < pages) {
             json.put("nextUri", url() + pagePath(page + 1));
+        }
+        if (page == 1 && omitInitialData) {
+            json.put("stats", stats("QUEUED"));
+            return MAPPER.writeValueAsString(json);
         }
         json.put("columns", List.of(
                 Map.of("name", "id", "type", "bigint", "typeSignature", Map.of("rawType", "bigint", "arguments", List.of())),

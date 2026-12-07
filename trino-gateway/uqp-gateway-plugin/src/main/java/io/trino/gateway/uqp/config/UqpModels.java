@@ -15,6 +15,8 @@ package io.trino.gateway.uqp.config;
 
 import io.trino.gateway.uqp.config.UqpConfig.TrinoRoutingSelectorMode;
 
+import jakarta.annotation.Nullable;
+
 import java.time.Instant;
 import java.util.List;
 import java.util.Map;
@@ -71,8 +73,23 @@ public final class UqpModels
             String statefulSet,
             String headlessService,
             int port,
-            SelectionStrategy strategy)
+            SelectionStrategy strategy,
+            @Nullable String ownerTenant)
     {
+        public AdapterGroupMeta(
+                String name,
+                String groupSlug,
+                String kind,
+                String entry,
+                String sparkPool,
+                String statefulSet,
+                String headlessService,
+                int port,
+                SelectionStrategy strategy)
+        {
+            this(name, groupSlug, kind, entry, sparkPool, statefulSet, headlessService, port, strategy, null);
+        }
+
         public boolean servesEntry(String expectedEntry)
         {
             return expectedEntry.equalsIgnoreCase(entry) && ("DB".equalsIgnoreCase(kind) || "SPARK".equalsIgnoreCase(kind));
@@ -117,6 +134,33 @@ public final class UqpModels
         public TenantMeta
         {
             vipTier = (vipTier == null || vipTier.isBlank()) ? "NONE" : vipTier.trim().toUpperCase(java.util.Locale.ENGLISH);
+        }
+    }
+
+    /**
+     * A tenant's dedicated gateway endpoint ({@code uqp_tenant_gateway}).
+     */
+    public record TenantGatewayMeta(
+            String tenant,
+            String mode,
+            String gatewayName,
+            String endpointUrl)
+    {
+        public TenantGatewayMeta
+        {
+            tenant = tenant == null ? "" : tenant.trim();
+            mode = mode == null ? "" : mode.trim();
+            gatewayName = gatewayName == null ? "" : gatewayName.trim();
+            endpointUrl = endpointUrl == null ? "" : endpointUrl.trim();
+            if (tenant.isEmpty()) {
+                throw new IllegalArgumentException("tenant is blank");
+            }
+            if (mode.isEmpty()) {
+                throw new IllegalArgumentException("mode is blank");
+            }
+            if (endpointUrl.isEmpty()) {
+                throw new IllegalArgumentException("endpointUrl is blank");
+            }
         }
     }
 
@@ -180,7 +224,70 @@ public final class UqpModels
             Long trinoMaxMemoryBytes,
             Integer sparkMaxRunTimeSec,
             String trinoGroup,
-            String sparkPool) {}
+            String sparkPool,
+            @Nullable Integer trinoMaxConcurrency,
+            @Nullable Integer trinoMaxConcurrencyPerAccount,
+            @Nullable Integer sparkMaxConcurrency,
+            @Nullable Integer sparkMaxConcurrencyPerAccount,
+            @Nullable Integer dbMaxConcurrency,
+            @Nullable Integer dbMaxConcurrencyPerAccount)
+    {
+        public ResourceGroupMeta(
+                String name,
+                String tenant,
+                boolean isDefault,
+                int maxConcurrency,
+                int maxConcurrencyPerAccount,
+                Long cpu1dMs,
+                Long cpu7dMs,
+                Long accountCpu1dMs,
+                Long accountCpu7dMs,
+                Long spark1dMs,
+                Long spark7dMs,
+                Long accountSpark1dMs,
+                Long accountSpark7dMs,
+                Integer trinoMaxRunTimeSec,
+                Integer trinoMaxCpuTimeSec,
+                Long trinoMaxScanBytes,
+                Long trinoMaxMemoryBytes,
+                Integer sparkMaxRunTimeSec,
+                String trinoGroup,
+                String sparkPool)
+        {
+            this(name, tenant, isDefault, maxConcurrency, maxConcurrencyPerAccount,
+                    cpu1dMs, cpu7dMs, accountCpu1dMs, accountCpu7dMs,
+                    spark1dMs, spark7dMs, accountSpark1dMs, accountSpark7dMs,
+                    trinoMaxRunTimeSec, trinoMaxCpuTimeSec, trinoMaxScanBytes, trinoMaxMemoryBytes,
+                    sparkMaxRunTimeSec, trinoGroup, sparkPool,
+                    null, null, null, null, null, null);
+        }
+
+        public int maxConcurrencyFor(String engine)
+        {
+            if (engine == null) {
+                return maxConcurrency;
+            }
+            return switch (engine) {
+                case "trino" -> trinoMaxConcurrency != null ? trinoMaxConcurrency : maxConcurrency;
+                case "spark" -> sparkMaxConcurrency != null ? sparkMaxConcurrency : maxConcurrency;
+                case "db" -> dbMaxConcurrency != null ? dbMaxConcurrency : maxConcurrency;
+                default -> maxConcurrency;
+            };
+        }
+
+        public int maxConcurrencyPerAccountFor(String engine)
+        {
+            if (engine == null) {
+                return maxConcurrencyPerAccount;
+            }
+            return switch (engine) {
+                case "trino" -> trinoMaxConcurrencyPerAccount != null ? trinoMaxConcurrencyPerAccount : maxConcurrencyPerAccount;
+                case "spark" -> sparkMaxConcurrencyPerAccount != null ? sparkMaxConcurrencyPerAccount : maxConcurrencyPerAccount;
+                case "db" -> dbMaxConcurrencyPerAccount != null ? dbMaxConcurrencyPerAccount : maxConcurrencyPerAccount;
+                default -> maxConcurrencyPerAccount;
+            };
+        }
+    }
 
     public record RgRuleMeta(
             long id,
@@ -202,7 +309,30 @@ public final class UqpModels
             Long cpu7dMs,
             Long spark1dMs,
             Long spark7dMs,
-            Instant expiresAt) {}
+            Instant expiresAt,
+            @Nullable Integer trinoMaxConcurrency,
+            @Nullable Integer trinoMaxConcurrencyPerAccount,
+            @Nullable Integer sparkMaxConcurrency,
+            @Nullable Integer sparkMaxConcurrencyPerAccount,
+            @Nullable Integer dbMaxConcurrency,
+            @Nullable Integer dbMaxConcurrencyPerAccount)
+    {
+        public QuotaOverrideMeta(
+                String resourceGroup,
+                String account,
+                Integer maxConcurrency,
+                Integer maxConcurrencyPerAccount,
+                Long cpu1dMs,
+                Long cpu7dMs,
+                Long spark1dMs,
+                Long spark7dMs,
+                Instant expiresAt)
+        {
+            this(resourceGroup, account, maxConcurrency, maxConcurrencyPerAccount,
+                    cpu1dMs, cpu7dMs, spark1dMs, spark7dMs, expiresAt,
+                    null, null, null, null, null, null);
+        }
+    }
 
     public record TenantEngine(String tenant, EngineType engine) {}
 
@@ -226,12 +356,30 @@ public final class UqpModels
     }
 
     public record GuardRuleMeta(
+            String tenant,
             String cid,
             String workload,
             int maxRunTimeSec,
             long maxRows,
             long maxBytes,
-            int maxConcurrencyPerInstance) {}
+            int maxConcurrencyPerInstance)
+    {
+        public GuardRuleMeta
+        {
+            tenant = (tenant == null || tenant.isBlank()) ? "*" : tenant.trim();
+        }
+
+        public GuardRuleMeta(
+                String cid,
+                String workload,
+                int maxRunTimeSec,
+                long maxRows,
+                long maxBytes,
+                int maxConcurrencyPerInstance)
+        {
+            this("*", cid, workload, maxRunTimeSec, maxRows, maxBytes, maxConcurrencyPerInstance);
+        }
+    }
 
     /**
      * The analytic gateway's view of the config DB. {@code adapterCaps} is keyed by {@code <adapter group>:<cid>}.
@@ -259,8 +407,143 @@ public final class UqpModels
             Map<TenantMember, String> tenantMembers,
             QueryCeiling queryCeiling,
             TenantConcurrencyPolicy tenantConcurrency,
-            TrinoRoutingPolicyMeta trinoRoutingPolicy)
+            TrinoRoutingPolicyMeta trinoRoutingPolicy,
+            Map<String, Set<String>> tenantAllowedTrinoGroups,
+            Map<String, Set<String>> tenantAllowedSparkPools,
+            Map<String, QueryCeiling> tenantQueryCeilings,
+            boolean tenantAllowLoaded,
+            Map<String, TenantGatewayMeta> dedicatedAnalyticGateways)
     {
+        public AnalyticSnapshot
+        {
+            dedicatedAnalyticGateways = dedicatedAnalyticGateways == null ? Map.of() : Map.copyOf(dedicatedAnalyticGateways);
+        }
+
+        public AnalyticSnapshot(
+                Map<String, DataSourceMeta> dataSourcesByCid,
+                Map<String, DataSourceMeta> dataSourcesByCatalog,
+                Map<String, AdapterGroupMeta> adapterGroupsByName,
+                Map<String, AdapterGroupMeta> adapterGroupsBySlug,
+                Map<String, AdapterGroupMeta> adapterGroupsBySparkPool,
+                Map<String, ServiceAccountMeta> serviceAccounts,
+                Set<String> revokedJtis,
+                Map<String, String> tokenLevelsByJti,
+                Map<String, Instant> personRevokedBefore,
+                Map<String, ResourceGroupMeta> resourceGroups,
+                List<RgRuleMeta> rgRules,
+                List<QuotaOverrideMeta> quotaOverrides,
+                Map<String, Integer> sparkPoolMaxConcurrency,
+                Map<String, Integer> adapterCaps,
+                List<GuardRuleMeta> guardRules,
+                List<String> allowedNetworksAnalytic,
+                Map<String, TenantMeta> tenants,
+                Map<TenantMember, String> tenantMembers,
+                QueryCeiling queryCeiling,
+                TenantConcurrencyPolicy tenantConcurrency,
+                TrinoRoutingPolicyMeta trinoRoutingPolicy,
+                Map<String, Set<String>> tenantAllowedTrinoGroups,
+                Map<String, Set<String>> tenantAllowedSparkPools,
+                Map<String, QueryCeiling> tenantQueryCeilings,
+                boolean tenantAllowLoaded)
+        {
+            this(dataSourcesByCid, dataSourcesByCatalog, adapterGroupsByName, adapterGroupsBySlug, adapterGroupsBySparkPool,
+                    serviceAccounts, revokedJtis, tokenLevelsByJti, personRevokedBefore, resourceGroups, rgRules, quotaOverrides,
+                    sparkPoolMaxConcurrency, adapterCaps, guardRules, allowedNetworksAnalytic, tenants, tenantMembers, queryCeiling,
+                    tenantConcurrency, trinoRoutingPolicy, tenantAllowedTrinoGroups, tenantAllowedSparkPools, tenantQueryCeilings,
+                    tenantAllowLoaded, Map.of());
+        }
+
+        public AnalyticSnapshot(
+                Map<String, DataSourceMeta> dataSourcesByCid,
+                Map<String, DataSourceMeta> dataSourcesByCatalog,
+                Map<String, AdapterGroupMeta> adapterGroupsByName,
+                Map<String, AdapterGroupMeta> adapterGroupsBySlug,
+                Map<String, AdapterGroupMeta> adapterGroupsBySparkPool,
+                Map<String, ServiceAccountMeta> serviceAccounts,
+                Set<String> revokedJtis,
+                Map<String, String> tokenLevelsByJti,
+                Map<String, Instant> personRevokedBefore,
+                Map<String, ResourceGroupMeta> resourceGroups,
+                List<RgRuleMeta> rgRules,
+                List<QuotaOverrideMeta> quotaOverrides,
+                Map<String, Integer> sparkPoolMaxConcurrency,
+                Map<String, Integer> adapterCaps,
+                List<GuardRuleMeta> guardRules,
+                List<String> allowedNetworksAnalytic,
+                Map<String, TenantMeta> tenants,
+                Map<TenantMember, String> tenantMembers,
+                QueryCeiling queryCeiling,
+                TenantConcurrencyPolicy tenantConcurrency,
+                TrinoRoutingPolicyMeta trinoRoutingPolicy,
+                Map<String, Set<String>> tenantAllowedTrinoGroups,
+                Map<String, Set<String>> tenantAllowedSparkPools,
+                Map<String, QueryCeiling> tenantQueryCeilings)
+        {
+            this(dataSourcesByCid, dataSourcesByCatalog, adapterGroupsByName, adapterGroupsBySlug, adapterGroupsBySparkPool,
+                    serviceAccounts, revokedJtis, tokenLevelsByJti, personRevokedBefore, resourceGroups, rgRules, quotaOverrides,
+                    sparkPoolMaxConcurrency, adapterCaps, guardRules, allowedNetworksAnalytic, tenants, tenantMembers, queryCeiling,
+                    tenantConcurrency, trinoRoutingPolicy, tenantAllowedTrinoGroups, tenantAllowedSparkPools, tenantQueryCeilings, false);
+        }
+        public AnalyticSnapshot(
+                Map<String, DataSourceMeta> dataSourcesByCid,
+                Map<String, DataSourceMeta> dataSourcesByCatalog,
+                Map<String, AdapterGroupMeta> adapterGroupsByName,
+                Map<String, AdapterGroupMeta> adapterGroupsBySlug,
+                Map<String, AdapterGroupMeta> adapterGroupsBySparkPool,
+                Map<String, ServiceAccountMeta> serviceAccounts,
+                Set<String> revokedJtis,
+                Map<String, String> tokenLevelsByJti,
+                Map<String, Instant> personRevokedBefore,
+                Map<String, ResourceGroupMeta> resourceGroups,
+                List<RgRuleMeta> rgRules,
+                List<QuotaOverrideMeta> quotaOverrides,
+                Map<String, Integer> sparkPoolMaxConcurrency,
+                Map<String, Integer> adapterCaps,
+                List<GuardRuleMeta> guardRules,
+                List<String> allowedNetworksAnalytic,
+                Map<String, TenantMeta> tenants,
+                Map<TenantMember, String> tenantMembers,
+                QueryCeiling queryCeiling,
+                TenantConcurrencyPolicy tenantConcurrency,
+                TrinoRoutingPolicyMeta trinoRoutingPolicy,
+                Map<String, Set<String>> tenantAllowedTrinoGroups,
+                Map<String, Set<String>> tenantAllowedSparkPools)
+        {
+            this(dataSourcesByCid, dataSourcesByCatalog, adapterGroupsByName, adapterGroupsBySlug, adapterGroupsBySparkPool,
+                    serviceAccounts, revokedJtis, tokenLevelsByJti, personRevokedBefore, resourceGroups, rgRules, quotaOverrides,
+                    sparkPoolMaxConcurrency, adapterCaps, guardRules, allowedNetworksAnalytic, tenants, tenantMembers, queryCeiling,
+                    tenantConcurrency, trinoRoutingPolicy, tenantAllowedTrinoGroups, tenantAllowedSparkPools, Map.of());
+        }
+
+        public AnalyticSnapshot(
+                Map<String, DataSourceMeta> dataSourcesByCid,
+                Map<String, DataSourceMeta> dataSourcesByCatalog,
+                Map<String, AdapterGroupMeta> adapterGroupsByName,
+                Map<String, AdapterGroupMeta> adapterGroupsBySlug,
+                Map<String, AdapterGroupMeta> adapterGroupsBySparkPool,
+                Map<String, ServiceAccountMeta> serviceAccounts,
+                Set<String> revokedJtis,
+                Map<String, String> tokenLevelsByJti,
+                Map<String, Instant> personRevokedBefore,
+                Map<String, ResourceGroupMeta> resourceGroups,
+                List<RgRuleMeta> rgRules,
+                List<QuotaOverrideMeta> quotaOverrides,
+                Map<String, Integer> sparkPoolMaxConcurrency,
+                Map<String, Integer> adapterCaps,
+                List<GuardRuleMeta> guardRules,
+                List<String> allowedNetworksAnalytic,
+                Map<String, TenantMeta> tenants,
+                Map<TenantMember, String> tenantMembers,
+                QueryCeiling queryCeiling,
+                TenantConcurrencyPolicy tenantConcurrency,
+                TrinoRoutingPolicyMeta trinoRoutingPolicy)
+        {
+            this(dataSourcesByCid, dataSourcesByCatalog, adapterGroupsByName, adapterGroupsBySlug, adapterGroupsBySparkPool,
+                    serviceAccounts, revokedJtis, tokenLevelsByJti, personRevokedBefore, resourceGroups, rgRules, quotaOverrides,
+                    sparkPoolMaxConcurrency, adapterCaps, guardRules, allowedNetworksAnalytic, tenants, tenantMembers, queryCeiling,
+                    tenantConcurrency, trinoRoutingPolicy, Map.of(), Map.of(), Map.of());
+        }
+
         public AnalyticSnapshot(
                 Map<String, DataSourceMeta> dataSourcesByCid,
                 Map<String, DataSourceMeta> dataSourcesByCatalog,
@@ -327,14 +610,27 @@ public final class UqpModels
             return new AnalyticSnapshot(dataSourcesByCid, dataSourcesByCatalog, adapterGroupsByName, adapterGroupsBySlug, adapterGroupsBySparkPool,
                     serviceAccounts, revokedJtis, tokenLevelsByJti, personRevokedBefore, resourceGroups, rgRules, quotaOverrides,
                     sparkPoolMaxConcurrency, adapterCaps, guardRules, allowedNetworksAnalytic, tenants, tenantMembers, queryCeiling,
-                    policy, trinoRoutingPolicy);
+                    policy, trinoRoutingPolicy, tenantAllowedTrinoGroups, tenantAllowedSparkPools, tenantQueryCeilings, tenantAllowLoaded,
+                    dedicatedAnalyticGateways);
         }
     }
 
     /**
-     * A website data source: a Trino one runs on {@code trinoCluster}, any other on an adapter of {@code adapterGroup}.
+     * A website data source: a Trino one runs on {@code trinoCluster} (with optional allowed {@code catalogs} boundary),
+     * any other on an adapter of {@code adapterGroup}.
      */
-    public record ServingDataSource(EngineType engine, String adapterGroup, String trinoCluster) {}
+    public record ServingDataSource(EngineType engine, String adapterGroup, String trinoCluster, Set<String> catalogs)
+    {
+        public ServingDataSource
+        {
+            catalogs = catalogs == null ? Set.of() : Set.copyOf(catalogs);
+        }
+
+        public ServingDataSource(EngineType engine, String adapterGroup, String trinoCluster)
+        {
+            this(engine, adapterGroup, trinoCluster, Set.of());
+        }
+    }
 
     /**
      * The (cid, SERVING) guard rule. A null cap is not sent, so the adapter applies its own default.
@@ -344,8 +640,18 @@ public final class UqpModels
     /**
      * A website service account as the console lists it (only ACTIVE SERVING accounts are listed).
      */
-    public record ServingAccount(String status, String workload)
+    public record ServingAccount(String status, String workload, String tenant)
     {
+        public ServingAccount
+        {
+            tenant = (tenant == null || tenant.isBlank()) ? TenantMeta.PUBLIC : tenant.trim();
+        }
+
+        public ServingAccount(String status, String workload)
+        {
+            this(status, workload, TenantMeta.PUBLIC);
+        }
+
         public boolean isActiveServing()
         {
             return "ACTIVE".equalsIgnoreCase(status) && "SERVING".equalsIgnoreCase(workload);
@@ -364,10 +670,25 @@ public final class UqpModels
             Map<String, String> trinoBackends,
             Map<String, ServingDataSource> datasources,
             Map<String, Set<String>> servingGrants,
-            Map<String, ServingGuardRule> guardRules)
+            Map<String, ServingGuardRule> guardRules,
+            Map<String, TenantGatewayMeta> dedicatedGateways)
     {
         public static final ServingSnapshot EMPTY = new ServingSnapshot(
-                "empty", List.of(), Map.of(), Set.of(), Map.of(), Map.of(), Map.of(), Map.of(), Map.of());
+                "empty", List.of(), Map.of(), Set.of(), Map.of(), Map.of(), Map.of(), Map.of(), Map.of(), Map.of());
+
+        public ServingSnapshot(
+                String version,
+                List<String> allowedNetworks,
+                Map<String, ServingAccount> serviceAccounts,
+                Set<String> revokedJtis,
+                Map<String, AdapterGroupMeta> adapterGroups,
+                Map<String, String> trinoBackends,
+                Map<String, ServingDataSource> datasources,
+                Map<String, Set<String>> servingGrants,
+                Map<String, ServingGuardRule> guardRules)
+        {
+            this(version, allowedNetworks, serviceAccounts, revokedJtis, adapterGroups, trinoBackends, datasources, servingGrants, guardRules, Map.of());
+        }
 
         public ServingSnapshot
         {
@@ -381,6 +702,7 @@ public final class UqpModels
             datasources = datasources == null ? Map.of() : Map.copyOf(datasources);
             servingGrants = servingGrants == null ? Map.of() : Map.copyOf(servingGrants);
             guardRules = guardRules == null ? Map.of() : Map.copyOf(guardRules);
+            dedicatedGateways = dedicatedGateways == null ? Map.of() : Map.copyOf(dedicatedGateways);
         }
     }
 

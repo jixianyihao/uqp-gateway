@@ -35,25 +35,33 @@ public final class StageCpuListener extends SparkListener {
     public void onOtherEvent(SparkListenerEvent event) {
         if (event instanceof SparkListenerConnectOperationStarted started) {
             String queryId = null;
-            var tags = started.sparkSessionTags().iterator();
+            var sessionTags = started.sparkSessionTags();
+            if (sessionTags == null) return;
+            var tags = sessionTags.iterator();
             while (tags.hasNext()) {
                 String tag = tags.next();
-                if (tag.startsWith("uqp-")) {
+                if (tag != null && tag.startsWith("uqp-")) {
                     if (queryId != null || tag.length() <= 4 || tag.length() > 132) return;
                     queryId = tag.substring(4);
                 }
             }
-            if (queryId != null && started.userId() != null && !started.userId().isBlank()) {
-                tracker.start(started.jobTag(), started.userId(), queryId);
+            String jobTag = started.jobTag();
+            if (queryId != null && jobTag != null && !jobTag.isBlank()
+                    && started.userId() != null && !started.userId().isBlank()) {
+                tracker.start(jobTag, started.userId(), queryId);
             }
         } else if (event instanceof SparkListenerConnectOperationFinished finished) {
-            tracker.finished(finished.jobTag());
+            String jobTag = finished.jobTag();
+            if (jobTag != null && !jobTag.isBlank()) tracker.finished(jobTag);
         } else if (event instanceof SparkListenerConnectOperationCanceled cancelled) {
-            tracker.abandon(cancelled.jobTag());
+            String jobTag = cancelled.jobTag();
+            if (jobTag != null && !jobTag.isBlank()) tracker.abandon(jobTag);
         } else if (event instanceof SparkListenerConnectOperationFailed failed) {
-            tracker.abandon(failed.jobTag());
+            String jobTag = failed.jobTag();
+            if (jobTag != null && !jobTag.isBlank()) tracker.abandon(jobTag);
         } else if (event instanceof SparkListenerConnectOperationClosed closed) {
-            tracker.abandon(closed.jobTag());
+            String jobTag = closed.jobTag();
+            if (jobTag != null && !jobTag.isBlank()) tracker.closed(jobTag);
         }
     }
 
@@ -91,9 +99,16 @@ public final class StageCpuListener extends SparkListener {
     @Override
     public void onStageCompleted(SparkListenerStageCompleted event) {
         StageInfo info = event.stageInfo();
-        long nanos = -1;
-        if (info.failureReason().isEmpty() && info.taskMetrics() != null && info.numTasks() > 0) {
-            nanos = info.taskMetrics().executorCpuTime();
+        if (info == null) return;
+        long nanos = -1L;
+        if (info.failureReason().isEmpty()) {
+            if (info.numTasks() == 0) {
+                nanos = 0L;
+            } else if (info.taskMetrics() != null) {
+                nanos = info.taskMetrics().executorCpuTime();
+            }
+        } else {
+            nanos = info.taskMetrics() != null ? Math.max(0L, info.taskMetrics().executorCpuTime()) : 0L;
         }
         tracker.completed(info.stageId(), info.attemptNumber(), nanos);
     }

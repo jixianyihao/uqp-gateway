@@ -39,7 +39,9 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.security.KeyPairGenerator;
 import java.time.Clock;
+import java.time.Instant;
 import java.time.ZoneOffset;
+import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
 import java.util.Base64;
 import java.util.LinkedHashMap;
@@ -173,7 +175,7 @@ class TenancyPostgresTest
         Files.writeString(tokensDir.resolve("adapter"), "shared-adapter-token\n");
         Files.writeString(tokensDir.resolve("adapter-db-bi-1"), "bi-pool-token\n");
         InternalTokens internalTokens = new InternalTokens(tokensDir, Clock.systemUTC());
-        AccessGuard guard = new AccessGuard(sessions, internalTokens, users::of);
+        AccessGuard guard = new AccessGuard(sessions, internalTokens, users::of, s -> SessionService.isRevoked(jdbi, s));
         console = WebServer.create(guard::check,
                 router -> ConsoleApp.routes(router, config, jdbi, crypto, tokens, new GatewayClient(fakeBase, CLIENT, tokens), sessions,
                         new SsoClient(fakeBase, "uqp-gateway", CLIENT), new EnterpriseDirectory(fakeBase, fakeBase, CLIENT), writer, internalTokens, CLIENT),
@@ -320,6 +322,9 @@ class TenancyPostgresTest
     {
         HttpRequest.Builder b = HttpRequest.newBuilder(URI.create(base + path))
                 .method(method, body == null ? HttpRequest.BodyPublishers.noBody() : HttpRequest.BodyPublishers.ofString(Json.write(body)));
+        if (body != null) {
+            b.header("Content-Type", "application/json");
+        }
         if (user != null) {
             b.header("Cookie", SessionService.COOKIE_NAME + "=" + sessions.encode(sessions.start(user)));
         }
@@ -1014,7 +1019,11 @@ class TenancyPostgresTest
     void changesAreScopedAndRestoredThroughTheNormalSavePath()
             throws Exception
     {
-        ok(li("PUT", "/api/v1/resource-groups", bi("name", "rg_bi_etl", "maxConcurrency", 9)));
+        // Sub-group DB concurrency cannot exceed default RG DB cap (5), while Trino can scale up to tenant trinoQuota (7).
+        Answer overDb = li("PUT", "/api/v1/resource-groups", bi("name", "rg_bi_etl", "dbMaxConcurrency", 6));
+        refused(overDb, 400, "VALIDATION_FAILED");
+        assertEquals("dbMaxConcurrency", overDb.field());
+        ok(li("PUT", "/api/v1/resource-groups", bi("name", "rg_bi_etl", "trinoMaxConcurrency", 6)));
         Answer changes = li("GET", "/api/v1/changes", null);
         ok(changes);
         changes.json().path("entries").forEach(e -> assertEquals("bi", e.path("tenant").asText(), "only his tenants' records: " + e));
@@ -1022,6 +1031,7 @@ class TenancyPostgresTest
         long update = lastChange("resource-group", "rg_bi_etl", "UPDATE");
         ok(li("POST", "/api/v1/changes/" + update + "/restore", null));
         assertEquals(3, count("SELECT max_concurrency FROM uqp_resource_group WHERE name = 'rg_bi_etl'"));
+        assertEquals(3, count("SELECT trino_max_concurrency FROM uqp_resource_group WHERE name = 'rg_bi_etl'"));
         assertEquals(1, count("SELECT COUNT(*) FROM uqp_console_audit WHERE action = 'RESTORE' AND target_id = 'rg_bi_etl' AND tenant = 'bi'"));
 
         // The normal save checks run: a value that no longer fits the allow-list is refused.
@@ -1374,24 +1384,35 @@ class TenancyPostgresTest
         assertEquals("DEDICATED", vipUpdated.json().path("isolation").path("dbAnalytic").asText());
         assertEquals("SHARED", vipUpdated.json().path("isolation").path("spark").asText());
 
-        // Tenant default resource group is read-only for tenant admins.
+        // Tenant default resource group is read-only for tenant admins (both edit and quota override are forbidden).
         refused(li("PUT", "/api/v1/resource-groups", bi("name", "rg_bi", "maxConcurrency", 99)), 403, "PLATFORM_ADMIN_ONLY");
         ok(root("PUT", "/api/v1/resource-groups", bi("name", "rg_bi", "maxConcurrency", 6)));
+        refused(li("POST", "/api/v1/quota-overrides", bi("resourceGroup", "rg_bi", "maxConcurrency", 5, "ttlSeconds", 300, "reason", "default rg")), 403, "DEFAULT_RG_PROTECTED");
 
-        // Intra-tenant temporary override cannot exceed tenant quota ceiling (bi has trinoQuota=7, sparkQuota=0).
-        Answer tooHigh = li("POST", "/api/v1/quota-overrides", bi("resourceGroup", "rg_bi", "maxConcurrency", 20, "ttlSeconds", 300, "reason", "burst"));
+        // Intra-tenant temporary override on a non-default sub-group cannot exceed tenant quota ceiling (bi has trinoQuota=7, sparkQuota=0).
+        ok(li("POST", "/api/v1/resource-groups", bi("name", "rg_bi_sub", "tenant", "bi", "trinoGroup", "bi", "maxConcurrency", 4, "maxConcurrencyPerAccount", 2)));
+        Answer tooHigh = li("POST", "/api/v1/quota-overrides", bi("resourceGroup", "rg_bi_sub", "maxConcurrency", 20, "ttlSeconds", 300, "reason", "burst"));
         refused(tooHigh, 400, "VALIDATION_FAILED");
         assertEquals("maxConcurrency", tooHigh.field());
-        Answer withinCeiling = li("POST", "/api/v1/quota-overrides", bi("resourceGroup", "rg_bi", "maxConcurrency", 5, "ttlSeconds", 300, "reason", "within quota"));
+        Answer withinCeiling = li("POST", "/api/v1/quota-overrides", bi("resourceGroup", "rg_bi_sub", "maxConcurrency", 5, "ttlSeconds", 300, "reason", "within quota"));
         ok(withinCeiling);
         ok(li("DELETE", "/api/v1/quota-overrides/" + withinCeiling.json().path("id").asLong(), null));
+        Answer dbOverCap = li("POST", "/api/v1/quota-overrides", bi("resourceGroup", "rg_bi_sub", "dbMaxConcurrency", 10, "ttlSeconds", 300, "reason", "db burst"));
+        refused(dbOverCap, 400, "VALIDATION_FAILED");
+        assertEquals("dbMaxConcurrency", dbOverCap.field());
+        Answer perEngineOv = li("POST", "/api/v1/quota-overrides", bi("resourceGroup", "rg_bi_sub", "trinoMaxConcurrency", 7, "dbMaxConcurrency", 6, "ttlSeconds", 300, "reason", "per-engine"));
+        ok(perEngineOv);
+        ok(li("DELETE", "/api/v1/quota-overrides/" + perEngineOv.json().path("id").asLong(), null));
+        ok(li("DELETE", "/api/v1/resource-groups/rg_bi_sub", null));
 
-        // HR lookup scopes by tenant visibility.
+        // HR lookup scopes by tenant visibility without leaking the target tenant name in 403 messages.
         Answer hrBi = li("GET", "/api/v1/hr/lookup?account=zhang", null);
         ok(hrBi);
         assertEquals("bi", hrBi.json().path("tenant").asText());
         assertTrue(hrBi.json().path("knownInHr").asBoolean());
-        refused(li("GET", "/api/v1/hr/lookup?account=alice", null), 403, "NOT_YOUR_TENANT");
+        Answer hrDenied = li("GET", "/api/v1/hr/lookup?account=alice", null);
+        refused(hrDenied, 403, "NOT_YOUR_TENANT");
+        assertFalse(hrDenied.json().path("message").asText("").contains("public"), "must not leak target tenant name");
         ok(root("GET", "/api/v1/hr/lookup?account=alice", null));
     }
 
@@ -1475,30 +1496,115 @@ class TenancyPostgresTest
         Answer reqIso = li("POST", "/api/v1/approvals", bi("tenant", "bi", "kind", "RESOURCE_ISOLATION",
                 "payload", Map.of("dimension", "spark", "targetMode", "DEDICATED"), "reason", "核心任务独占 Spark"));
         ok(reqIso);
-        ok(root("POST", "/api/v1/approvals/" + reqIso.json().path("id").asLong() + "/approve", bi()));
+        long isoReqId = reqIso.json().path("id").asLong();
+        Answer approvedIso = root("POST", "/api/v1/approvals/" + isoReqId + "/approve", bi());
+        ok(approvedIso);
+        assertEquals("DELIVERY_PENDING", approvedIso.json().path("requestStatus").asText());
         assertEquals("DEDICATED", root("GET", "/api/v1/tenants/bi", null).json().path("isolation").path("spark").asText());
+        Answer deliveredIso = root("POST", "/api/v1/approvals/" + isoReqId + "/deliver",
+                bi("deliveryRef", "gitops-pr-42", "note", "Helm values 已更新"));
+        ok(deliveredIso);
+        assertEquals("APPROVED", deliveredIso.json().path("requestStatus").asText());
+        assertEquals("gitops-pr-42", deliveredIso.json().path("deliveryRef").asText());
 
         Answer reqCancel = li("POST", "/api/v1/approvals", bi("tenant", "bi", "kind", "RESOURCE_SCALE",
                 "payload", Map.of("engine", "TRINO", "targetName", "bi", "desiredSpec", "replicas=4"), "reason", "撤销测试"));
         ok(reqCancel);
         ok(li("POST", "/api/v1/approvals/" + reqCancel.json().path("id").asLong() + "/cancel", null));
 
-        // Pool-scoped adapter credential isolation: db-bi-1 belongs to bi, datasource 48 granted only to public -> 403!
+        // Pool-scoped adapter credential isolation: db-bi-1 belongs to bi (bound to datasource 48 analytic).
         jdbi.useHandle(h -> h.execute("""
                 INSERT INTO uqp_adapter_group (name, group_slug, kind, entry, stateful_set, headless_service, owner_tenant)
                 VALUES ('db-bi-1', 'dbbi1', 'DB', 'analytic', 'uqp-db-bi-1', 'uqp-db-bi-1', 'bi')
                 ON CONFLICT (name) DO UPDATE SET owner_tenant = 'bi'
                 """));
-        ok(root("PUT", "/api/v1/datasources", bi("cid", "48", "authorizedTenants", List.of("public"))));
-        HttpResponse<String> denied = CLIENT.send(HttpRequest.newBuilder(URI.create(base + "/internal/v1/datasources/48/connection?usage=serving"))
+        ok(root("PUT", "/api/v1/datasources", bi("cid", "48", "adapterGroupAnalytic", "db-bi-1", "authorizedTenants", List.of("public"))));
+        // Dedicated pool token denied when owner_tenant is not granted.
+        HttpResponse<String> denied = CLIENT.send(HttpRequest.newBuilder(URI.create(base + "/internal/v1/datasources/48/connection?usage=analytic"))
                 .header("Authorization", "Bearer bi-pool-token").GET().build(), HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
         assertEquals(403, denied.statusCode(), denied.body());
         assertEquals("POOL_DATASOURCE_DENIED", Json.tryParse(denied.body()).path("code").asText());
 
-        // Grant datasource 48 to bi -> now bi-pool-token succeeds with 200!
+        // Grant datasource 48 to bi -> now bi-pool-token succeeds for analytic (200) but is still denied for serving (403, bound to db-serving-g1).
         ok(root("PUT", "/api/v1/datasources", bi("cid", "48", "authorizedTenants", List.of("public", "bi"))));
-        HttpResponse<String> allowed = CLIENT.send(HttpRequest.newBuilder(URI.create(base + "/internal/v1/datasources/48/connection?usage=serving"))
+        HttpResponse<String> allowed = CLIENT.send(HttpRequest.newBuilder(URI.create(base + "/internal/v1/datasources/48/connection?usage=analytic"))
                 .header("Authorization", "Bearer bi-pool-token").GET().build(), HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
         assertEquals(200, allowed.statusCode(), allowed.body());
+        HttpResponse<String> wrongUsage = CLIENT.send(HttpRequest.newBuilder(URI.create(base + "/internal/v1/datasources/48/connection?usage=serving"))
+                .header("Authorization", "Bearer bi-pool-token").GET().build(), HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+        assertEquals(403, wrongUsage.statusCode(), wrongUsage.body());
+        assertEquals("POOL_DATASOURCE_DENIED", Json.tryParse(wrongUsage.body()).path("code").asText());
+
+        // Shared adapter token spoofing a shared X-Uqp-Adapter-Pool header still cannot read dedicated analytic credential.
+        HttpResponse<String> spoofedShared = CLIENT.send(HttpRequest.newBuilder(URI.create(base + "/internal/v1/datasources/48/connection?usage=analytic"))
+                .header("Authorization", "Bearer shared-adapter-token")
+                .header("X-Uqp-Adapter-Pool", "db-analytic-g1")
+                .GET().build(), HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+        assertEquals(403, spoofedShared.statusCode(), spoofedShared.body());
+        assertEquals("POOL_TOKEN_REQUIRED", Json.tryParse(spoofedShared.body()).path("code").asText());
+
+        // Emergency person revocation (uqp_person_revocation) immediately invalidates previously issued console cookies.
+        Instant issuedBefore = Instant.now().minusSeconds(5).truncatedTo(ChronoUnit.SECONDS);
+        String liCookie = SessionService.COOKIE_NAME + "=" + sessions.encode(new SessionService.Session(LI, issuedBefore.plus(SessionService.TTL), issuedBefore));
+        HttpResponse<String> beforeRevoke = CLIENT.send(HttpRequest.newBuilder(URI.create(base + "/api/v1/tenants"))
+                .header("Cookie", liCookie).GET().build(), HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+        assertEquals(200, beforeRevoke.statusCode(), beforeRevoke.body());
+        assertEquals(200, root("POST", "/api/v1/person-revocations", Map.of("account", LI, "reason", "emergency offboarding")).status());
+        HttpResponse<String> afterRevoke = CLIENT.send(HttpRequest.newBuilder(URI.create(base + "/api/v1/tenants"))
+                .header("Cookie", liCookie).GET().build(), HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+        assertEquals(401, afterRevoke.statusCode(), afterRevoke.body());
+        assertEquals(200, root("DELETE", "/api/v1/person-revocations/" + LI, null).status());
+        HttpResponse<String> afterClear = CLIENT.send(HttpRequest.newBuilder(URI.create(base + "/api/v1/tenants"))
+                .header("Cookie", liCookie).GET().build(), HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+        assertEquals(200, afterClear.statusCode(), afterClear.body());
+    }
+
+    @Test
+    @Order(27)
+    void dedicatedGatewaysBindViaApprovalOrPutAndCleanUpOnDowngrade()
+            throws Exception
+    {
+        // Public tenant cannot bind a dedicated gateway.
+        Answer pubRefused = root("PUT", "/api/v1/tenants/public/gateways/analytic",
+                bi("endpointUrl", "https://pub-gw.internal:8443"));
+        refused(pubRefused, 400, "VALIDATION_FAILED");
+        assertEquals("tenant", pubRefused.field());
+
+        // Approval workflow for gatewayAnalytic -> DEDICATED requires endpointUrl on deliver.
+        Answer reqGw = li("POST", "/api/v1/approvals", bi("tenant", "bi", "kind", "RESOURCE_ISOLATION",
+                "payload", Map.of("dimension", "gatewayAnalytic", "targetMode", "DEDICATED"), "reason", "核心分析独占网关"));
+        ok(reqGw);
+        long gwReqId = reqGw.json().path("id").asLong();
+        Answer approvedGw = root("POST", "/api/v1/approvals/" + gwReqId + "/approve", bi());
+        ok(approvedGw);
+        assertEquals("DELIVERY_PENDING", approvedGw.json().path("requestStatus").asText());
+
+        Answer noUrl = root("POST", "/api/v1/approvals/" + gwReqId + "/deliver", bi("deliveryRef", "PR-900"));
+        refused(noUrl, 400, "VALIDATION_FAILED");
+        assertEquals("endpointUrl", noUrl.field());
+
+        Answer deliveredGw = root("POST", "/api/v1/approvals/" + gwReqId + "/deliver",
+                bi("deliveryRef", "PR-901", "endpointUrl", "https://bi-analytic.internal:8443", "gatewayName", "uqp-gw-bi"));
+        ok(deliveredGw);
+        assertEquals("APPROVED", deliveredGw.json().path("requestStatus").asText());
+        assertEquals("https://bi-analytic.internal:8443", deliveredGw.json().path("gateway").path("endpointUrl").asText());
+        assertEquals("https://bi-analytic.internal:8443",
+                root("GET", "/api/v1/tenants/bi", null).json().path("dedicatedGateways").path("analytic").path("endpointUrl").asText());
+
+        // Direct PUT for serving mode auto-flips isolation.gatewayServing to DEDICATED.
+        Answer servingPut = root("PUT", "/api/v1/tenants/bi/gateways/serving",
+                bi("endpointUrl", "https://bi-serving.internal:8443", "gatewayName", "uqp-serving-bi"));
+        ok(servingPut);
+        assertEquals("DEDICATED", root("GET", "/api/v1/tenants/bi", null).json().path("isolation").path("gatewayServing").asText());
+
+        // Downgrading gatewayAnalytic -> SHARED removes only the analytic row while keeping serving.
+        ok(root("PUT", "/api/v1/tenants/bi", bi("isolation", Map.of("gatewayAnalytic", "SHARED"))));
+        JsonNode biGws = root("GET", "/api/v1/tenants/bi", null).json().path("dedicatedGateways");
+        assertTrue(biGws.path("analytic").isMissingNode());
+        assertEquals("https://bi-serving.internal:8443", biGws.path("serving").path("endpointUrl").asText());
+
+        // Explicit DELETE removes serving row.
+        ok(root("DELETE", "/api/v1/tenants/bi/gateways/serving", null));
+        assertEquals(0, root("GET", "/api/v1/tenants/bi", null).json().path("dedicatedGateways").size());
     }
 }

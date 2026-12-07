@@ -2,13 +2,13 @@ package io.uqp.console.tenant;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import io.uqp.console.http.Json;
+import io.uqp.console.http.SafeOutboundHttp;
 
 import java.io.IOException;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
-import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 
 /**
@@ -18,6 +18,7 @@ import java.time.Duration;
 public final class TrinoInfoClient
 {
     private static final Duration TIMEOUT = Duration.ofSeconds(5);
+    static final int MAX_RESPONSE_BYTES = 64 * 1024;
 
     private final HttpClient http;
 
@@ -30,14 +31,16 @@ public final class TrinoInfoClient
     public String environment(String baseUrl)
             throws IOException
     {
-        HttpRequest request = HttpRequest.newBuilder(URI.create(baseUrl.replaceAll("/+$", "") + "/v1/info"))
+        URI uri = URI.create(baseUrl.replaceAll("/+$", "") + "/v1/info");
+        SafeOutboundHttp.validateOutboundUri(uri);
+        HttpRequest request = HttpRequest.newBuilder(uri)
                 .timeout(TIMEOUT)
                 .header("Accept", "application/json")
                 .GET()
                 .build();
         HttpResponse<String> response;
         try {
-            response = http.send(request, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+            response = http.send(request, SafeOutboundHttp.boundedString(MAX_RESPONSE_BYTES));
         }
         catch (InterruptedException e) {
             Thread.currentThread().interrupt();

@@ -21,6 +21,7 @@ import io.airlift.units.MinDuration;
 import io.trino.gateway.uqp.auth.CidrMatcher;
 import io.trino.gateway.uqp.config.UqpConfig.Mode;
 import io.trino.gateway.uqp.config.UqpConfig.TrinoRoutingSelectorMode;
+import io.trino.gateway.uqp.config.UqpModels.TenantMeta;
 import jakarta.validation.constraints.AssertTrue;
 import jakarta.validation.constraints.Max;
 import jakarta.validation.constraints.Min;
@@ -32,6 +33,7 @@ import java.time.ZoneOffset;
 import java.util.List;
 import java.util.Locale;
 import java.util.Set;
+import java.util.regex.Pattern;
 
 import static java.util.concurrent.TimeUnit.HOURS;
 import static java.util.concurrent.TimeUnit.MILLISECONDS;
@@ -44,8 +46,10 @@ import static java.util.concurrent.TimeUnit.SECONDS;
 public class UqpAirConfig
 {
     private static final Splitter LIST_SPLITTER = Splitter.on(',').trimResults().omitEmptyStrings();
+    private static final Pattern OWNER_TENANT_PATTERN = Pattern.compile("^[a-z0-9][a-z0-9_-]{0,31}$");
 
     private Mode mode = Mode.ANALYTIC;
+    private String ownerTenant = "";
     private String ssoIntrospectionUrl = "";
     private String ssoAudience = "uqp-gateway";
     private Duration ssoTimeout = new Duration(3, SECONDS);
@@ -97,6 +101,29 @@ public class UqpAirConfig
     {
         this.mode = mode;
         return this;
+    }
+
+    @NotNull
+    public String getOwnerTenant()
+    {
+        return ownerTenant;
+    }
+
+    @Config("uqp.owner-tenant")
+    public UqpAirConfig setOwnerTenant(String ownerTenant)
+    {
+        this.ownerTenant = ownerTenant;
+        return this;
+    }
+
+    @AssertTrue(message = "uqp.owner-tenant must be empty or a valid non-public tenant ID")
+    public boolean isOwnerTenantValid()
+    {
+        if (ownerTenant == null || ownerTenant.isBlank()) {
+            return true;
+        }
+        String trimmed = ownerTenant.trim();
+        return !TenantMeta.PUBLIC.equals(trimmed) && OWNER_TENANT_PATTERN.matcher(trimmed).matches();
     }
 
     @NotNull

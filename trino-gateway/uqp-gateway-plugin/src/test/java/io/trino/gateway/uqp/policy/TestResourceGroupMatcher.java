@@ -114,6 +114,83 @@ class TestResourceGroupMatcher
         assertThat(rg.tenant()).isEqualTo(PUBLIC);
     }
 
+    @Test
+    void perEngineOverridesApplySelectivelyAndLegacyOverridesFallbackToAllEngines()
+    {
+        ResourceGroupMeta base = new ResourceGroupMeta(
+                "rg_default",
+                PUBLIC,
+                true,
+                10,
+                3,
+                3_600_000L,
+                null,
+                1_200_000L,
+                null,
+                null,
+                null,
+                null,
+                null,
+                null,
+                null,
+                null,
+                null,
+                null,
+                "adhoc",
+                "pool-a",
+                20,
+                5,
+                6,
+                2,
+                null,
+                null);
+        assertThat(base.maxConcurrencyFor("trino")).isEqualTo(20);
+        assertThat(base.maxConcurrencyFor("spark")).isEqualTo(6);
+        assertThat(base.maxConcurrencyFor("db")).isEqualTo(10);
+        assertThat(base.maxConcurrencyPerAccountFor("trino")).isEqualTo(5);
+        assertThat(base.maxConcurrencyPerAccountFor("spark")).isEqualTo(2);
+        assertThat(base.maxConcurrencyPerAccountFor("db")).isEqualTo(3);
+
+        // Engine-specific override updates only the targeted engine(s) and preserves unset per-engine values
+        List<QuotaOverrideMeta> engineOnly = List.of(
+                new QuotaOverrideMeta("rg_default", null, null, null, null, null, null, null, MORNING.plusSeconds(600),
+                        30, null, null, 4, 15, 7));
+        ResourceGroupMeta afterEngineOnly = match(snapshot(List.of(), engineOnly, Map.of("rg_default", base)), ALICE, MORNING).orElseThrow().effectiveRg();
+        assertThat(afterEngineOnly.maxConcurrency()).isEqualTo(10);
+        assertThat(afterEngineOnly.maxConcurrencyPerAccount()).isEqualTo(3);
+        assertThat(afterEngineOnly.maxConcurrencyFor("trino")).isEqualTo(30);
+        assertThat(afterEngineOnly.maxConcurrencyPerAccountFor("trino")).isEqualTo(5);
+        assertThat(afterEngineOnly.maxConcurrencyFor("spark")).isEqualTo(6);
+        assertThat(afterEngineOnly.maxConcurrencyPerAccountFor("spark")).isEqualTo(4);
+        assertThat(afterEngineOnly.maxConcurrencyFor("db")).isEqualTo(15);
+        assertThat(afterEngineOnly.maxConcurrencyPerAccountFor("db")).isEqualTo(7);
+
+        // Legacy override without per-engine values applies to maxConcurrency and every engine
+        List<QuotaOverrideMeta> legacyOnly = List.of(
+                new QuotaOverrideMeta("rg_default", "alice", 50, 12, null, null, null, null, MORNING.plusSeconds(600)));
+        ResourceGroupMeta afterLegacy = match(snapshot(List.of(), legacyOnly, Map.of("rg_default", base)), ALICE, MORNING).orElseThrow().effectiveRg();
+        assertThat(afterLegacy.maxConcurrency()).isEqualTo(50);
+        assertThat(afterLegacy.maxConcurrencyFor("trino")).isEqualTo(50);
+        assertThat(afterLegacy.maxConcurrencyFor("spark")).isEqualTo(50);
+        assertThat(afterLegacy.maxConcurrencyFor("db")).isEqualTo(50);
+        assertThat(afterLegacy.maxConcurrencyPerAccount()).isEqualTo(12);
+        assertThat(afterLegacy.maxConcurrencyPerAccountFor("trino")).isEqualTo(12);
+        assertThat(afterLegacy.maxConcurrencyPerAccountFor("spark")).isEqualTo(12);
+        assertThat(afterLegacy.maxConcurrencyPerAccountFor("db")).isEqualTo(12);
+
+        // Combined override: engine-specific value wins for that engine, legacy applies to the others
+        List<QuotaOverrideMeta> combined = List.of(
+                new QuotaOverrideMeta("rg_default", null, 40, 8, null, null, null, null, MORNING.plusSeconds(600),
+                        null, null, 9, null, null, null));
+        ResourceGroupMeta afterCombined = match(snapshot(List.of(), combined, Map.of("rg_default", base)), ALICE, MORNING).orElseThrow().effectiveRg();
+        assertThat(afterCombined.maxConcurrencyFor("trino")).isEqualTo(40);
+        assertThat(afterCombined.maxConcurrencyFor("spark")).isEqualTo(9);
+        assertThat(afterCombined.maxConcurrencyFor("db")).isEqualTo(40);
+        assertThat(afterCombined.maxConcurrencyPerAccountFor("trino")).isEqualTo(8);
+        assertThat(afterCombined.maxConcurrencyPerAccountFor("spark")).isEqualTo(8);
+        assertThat(afterCombined.maxConcurrencyPerAccountFor("db")).isEqualTo(8);
+    }
+
     private static Optional<MatchedResourceGroup> match(AnalyticSnapshot snapshot, EnterpriseIdentity identity, Instant now)
     {
         return ResourceGroupMatcher.match(snapshot, identity, "10", PUBLIC, now, CST);

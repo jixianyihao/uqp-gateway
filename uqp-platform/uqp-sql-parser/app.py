@@ -56,14 +56,45 @@ SYSTEM_SCHEMAS = {
     "mysql": frozenset({"mysql", "performance_schema", "sys"}),
     "doris": frozenset({"mysql", "performance_schema", "sys", "__internal_schema"}),
     "clickhouse": frozenset({"system"}),
-    "spark": frozenset(),
+    "spark": frozenset({"global_temp"}),
 }
-# information_schema tables that list other sessions, their SQL or account privileges.
+# information_schema tables that list other sessions, their SQL, files, routines or account privileges.
 SYSTEM_INFORMATION_SCHEMA_TABLES = frozenset({
     "processlist", "innodb_trx", "innodb_locks", "innodb_lock_waits", "active_queries",
     "backend_active_tasks", "optimizer_trace", "profiling", "user_privileges",
     "schema_privileges", "table_privileges", "column_privileges", "user_attributes",
+    "administrable_role_authorizations", "applicable_roles", "enabled_roles",
+    "role_table_grants", "role_column_grants", "role_routine_grants",
+    "files", "innodb_datafiles",
+    "backend_configuration", "workload_group_privileges", "load_jobs", "routine_load_jobs",
 })
+CLICKHOUSE_FORBIDDEN_FUNCS = frozenset({
+    "in", "notin", "globalin", "globalnotin",
+    "nullin", "notnullin", "globalnullin", "globalnotnullin",
+    "inignoreset", "globalinignoreset",
+})
+CLICKHOUSE_FORBIDDEN_SETTINGS = frozenset({
+    "max_execution_time", "max_memory_usage", "max_rows_to_read", "max_bytes_to_read",
+    "max_result_rows", "max_result_bytes", "readonly", "allow_ddl",
+})
+SPARK_FORBIDDEN_FUNCS = frozenset({"reflect", "java_method"})
+DANGEROUS_SCALAR_FUNCS = frozenset({
+    "load_file", "get_lock", "release_lock", "release_all_locks",
+    "is_free_lock", "is_used_lock", "sleep", "benchmark",
+})
+SAFE_ENGINES = {
+    "mysql": frozenset({"INNODB", "MYISAM", "MEMORY"}),
+    "doris": frozenset({"OLAP"}),
+}
+CLICKHOUSE_SAFE_ENGINES = frozenset({"MEMORY", "LOG", "TINYLOG", "STRIPELOG"})
+SPARK_SAFE_FORMATS = frozenset({"PARQUET", "ORC", "DELTA", "ICEBERG", "HUDI", "AVRO", "HIVE"})
+SPARK_FORBIDDEN_DDL_PROPERTIES = frozenset({"PATH", "LOCATION", "URL", "JDBC_URL", "DRIVER", "DBTABLE"})
+_FORBIDDEN_MYSQL_HINT = re.compile(r"\b(?:SET_VAR|MAX_EXECUTION_TIME)\b", re.IGNORECASE)
+_ASSIGN_NODE = getattr(exp, "Assign", None)
+_EXTERNAL_PROP_TYPES = tuple(
+    t for t in (getattr(exp, "ExternalProperty", None), getattr(exp, "StorageHandlerProperty", None))
+    if t is not None
+)
 # sqlglot's whitespace; text between two sqlglot tokens is only this and comments.
 _SPACES = " \t\r\n"
 _LINE_BREAK = re.compile(r"[\r\n]")
@@ -137,51 +168,69 @@ def _analyze(dialect_name: str, sql: str, default_schema: str) -> dict[str, Any]
     for count, _ in enumerate(root.walk(), start=1):
         if count > MAX_AST_NODES:
             raise _too_complex()
-    # Commands are rejected below anyway, and sqlglot does not keep their token positions.
+    # Commands other than read-only SHOW / DESCRIBE are rejected below anyway.
     if not isinstance(root, exp.Command) and _lexers_disagree(dialect_name, sql, tokens):
         raise Rejected("UNSUPPORTED_STATEMENT", "不支持这种注释写法：数据库会把其中一部分当作 SQL 执行或跳过"
                                                 "（如 /*! */、嵌套注释、-- 后不带空格、以反斜杠结尾的 -- 注释、//），请改用普通注释")
-    _reject_table_statement(dialect_name, root)
     keyword = tokens[0].text.upper() if tokens else ""
-    statement_type, read_only = _classify(root, keyword)
+    statement_type, read_only = _classify(dialect_name, root, keyword, tokens)
+    if statement_type in ("SHOW", "DESCRIBE") and isinstance(root, exp.Command):
+        return {"ok": True, "statementType": statement_type, "readOnly": True, "tables": []}
+    _reject_table_statement(dialect_name, root)
     _reject_nested_statements(root)
+    _reject_unsafe_constructs(dialect_name, root, tokens, sql)
     _reject_in_table(dialect_name, root)
+    if statement_type in ("SHOW", "DESCRIBE") and keyword != "EXPLAIN":
+        return {"ok": True, "statementType": statement_type, "readOnly": True, "tables": []}
     tables = _collect_tables(dialect_name, root, default_schema, not read_only)
     if not read_only and not any(t["access"] == "WRITE" for t in tables):
         raise Rejected("UNSUPPORTED_STATEMENT", "无法确定该写语句的目标表")
     return {"ok": True, "statementType": statement_type, "readOnly": read_only, "tables": tables}
 
 
-def _classify(root: exp.Expression, keyword: str) -> tuple[str, bool]:
+def _classify(dialect: str, root: exp.Expression, keyword: str, tokens: list) -> tuple[str, bool]:
     """Allow-list of statement shapes; returns (statementType, readOnly)."""
     if isinstance(root, exp.Command):
         word = str(root.this or keyword).strip().upper()
-        if word in ("SHOW", "EXPLAIN", "DESCRIBE", "DESC"):
+        if word in ("SHOW", "DESCRIBE", "DESC"):
+            if any(t.token_type == TokenType.SEMICOLON for t in tokens[:-1]):
+                raise Rejected("MULTI_STATEMENT", "一次只能提交一条 SQL")
+            upper_words = [t.text.upper() for t in tokens if t.token_type != TokenType.SEMICOLON]
+            if word == "SHOW" and "PROCESSLIST" in upper_words:
+                raise Rejected("SYSTEM_TABLE_DENIED", "禁止查看进程列表")
+            if word == "SHOW" and any(upper_words[i:i + 2] == ["CREATE", "USER"] for i in range(len(upper_words) - 1)):
+                raise Rejected("UNSUPPORTED_STATEMENT", "不支持 SHOW CREATE USER")
+            return ("SHOW" if word == "SHOW" else "DESCRIBE"), True
+        if word == "EXPLAIN":
             raise Rejected("UNSUPPORTED_STATEMENT", f"该引擎经网关不支持 {word} 语句")
         raise Rejected("PARSE_INCOMPLETE", f"无法完整解析该语句（{word}），按安全策略拒绝")
     query = root.unnest() if isinstance(root, exp.Subquery) else root
     if isinstance(query, READ_QUERIES):
         return type(query).__name__.upper(), True
     if isinstance(root, exp.Describe):
-        inner = root.this.unnest() if isinstance(root.this, exp.Subquery) else root.this
-        kind = str(root.args.get("kind") or "TABLE").upper()
-        if kind != "TABLE" or not isinstance(inner, (exp.Table, *READ_QUERIES)):
-            raise Rejected("UNSUPPORTED_STATEMENT", "EXPLAIN / DESCRIBE 只支持表或查询语句")
+        style = str(root.args.get("style") or "").upper()
+        if style == "ANALYZE" or root.args.get("analyze") or (
+                len(tokens) >= 2 and tokens[0].text.upper() == "EXPLAIN" and tokens[1].text.upper() == "ANALYZE"):
+            raise Rejected("UNSUPPORTED_STATEMENT", "不支持 EXPLAIN ANALYZE 语句")
+        if keyword == "EXPLAIN":
+            inner = root.this.unnest() if isinstance(root.this, exp.Subquery) else root.this
+            if not isinstance(inner, (exp.Table, *READ_QUERIES)):
+                raise Rejected("UNSUPPORTED_STATEMENT", "EXPLAIN 只支持表或查询语句")
         return "DESCRIBE", True
     if isinstance(root, exp.Show):
         kind = str(root.this or "").upper()
         if kind == "PROCESSLIST":
             raise Rejected("SYSTEM_TABLE_DENIED", "禁止查看进程列表")
-        if kind not in ALLOWED_SHOW:
-            raise Rejected("UNSUPPORTED_STATEMENT", f"不支持 SHOW {kind}")
+        if kind == "CREATE USER":
+            raise Rejected("UNSUPPORTED_STATEMENT", "不支持 SHOW CREATE USER")
         return "SHOW", True
     if isinstance(root, WRITE_STATEMENTS):
-        _check_write_target(root)
+        _check_write_target(dialect, root)
         return type(root).__name__.upper(), False
     raise Rejected("UNSUPPORTED_STATEMENT", f"不支持经网关执行 {keyword or type(root).__name__.upper()} 语句")
 
 
-def _check_write_target(root: exp.Expression) -> None:
+def _check_write_target(dialect: str, root: exp.Expression) -> None:
     name = type(root).__name__.upper()
     if isinstance(root, (exp.Create, exp.Drop, exp.Alter)):
         kind = str(root.args.get("kind") or "").upper()
@@ -189,6 +238,8 @@ def _check_write_target(root: exp.Expression) -> None:
             raise Rejected("UNSUPPORTED_STATEMENT", f"不支持经网关执行 {name} {kind}")
     if root.args.get("temporary") or _has_property(root, exp.TemporaryProperty):
         raise Rejected("UNSUPPORTED_STATEMENT", "不支持会话级临时表或临时视图")
+    if isinstance(root, (exp.Create, exp.Alter)):
+        _check_ddl_properties(dialect, root)
     if isinstance(root, exp.TruncateTable):
         targets = list(root.expressions)
     else:
@@ -196,6 +247,47 @@ def _check_write_target(root: exp.Expression) -> None:
         targets = [target.this if isinstance(target, exp.Schema) else target]
     if not targets or not all(isinstance(t, exp.Table) for t in targets):
         raise Rejected("UNSUPPORTED_STATEMENT", "写语句的目标必须是表，不支持写入目录或表函数")
+
+
+def _check_ddl_properties(dialect: str, root: exp.Expression) -> None:
+    for node in root.walk():
+        if isinstance(node, exp.LocationProperty) or node.args.get("location") is not None:
+            raise Rejected("UNSUPPORTED_STATEMENT", "不支持在 DDL 中指定 LOCATION 外部路径")
+        if _EXTERNAL_PROP_TYPES and isinstance(node, _EXTERNAL_PROP_TYPES):
+            raise Rejected("UNSUPPORTED_STATEMENT", "不支持创建外部表或自定义存储处理器")
+        if isinstance(node, exp.EngineProperty):
+            engine = _engine_name(node)
+            if dialect in SAFE_ENGINES:
+                if engine not in SAFE_ENGINES[dialect]:
+                    raise Rejected("UNSUPPORTED_STATEMENT", f"不支持的表引擎：{engine}")
+            elif dialect == "clickhouse":
+                if not (engine in CLICKHOUSE_SAFE_ENGINES or engine.endswith("MERGETREE")):
+                    raise Rejected("UNSUPPORTED_STATEMENT", f"不支持的 ClickHouse 表引擎：{engine}")
+            else:
+                raise Rejected("UNSUPPORTED_STATEMENT", f"不支持的表引擎：{engine}")
+        elif dialect == "spark" and isinstance(node, exp.FileFormatProperty):
+            fmt = _expr_name(node.this).upper()
+            if fmt not in SPARK_SAFE_FORMATS:
+                raise Rejected("UNSUPPORTED_STATEMENT", f"Spark DDL 不支持外部数据源格式：{fmt}")
+        elif isinstance(node, exp.Property):
+            prop_name = _expr_name(node.this).upper()
+            if prop_name == "CONNECTION":
+                raise Rejected("UNSUPPORTED_STATEMENT", "不支持在 DDL 中指定 CONNECTION 外部连接属性")
+            if dialect == "spark" and prop_name in SPARK_FORBIDDEN_DDL_PROPERTIES:
+                raise Rejected("UNSUPPORTED_STATEMENT", f"Spark DDL 不支持外部路径或连接属性：{prop_name}")
+
+
+def _engine_name(prop: exp.EngineProperty) -> str:
+    target = prop.this
+    if isinstance(target, (exp.Func, exp.Anonymous)):
+        return _function_name(target).strip().upper()
+    return _expr_name(target).upper()
+
+
+def _expr_name(node: Any) -> str:
+    if isinstance(node, exp.Expression):
+        return node.name.strip()
+    return str(node or "").strip()
 
 
 def _has_property(root: exp.Expression, kind: type) -> bool:
@@ -224,8 +316,87 @@ def _reject_in_table(dialect: str, root: exp.Expression) -> None:
             right = right.this
         if isinstance(right, exp.Column) and not right.table and _with_name_visible(right, right.name, scalar=True):
             continue  # a WITH entry, not a table
-        if isinstance(right, (exp.Column, exp.Dot, exp.Anonymous)):
+        if isinstance(right, (exp.Column, exp.Dot, exp.Func)) and not isinstance(right, (exp.Struct, exp.Array)):
             raise Rejected("UNSUPPORTED_STATEMENT", "不支持 ClickHouse 的 IN 表名或 IN 表函数写法，请改写为 IN (SELECT ... FROM 表名)")
+
+
+def _reject_unsafe_constructs(dialect: str, root: exp.Expression, tokens: list, sql: str) -> None:
+    if root.find(exp.Lock) is not None:
+        raise Rejected("UNSUPPORTED_STATEMENT", "不支持加锁查询（FOR UPDATE / FOR SHARE / LOCK IN SHARE MODE）")
+    for fn in root.find_all((exp.Func, exp.Anonymous)):
+        if isinstance(fn.parent, exp.EngineProperty):
+            continue
+        name = _function_name(fn).lower()
+        if name in DANGEROUS_SCALAR_FUNCS:
+            raise Rejected("UNSUPPORTED_STATEMENT", f"不支持危险函数：{_function_name(fn)}")
+        if dialect == "spark" and name in SPARK_FORBIDDEN_FUNCS:
+            raise Rejected("UNSUPPORTED_STATEMENT", f"Spark 不支持反射函数：{_function_name(fn)}")
+        if dialect == "clickhouse" and name in CLICKHOUSE_FORBIDDEN_FUNCS:
+            raise Rejected("UNSUPPORTED_STATEMENT", f"ClickHouse 不支持函数：{_function_name(fn)}")
+    if dialect == "clickhouse":
+        _check_clickhouse_settings(root)
+    if dialect in MYSQL_FAMILY:
+        for hint in root.find_all(exp.Hint):
+            for fn in hint.find_all((exp.Func, exp.Anonymous)):
+                if _function_name(fn).upper() in ("SET_VAR", "MAX_EXECUTION_TIME"):
+                    raise Rejected("UNSUPPORTED_STATEMENT", f"不支持修改会话或超时参数的优化器 Hint：{_function_name(fn)}")
+        position = 0
+        for token in [*tokens, None]:
+            end = len(sql) if token is None else token.start
+            if position < end and _gap_has_forbidden_mysql_hint(sql[position:end]):
+                raise Rejected("UNSUPPORTED_STATEMENT", "不支持修改会话或超时参数的优化器 Hint（SET_VAR / MAX_EXECUTION_TIME）")
+            if token is None:
+                break
+            if token.token_type == TokenType.HINT and _FORBIDDEN_MYSQL_HINT.search(sql[token.start:token.end + 1]):
+                raise Rejected("UNSUPPORTED_STATEMENT", "不支持修改会话或超时参数的优化器 Hint（SET_VAR / MAX_EXECUTION_TIME）")
+            if token.token_type == TokenType.COLON_EQ:
+                raise Rejected("UNSUPPORTED_STATEMENT", "不支持 MySQL 用户变量赋值（:=）")
+            position = max(position, token.end + 1)
+        for query in root.find_all(exp.Query):
+            if query.find(exp.SetItem) is not None or query.find(exp.PropertyEQ) is not None or (
+                    _ASSIGN_NODE is not None and query.find(_ASSIGN_NODE) is not None):
+                raise Rejected("UNSUPPORTED_STATEMENT", "不支持在查询中赋值用户变量（:=）")
+
+
+def _check_clickhouse_settings(root: exp.Expression) -> None:
+    """Allow normal ClickHouse query SETTINGS (e.g. max_threads, max_block_size), blocking only safety-limit overrides."""
+    setting_nodes: list[exp.Expression] = []
+    if root.args.get("settings"):
+        setting_nodes.extend(root.args["settings"])
+    for query in root.find_all(exp.Query):
+        if query.args.get("settings"):
+            setting_nodes.extend(query.args["settings"])
+        setting_nodes.extend(query.find_all((exp.SettingsProperty, exp.SetItem)))
+    for item in setting_nodes:
+        for eq in item.find_all(exp.EQ):
+            key = _expr_name(eq.this).lower()
+            if key in CLICKHOUSE_FORBIDDEN_SETTINGS:
+                raise Rejected("UNSUPPORTED_STATEMENT", f"ClickHouse 查询不允许通过 SETTINGS 修改保护参数：{key}")
+        key = _expr_name(item.this).lower() if hasattr(item, "this") else ""
+        if key in CLICKHOUSE_FORBIDDEN_SETTINGS:
+            raise Rejected("UNSUPPORTED_STATEMENT", f"ClickHouse 查询不允许通过 SETTINGS 修改保护参数：{key}")
+
+
+def _gap_has_forbidden_mysql_hint(text: str) -> bool:
+    i = 0
+    while i < len(text):
+        if text[i] in _SPACES:
+            i += 1
+        elif text[i] == "#" or text.startswith("--", i):
+            newline = text.find("\n", i)
+            if newline < 0:
+                return False
+            i = newline + 1
+        elif text.startswith("/*", i):
+            close = text.find("*/", i + 2)
+            if close < 0:
+                return False
+            if text.startswith("/*+", i) and _FORBIDDEN_MYSQL_HINT.search(text[i + 3:close]):
+                return True
+            i = close + 2
+        else:
+            i += 1
+    return False
 
 
 def _reject_nested_statements(root: exp.Expression) -> None:
@@ -255,6 +426,8 @@ def _collect_tables(dialect: str, root: exp.Expression, default_schema: str, wri
             raise Rejected("UNSUPPORTED_STATEMENT", f"不支持在 FROM 中使用表函数：{_function_name(table.this)}")
         if table.args.get("catalog"):
             raise Rejected("CATALOG_PREFIX", f"表名不能带 catalog 前缀：{table.catalog}.{table.db}.{table.name}")
+        if dialect == "spark" and ("/" in table.name or ":" in table.name or "/" in table.db or ":" in table.db):
+            raise Rejected("UNSUPPORTED_STATEMENT", f"不支持直接按路径访问外部文件表：{table.name}")
         write = write_statement and not _in_read_scope(table, root, read_scope)
         if not write and (_is_cte_reference(table) or _is_dual(dialect, table)):
             continue
@@ -327,7 +500,8 @@ def _with_name_visible(node: exp.Expression, name: str, scalar: bool) -> bool:
 
 def _defines(ctes: list[exp.Expression], name: str, scalar: bool) -> bool:
     # ClickHouse `WITH <expr> AS x` defines a scalar, not a table.
-    return any(isinstance(cte, exp.CTE) and cte.alias == name and (scalar or not cte.args.get("scalar")) for cte in ctes)
+    target = name.lower()
+    return any(isinstance(cte, exp.CTE) and cte.alias.lower() == target and (scalar or not cte.args.get("scalar")) for cte in ctes)
 
 
 def _is_dual(dialect: str, table: exp.Table) -> bool:

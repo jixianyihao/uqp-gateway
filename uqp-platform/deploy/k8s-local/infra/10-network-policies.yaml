@@ -92,20 +92,74 @@ spec:
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
-  name: uqp-adapters
+  name: uqp-db-adapter-analytic
   namespace: uqp
 spec:
   podSelector:
-    matchExpressions:
-      - {key: app, operator: In, values: [uqp-db-adapter-analytic, uqp-db-adapter-serving, uqp-spark-adapter]}
+    matchLabels:
+      app: uqp-db-adapter-analytic
   policyTypes: ["Ingress"]
   ingress:
     - ports:
         - port: 8080
       from:
         - podSelector:
-            matchExpressions:
-              - {key: app, operator: In, values: [uqp-gateway, uqp-gateway-serving]}
+            matchLabels:
+              app: uqp-gateway
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: uqp-db-adapter-serving
+  namespace: uqp
+spec:
+  podSelector:
+    matchLabels:
+      app: uqp-db-adapter-serving
+  policyTypes: ["Ingress"]
+  ingress:
+    - ports:
+        - port: 8080
+      from:
+        - podSelector:
+            matchLabels:
+              app: uqp-gateway-serving
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: uqp-spark-adapter
+  namespace: uqp
+spec:
+  podSelector:
+    matchLabels:
+      app: uqp-spark-adapter
+  policyTypes: ["Ingress"]
+  ingress:
+    - ports:
+        - port: 8080
+      from:
+        - podSelector:
+            matchLabels:
+              app: uqp-gateway
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: uqp-usage-meter
+  namespace: uqp
+spec:
+  podSelector:
+    matchLabels:
+      app: uqp-usage-meter
+  policyTypes: ["Ingress"]
+  ingress:
+    - ports:
+        - port: 8081
+      from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: monitoring
 ---
 # Trino answers only GET /v1/info without the gateway's JWT. The console reads it (node.environment) when a Trino
 # cluster is registered; uqp-client only for the e2e check that Trino itself refuses calls without the JWT.

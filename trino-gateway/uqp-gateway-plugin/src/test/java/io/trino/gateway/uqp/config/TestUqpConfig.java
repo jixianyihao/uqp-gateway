@@ -38,6 +38,8 @@ class TestUqpConfig
         UqpConfig config = UqpConfig.fromProperties(Map.of());
 
         assertThat(config.mode()).isEqualTo(Mode.ANALYTIC);
+        assertThat(config.ownerTenant()).isEmpty();
+        assertThat(config.isDedicated()).isFalse();
         assertThat(config.ssoTimeout()).isEqualTo(Duration.ofSeconds(3));
         assertThat(config.ssoAudience()).isEqualTo("uqp-gateway");
         assertThat(config.personTokenTtl()).isEqualTo(Duration.ofHours(12));
@@ -92,6 +94,13 @@ class TestUqpConfig
                 .isEqualTo(TrinoRoutingSelectorMode.SHADOW);
         assertThat(UqpConfig.fromProperties(Map.of("uqp.trino.routing-selector.mode", "ACTIVE")).trinoRoutingSelectorMode())
                 .isEqualTo(TrinoRoutingSelectorMode.ACTIVE);
+
+        UqpConfig dedicated = UqpConfig.fromProperties(Map.of("uqp.owner-tenant", " bi_team-1 "));
+        assertThat(dedicated.ownerTenant()).isEqualTo("bi_team-1");
+        assertThat(dedicated.isDedicated()).isTrue();
+        UqpConfig blankOwner = UqpConfig.fromProperties(Map.of("uqp.owner-tenant", "   "));
+        assertThat(blankOwner.ownerTenant()).isEmpty();
+        assertThat(blankOwner.isDedicated()).isFalse();
     }
 
     @Test
@@ -114,6 +123,13 @@ class TestUqpConfig
         assertInvalid("uqp.trino.routing-selector.mode", "unknown");
         assertInvalid("uqp.trino.routing-selector.canary-percent", "-1");
         assertInvalid("uqp.trino.routing-selector.canary-percent", "101");
+        assertInvalid("uqp.owner-tenant", "public");
+        assertInvalid("uqp.owner-tenant", " public ");
+        assertInvalid("uqp.owner-tenant", "BI");
+        assertInvalid("uqp.owner-tenant", "-bi");
+        assertInvalid("uqp.owner-tenant", "_bi");
+        assertInvalid("uqp.owner-tenant", "bi.team");
+        assertInvalid("uqp.owner-tenant", "a".repeat(33));
     }
 
     @Test

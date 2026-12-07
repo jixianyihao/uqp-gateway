@@ -5,7 +5,10 @@ import unittest
 
 import yaml
 
-from render import DB_ANALYTIC, DB_SERVING, GATEWAY, IMAGES, METER, PARSER, SERVING, SPARK, render
+from render import (
+    CONSOLE, DB_ANALYTIC, DB_SERVING, GATEWAY, IMAGES, JVM_WORKLOADS, METER, PARSER,
+    PRODUCTION_ENV, PRODUCTION_RESOURCES, SERVING, SPARK, render,
+)
 
 
 class ProductionRendering(unittest.TestCase):
@@ -266,6 +269,106 @@ class ProductionRendering(unittest.TestCase):
             render(bad)
         with self.assertRaises(ValueError):
             render({**self.release, "trustedProxyCidrs": {"serving": ["0.0.0.0/0"]}})
+        for bad_jvm in ({PARSER: "-Xmx512m"}, {"unknown-app": "-Xmx512m"},
+                        {GATEWAY: ""}, {GATEWAY: "   "}, {GATEWAY: "-Xms1g\n-Xmx1g"}):
+            with self.subTest(bad_jvm=bad_jvm), self.assertRaises(ValueError):
+                render({**self.release, "jvmOptions": bad_jvm})
+
+    def test_production_resources_and_jvm_options(self):
+        workloads = {name: obj for (kind, name), obj in self.objects.items() if kind == "Deployment"}
+        for name, workload in workloads.items():
+            container, = workload["spec"]["template"]["spec"]["containers"]
+            self.assertEqual(container["resources"], PRODUCTION_RESOURCES[name], name)
+            self.assertEqual(container["resources"]["requests"]["memory"], container["resources"]["limits"]["memory"], name)
+            env = {entry["name"]: entry["value"] for entry in container["env"] if "value" in entry}
+            for key, val in PRODUCTION_ENV[name].items():
+                self.assertEqual(env.get(key), val, (name, key))
+            if name in JVM_WORKLOADS:
+                opts = env["JAVA_TOOL_OPTIONS"]
+                init_pct = re.search(r"-XX:InitialRAMPercentage=([0-9.]+)", opts)
+                max_pct = re.search(r"-XX:MaxRAMPercentage=([0-9.]+)", opts)
+                self.assertIsNotNone(init_pct, name)
+                self.assertIsNotNone(max_pct, name)
+                self.assertEqual(init_pct.group(1), max_pct.group(1), name)
+                self.assertLessEqual(float(max_pct.group(1)), 65.0, name)
+            else:
+                self.assertNotIn("JAVA_TOOL_OPTIONS", env)
+                self.assertEqual(env["WEB_CONCURRENCY"], "2")
+
+    def test_jvm_options_override_replaces_workload_java_tool_options(self):
+        custom = "-XX:InitialRAMPercentage=50.0 -XX:MaxRAMPercentage=70.0 -XX:MaxGCPauseMillis=80"
+        rendered = {(o["kind"], o["metadata"]["name"]): o
+                    for o in render({**self.release, "jvmOptions": {GATEWAY: custom}})}
+        gw_env = {e["name"]: e["value"] for e in rendered["Deployment", GATEWAY]["spec"]["template"]["spec"]["containers"][0]["env"] if "value" in e}
+        srv_env = {e["name"]: e["value"] for e in rendered["Deployment", SERVING]["spec"]["template"]["spec"]["containers"][0]["env"] if "value" in e}
+        self.assertEqual(gw_env["JAVA_TOOL_OPTIONS"], custom)
+        self.assertEqual(srv_env["JAVA_TOOL_OPTIONS"], PRODUCTION_ENV[SERVING]["JAVA_TOOL_OPTIONS"])
+
+    def test_startup_probes_and_console_monitoring(self):
+        for name in JVM_WORKLOADS:
+            container, = self.objects["Deployment", name]["spec"]["template"]["spec"]["containers"]
+            self.assertEqual(container["startupProbe"], {
+                "httpGet": container["livenessProbe"]["httpGet"],
+                "periodSeconds": 5,
+                "timeoutSeconds": 3,
+                "failureThreshold": 30,
+            }, name)
+        parser_container, = self.objects["Deployment", PARSER]["spec"]["template"]["spec"]["containers"]
+        self.assertNotIn("startupProbe", parser_container)
+
+        console_annotations = self.objects["Deployment", CONSOLE]["spec"]["template"]["metadata"]["annotations"]
+        self.assertEqual(console_annotations["prometheus.io/scrape"], "true")
+        self.assertEqual(console_annotations["prometheus.io/path"], "/metrics")
+        self.assertEqual(console_annotations["prometheus.io/port"], "8443")
+        self.assertEqual(console_annotations["prometheus.io/scheme"], "https")
+
+        console_ingress = self.objects["NetworkPolicy", CONSOLE]["spec"]["ingress"]
+        self.assertIn({"namespaceSelector": {"matchLabels": {"uqp.io/monitoring-client": "true"}}},
+                      console_ingress[0]["from"])
+
+    def test_pod_hardening_grace_period_and_secret_modes(self):
+        for (kind, name), obj in self.objects.items():
+            if kind != "Deployment":
+                continue
+            pod = obj["spec"]["template"]["spec"]
+            self.assertIs(pod.get("automountServiceAccountToken"), False, name)
+            self.assertEqual(pod["securityContext"].get("fsGroup"), 10001, name)
+            for volume in pod.get("volumes", []):
+                if "secret" in volume:
+                    self.assertEqual(volume["secret"].get("defaultMode"), 0o440, (name, volume["name"]))
+        for gateway in (GATEWAY, SERVING):
+            pod = self.objects["Deployment", gateway]["spec"]["template"]["spec"]
+            self.assertEqual(pod["terminationGracePeriodSeconds"], 45, gateway)
+
+    def test_network_policies_keep_ingress_only_for_enterprise_egress_flexibility(self):
+        for app in (GATEWAY, SERVING, CONSOLE, PARSER, DB_ANALYTIC, DB_SERVING, SPARK, METER):
+            with self.subTest(app=app):
+                spec = self.objects["NetworkPolicy", app]["spec"]
+                self.assertEqual(spec["policyTypes"], ["Ingress"])
+                self.assertNotIn("egress", spec)
+
+    def test_jvm_memory_headroom_stays_safely_below_limits(self):
+        def mib(text):
+            if text.endswith("Gi"):
+                return int(text[:-2]) * 1024
+            if text.endswith("Mi"):
+                return int(text[:-2])
+            if text.endswith("m"):
+                return int(text[:-1])
+            raise AssertionError(text)
+
+        for name in JVM_WORKLOADS:
+            with self.subTest(workload=name):
+                container, = self.objects["Deployment", name]["spec"]["template"]["spec"]["containers"]
+                limit_mb = mib(container["resources"]["limits"]["memory"])
+                env = {e["name"]: e["value"] for e in container["env"] if "value" in e}
+                opts = env["JAVA_TOOL_OPTIONS"]
+                max_pct = float(re.search(r"-XX:MaxRAMPercentage=([0-9.]+)", opts).group(1))
+                direct_match = re.search(r"-XX:MaxDirectMemorySize=(\d+m)", opts)
+                direct_mb = mib(direct_match.group(1)) if direct_match else 0
+                arrow_mb = int(env.get("UQP_ARROW_MEMORY_MB", "0"))
+                committed_mb = (limit_mb * max_pct / 100.0) + direct_mb + arrow_mb
+                self.assertLessEqual(committed_mb, limit_mb - 256, f"{name}: {committed_mb} MiB vs {limit_mb} MiB")
 
 
 if __name__ == "__main__":

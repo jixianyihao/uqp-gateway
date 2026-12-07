@@ -2,6 +2,7 @@ package io.uqp.console.clients;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import io.uqp.console.http.Json;
+import io.uqp.console.http.SafeOutboundHttp;
 
 import java.io.IOException;
 import java.net.URI;
@@ -20,6 +21,7 @@ import java.time.Duration;
 public final class SsoClient
 {
     private static final Duration TIMEOUT = Duration.ofSeconds(5);
+    static final int MAX_RESPONSE_BYTES = 64 * 1024;
 
     /** The outcome of one check; {@code account} is set only when the token is active. */
     public record Introspection(boolean active, String account) {}
@@ -48,7 +50,7 @@ public final class SsoClient
                 .build();
         HttpResponse<String> response;
         try {
-            response = http.send(request, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+            response = http.send(request, SafeOutboundHttp.boundedString(MAX_RESPONSE_BYTES));
         }
         catch (InterruptedException e) {
             Thread.currentThread().interrupt();

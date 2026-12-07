@@ -17,6 +17,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 import java.util.Set;
+import java.util.regex.Pattern;
 
 /**
  * Sub-millisecond lexical read-only guard for stateless serving queries.
@@ -26,9 +27,19 @@ import java.util.Set;
  */
 public final class LexicalReadOnlyGuard
 {
-    private static final Set<String> ALLOWED_HEADS = Set.of("SELECT", "WITH", "EXPLAIN", "SHOW");
-    // Statements a WITH clause may precede in MySQL and Spark; none of them is read-only
-    private static final Set<String> WRITE_WORDS = Set.of("INSERT", "UPDATE", "DELETE", "MERGE", "UPSERT", "CREATE", "DROP", "ALTER", "TRUNCATE");
+    private static final Set<String> ALLOWED_HEADS = Set.of("SELECT", "WITH", "EXPLAIN", "SHOW", "DESCRIBE", "DESC");
+    // Statements a WITH clause may precede in MySQL, Doris, ClickHouse and Spark; none of them is read-only
+    private static final Set<String> WRITE_WORDS = Set.of(
+            "INSERT", "UPDATE", "DELETE", "MERGE", "UPSERT", "CREATE", "DROP", "ALTER", "TRUNCATE",
+            "REPLACE", "LOAD", "CALL", "DO", "SET", "LOCK", "UNLOCK", "KILL");
+    private static final Pattern FORBIDDEN_OUTFILE = Pattern.compile("\\bINTO\\s+(?:OUTFILE|DUMPFILE)\\b");
+    private static final Pattern FORBIDDEN_LOCKING = Pattern.compile("\\bFOR\\s+(?:UPDATE|SHARE)\\b|\\bLOCK\\s+IN\\s+SHARE\\s+MODE\\b");
+    private static final Pattern FORBIDDEN_INTO_VAR = Pattern.compile("\\bINTO\\s*@");
+
+    private static final int ERR_UNCLOSED_COMMENT = -1;
+    private static final int ERR_CONDITIONAL_COMMENT = -2;
+    private static final int ERR_NESTED_COMMENT = -3;
+    private static final int ERR_LINE_CONTINUATION = -4;
 
     private LexicalReadOnlyGuard() {}
 
@@ -44,6 +55,9 @@ public final class LexicalReadOnlyGuard
         }
         int len = sql.length();
         int i = skipLeadingWhitespaceAndComments(sql, 0);
+        if (i < 0) {
+            return commentError(i);
+        }
         if (i >= len) {
             return new GuardResult(false, "SQL 为空");
         }
@@ -52,6 +66,9 @@ public final class LexicalReadOnlyGuard
         int kwStart = i;
         while (kwStart < len && sql.charAt(kwStart) == '(') {
             kwStart = skipLeadingWhitespaceAndComments(sql, kwStart + 1);
+            if (kwStart < 0) {
+                return commentError(kwStart);
+            }
         }
         int kwEnd = kwStart;
         while (kwEnd < len && Character.isLetter(sql.charAt(kwEnd))) {
@@ -59,15 +76,17 @@ public final class LexicalReadOnlyGuard
         }
         String head = sql.substring(kwStart, kwEnd).toUpperCase(Locale.ENGLISH);
         if (!ALLOWED_HEADS.contains(head)) {
-            return new GuardResult(false, "网站入口只允许只读查询（SELECT、WITH、EXPLAIN、SHOW），当前语句以 " + (head.isEmpty() ? "未知内容" : head) + " 开头");
+            return new GuardResult(false, "在线入口只允许只读查询（SELECT、WITH、EXPLAIN、SHOW、DESCRIBE），当前语句以 " + (head.isEmpty() ? "未知内容" : head) + " 开头");
         }
 
-        // Scan outside string/identifier quotes & comments for multi-statement semicolons or INTO OUTFILE
+        // Scan outside string/identifier quotes & comments for multi-statement semicolons or file-export / locking clauses.
+        // Uppercase ASCII and collapse whitespace runs in-place to avoid allocating intermediate copies or compiling a regex.
         boolean inSingleQuote = false;
         boolean inDoubleQuote = false;
         boolean inBacktick = false;
         boolean seenSemicolon = false;
-        StringBuilder unquoted = new StringBuilder(len);
+        boolean lastWasSpace = false;
+        StringBuilder unquoted = new StringBuilder(len - kwStart);
 
         for (int p = kwStart; p < len; p++) {
             char c = sql.charAt(p);
@@ -86,48 +105,89 @@ public final class LexicalReadOnlyGuard
                 continue;
             }
             if (inDoubleQuote) {
-                if (c == '"') {
-                    inDoubleQuote = false;
+                if (c == '\\' && p + 1 < len) {
+                    p++;
+                }
+                else if (c == '"') {
+                    if (p + 1 < len && sql.charAt(p + 1) == '"') {
+                        p++;
+                    }
+                    else {
+                        inDoubleQuote = false;
+                    }
                 }
                 continue;
             }
             if (inBacktick) {
                 if (c == '`') {
-                    inBacktick = false;
+                    if (p + 1 < len && sql.charAt(p + 1) == '`') {
+                        p++;
+                    }
+                    else {
+                        inBacktick = false;
+                    }
                 }
                 continue;
             }
             // Comments outside quotes
             if (c == '-' && p + 1 < len && sql.charAt(p + 1) == '-') {
-                p += 2;
-                while (p < len && sql.charAt(p) != '\n') {
-                    p++;
+                int end = scanLineComment(sql, p + 2);
+                if (end < 0) {
+                    return commentError(end);
                 }
-                unquoted.append(' ');
+                p = end - 1;
+                if (!lastWasSpace) {
+                    unquoted.append(' ');
+                    lastWasSpace = true;
+                }
+                continue;
+            }
+            if (c == '#') {
+                int end = scanLineComment(sql, p + 1);
+                if (end < 0) {
+                    return commentError(end);
+                }
+                p = end - 1;
+                if (!lastWasSpace) {
+                    unquoted.append(' ');
+                    lastWasSpace = true;
+                }
                 continue;
             }
             if (c == '/' && p + 1 < len && sql.charAt(p + 1) == '*') {
-                p += 2;
-                while (p + 1 < len && !(sql.charAt(p) == '*' && sql.charAt(p + 1) == '/')) {
-                    p++;
+                int end = scanBlockComment(sql, p);
+                if (end < 0) {
+                    return commentError(end);
                 }
-                p++;
-                unquoted.append(' ');
+                p = end - 1;
+                if (!lastWasSpace) {
+                    unquoted.append(' ');
+                    lastWasSpace = true;
+                }
                 continue;
             }
             if (c == '\'') {
                 inSingleQuote = true;
-                unquoted.append(' ');
+                if (!lastWasSpace) {
+                    unquoted.append(' ');
+                    lastWasSpace = true;
+                }
                 continue;
             }
             if (c == '"') {
                 inDoubleQuote = true;
-                unquoted.append(' ');
+                if (!lastWasSpace) {
+                    unquoted.append(' ');
+                    lastWasSpace = true;
+                }
                 continue;
             }
             if (c == '`') {
                 inBacktick = true;
-                unquoted.append(' ');
+                if (!lastWasSpace) {
+                    unquoted.append(' ');
+                    lastWasSpace = true;
+                }
                 continue;
             }
             if (c == ';') {
@@ -140,30 +200,61 @@ public final class LexicalReadOnlyGuard
             if (seenSemicolon && !Character.isWhitespace(c)) {
                 return new GuardResult(false, "一次只能提交一条 SQL");
             }
-            unquoted.append(c);
+            if (Character.isWhitespace(c)) {
+                if (!lastWasSpace) {
+                    unquoted.append(' ');
+                    lastWasSpace = true;
+                }
+            }
+            else {
+                unquoted.append(c >= 'a' && c <= 'z' ? (char) (c - 32) : c);
+                lastWasSpace = false;
+            }
         }
 
-        String normalized = unquoted.toString().toUpperCase(Locale.ENGLISH).replaceAll("\\s+", " ");
-        if (normalized.contains(" INTO OUTFILE ") || normalized.contains(" INTO DUMPFILE ")) {
+        if (inSingleQuote || inDoubleQuote || inBacktick) {
+            return new GuardResult(false, "SQL 中存在未闭合的引号");
+        }
+
+        String normalized = unquoted.toString();
+        if (FORBIDDEN_OUTFILE.matcher(normalized).find()) {
             return new GuardResult(false, "只读模式下不允许导出文件（INTO OUTFILE / INTO DUMPFILE）");
         }
-
-        List<Word> words = topLevelWords(normalized);
-        String second = words.size() > 1 ? words.get(1).text() : "";
-        if ("EXPLAIN".equals(head) && "ANALYZE".equals(second)) {
-            return new GuardResult(false, "不允许 EXPLAIN ANALYZE：它会真正执行后面的语句");
+        if (FORBIDDEN_LOCKING.matcher(normalized).find()) {
+            return new GuardResult(false, "只读模式下不允许加锁读取（FOR UPDATE / FOR SHARE / LOCK IN SHARE MODE）");
         }
-        if ("WITH".equals(head)) {
-            if ("SESSION".equals(second) || "FUNCTION".equals(second)) {
-                return new GuardResult(false, "网站入口不支持 WITH " + second);
+        if (FORBIDDEN_INTO_VAR.matcher(normalized).find()) {
+            return new GuardResult(false, "只读模式下不允许写入会话变量（INTO @var）");
+        }
+
+        if ("EXPLAIN".equals(head) || "WITH".equals(head)) {
+            List<Word> words = topLevelWords(normalized);
+            String second = words.size() > 1 ? words.get(1).text() : "";
+            if ("EXPLAIN".equals(head) && "ANALYZE".equals(second)) {
+                return new GuardResult(false, "不允许 EXPLAIN ANALYZE：它会真正执行后面的语句");
             }
-            for (Word word : words) {
-                if (!word.functionCall() && WRITE_WORDS.contains(word.text())) {
-                    return new GuardResult(false, "WITH 子句后面只能接查询，不能接 " + word.text());
+            if ("WITH".equals(head)) {
+                if ("SESSION".equals(second) || "FUNCTION".equals(second)) {
+                    return new GuardResult(false, "网站入口不支持 WITH " + second);
+                }
+                for (Word word : words) {
+                    if (!word.functionCall() && WRITE_WORDS.contains(word.text())) {
+                        return new GuardResult(false, "WITH 子句后面只能接查询，不能接 " + word.text());
+                    }
                 }
             }
         }
         return new GuardResult(true, "OK");
+    }
+
+    private static GuardResult commentError(int code)
+    {
+        return switch (code) {
+            case ERR_CONDITIONAL_COMMENT -> new GuardResult(false, "只读模式下不允许 MySQL 条件注释（/*! ... */）");
+            case ERR_NESTED_COMMENT -> new GuardResult(false, "只读模式下不允许嵌套块注释（/* ... /* ... */）");
+            case ERR_LINE_CONTINUATION -> new GuardResult(false, "只读模式下不允许在行注释末尾使用反斜杠续行（\\）");
+            default -> new GuardResult(false, "SQL 中存在未闭合的块注释");
+        };
     }
 
     // Upper-cased words outside parentheses, in order
@@ -202,6 +293,54 @@ public final class LexicalReadOnlyGuard
         return words;
     }
 
+    /**
+     * Scans a line comment body starting at {@code start} (right after {@code --} or {@code #}).
+     * Rejects backslash line continuation ({@code \\\n} / {@code \\\r\n}) which Spark/Doris lexers treat differently.
+     */
+    private static int scanLineComment(String sql, int start)
+    {
+        int len = sql.length();
+        int i = start;
+        while (i < len && sql.charAt(i) != '\n') {
+            i++;
+        }
+        if (i < len && sql.charAt(i) == '\n') {
+            int beforeNewline = i > start && sql.charAt(i - 1) == '\r' ? i - 2 : i - 1;
+            if (beforeNewline >= start && sql.charAt(beforeNewline) == '\\') {
+                return ERR_LINE_CONTINUATION;
+            }
+            return i + 1;
+        }
+        return i;
+    }
+
+    /**
+     * Scans a block comment starting at {@code start}.
+     * Rejects MySQL conditional executable comments ({@code /*!}), nested block comments ({@code /* ... /*}) to prevent
+     * MySQL/Doris vs Spark/ClickHouse lexer differentials, and unclosed comments.
+     */
+    private static int scanBlockComment(String sql, int start)
+    {
+        int len = sql.length();
+        if (start + 2 < len && sql.charAt(start + 2) == '!') {
+            return ERR_CONDITIONAL_COMMENT;
+        }
+        int i = start + 2;
+        while (i < len) {
+            if (i + 1 < len && sql.charAt(i) == '/' && sql.charAt(i + 1) == '*') {
+                if (i + 2 < len && sql.charAt(i + 2) == '!') {
+                    return ERR_CONDITIONAL_COMMENT;
+                }
+                return ERR_NESTED_COMMENT;
+            }
+            if (i + 1 < len && sql.charAt(i) == '*' && sql.charAt(i + 1) == '/') {
+                return i + 2;
+            }
+            i++;
+        }
+        return ERR_UNCLOSED_COMMENT;
+    }
+
     private static int skipLeadingWhitespaceAndComments(String sql, int start)
     {
         int len = sql.length();
@@ -212,17 +351,25 @@ public final class LexicalReadOnlyGuard
                 i++;
             }
             else if (c == '-' && i + 1 < len && sql.charAt(i + 1) == '-') {
-                i += 2;
-                while (i < len && sql.charAt(i) != '\n') {
-                    i++;
+                int next = scanLineComment(sql, i + 2);
+                if (next < 0) {
+                    return next;
                 }
+                i = next;
+            }
+            else if (c == '#') {
+                int next = scanLineComment(sql, i + 1);
+                if (next < 0) {
+                    return next;
+                }
+                i = next;
             }
             else if (c == '/' && i + 1 < len && sql.charAt(i + 1) == '*') {
-                i += 2;
-                while (i + 1 < len && !(sql.charAt(i) == '*' && sql.charAt(i + 1) == '/')) {
-                    i++;
+                int next = scanBlockComment(sql, i);
+                if (next < 0) {
+                    return next;
                 }
-                i = Math.min(len, i + 2);
+                i = next;
             }
             else {
                 break;

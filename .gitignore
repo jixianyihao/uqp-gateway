@@ -2,6 +2,8 @@
 **/target/
 **/.generated/
 **/__pycache__/
+**/node_modules/
+.pnpm-store/
 *.pyc
 .pytest_cache/
 .venv/

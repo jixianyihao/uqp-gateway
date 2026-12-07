@@ -5,10 +5,13 @@ import json
 import os
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
-from usage_archive import (checkpoint_identity, ensure_table, kafka_security, load_profile_plan, parse_args,
-                           run_available, stage_cpu_history_sql)
+import yaml
+
+from usage_archive import (bind_checkpoint, checkpoint_identity, ensure_table, kafka_security, load_profile_plan,
+                           normalize_records, parse_args, run_available, stage_cpu_history_sql)
 from usage_events import JDBC_PROFILE_FIELDS, normalize_event
 
 
@@ -145,6 +148,144 @@ class ArchiveArgumentsTest(unittest.TestCase):
         reduced = parse_args(common + ["--max-files", "8"])
         self.assertEqual(reduced.max_files, 8)
         self.assertEqual(checkpoint_identity(reduced), baseline)
+        quarantined = parse_args(common + ["--quarantine-malformed"])
+        self.assertTrue(quarantined.quarantine_malformed)
+        self.assertEqual(checkpoint_identity(quarantined), baseline)
+        repair = parse_args(["reconcile", "--source-id", "prod", "--table", "lake.audit.usage",
+                             "--input", "/data", "--quarantine-malformed"])
+        self.assertTrue(repair.quarantine_malformed)
+
+    def test_normalize_records_strict_by_default_and_quarantines_when_enabled(self):
+        good = json.dumps({
+            "recordType": "COMPLETED", "queryId": "q-ok", "engine": "SPARK", "usage": "analytic",
+            "account": "alice", "resourceGroup": "rg", "usageMs": 500, "endTime": "2026-12-04T00:00:00Z",
+        })
+        poison = '{"recordType":"COMPLETED","queryId":"q-bad","sql":"SELECT secret_col FROM private"}'
+        records = [
+            SimpleNamespace(value=poison, timestamp_ms=None, location="uqp-audit-adapter/0/10"),
+            SimpleNamespace(value=good, timestamp_ms=None, location="uqp-audit-adapter/0/11"),
+        ]
+        with self.assertRaisesRegex(ValueError, "uqp-audit-adapter/0/10"):
+            list(normalize_records(records, "prod"))
+
+        class Counter:
+            def __init__(self):
+                self.value = 0
+
+            def add(self, n):
+                self.value += n
+
+        counter = Counter()
+        with self.assertLogs("uqp.usage_archive", "WARNING") as logs:
+            rows = list(normalize_records(records, "prod", quarantine_malformed=True, malformed_counter=counter))
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0][2], "q-ok")
+        self.assertEqual(counter.value, 1)
+        self.assertIn("uqp-audit-adapter/0/10", logs.output[0])
+        self.assertNotIn("secret_col", logs.output[0])
+
+    def test_bind_checkpoint_uses_atomic_temp_rename_and_cleans_up_partial_writes(self):
+        files = {}
+
+        class FakePath:
+            def __init__(self, base, child=None):
+                self.value = f"{base.value.rstrip('/')}/{child}" if child is not None else str(base)
+
+            def getFileSystem(self, _conf):
+                return fs
+
+            def __str__(self):
+                return self.value
+
+        class FakeFS:
+            def __init__(self):
+                self.fail_write = False
+                self.fail_rename = False
+                self.created = []
+
+            def exists(self, p):
+                s = str(p)
+                return s in files or any(k.startswith(s.rstrip("/") + "/") for k in files)
+
+            def listStatus(self, p):
+                prefix = str(p).rstrip("/") + "/"
+                return [k for k in files if k.startswith(prefix)]
+
+            def mkdirs(self, _p):
+                return True
+
+            def create(self, p, _overwrite):
+                key = str(p)
+                self.created.append(key)
+                files[key] = bytearray()
+
+                class Stream:
+                    def write(_, data):
+                        if self.fail_write:
+                            raise OSError("disk full")
+                        files[key].extend(data)
+
+                    def close(_):
+                        pass
+
+                return Stream()
+
+            def rename(self, src, dst):
+                if self.fail_rename:
+                    return False
+                files[str(dst)] = files.pop(str(src))
+                return True
+
+            def delete(self, p, _recursive):
+                return files.pop(str(p), None) is not None
+
+            def open(self, p):
+                data = bytes(files[str(p)])
+
+                class Reader:
+                    def close(_):
+                        pass
+
+                r = Reader()
+                r.data = data
+                return r
+
+        fs = FakeFS()
+        spark = Mock()
+        spark._jvm.org.apache.hadoop.fs.Path = FakePath
+        spark._jvm.org.apache.commons.io.IOUtils.toString.side_effect = lambda stream, _cs: stream.data.decode("utf-8")
+        args = parse_args(["kafka", "--source-id", "prod", "--table", "lake.audit.usage",
+                           "--bootstrap-servers", "broker:9092", "--checkpoint", "/state"])
+
+        # Partial write failure leaves neither a 0-byte marker nor a temp file behind.
+        fs.fail_write = True
+        with self.assertRaisesRegex(OSError, "disk full"):
+            bind_checkpoint(spark, args)
+        self.assertEqual(files, {})
+
+        # Failed rename cleans up the temp file and raises OSError.
+        fs.fail_write = False
+        fs.fail_rename = True
+        with self.assertRaisesRegex(OSError, "commit archive identity"):
+            bind_checkpoint(spark, args)
+        self.assertEqual(files, {})
+
+        # Normal run writes via temp file, renames to marker, and subsequent runs validate it.
+        fs.fail_rename = False
+        bind_checkpoint(spark, args)
+        self.assertEqual(list(files.keys()), ["/state/_uqp_archive_identity.json"])
+        self.assertTrue(any("._uqp_archive_identity." in name and name.endswith(".tmp") for name in fs.created))
+        bind_checkpoint(spark, args)
+
+    def test_cronjob_manifest_hardening(self):
+        cronjob = yaml.safe_load((Path(__file__).resolve().with_name("cronjob.yaml")).read_text(encoding="utf-8"))
+        job_spec = cronjob["spec"]["jobTemplate"]["spec"]
+        self.assertEqual(job_spec["activeDeadlineSeconds"], 1800)
+        pod_spec = job_spec["template"]["spec"]
+        self.assertEqual(pod_spec["securityContext"]["fsGroup"], 185)
+        volumes = {v["name"]: v for v in pod_spec["volumes"]}
+        self.assertEqual(volumes["settings"]["secret"]["defaultMode"], 0o440)
+        self.assertEqual(volumes["scratch"]["emptyDir"]["sizeLimit"], "2Gi")
 
 
 class ProfilePlanTest(unittest.TestCase):

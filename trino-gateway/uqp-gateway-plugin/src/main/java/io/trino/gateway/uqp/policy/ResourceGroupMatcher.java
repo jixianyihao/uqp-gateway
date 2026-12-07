@@ -13,6 +13,8 @@
  */
 package io.trino.gateway.uqp.policy;
 
+import com.github.benmanes.caffeine.cache.Cache;
+import com.github.benmanes.caffeine.cache.Caffeine;
 import io.trino.gateway.uqp.config.UqpModels.AnalyticSnapshot;
 import io.trino.gateway.uqp.config.UqpModels.EnterpriseIdentity;
 import io.trino.gateway.uqp.config.UqpModels.QuotaOverrideMeta;
@@ -22,9 +24,12 @@ import io.trino.gateway.uqp.config.UqpModels.RgRuleMeta;
 import java.time.Instant;
 import java.time.LocalTime;
 import java.time.ZoneOffset;
-import java.util.Comparator;
+import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 
 /**
  * Picks the resource group of a submission (LLD 3.1) within its tenant: the first matching rule of the tenant's groups
@@ -33,6 +38,34 @@ import java.util.Optional;
 public final class ResourceGroupMatcher
 {
     public record MatchedResourceGroup(ResourceGroupMeta effectiveRg, Long matchedRuleId) {}
+
+    private record TimeWindow(LocalTime start, LocalTime end)
+    {
+        boolean contains(LocalTime now)
+        {
+            return start.isAfter(end)
+                    // Overnight window such as 22:00-06:00
+                    ? !now.isBefore(start) || !now.isAfter(end)
+                    : !now.isBefore(start) && !now.isAfter(end);
+        }
+    }
+
+    private record CompiledRule(
+            RgRuleMeta rule,
+            ResourceGroupMeta baseRg,
+            boolean hasTimeWindows,
+            List<TimeWindow> parsedWindows) {}
+
+    private record SnapshotIndex(
+            Map<String, List<CompiledRule>> rulesByTenant,
+            Map<String, ResourceGroupMeta> defaultByTenant,
+            Map<String, List<QuotaOverrideMeta>> overridesByRg) {}
+
+    // Weak keys use reference identity (==) in Caffeine, so each AnalyticSnapshot is indexed once and GC'd on reload.
+    private static final Cache<AnalyticSnapshot, SnapshotIndex> SNAPSHOT_INDEX_CACHE = Caffeine.newBuilder()
+            .weakKeys()
+            .maximumSize(16)
+            .build();
 
     private ResourceGroupMatcher() {}
 
@@ -58,23 +91,82 @@ public final class ResourceGroupMatcher
             Instant now,
             ZoneOffset dayOffset)
     {
-        LocalTime nowTime = now.atOffset(dayOffset).toLocalTime();
-        for (RgRuleMeta rule : snapshot.rgRules()) {
-            ResourceGroupMeta base = snapshot.resourceGroups().get(rule.resourceGroup());
-            // A rule belongs to the tenant of its resource group
-            if (base != null && base.tenant().equals(tenant) && matchesRule(rule, identity, cid, nowTime)) {
-                return Optional.of(new MatchedResourceGroup(applyOverrides(base, snapshot.quotaOverrides(), identity.account(), now), rule.id()));
+        SnapshotIndex index = SNAPSHOT_INDEX_CACHE.get(snapshot, ResourceGroupMatcher::buildIndex);
+        List<CompiledRule> tenantRules = index.rulesByTenant().get(tenant);
+        if (tenantRules != null && !tenantRules.isEmpty()) {
+            LocalTime nowTime = now.atOffset(dayOffset).toLocalTime();
+            for (CompiledRule compiled : tenantRules) {
+                if (matchesRule(compiled, identity, cid, nowTime)) {
+                    ResourceGroupMeta effective = applyOverrides(compiled.baseRg(), index.overridesByRg().get(compiled.baseRg().name()), identity.account(), now);
+                    return Optional.of(new MatchedResourceGroup(effective, compiled.rule().id()));
+                }
             }
         }
-        // Several defaults in one tenant are a config mistake (the store reports it); the first by name wins so every pod agrees
-        return snapshot.resourceGroups().values().stream()
-                .filter(rg -> rg.isDefault() && rg.tenant().equals(tenant))
-                .min(Comparator.comparing(ResourceGroupMeta::name))
-                .map(defaultRg -> new MatchedResourceGroup(applyOverrides(defaultRg, snapshot.quotaOverrides(), identity.account(), now), null));
+        ResourceGroupMeta defaultRg = index.defaultByTenant().get(tenant);
+        if (defaultRg == null) {
+            return Optional.empty();
+        }
+        ResourceGroupMeta effective = applyOverrides(defaultRg, index.overridesByRg().get(defaultRg.name()), identity.account(), now);
+        return Optional.of(new MatchedResourceGroup(effective, null));
     }
 
-    private static boolean matchesRule(RgRuleMeta rule, EnterpriseIdentity id, String cid, LocalTime now)
+    private static SnapshotIndex buildIndex(AnalyticSnapshot snapshot)
     {
+        Map<String, List<CompiledRule>> rulesByTenant = new HashMap<>();
+        for (RgRuleMeta rule : snapshot.rgRules()) {
+            ResourceGroupMeta base = snapshot.resourceGroups().get(rule.resourceGroup());
+            if (base == null) {
+                continue;
+            }
+            boolean hasWindows = !rule.timeWindows().isEmpty();
+            List<TimeWindow> parsedWindows = hasWindows ? parseTimeWindows(rule.timeWindows()) : List.of();
+            rulesByTenant.computeIfAbsent(base.tenant(), _ -> new ArrayList<>())
+                    .add(new CompiledRule(rule, base, hasWindows, parsedWindows));
+        }
+
+        // Several defaults in one tenant are a config mistake (the store reports it); the first by name wins so every pod agrees
+        Map<String, ResourceGroupMeta> defaultByTenant = new HashMap<>();
+        for (ResourceGroupMeta rg : snapshot.resourceGroups().values()) {
+            if (!rg.isDefault()) {
+                continue;
+            }
+            ResourceGroupMeta existing = defaultByTenant.get(rg.tenant());
+            if (existing == null || rg.name().compareTo(existing.name()) < 0) {
+                defaultByTenant.put(rg.tenant(), rg);
+            }
+        }
+
+        Map<String, List<QuotaOverrideMeta>> overridesByRg = snapshot.quotaOverrides().isEmpty() ? Map.of() : new HashMap<>();
+        for (QuotaOverrideMeta ov : snapshot.quotaOverrides()) {
+            overridesByRg.computeIfAbsent(ov.resourceGroup(), _ -> new ArrayList<>()).add(ov);
+        }
+
+        return new SnapshotIndex(rulesByTenant, defaultByTenant, overridesByRg);
+    }
+
+    private static List<TimeWindow> parseTimeWindows(List<String> windows)
+    {
+        List<TimeWindow> parsed = new ArrayList<>(windows.size());
+        for (String w : windows) {
+            try {
+                int dash = w.indexOf('-');
+                if (dash <= 0 || dash >= w.length() - 1) {
+                    continue;
+                }
+                LocalTime start = LocalTime.parse(w.substring(0, dash).trim());
+                LocalTime end = LocalTime.parse(w.substring(dash + 1).trim());
+                parsed.add(new TimeWindow(start, end));
+            }
+            catch (RuntimeException _) {
+                // The store drops rules with unreadable windows; a stray one never matches
+            }
+        }
+        return parsed.isEmpty() ? List.of() : List.copyOf(parsed);
+    }
+
+    private static boolean matchesRule(CompiledRule compiled, EnterpriseIdentity id, String cid, LocalTime now)
+    {
+        RgRuleMeta rule = compiled.rule();
         if (!rule.accounts().isEmpty() && !rule.accounts().contains(id.account())) {
             return false;
         }
@@ -84,33 +176,45 @@ public final class ResourceGroupMatcher
         if (!rule.dataSources().isEmpty() && !rule.dataSources().contains(cid)) {
             return false;
         }
-        if (!rule.dataRoles().isEmpty() && rule.dataRoles().stream().noneMatch(role -> id.dataRoles().contains(role))) {
+        if (!rule.dataRoles().isEmpty() && !containsAny(rule.dataRoles(), id.dataRoles())) {
             return false;
         }
         // A department rule covers its sub-departments: the identity's path from the root contains the rule's department
-        if (!rule.depts().isEmpty() && rule.depts().stream().noneMatch(dept -> id.deptPath().contains(dept))) {
+        if (!rule.depts().isEmpty() && !containsAny(rule.depts(), id.deptPath())) {
             return false;
         }
-        return rule.timeWindows().isEmpty() || matchesAnyWindow(now, rule.timeWindows());
+        if (!compiled.hasTimeWindows()) {
+            return true;
+        }
+        for (TimeWindow tw : compiled.parsedWindows()) {
+            if (tw.contains(now)) {
+                return true;
+            }
+        }
+        return false;
     }
 
-    private static boolean matchesAnyWindow(LocalTime now, List<String> windows)
+    private static boolean containsAny(List<String> candidates, Set<String> target)
     {
-        for (String w : windows) {
-            try {
-                String[] parts = w.split("-", 2);
-                LocalTime start = LocalTime.parse(parts[0].trim());
-                LocalTime end = LocalTime.parse(parts[1].trim());
-                boolean inside = start.isAfter(end)
-                        // Overnight window such as 22:00-06:00
-                        ? !now.isBefore(start) || !now.isAfter(end)
-                        : !now.isBefore(start) && !now.isAfter(end);
-                if (inside) {
-                    return true;
-                }
+        if (target.isEmpty()) {
+            return false;
+        }
+        for (String candidate : candidates) {
+            if (target.contains(candidate)) {
+                return true;
             }
-            catch (RuntimeException _) {
-                // The store drops rules with unreadable windows; a stray one never matches
+        }
+        return false;
+    }
+
+    private static boolean containsAny(List<String> candidates, List<String> target)
+    {
+        if (target.isEmpty()) {
+            return false;
+        }
+        for (String candidate : candidates) {
+            if (target.contains(candidate)) {
+                return true;
             }
         }
         return false;
@@ -118,9 +222,12 @@ public final class ResourceGroupMatcher
 
     private static ResourceGroupMeta applyOverrides(ResourceGroupMeta base, List<QuotaOverrideMeta> overrides, String account, Instant now)
     {
+        if (overrides == null || overrides.isEmpty()) {
+            return base;
+        }
         ResourceGroupMeta curr = base;
         for (QuotaOverrideMeta ov : overrides) {
-            if (!ov.resourceGroup().equals(base.name()) || !ov.expiresAt().isAfter(now)) {
+            if (!ov.expiresAt().isAfter(now)) {
                 continue;
             }
             if (ov.account() != null && !ov.account().equals(account)) {
@@ -146,8 +253,22 @@ public final class ResourceGroupMatcher
                     curr.trinoMaxMemoryBytes(),
                     curr.sparkMaxRunTimeSec(),
                     curr.trinoGroup(),
-                    curr.sparkPool());
+                    curr.sparkPool(),
+                    overrideConcurrency(ov.trinoMaxConcurrency(), ov.maxConcurrency(), curr.trinoMaxConcurrency()),
+                    overrideConcurrency(ov.trinoMaxConcurrencyPerAccount(), ov.maxConcurrencyPerAccount(), curr.trinoMaxConcurrencyPerAccount()),
+                    overrideConcurrency(ov.sparkMaxConcurrency(), ov.maxConcurrency(), curr.sparkMaxConcurrency()),
+                    overrideConcurrency(ov.sparkMaxConcurrencyPerAccount(), ov.maxConcurrencyPerAccount(), curr.sparkMaxConcurrencyPerAccount()),
+                    overrideConcurrency(ov.dbMaxConcurrency(), ov.maxConcurrency(), curr.dbMaxConcurrency()),
+                    overrideConcurrency(ov.dbMaxConcurrencyPerAccount(), ov.maxConcurrencyPerAccount(), curr.dbMaxConcurrencyPerAccount()));
         }
         return curr;
+    }
+
+    private static Integer overrideConcurrency(Integer engineOverride, Integer legacyOverride, Integer current)
+    {
+        if (engineOverride != null) {
+            return engineOverride;
+        }
+        return legacyOverride != null ? legacyOverride : current;
     }
 }

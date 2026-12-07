@@ -34,10 +34,58 @@
         "properties": {"requests": {"$ref": "#/definitions/quantities"}, "limits": {"$ref": "#/definitions/quantities"}}
       }
     },
+    "jvmOptions": {
+      "type": "object", "propertyNames": {"$ref": "#/definitions/jvmWorkload"},
+      "additionalProperties": {"type": "string", "minLength": 1, "pattern": "^[^\\r\\n]*\\S[^\\r\\n]*$"}
+    },
     "imagePullSecrets": {"type": "array", "uniqueItems": true, "items": {"$ref": "#/definitions/resourceName"}},
+    "servingSnapshotCache": {
+      "type": "object", "additionalProperties": false,
+      "properties": {
+        "enabled": {"type": "boolean"},
+        "existingClaim": {"$ref": "#/definitions/resourceName"},
+        "storageClassName": {"$ref": "#/definitions/resourceName"},
+        "accessModes": {
+          "type": "array", "minItems": 1, "uniqueItems": true,
+          "items": {"enum": ["ReadWriteOnce", "ReadWriteMany", "ReadOnlyMany", "ReadWriteOncePod"]}
+        },
+        "size": {"$ref": "#/definitions/quantity"}
+      },
+      "allOf": [
+        {
+          "if": {"required": ["existingClaim"]},
+          "then": {"not": {"anyOf": [{"required": ["storageClassName"]}, {"required": ["size"]}, {"required": ["accessModes"]}]}}
+        }
+      ]
+    },
     "trustedProxyCidrs": {
       "type": "object", "additionalProperties": false,
       "properties": {"analytic": {"$ref": "#/definitions/networks"}, "serving": {"$ref": "#/definitions/networks"}}
+    },
+    "dedicatedGateways": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["name", "tenant", "mode"],
+        "properties": {
+          "name": {"type": "string", "pattern": "^[a-z0-9]([-a-z0-9]{0,30}[a-z0-9])?$", "not": {"enum": ["analytic", "serving"]}},
+          "tenant": {"type": "string", "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$", "not": {"const": "public"}},
+          "mode": {"enum": ["analytic", "serving"]},
+          "replicas": {"type": "integer", "minimum": 1, "maximum": 2147483647},
+          "resources": {
+            "type": "object", "additionalProperties": false,
+            "properties": {"requests": {"$ref": "#/definitions/quantities"}, "limits": {"$ref": "#/definitions/quantities"}}
+          },
+          "jvmOptions": {"type": "string", "minLength": 1, "pattern": "^[^\\r\\n]*\\S[^\\r\\n]*$"},
+          "nodeSelector": {"type": "object", "additionalProperties": {"type": "string"}},
+          "tolerations": {"type": "array", "items": {"type": "object"}},
+          "affinity": {"type": "object"},
+          "tlsSecret": {"$ref": "#/definitions/resourceName"},
+          "trustedProxyCidrs": {"$ref": "#/definitions/networks"},
+          "clientNamespaceLabels": {"type": "object", "minProperties": 1, "additionalProperties": {"type": "string"}}
+        }
+      }
     },
     "archive": {
       "type": "object", "additionalProperties": false,
@@ -49,6 +97,7 @@
         "settingsConfigMap": {"$ref": "#/definitions/resourceName"},
         "configSecret": {"$ref": "#/definitions/resourceName"},
         "s3Secret": {"$ref": "#/definitions/resourceName"},
+        "reconcileDir": {"type": "string", "pattern": "^(|\\S+)$"},
         "stageCPU": {
           "type": "object", "required": ["enabled"], "additionalProperties": false,
           "properties": {"enabled": {"type": "boolean"}}
@@ -58,6 +107,32 @@
         {"if": {"properties": {"enabled": {"const": true}}}, "then": {"properties": {"image": {"$ref": "#/definitions/image"}}}},
         {"if": {"properties": {"enabled": {"const": false}}}, "then": {"properties": {"stageCPU": {"properties": {"enabled": {"const": false}}}}}}
       ]
+    },
+    "monitoring": {
+      "type": "object", "additionalProperties": false,
+      "properties": {
+        "podMonitor": {
+          "type": "object", "required": ["enabled"], "additionalProperties": false,
+          "properties": {
+            "enabled": {"type": "boolean"},
+            "consoleTls": {
+              "type": "object", "additionalProperties": false,
+              "properties": {
+                "insecureSkipVerify": {"type": "boolean"},
+                "caConfigMap": {"oneOf": [{"const": ""}, {"$ref": "#/definitions/resourceName"}]},
+                "caConfigMapKey": {"type": "string", "minLength": 1},
+                "serverName": {"type": "string", "pattern": "^(|[A-Za-z0-9.-]+)$"}
+              }
+            }
+          }
+        },
+        "prometheusRule": {
+          "type": "object", "required": ["enabled"], "additionalProperties": false,
+          "properties": {"enabled": {"type": "boolean"}}
+        },
+        "interval": {"type": "string", "pattern": "^[0-9]+(ms|s|m|h)$"},
+        "labels": {"type": "object", "additionalProperties": {"type": "string"}}
+      }
     }
   },
   "definitions": {
@@ -66,6 +141,7 @@
       "pattern": "^([a-z0-9-]+(\\.[a-z0-9-]+)+(:[0-9]+)?|[a-z0-9-]+:[0-9]+)/[a-z0-9]+([._/-][a-z0-9]+)*@sha256:[0-9a-f]{64}$"
     },
     "workload": {"enum": ["uqp-gateway", "uqp-gateway-serving", "uqp-console", "uqp-db-adapter-analytic", "uqp-db-adapter-serving", "uqp-spark-adapter", "uqp-sql-parser", "uqp-usage-meter"]},
+    "jvmWorkload": {"enum": ["uqp-gateway", "uqp-gateway-serving", "uqp-console", "uqp-db-adapter-analytic", "uqp-db-adapter-serving", "uqp-spark-adapter", "uqp-usage-meter"]},
     "resourceName": {"type": "string", "maxLength": 253, "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$"},
     "networks": {"type": "array", "uniqueItems": true, "items": {"type": "string", "maxLength": 49, "pattern": "^[a-fA-F0-9:.]+(/[1-9][0-9]{0,2})?$"}},
     "quantities": {

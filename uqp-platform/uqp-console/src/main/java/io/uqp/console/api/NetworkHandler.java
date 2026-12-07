@@ -161,6 +161,6 @@ public final class NetworkHandler
 
     private static String entryName(String entry)
     {
-        return "serving".equals(entry) ? "网站入口" : "分析入口";
+        return "serving".equals(entry) ? "在线入口" : "分析入口";
     }
 }

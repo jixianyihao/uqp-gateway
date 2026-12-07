@@ -81,6 +81,58 @@ class TestServingAdmission
         verifyNoInteractions(discovery);
     }
 
+    @Test
+    void enforcesTrinoCatalogBoundaryOnServingEntry()
+    {
+        HeadlessAdapterDiscovery discovery = mock(HeadlessAdapterDiscovery.class);
+        ServingSnapshot snap = new ServingSnapshot(
+                "v1",
+                List.of("0.0.0.0/0"),
+                Map.of("svc_web", new ServingAccount("ACTIVE", "SERVING")),
+                Set.of(),
+                Map.of(),
+                Map.of("trino-1", "http://trino-1:8080"),
+                Map.of("10", new ServingDataSource(EngineType.TRINO, null, "trino-1", Set.of("lake"))),
+                Map.of("svc_web", Set.of("10")),
+                Map.of("*", RULE));
+
+        assertThat(ServingAdmission.admit(snap, "svc_web", "10", "SELECT * FROM lake.s.orders", null, null, discovery).target().baseUrl())
+                .isEqualTo("http://trino-1:8080");
+        // Read-only SHOW / DESCRIBE metadata browsing is open
+        for (String meta : List.of(
+                "SHOW CATALOGS",
+                "SHOW SCHEMAS FROM lake",
+                "SHOW TABLES FROM lake.s",
+                "SHOW COLUMNS FROM lake.s.orders",
+                "DESCRIBE lake.s.orders",
+                "SHOW CREATE TABLE lake.s.orders",
+                "SHOW FUNCTIONS")) {
+            assertThat(ServingAdmission.admit(snap, "svc_web", "10", meta, null, null, discovery).target().baseUrl())
+                    .as(meta)
+                    .isEqualTo("http://trino-1:8080");
+        }
+
+        Refusal cross = refusal(snap, "10", "SELECT * FROM other_catalog.s.secret", discovery);
+        assertThat(List.of(cross.reason(), cross.stage(), String.valueOf(cross.httpStatus())))
+                .containsExactly("CROSS_DATASOURCE", "PERMISSION", "403");
+        Refusal foreignSessionCat = catchThrowableOfType(Refusal.class,
+                () -> ServingAdmission.admit(snap, "svc_web", "10", "SELECT 1", "other_catalog", "s", discovery));
+        assertThat(foreignSessionCat.reason()).isEqualTo("CROSS_DATASOURCE");
+
+        // Fail closed for data queries when a Trino serving datasource has an empty catalog list
+        ServingSnapshot emptyCatalogSnap = new ServingSnapshot(
+                "v1",
+                List.of("0.0.0.0/0"),
+                Map.of("svc_web", new ServingAccount("ACTIVE", "SERVING")),
+                Set.of(),
+                Map.of(),
+                Map.of("trino-1", "http://trino-1:8080"),
+                Map.of("10", new ServingDataSource(EngineType.TRINO, null, "trino-1")),
+                Map.of("svc_web", Set.of("10")),
+                Map.of("*", RULE));
+        assertThat(refusal(emptyCatalogSnap, "10", "SELECT * FROM lake.s.orders", discovery).reason()).isEqualTo("CROSS_DATASOURCE");
+    }
+
     private static Refusal refusal(ServingSnapshot snap, String cid, String sql, HeadlessAdapterDiscovery discovery)
     {
         return catchThrowableOfType(Refusal.class, () -> ServingAdmission.admit(snap, "svc_web", cid, sql, null, null, discovery));

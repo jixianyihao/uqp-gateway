@@ -1,4 +1,4 @@
-# Run by deploy.ps1 on every deploy (it deletes the previous job first). Idempotent: creates the platform
+# Run by deploy.sh on every deploy (it deletes the previous job first). Idempotent: creates the platform
 # databases and roles with passwords from the Secrets (re-applying them, so a rotated password takes effect),
 # waits for Trino to create its resource-group tables, and seeds the local cluster's tree only while it has none.
 # A rotated superuser password (init-certs-and-secrets.py --rotate postgres-superuser-password) is applied here:

@@ -146,14 +146,88 @@ class SparkConnectDriverTest
     }
 
     @Test
-    void explicitCaIsReadOnlyForTls(@TempDir Path dir)
+    void explicitCaAutoEnablesTlsEvenWithoutUseSslParam(@TempDir Path dir)
+            throws Exception
     {
         Path missingCa = dir.resolve("missing.pem");
         assertThrows(UncheckedIOException.class,
                 () -> new SparkConnectDriver("sc://localhost:15002/;use_ssl=true", () -> "", 1L << 20, missingCa));
-        try (SparkConnectDriver ignored = new SparkConnectDriver("sc://localhost:15002", () -> "", 1L << 20, missingCa)) {
-            // A plaintext endpoint opens without a CA file.
+        // When UQP_SPARK_CA_FILE is set without ;use_ssl=true, TLS is auto-enabled and the CA file is loaded (never silently plaintext).
+        assertThrows(UncheckedIOException.class,
+                () -> new SparkConnectDriver("sc://localhost:15002", () -> "", 1L << 20, missingCa));
+        TestTls validCa = TestTls.create(dir, "spark-ca");
+        try (SparkConnectDriver ignored = new SparkConnectDriver("sc://localhost:15002", () -> "", 1L << 20, validCa.certificatePem())) {
+            // Valid CA auto-enables TLS cleanly even when ;use_ssl=true is omitted.
         }
+        try (SparkConnectDriver ignored = new SparkConnectDriver("sc://localhost:15002", () -> "", 1L << 20, null)) {
+            // A plaintext endpoint opens when no CA file is configured.
+        }
+    }
+
+    @Test
+    void readOnlyGuardRejectsNestedCommentBypassLineContinuationHashAndReflection()
+    {
+        assertTrue(SparkConnectDriver.isReadOnlySql("SELECT * FROM sales.orders"));
+        assertTrue(SparkConnectDriver.isReadOnlySql("/* single comment */ WITH x AS (SELECT 1) SELECT * FROM x"));
+        assertTrue(SparkConnectDriver.isReadOnlySql("SHOW CREATE TABLE sales.orders"));
+        assertTrue(SparkConnectDriver.isReadOnlySql("SELECT 'reflect(1)' FROM sales.orders"));
+        // Nested block comments (depth > 1) are rejected
+        assertFalse(SparkConnectDriver.isReadOnlySql("/* outer /* inner */ */ WITH x AS (SELECT 1) SELECT * FROM x"));
+        assertFalse(SparkConnectDriver.isReadOnlySql("/* /* */ SELECT 1 */ DROP TABLE prod.users"));
+        // Spark -- line continuation with trailing backslash is rejected
+        assertFalse(SparkConnectDriver.isReadOnlySql("-- note \\\nSELECT 1"));
+        assertFalse(SparkConnectDriver.isReadOnlySql("-- note \\\r\nSELECT 1"));
+        // # is NOT a comment in Spark SQL
+        assertFalse(SparkConnectDriver.isReadOnlySql("# comment\nSELECT 1"));
+        assertFalse(SparkConnectDriver.isReadOnlySql("SELECT 1 # ; DROP TABLE prod.t"));
+        // Reflection RCE functions and TRANSFORM are rejected
+        assertFalse(SparkConnectDriver.isReadOnlySql("SELECT reflect('java.lang.Runtime', 'getRuntime')"));
+        assertFalse(SparkConnectDriver.isReadOnlySql("SELECT java_method('java.lang.Runtime', 'getRuntime')"));
+        assertFalse(SparkConnectDriver.isReadOnlySql("SELECT `reflect`('java.lang.Runtime', 'getRuntime')"));
+        assertFalse(SparkConnectDriver.isReadOnlySql("SELECT REFLECT /* c */ ('java.lang.Runtime', 'getRuntime')"));
+        assertFalse(SparkConnectDriver.isReadOnlySql("SELECT TRANSFORM(a) USING 'cat' AS (b) FROM t"));
+        // Writes across all leading query shapes
+        assertFalse(SparkConnectDriver.isReadOnlySql("INSERT INTO prod.t SELECT 1"));
+        assertFalse(SparkConnectDriver.isReadOnlySql("EXPLAIN ANALYZE SELECT 1"));
+        assertFalse(SparkConnectDriver.isReadOnlySql("EXPLAIN INSERT INTO prod.t SELECT 1"));
+        assertFalse(SparkConnectDriver.isReadOnlySql("WITH x AS (SELECT 1) DELETE FROM prod.t"));
+        assertFalse(SparkConnectDriver.isReadOnlySql("WITH x AS (SELECT 1) (INSERT INTO prod.t SELECT * FROM x)"));
+        assertFalse(SparkConnectDriver.isReadOnlySql("SELECT 1; DROP TABLE prod.t"));
+        assertFalse(SparkConnectDriver.isReadOnlySql("SELECT 'a\\' ; DROP TABLE x'"));
+    }
+
+    @Test
+    void reflectionCallsAndUnsafeCommentsAreBlockedEvenInWriteMode()
+    {
+        for (String sql : List.of(
+                "SELECT reflect('java.lang.Runtime', 'getRuntime')",
+                "SELECT JAVA_METHOD('java.lang.Runtime', 'getRuntime')",
+                "SELECT `reflect`('java.lang.Runtime', 'getRuntime')")) {
+            Sink sink = new Sink();
+            driver.execute(request("q-reflect", sql, null, List.of()), null, sink);
+            assertEquals("UNSUPPORTED_STATEMENT", sink.errorName, sql);
+        }
+        for (String sql : List.of(
+                "-- note \\\nSET spark.sql.ansi.enabled=false",
+                "-- note \\\r\nSELECT 1",
+                "/* outer /* inner */ */ SET spark.sql.ansi.enabled=false",
+                "DROP TEMPORARY VIEW v")) {
+            Sink sink = new Sink();
+            driver.execute(request("q-unsafe", sql, null, List.of()), null, sink);
+            assertEquals("SESSION_STATEMENT", sink.errorName, sql);
+        }
+        assertTrue(executes.isEmpty());
+    }
+
+    @Test
+    void perQueryArrowAllocatorLimitIsBounded()
+    {
+        assertEquals(32L << 20, SparkConnectDriver.perQueryArrowLimit(128L << 20, 16));
+        assertEquals(32L << 20, SparkConnectDriver.perQueryArrowLimit(128L << 20, 4));
+        assertEquals(64L << 20, SparkConnectDriver.perQueryArrowLimit(128L << 20, 2));
+        assertEquals(64L << 20, SparkConnectDriver.perQueryArrowLimit(128L << 20, 1));
+        assertEquals(16L << 20, SparkConnectDriver.perQueryArrowLimit(32L << 20, 4));
+        assertEquals(16L << 20, driver.perQueryArrowLimit());
     }
 
     /** Spark Connect as the driver sees it: Arrow batches for queries, Interrupt and ReleaseSession. */

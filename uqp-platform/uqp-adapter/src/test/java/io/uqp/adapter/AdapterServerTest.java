@@ -394,7 +394,7 @@ class AdapterServerTest
     }
 
     @Test
-    void finalPageOccupiesTheCacheUntilItsRetryWindowExpires()
+    void finalPageIsRetryableUntilCachePressureOrRetentionExpires()
             throws Exception
     {
         AdapterServer.Settings settings = TestAdapter.settings("serving", "DB", 2, 100, 60_000, 2_000, 1);
@@ -408,6 +408,7 @@ class AdapterServerTest
         String next = path(first);
         finish.complete(null);
         await(() -> t.adapter.inFlight() == 0, "the engine has finished");
+        // Unread buffer rows are protected and cannot be evicted before the client reads them.
         assertCacheFull(t.submit("select 1"), "1");
 
         Map<String, Object> last = json(t.call("GET", next).body());
@@ -415,16 +416,19 @@ class AdapterServerTest
         assertEquals(List.of(List.of(0, "row-0")), rows(last));
         long expiry = t.adapter.session((String) first.get("id")).closedAtMs() + settings.retentionMs();
         t.adapter.reap(expiry - 1);
-        assertCacheFull(t.submit("select 1"), "1");
+        // Without cache pressure, the final page remains retryable within the retention window.
         assertEquals(rows(last), rows(json(t.call("GET", next).body())));
         assertCacheBytes(TrinoType.jsonBytes(List.of(0L, "row-0")) + 1, 1);
 
+        // Under cache pressure, AdapterServer evicts closed sessions' lastPage payloads to admit new queries.
+        HttpResponse<String> admitted = t.submit("select 1");
+        assertEquals(200, admitted.statusCode(), admitted.body());
+        assertNull(json(admitted.body()).get("nextUri"));
+        assertCacheBytes(0, 1);
+        assertEquals(410, t.call("GET", next).statusCode());
+
         t.adapter.reap(expiry + 1);
         assertEquals(404, t.call("GET", next).statusCode());
-        assertCacheBytes(0, 1);
-        HttpResponse<String> immediate = t.submit("select 1");
-        assertEquals(200, immediate.statusCode());
-        assertNull(json(immediate.body()).get("nextUri"));
         assertCacheBytes(0, 1);
     }
 
@@ -1143,5 +1147,81 @@ class AdapterServerTest
         long start = System.nanoTime();
         t.adapter.drain();
         assertTrue(System.nanoTime() - start < 2_000_000_000L);
+    }
+
+    @Test
+    void adminCancelStopsRunningQueryAndRequiresGatewaySubject()
+            throws Exception
+    {
+        start(TestAdapter.defaults());
+        t.driver.on("hold", FakeDriver.untilCancelled(0));
+        String qid = (String) json(t.submit("hold").body()).get("id");
+
+        HttpResponse<String> nonGateway = t.call("POST", "/internal/v1/queries/" + qid + "/cancel",
+                Map.of("Authorization", "Bearer " + t.keys.sign("alice")));
+        assertEquals(403, nonGateway.statusCode());
+        assertEquals("FORBIDDEN", json(nonGateway.body()).get("code"));
+
+        HttpResponse<String> canceled = t.call("POST", "/internal/v1/queries/" + qid + "/cancel");
+        assertEquals(200, canceled.statusCode());
+        assertEquals(Boolean.TRUE, json(canceled.body()).get("canceled"));
+        await(() -> t.driver.cancels.contains(qid), "engine work is canceled by adminCancel");
+        await(() -> t.adapter.inFlight() == 0, "in-flight slot is released");
+
+        HttpResponse<String> missing = t.call("POST", "/internal/v1/queries/unknown_query_id/cancel");
+        assertEquals(200, missing.statusCode());
+        assertEquals(Boolean.FALSE, json(missing.body()).get("canceled"));
+    }
+
+    @Test
+    void exceededResultLimitDuringSubmitKeepsSessionForRecancelUntilDriverExits()
+            throws Exception
+    {
+        assertEquals(15_000L, AdapterServer.DEFAULT_RETENTION_MS);
+        start(TestAdapter.defaults());
+        CountDownLatch tripped = new CountDownLatch(1);
+        t.driver.on("stuck-after-limit", (request, sink) -> {
+            sink.onColumns(FakeDriver.COLUMNS);
+            assertTrue(sink.onRow(List.of(1L, "r1")));
+            assertFalse(sink.onRow(List.of(2L, "r2")));
+            tripped.countDown();
+            // Simulate a driver whose inline cancel failed and stays running until reap() retries cancel()
+            while (t.driver.cancelCount(request.queryId()) < 1) {
+                Thread.sleep(5);
+            }
+        });
+
+        Map<String, Object> first = json(t.submit("stuck-after-limit",
+                Map.of("X-Trino-Session", "uqp_max_result_rows=1,uqp_sync_wait_ms=200")).body());
+        String qid = (String) first.get("id");
+        assertTrue(tripped.await(5, TimeUnit.SECONDS));
+        assertNull(first.get("nextUri"));
+        assertEquals("EXCEEDED_RESULT_LIMIT", error(first).get("errorName"));
+        // Session must remain registered while driver is still running so reap() can retry cancellation
+        assertNotNull(t.adapter.session(qid));
+        assertEquals(1, t.adapter.session(qid).cancelsSent());
+        assertCacheBytes(0, TestAdapter.defaults().resultCacheMaxBytes());
+
+        t.adapter.reap(System.currentTimeMillis() + AdapterServer.FIRST_RECANCEL_MS + 1_000L);
+        await(() -> t.driver.cancelCount(qid) >= 1, "reap retried cancel after EXCEEDED_RESULT_LIMIT");
+        await(() -> t.adapter.inFlight() == 0, "driver exited and permit released");
+        await(() -> t.adapter.session(qid) == null, "session removed once driver finished");
+    }
+
+    @Test
+    void kafkaSendErrorStillReleasesConcurrencyPermit()
+            throws Exception
+    {
+        MockProducer<String, String> brokenKafka = new MockProducer<>(true, new StringSerializer(), new StringSerializer()) {
+            @Override
+            public Future<RecordMetadata> send(ProducerRecord<String, String> record, Callback callback)
+            {
+                throw new AssertionError("unexpected fatal error in Kafka send");
+            }
+        };
+        t = new TestAdapter(keyDir, TestAdapter.settings("analytic", "DB", 1, 100, 60_000, 2_000), brokenKafka, null);
+        assertEquals(200, t.submit("select 1").statusCode());
+        await(() -> t.adapter.inFlight() == 0, "permit released even when audit publish throws an Error");
+        assertEquals(200, t.submit("select 1").statusCode());
     }
 }

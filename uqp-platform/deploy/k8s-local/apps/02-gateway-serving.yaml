@@ -120,6 +120,8 @@ spec:
         prometheus.io/port: "9404"
         prometheus.io/path: /metrics
     spec:
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 45   # preStop 25s + Jetty drain + Kafka flush
       securityContext:
         runAsNonRoot: true
         runAsUser: 10001
@@ -129,13 +131,15 @@ spec:
           type: RuntimeDefault
       containers:
         - name: gateway
-          image: uqp-gateway:local   # tag set by deploy.ps1
+          image: uqp-gateway:local   # tag set by deploy.sh
           imagePullPolicy: IfNotPresent
           env:
             - name: POD_NAME
               valueFrom:
                 fieldRef:
                   fieldPath: metadata.name
+            - name: JAVA_TOOL_OPTIONS
+              value: "-XX:InitialRAMPercentage=30.0 -XX:MaxRAMPercentage=60.0 -XX:MaxGCPauseMillis=50 -XX:MaxDirectMemorySize=128m"
           ports:
             - containerPort: 8443
               name: https
@@ -198,10 +202,10 @@ spec:
           resources:
             requests:
               cpu: 100m
-              memory: 256Mi
+              memory: 384Mi
             limits:
               cpu: "1"
-              memory: 512Mi
+              memory: 768Mi
       volumes:
         - name: tmp
           emptyDir:
@@ -218,18 +222,23 @@ spec:
         - name: tls
           secret:
             secretName: uqp-gateway-tls
+            defaultMode: 0440
         - name: sign-keys
           secret:
             secretName: uqp-forward-sign-private
+            defaultMode: 0440
         - name: console-keys
           secret:
             secretName: uqp-console-sign-public
+            defaultMode: 0440
         - name: serving-hmac
           secret:
             secretName: uqp-serving-hmac
+            defaultMode: 0440
         - name: internal-token   # only the serving key of uqp-internal-tokens
           secret:
             secretName: uqp-internal-tokens
+            defaultMode: 0440
             items:
               - key: serving
                 path: token

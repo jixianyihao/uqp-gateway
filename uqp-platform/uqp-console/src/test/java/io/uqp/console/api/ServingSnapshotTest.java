@@ -36,7 +36,12 @@ class ServingSnapshotTest
 
     private static Map<String, Object> account(String name, String workload, String status)
     {
-        return row(e("account", name), e("workload", workload), e("status", status));
+        return account(name, workload, status, null);
+    }
+
+    private static Map<String, Object> account(String name, String workload, String status, String tenant)
+    {
+        return row(e("account", name), e("workload", workload), e("status", status), e("tenant", tenant));
     }
 
     private static Map<String, Object> token(String jti, String account, long revoked)
@@ -46,7 +51,12 @@ class ServingSnapshotTest
 
     private static Map<String, Object> guard(String ds, String wl, int run, long rows, long bytes, int perInstance)
     {
-        return row(e("data_source", ds), e("workload", wl), e("max_run_time_sec", run), e("max_rows", rows), e("max_bytes", bytes),
+        return guardForTenant("*", ds, wl, run, rows, bytes, perInstance);
+    }
+
+    private static Map<String, Object> guardForTenant(String tenant, String ds, String wl, int run, long rows, long bytes, int perInstance)
+    {
+        return row(e("tenant", tenant), e("data_source", ds), e("workload", wl), e("max_run_time_sec", run), e("max_rows", rows), e("max_bytes", bytes),
                 e("max_concurrency_per_instance", perInstance));
     }
 
@@ -56,6 +66,15 @@ class ServingSnapshotTest
     }
 
     private static ServingSnapshot.Facts facts(List<String> networks, List<Map<String, Object>> guards, List<Map<String, Object>> caps)
+    {
+        return facts(networks, guards, caps, List.of());
+    }
+
+    private static ServingSnapshot.Facts facts(
+            List<String> networks,
+            List<Map<String, Object>> guards,
+            List<Map<String, Object>> caps,
+            List<Map<String, Object>> dedicatedGateways)
     {
         Map<String, String> backends = new LinkedHashMap<>();
         backends.put("trino-local-1", "http://uqp-trino:8080");
@@ -77,7 +96,7 @@ class ServingSnapshotTest
                         e("port", 8080), e("strategy", "ROUND_ROBIN"))),
                 backends,
                 List.of(
-                        row(e("cid", "10"), e("engine", "TRINO"), e("adapter_group_serving", null), e("trino_cluster_serving", "trino-local-1")),
+                        row(e("cid", "10"), e("engine", "TRINO"), e("catalogs_json", "[{\"name\":\"lake\",\"permissionName\":\"lake\"},{\"name\":\"bi_hive\"}]"), e("adapter_group_serving", null), e("trino_cluster_serving", "trino-local-1")),
                         row(e("cid", "30"), e("engine", "SPARK"), e("adapter_group_serving", null), e("trino_cluster_serving", null)),
                         row(e("cid", "48"), e("engine", "MYSQL"), e("adapter_group_serving", "db-serving-g1"), e("trino_cluster_serving", null)),
                         row(e("cid", "49"), e("engine", "MYSQL"), e("adapter_group_serving", "db-serving-g1"), e("trino_cluster_serving", " "))),
@@ -87,7 +106,8 @@ class ServingSnapshotTest
                         row(e("account", "svc_web_old"), e("cid", "48")),
                         row(e("account", "svc_etl_orders"), e("cid", "48"))),
                 guards,
-                caps);
+                caps,
+                dedicatedGateways);
     }
 
     private static JsonNode content(ServingSnapshot.Facts facts)
@@ -99,7 +119,7 @@ class ServingSnapshotTest
     void onlyActiveServingAccountsAndTheirGrantsAreListed()
     {
         JsonNode c = content(facts(List.of("10.0.0.0/8"), List.of(), List.of()));
-        assertEquals("{\"svc_web_portal\":{\"status\":\"ACTIVE\",\"workload\":\"SERVING\"}}", c.get("serviceAccounts").toString());
+        assertEquals("{\"svc_web_portal\":{\"status\":\"ACTIVE\",\"workload\":\"SERVING\",\"tenant\":\"public\"}}", c.get("serviceAccounts").toString());
         assertEquals("{\"svc_web_portal\":[\"48\",\"49\"]}", c.get("servingGrants").toString(), "disabled and non-SERVING accounts get no grants");
     }
 
@@ -126,6 +146,7 @@ class ServingSnapshotTest
         assertEquals(List.of("10", "48", "49"), iterable(ds));
         assertTrue(ds.get("49").get("trinoCluster").isNull(), "blank is not a cluster");
         assertEquals("db-serving-g1", ds.get("48").get("adapterGroup").asText());
+        assertEquals("[\"bi_hive\",\"lake\"]", ds.get("10").get("catalogs").toString(), "Trino serving datasources export catalog boundary");
     }
 
     @Test
@@ -151,6 +172,16 @@ class ServingSnapshotTest
         // Without any rule to carry it, the cap is not invented into a rule.
         JsonNode noRule = content(facts(List.of(), List.of(), List.of(cap("db-serving-g1", "*", 6)))).get("guardRules");
         assertEquals(0, noRule.size());
+
+        // Tenant-specific guard rules are for the analytic gateway only; Serving Gateway ignores them.
+        List<Map<String, Object>> mixedTenantGuards = List.of(
+                guard("*", "SERVING", 5, 1_000L, 1_048_576L, 4),
+                guardForTenant("bi", "48", "SERVING", 999, 999_999L, 99_999_999L, 99),
+                guardForTenant("bi", "*", "*", 888, 888_888L, 88_888_888L, 88));
+        JsonNode servingOnly = content(facts(List.of(), mixedTenantGuards, List.of())).get("guardRules");
+        assertEquals(1, servingOnly.size());
+        assertFalse(servingOnly.has("48"), "tenant guard rule must not leak into serving snapshot");
+        assertEquals(5, servingOnly.get("*").get("maxRunTimeSec").asInt());
     }
 
     @Test
@@ -158,8 +189,62 @@ class ServingSnapshotTest
     {
         ServingSnapshot.Facts f = facts(List.of("10.0.0.0/8"), List.of(guard("48", "SERVING", 15, 1L, 1L, 1)), List.of());
         assertEquals(Json.write(ServingSnapshot.content(f)), Json.write(ServingSnapshot.content(f)), "the ETag is a hash of this text");
-        assertEquals(List.of("allowedNetworks", "serviceAccounts", "revokedJtis", "adapterGroups", "trinoBackends", "datasources", "servingGrants", "guardRules"),
+        assertEquals(List.of("allowedNetworks", "serviceAccounts", "revokedJtis", "adapterGroups", "trinoBackends", "datasources", "servingGrants", "guardRules", "dedicatedGateways"),
                 iterable(content(f)));
+    }
+
+    @Test
+    void serviceAccountsIncludeTenantAndDedicatedGatewaysExportServingOnly()
+    {
+        ServingSnapshot.Facts raw = new ServingSnapshot.Facts(
+                List.of(),
+                List.of(
+                        account("svc_bi_web", "SERVING", "ACTIVE", "bi"),
+                        account("svc_pub_web", "SERVING", "ACTIVE", "  ")),
+                List.of(),
+                List.of(),
+                Map.of(),
+                List.of(),
+                List.of(),
+                List.of(),
+                List.of(),
+                List.of(
+                        row(e("tenant", "bi"), e("mode", "serving"), e("gateway_name", "uqp-serving-bi"), e("endpoint_url", "https://bi-serving.internal:8443")),
+                        row(e("tenant", "ads"), e("mode", "analytic"), e("gateway_name", "uqp-analytic-ads"), e("endpoint_url", "https://ads-analytic.internal:8443")),
+                        row(e("tenant", "ops"), e("gateway_name", null), e("endpoint_url", "http://ops-serving.internal:8080"))));
+        JsonNode c = content(raw);
+        assertEquals("bi", c.path("serviceAccounts").path("svc_bi_web").path("tenant").asText());
+        assertEquals("public", c.path("serviceAccounts").path("svc_pub_web").path("tenant").asText());
+
+        JsonNode gws = c.path("dedicatedGateways");
+        assertEquals(List.of("bi", "ops"), iterable(gws), "sorted by tenant and analytic mode excluded");
+        assertEquals("uqp-serving-bi", gws.path("bi").path("gatewayName").asText());
+        assertEquals("https://bi-serving.internal:8443", gws.path("bi").path("endpointUrl").asText());
+        assertEquals("", gws.path("ops").path("gatewayName").asText());
+        assertEquals("http://ops-serving.internal:8080", gws.path("ops").path("endpointUrl").asText());
+        assertFalse(gws.has("ads"), "analytic-mode gateway must not leak into serving snapshot");
+
+        // Also exercise ServingSnapshot.load(Handle) end-to-end against FakeConsoleDb.
+        FakeConsoleDb db = new FakeConsoleDb();
+        db.addTenant("bi", "BI", 10, 5, List.of("adhoc"), List.of(), List.of(), "NONE", "{}");
+        db.addTenant("ads", "Ads", 10, 5, List.of("adhoc"), List.of(), List.of(), "NONE", "{}");
+        db.addServiceAccount("svc_bi_serving", "SERVING", "ACTIVE", "bi");
+        db.addServiceAccount("svc_pub_serving", "SERVING", "ACTIVE", "");
+        AuditLog audit = new AuditLog();
+        TenantHandler th = new TenantHandler(db.jdbi(), audit, new ResourceGroupHandler(db.jdbi(), audit));
+        var root = new io.uqp.console.auth.ConsoleUser("root", true, java.util.Set.of());
+        db.jdbi().useTransaction(h -> {
+            th.upsertDedicatedGateway(h, root, "bi", "serving", "uqp-serving-bi", "https://bi-serving.internal:8443", "PR-1");
+            th.upsertDedicatedGateway(h, root, "bi", "analytic", "uqp-analytic-bi", "https://bi-analytic.internal:8443", "PR-2");
+            th.upsertDedicatedGateway(h, root, "ads", "analytic", "uqp-analytic-ads", "https://ads-analytic.internal:8443", "PR-3");
+        });
+
+        JsonNode loaded = content(db.jdbi().withHandle(ServingSnapshot::load));
+        assertEquals("bi", loaded.path("serviceAccounts").path("svc_bi_serving").path("tenant").asText());
+        assertEquals("public", loaded.path("serviceAccounts").path("svc_pub_serving").path("tenant").asText());
+        assertEquals(List.of("bi"), iterable(loaded.path("dedicatedGateways")));
+        assertEquals("https://bi-serving.internal:8443", loaded.path("dedicatedGateways").path("bi").path("endpointUrl").asText());
+        assertEquals("uqp-serving-bi", loaded.path("dedicatedGateways").path("bi").path("gatewayName").asText());
     }
 
     private static List<String> iterable(JsonNode object)

@@ -52,7 +52,7 @@ bd-cli history --search <关键词> --output-format JSON --limit 10
 ```
 命中现成历史可直接预览或重跑：`bd-cli rerun <id> --dry-run` → `bd-cli rerun <id> --agent`。
 
-### 第 3 步：按引擎安全探测元数据（不占并发槽、不扣用量）
+### 第 3 步：按引擎安全探测元数据（不占并发占位、不扣用量）
 - **Trino（`engine=TRINO`）**：
   ```bash
   bd-cli --agent --cid 10 --execute "SHOW SCHEMAS FROM tpch"
@@ -64,13 +64,13 @@ bd-cli history --search <关键词> --output-format JSON --limit 10
   bd-cli --agent --cid 48 --execute "SHOW DATABASES"
   bd-cli --agent --cid 48 --execute "SHOW TABLES FROM <db>"
   bd-cli --agent --cid 48 --execute "DESCRIBE <db>.<table>"
-  # 或查询 information_schema（不占槽、无需业务表权限）：
+  # 或查询 information_schema（不占占位、无需业务表权限）：
   bd-cli --agent --cid 48 --execute "SELECT table_schema, table_name FROM information_schema.tables WHERE table_schema = '<db>'"
   ```
   > 注意：MySQL/Doris 写 `SHOW TABLES FROM <db>`，**不要写 `SHOW TABLES IN <db>`**（会报 `PARSE_ERROR`）。
 - **Spark（`engine=SPARK`）**：
-  - `uqp-sql-parser` 在 Spark 方言下不支持 `SHOW DATABASES` / `SHOW TABLES`（会返回 `UNSUPPORTED_STATEMENT`）。
-  - 用 `DESCRIBE <db>.<table>` 探测已知表结构，或先从历史记录/目录确认库表名后直接带 `LIMIT` 查询。
+  - `uqp-sql-parser` 在 Spark 方言下允许 `SHOW DATABASES`、`SHOW TABLES`、`DESCRIBE <db>.<table>` 探测库表结构（不占并发占位）。
+  - 注意：`EXPLAIN SELECT ...` 在 `uqp-sql-parser` 中不被支持（会返回 `UNSUPPORTED_STATEMENT`）。
 
 ### 第 4 步：始终用 `--agent` 模式执行查询
 ```bash
@@ -80,7 +80,7 @@ bd-cli --agent --cid <cid> [--schema <db>] [--session-id <id>] --execute "<SQL>"
 - 自动附加 `X-Uqp-Read-Only: true`（网关拒绝一切写语句）；
 - JSONL 输出、关闭进度条/颜色/分页器、`--source=bd-cli-agent`；
 - 默认上限：**200 行**、**单格 500 字符**、**stdout 64KB**；
-- 触发截断时自动把完整结果流式溢写到 `$BD_CLI_HOME/tmp/<queryId>.jsonl`（权限 `0600`，保留 24 小时）；
+- 触发截断时自动把完整结果流式溢写到 `$BD_CLI_HOME/tmp/<queryId>.jsonl`（权限 `0600`，保留 24 小时；单次溢写上限由 `BD_CLI_MAX_SPILL_BYTES` 控制，默认 `16 MiB`，超限时自动取消查询且摘要 `rowCount` 为 `null`）；
 - 每条查询最后一行固定输出 JSON 摘要：
   ```json
   {"queryId":"...","cid":"10","engine":"TRINO","elapsedMs":120,"rowCount":3,"truncated":false,"outputFile":null,"warning":null}
@@ -102,8 +102,8 @@ bd-cli --agent --cid <cid> [--schema <db>] [--session-id <id>] --execute "<SQL>"
 
 ### 第 6 步：将高频参数化查询存成书签复用
 ```bash
-# 从历史保存，或直接写参数化 SQL（用 $${变量} 占位）
-bd-cli save daily_region --cid 10 --sql "SELECT regionkey, name FROM tpch.tiny.region WHERE regionkey = $${rk}" --desc "按区域查名称"
+# 从历史保存，或直接写参数化 SQL（用单引号包裹，占位符为 ${变量}，避免 shell 展开）
+bd-cli save daily_region --cid 10 --sql 'SELECT regionkey, name FROM tpch.tiny.region WHERE regionkey = ${rk}' --desc "按区域查名称"
 
 # 先 dry-run 检查变量替换结果，再执行
 bd-cli run daily_region --var rk=1 --dry-run

@@ -73,7 +73,10 @@ public final class Trino
                     return 1;
                 });
 
-        getConfigFile().ifPresent(file -> ValidatingPropertiesDefaultProvider.attach(commandLine, file));
+        getConfigFile().ifPresent(file -> { // bd-cli
+            BdCli.warnIfConfigReadableByOthers(file); // bd-cli: warn if config file is readable by group/others
+            ValidatingPropertiesDefaultProvider.attach(commandLine, file);
+        }); // bd-cli
         BdCli.registerSubcommands(commandLine); // bd-cli: catalogs, history, save, run, rerun
         return commandLine;
     }

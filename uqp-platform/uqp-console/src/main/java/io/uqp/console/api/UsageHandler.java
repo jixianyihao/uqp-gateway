@@ -58,7 +58,8 @@ public final class UsageHandler
         router.get("/api/v1/usage", ADMIN, this::usage)
                 .post("/api/v1/usage/reset", ADMIN, this::reset)
                 .get("/api/v1/usage/reset-log", ADMIN, this::resetLog)
-                .post("/api/v1/slots/release", PLATFORM_ADMIN, this::release);
+                .post("/api/v1/slots/release", PLATFORM_ADMIN, this::release)
+                .post("/api/v1/queries/cancel", PLATFORM_ADMIN, this::cancelQuery);
     }
 
     private Object reset(Request req)
@@ -74,6 +75,12 @@ public final class UsageHandler
     {
         checkRelease(req.json());
         return forwardAndRecord(req, null, "SLOT_RELEASE", "/uqp/v1/slots/release", "slot", "释放并发占位");
+    }
+
+    private Object cancelQuery(Request req)
+    {
+        checkRelease(req.json());
+        return forwardAndRecord(req, null, "QUERY_CANCEL", "/uqp/v1/queries/cancel", "query", "终止运行中查询");
     }
 
     /**
@@ -140,7 +147,7 @@ public final class UsageHandler
     private void checkUsageScope(ConsoleUser user, String group, String tenant, String sparkPool)
     {
         if (sparkPool != null) {
-            user.requirePlatformAdmin("查看 Spark 池的在跑数");
+            user.requirePlatformAdmin("查看 Spark Engine 的在跑数");
         }
         if (tenant != null) {
             user.requireTenant(tenant);

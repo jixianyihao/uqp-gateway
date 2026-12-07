@@ -23,6 +23,9 @@ import org.jdbi.v3.core.Handle;
 import org.jdbi.v3.core.Jdbi;
 
 import java.io.IOException;
+import java.net.URI;
+import java.net.URLDecoder;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
@@ -68,11 +71,11 @@ public final class DataSourceHandler
             @OneOf(value = {"TRINO", "SPARK", "MYSQL", "CLICKHOUSE", "DORIS"}, message = "引擎只能是 CLICKHOUSE、DORIS、MYSQL、SPARK、TRINO")
             String engine,
             List<@NotNull(message = "catalog 列表的每一项都要写成 {name, permissionName}") @Valid CatalogInput> catalogs,
-            @Size(max = 64, message = "分析用的 Adapter 组最多 64 个字符")
+            @Size(max = 64, message = "分析入口用的 Proxy 组最多 64 个字符")
             String adapterGroupAnalytic,
-            @Size(max = 64, message = "网站用的 Adapter 组最多 64 个字符")
+            @Size(max = 64, message = "在线入口用的 Proxy 组最多 64 个字符")
             String adapterGroupServing,
-            @Size(max = 64, message = "网站用的 Trino 集群最多 64 个字符")
+            @Size(max = 64, message = "在线入口用的 Trino Engine 最多 64 个字符")
             String trinoClusterServing,
             @NotBlank(message = "状态只能是 ACTIVE、INACTIVE")
             @OneOf(value = {"ACTIVE", "INACTIVE"}, message = "状态只能是 ACTIVE、INACTIVE")
@@ -88,6 +91,28 @@ public final class DataSourceHandler
     private record UsageInput(
             @OneOf(value = {"analytic", "serving"}, message = "用途只能是 analytic、serving")
             String usage) {}
+
+    private static final List<String> ALLOWED_JDBC_PREFIXES = List.of(
+            "jdbc:mysql://",
+            "jdbc:mariadb://",
+            "jdbc:clickhouse://",
+            "jdbc:ch://");
+
+    /** Normalized (lowercase, no '_' or '-') dangerous JDBC parameters that enable RCE, local file read, or multi-statement injection. */
+    private static final Set<String> DANGEROUS_JDBC_PARAMS = Set.of(
+            "allowloadlocalinfile",
+            "allowloadlocalinfileinpath",
+            "allowurlinlocalinfile",
+            "autodeserialize",
+            "queryinterceptors",
+            "statementinterceptors",
+            "exceptioninterceptors",
+            "connectionlifecycleinterceptors",
+            "allowmultiqueries",
+            "socketfactory",
+            "localfile",
+            "customhttpparams",
+            "detectcustomcollations");
 
     private final Jdbi jdbi;
     private final AuditLog audit;
@@ -280,6 +305,7 @@ public final class DataSourceHandler
             Validation.validate(new NewCidCheck(cid));
         }
         DataSourceInput in = Validation.merge(body, creating ? defaults() : json(current), DataSourceInput.class);
+        newSecrets.forEach((usage, secret) -> validateSecret(usage + "Secret", in.engine(), secret));
         String catalogsJson = encodeCatalogs(in.engine(), in.catalogs());
         Map<String, Object> row = new LinkedHashMap<>();
         row.put("cid", cid);
@@ -365,11 +391,12 @@ public final class DataSourceHandler
         String usageRaw = Validation.bind(body, UsageInput.class).usage();
         String usage = usageRaw == null ? "analytic" : usageRaw.toLowerCase(Locale.ROOT);
         return jdbi.inTransaction(h -> {
-            h.createQuery("SELECT cid FROM uqp_datasource WHERE cid = :cid FOR UPDATE")
+            String engine = h.createQuery("SELECT engine FROM uqp_datasource WHERE cid = :cid FOR UPDATE")
                     .bind("cid", cid)
                     .mapTo(String.class)
                     .findOne()
                     .orElseThrow(() -> ApiException.notFound("数据源 " + cid + " 不存在"));
+            validateSecret("jdbcUrl", engine, body);
             int version = writeSecret(h, cid, usage, body);
             List<String> keys = new ArrayList<>();
             body.fieldNames().forEachRemaining(keys::add);
@@ -380,6 +407,132 @@ public final class DataSourceHandler
             audit.record(h, req.operator(), "SET_SECRET", "datasource", cid, detail);
             return Map.of("status", "ok", "cid", cid, "usage", usage);
         });
+    }
+
+    /** Validates stored credential URLs before encrypting so dangerous JDBC parameters cannot be injected. */
+    static void validateSecret(String field, String engine, JsonNode secret)
+    {
+        if (secret == null || !secret.isObject()) {
+            throw ApiException.invalid(field, "连接凭据要写成一个 JSON 对象");
+        }
+        if (secret.has("jdbcUrl") && !secret.get("jdbcUrl").isNull()) {
+            JsonNode urlNode = secret.get("jdbcUrl");
+            if (!urlNode.isTextual()) {
+                throw ApiException.invalid(field, "jdbcUrl 必须为字符串");
+            }
+            String url = urlNode.asText().trim();
+            if (!url.isEmpty()) {
+                if ("SPARK".equalsIgnoreCase(engine) && url.toLowerCase(Locale.ROOT).startsWith("sc://")) {
+                    validateSparkConnectUrl(field, url);
+                }
+                else {
+                    validateJdbcUrl(field, url);
+                }
+            }
+        }
+    }
+
+    private static void validateSparkConnectUrl(String field, String url)
+    {
+        if (url.length() > 2048 || containsControlChars(url)) {
+            throw ApiException.invalid(field, "Spark Connect 地址格式不合法");
+        }
+        try {
+            URI uri = URI.create(url);
+            if (uri.getHost() == null || uri.getHost().isBlank()) {
+                throw ApiException.invalid(field, "Spark Connect 地址缺少主机名");
+            }
+        }
+        catch (IllegalArgumentException e) {
+            throw ApiException.invalid(field, "Spark Connect 地址格式不合法");
+        }
+    }
+
+    /**
+     * Allows only {@code jdbc:mysql://}, {@code jdbc:mariadb://}, {@code jdbc:clickhouse://}, {@code jdbc:ch://}
+     * and rejects dangerous JDBC parameters (case-insensitive, URL-decoded, and property-list syntax).
+     */
+    static void validateJdbcUrl(String field, String rawUrl)
+    {
+        if (rawUrl == null || rawUrl.isBlank()) {
+            throw ApiException.invalid(field, "JDBC 地址不能为空");
+        }
+        String url = rawUrl.trim();
+        if (url.length() > 2048 || containsControlChars(url)) {
+            throw ApiException.invalid(field, "JDBC 地址长度超限或包含非法控制字符");
+        }
+        String lower = url.toLowerCase(Locale.ROOT);
+        String matchedPrefix = null;
+        for (String prefix : ALLOWED_JDBC_PREFIXES) {
+            if (lower.startsWith(prefix)) {
+                matchedPrefix = prefix;
+                break;
+            }
+        }
+        if (matchedPrefix == null) {
+            throw ApiException.invalid(field, "JDBC 地址仅允许 jdbc:mysql://、jdbc:mariadb://、jdbc:clickhouse:// 或 jdbc:ch:// 协议");
+        }
+        String rest = url.substring(matchedPrefix.length());
+        int qIdx = rest.indexOf('?');
+        String authorityAndPath = qIdx >= 0 ? rest.substring(0, qIdx) : rest;
+        String query = qIdx >= 0 ? rest.substring(qIdx + 1) : "";
+
+        int slashIdx = authorityAndPath.indexOf('/');
+        String authority = slashIdx >= 0 ? authorityAndPath.substring(0, slashIdx) : authorityAndPath;
+        String path = slashIdx >= 0 ? authorityAndPath.substring(slashIdx) : "";
+        if (authority.isBlank()) {
+            throw ApiException.invalid(field, "JDBC 地址缺少主机名");
+        }
+        // Reject MySQL Connector/J address-property list syntax such as jdbc:mysql://(host=x,autoDeserialize=true)/db
+        if (authority.indexOf('(') >= 0 || authority.indexOf(')') >= 0 || authority.indexOf('=') >= 0) {
+            throw ApiException.invalid(field, "JDBC 地址主机部分不允许内嵌连接属性语法");
+        }
+
+        // Check query parameters (both '&' and ';' separated) as well as any ';' matrix parameters in the path.
+        if (!query.isEmpty()) {
+            checkJdbcParamSegment(field, query);
+        }
+        int semiInPath = path.indexOf(';');
+        if (semiInPath >= 0) {
+            checkJdbcParamSegment(field, path.substring(semiInPath + 1));
+        }
+    }
+
+    private static void checkJdbcParamSegment(String field, String segment)
+    {
+        for (String pair : segment.split("[&;]")) {
+            if (pair.isEmpty()) {
+                continue;
+            }
+            int eq = pair.indexOf('=');
+            String rawKey = eq >= 0 ? pair.substring(0, eq) : pair;
+            String decodedKey;
+            try {
+                decodedKey = URLDecoder.decode(rawKey, StandardCharsets.UTF_8);
+            }
+            catch (IllegalArgumentException e) {
+                throw ApiException.invalid(field, "JDBC 参数编码不合法");
+            }
+            // Reject double-encoding tricks like %2561utoDeserialize
+            if (decodedKey.indexOf('%') >= 0) {
+                throw ApiException.invalid(field, "JDBC 参数名不允许嵌套百分号编码");
+            }
+            String compact = decodedKey.trim().toLowerCase(Locale.ROOT).replace("_", "").replace("-", "");
+            if (DANGEROUS_JDBC_PARAMS.contains(compact)) {
+                throw ApiException.invalid(field, "JDBC 地址包含禁止的高危参数：" + decodedKey.trim());
+            }
+        }
+    }
+
+    private static boolean containsControlChars(String s)
+    {
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            if (c < 0x20 || c == 0x7F) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /** Encrypts the whole credential object with the active master key; returns the new secret version. */
@@ -423,10 +576,10 @@ public final class DataSourceHandler
     static void checkTrinoCluster(Handle h, String cluster, String engine)
     {
         if (!"TRINO".equalsIgnoreCase(engine)) {
-            throw ApiException.invalid("trinoClusterServing", "只有 Trino 数据源才填网站用的 Trino 集群；扩展库请选网站用的 Adapter 组");
+            throw ApiException.invalid("trinoClusterServing", "只有 Trino 数据源才填在线入口用的 Trino Engine；扩展库请选在线入口用的 Proxy 组");
         }
         if (Sql.tableExists(h, "gateway_backend") && !Governance.exists(h, "gateway_backend", "name", cluster)) {
-            throw ApiException.invalid("trinoClusterServing", "没有名为 " + cluster + " 的 Trino 后端，请填「Trino 转发组」页面里的后端名称");
+            throw ApiException.invalid("trinoClusterServing", "没有名为 " + cluster + " 的 Trino Engine，请填「资源池管理」页面里的 Trino Engine 名称");
         }
     }
 
@@ -436,19 +589,19 @@ public final class DataSourceHandler
             return;
         }
         if ("TRINO".equals(engine)) {
-            throw ApiException.invalid(field, "Trino 直接转发到集群，请清空 Adapter 组");
+            throw ApiException.invalid(field, "Trino 直接路由到 Trino Engine，请清空 Proxy 组");
         }
         Map<String, Object> group = h.createQuery("SELECT entry, kind FROM uqp_adapter_group WHERE name = :name")
                 .bind("name", name)
                 .mapToMap()
                 .findOne()
-                .orElseThrow(() -> ApiException.invalid(field, "Adapter 组 " + name + " 不存在"));
+                .orElseThrow(() -> ApiException.invalid(field, "Proxy 组 " + name + " 不存在"));
         if (!entry.equalsIgnoreCase(Rows.text(group.get("entry")))) {
-            throw ApiException.invalid(field, "Adapter 组 " + name + " 的入口不匹配，这里要选" + ("serving".equals(entry) ? "网站入口" : "分析入口") + "的 Adapter 组");
+            throw ApiException.invalid(field, "Proxy 组 " + name + " 的入口不匹配，这里要选" + ("serving".equals(entry) ? "在线入口" : "分析入口") + "的 Proxy 组");
         }
         String expectedKind = "SPARK".equals(engine) ? "SPARK" : "DB";
         if (!expectedKind.equalsIgnoreCase(Rows.text(group.get("kind")))) {
-            throw ApiException.invalid(field, engine + " 数据源需要 " + expectedKind + " 类型的 Adapter 组，请更换 " + name);
+            throw ApiException.invalid(field, engine + " 数据源需要 " + expectedKind + " 类型的 Proxy 组，请更换 " + name);
         }
     }
 

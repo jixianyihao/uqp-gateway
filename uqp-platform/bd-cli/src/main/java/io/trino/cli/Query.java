@@ -58,7 +58,7 @@ import static io.trino.cli.TerminalUtils.isRealTerminal;
 import static java.lang.String.format;
 import static java.nio.charset.StandardCharsets.UTF_8;
 import static java.util.Objects.requireNonNull;
-import static java.util.logging.Level.FINE;
+import static java.util.logging.Level.WARNING; // bd-cli
 import static org.jline.utils.AttributedStyle.DEFAULT;
 
 public class Query
@@ -178,12 +178,13 @@ public class Query
         StatusPrinter statusPrinter = null;
         WarningsPrinter warningsPrinter = new PrintStreamWarningsPrinter(errorChannel, theme);
 
+        RuntimeException advanceError = null; // bd-cli
         if (showProgress) {
             statusPrinter = new StatusPrinter(client, errorChannel, debug, isInteractive(pager), decimalDataSize, theme);
             statusPrinter.printInitialStatusUpdates(terminal);
         }
         else {
-            processInitialStatusUpdates(warningsPrinter);
+            advanceError = processInitialStatusUpdates(warningsPrinter); // bd-cli
         }
 
         // if running or finished
@@ -221,6 +222,9 @@ public class Query
             return false;
         }
         if (client.isClientError()) {
+            if (advanceError != null) { // bd-cli: surface gateway 429/403/503 error details instead of generic message
+                throw advanceError; // bd-cli
+            } // bd-cli
             errorChannel.println("Query is gone (server restarted?)");
             return false;
         }
@@ -239,15 +243,21 @@ public class Query
         return pager.map(name -> !name.trim().isEmpty()).orElse(true);
     }
 
-    private void processInitialStatusUpdates(WarningsPrinter warningsPrinter)
+    private RuntimeException processInitialStatusUpdates(WarningsPrinter warningsPrinter) // bd-cli
     {
+        RuntimeException advanceError = null; // bd-cli
         while (client.isRunning() && client.currentRows().isNull()) {
             warningsPrinter.print(client.currentStatusInfo().getWarnings(), true, false);
             try {
                 client.advance();
+                advanceError = null; // bd-cli
             }
             catch (RuntimeException e) {
-                log.log(FINE, "error printing status", e);
+                advanceError = e; // bd-cli
+                log.log(WARNING, "error advancing query status: " + e.getMessage(), e); // bd-cli
+                if (!client.isRunning()) { // bd-cli
+                    break; // bd-cli
+                } // bd-cli
             }
         }
         List<Warning> warnings;
@@ -258,6 +268,7 @@ public class Query
             warnings = client.finalStatusInfo().getWarnings();
         }
         warningsPrinter.print(warnings, false, true);
+        return advanceError; // bd-cli
     }
 
     private void renderUpdate(Terminal terminal, PrintStream out, QueryStatusInfo results, OutputFormat outputFormat, Optional<String> pager)

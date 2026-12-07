@@ -72,19 +72,24 @@ public final class ProxyUtils
         if (!request.getMethod().equals(HttpMethod.POST)) {
             return extractQueryIdIfPresent(path, queryParams, statementPaths);
         }
-        String queryText;
-        try {
-            queryText = new InputStreamReader(request.getInputStream(), UTF_8).readAllAsString();
+        // Only analyzed requests carry TrinoQueryProperties; skip re-reading and lowercasing the SQL body otherwise.
+        TrinoQueryProperties properties = (TrinoQueryProperties) request.getAttribute(TRINO_QUERY_PROPERTIES);
+        if (properties == null) {
+            return Optional.empty();
         }
-        catch (IOException e) {
-            throw new RuntimeException("Error reading request body", e);
+        String queryText;
+        if (request instanceof io.trino.gateway.proxyserver.MultiReadHttpServletRequest multiRead) {
+            queryText = multiRead.getBody();
+        }
+        else {
+            try {
+                queryText = new InputStreamReader(request.getInputStream(), UTF_8).readAllAsString();
+            }
+            catch (IOException e) {
+                throw new RuntimeException("Error reading request body", e);
+            }
         }
         if (!isNullOrEmpty(queryText) && queryText.toLowerCase(ENGLISH).contains("kill_query")) {
-            TrinoQueryProperties properties = (TrinoQueryProperties) request.getAttribute(TRINO_QUERY_PROPERTIES);
-            if (properties == null) {
-                log.debug("Cannot route kill_query to the cluster of the query, because requestAnalyzerConfig.analyzeRequest is false");
-                return Optional.empty();
-            }
             return properties.getQueryId()
                     .filter(ProxyUtils::isQueryId);
         }
@@ -106,20 +111,33 @@ public final class ProxyUtils
         if (path == null) {
             return Optional.empty();
         }
-        log.debug("Trying to extract query id from path/queryString [%s]", OAuth2RoutingUtils.redactForLog(path, queryParams));
+        if (log.isDebugEnabled()) {
+            log.debug("Trying to extract query id from path/queryString [%s]", OAuth2RoutingUtils.redactForLog(path, queryParams));
+        }
         // matchingStatementPath should match paths such as /v1/statement/executing/query_id/nonce/sequence_number,
         // and if custom paths are supplied using the statementPaths configuration, paths such as
         // /custom/statement/path/executing/query_id/nonce/sequence_number
-        Optional<String> matchingStatementPath = statementPaths.stream().filter(path::startsWith).findAny();
+        String matchingStatementPath = null;
+        for (String statementPath : statementPaths) {
+            if (path.startsWith(statementPath)) {
+                matchingStatementPath = statementPath;
+                break;
+            }
+        }
         if (!isNullOrEmpty(queryParams)) {
             Matcher matcher = QUERY_ID_PARAM_PATTERN.matcher(queryParams);
             if (matcher.matches()) {
                 return Optional.of(matcher.group(1));
             }
         }
-        if (matchingStatementPath.isPresent() || path.startsWith(V1_QUERY_PATH)) {
-            path = path.replace(matchingStatementPath.orElse(V1_QUERY_PATH), "");
-            String[] tokens = path.split("/");
+        if (matchingStatementPath != null || path.startsWith(V1_QUERY_PATH)) {
+            String prefix = matchingStatementPath != null ? matchingStatementPath : V1_QUERY_PATH;
+            String remainder = path.substring(prefix.length());
+            // Mirror path.replace(prefix, "").split("/") when prefix appears only at start
+            if (!remainder.contains(prefix)) {
+                return extractQueryIdFromRemainder(remainder);
+            }
+            String[] tokens = path.replace(prefix, "").split("/");
             if (tokens.length >= 2) {
                 if (tokens.length >= 3 && QUERY_STATE_PATH.contains(tokens[1])) {
                     if (tokens.length >= 4 && tokens[2].equals(PARTIAL_CANCEL_PATH)) {
@@ -137,6 +155,33 @@ public final class ProxyUtils
             }
         }
         return Optional.empty();
+    }
+
+    private static Optional<String> extractQueryIdFromRemainder(String remainder)
+    {
+        int slash0 = remainder.indexOf('/');
+        if (slash0 < 0) {
+            return Optional.empty();
+        }
+        int start1 = slash0 + 1;
+        int slash1 = remainder.indexOf('/', start1);
+        String token1 = slash1 < 0 ? remainder.substring(start1) : remainder.substring(start1, slash1);
+        if (token1.isEmpty() && slash1 < 0) {
+            return Optional.empty();
+        }
+        if (slash1 >= 0 && QUERY_STATE_PATH.contains(token1)) {
+            int start2 = slash1 + 1;
+            int slash2 = remainder.indexOf('/', start2);
+            String token2 = slash2 < 0 ? remainder.substring(start2) : remainder.substring(start2, slash2);
+            if (slash2 >= 0 && token2.equals(PARTIAL_CANCEL_PATH)) {
+                int start3 = slash2 + 1;
+                int slash3 = remainder.indexOf('/', start3);
+                String token3 = slash3 < 0 ? remainder.substring(start3) : remainder.substring(start3, slash3);
+                return token3.isEmpty() && slash3 < 0 ? Optional.empty() : Optional.of(token3);
+            }
+            return token2.isEmpty() && slash2 < 0 ? Optional.empty() : Optional.of(token2);
+        }
+        return Optional.of(token1);
     }
 
     public static URI buildUriWithNewCluster(String backendHost, HttpServletRequest request)

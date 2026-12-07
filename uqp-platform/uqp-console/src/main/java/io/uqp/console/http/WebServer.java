@@ -10,6 +10,7 @@ import io.javalin.http.HttpResponseException;
 import io.javalin.http.HttpStatus;
 import io.javalin.http.staticfiles.Location;
 import io.javalin.json.JavalinJackson;
+import io.uqp.console.ConsoleMetrics;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -32,6 +33,9 @@ public final class WebServer
     private static final Logger log = LoggerFactory.getLogger(WebServer.class);
     /** Context attribute: the exception behind a 500, for the request log. */
     private static final String FAILURE = "uqp.failure";
+    private static final String HSTS = "max-age=31536000; includeSubDomains";
+    private static final String UI_CSP = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
+            + "img-src 'self' data:; font-src 'self'; connect-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'self'";
 
     private WebServer() {}
 
@@ -42,6 +46,11 @@ public final class WebServer
      * @param more further configuration, such as {@link #https}
      */
     public static Javalin create(Handler accessCheck, Consumer<Router> routes, Consumer<JavalinConfig> more)
+    {
+        return create(accessCheck, routes, more, null);
+    }
+
+    public static Javalin create(Handler accessCheck, Consumer<Router> routes, Consumer<JavalinConfig> more, ConsoleMetrics metrics)
     {
         return Javalin.create(config -> {
             config.startup.showJavalinBanner = false;
@@ -59,20 +68,32 @@ public final class WebServer
                 ui.directory = "/ui";
                 ui.location = Location.CLASSPATH;
                 ui.roles = Set.of(Router.Access.PUBLIC);
-                ui.headers = Map.of("Cache-Control", "no-cache", "X-Frame-Options", "DENY");
+                ui.headers = Map.of(
+                        "Cache-Control", "no-cache",
+                        "X-Frame-Options", "DENY",
+                        "Strict-Transport-Security", HSTS,
+                        "Referrer-Policy", "no-referrer",
+                        "Content-Security-Policy", UI_CSP);
                 ui.mimeTypes.add("text/html; charset=utf-8", "html");
                 ui.mimeTypes.add("text/css; charset=utf-8", "css");
                 ui.mimeTypes.add("text/javascript; charset=utf-8", "js", "mjs");
             });
             config.routes.beforeMatched(accessCheck);
             routes.accept(new Router(config.routes));
+            config.routes.after(ctx -> {
+                ctx.header("Strict-Transport-Security", HSTS);
+                ctx.header("Referrer-Policy", "no-referrer");
+                if (isApiV1(ctx.path())) {
+                    ctx.header("Cache-Control", "no-store");
+                }
+            });
             config.routes.exception(ApiException.class, WebServer::fail);
             config.routes.exception(HttpResponseException.class, (e, ctx) -> fail(translate(e, ctx), ctx));
             config.routes.exception(Exception.class, (e, ctx) -> {
                 ctx.attribute(FAILURE, e);
                 fail(new ApiException(500, "INTERNAL_ERROR", "控制台内部出错，请稍后重试；如果一直出现，请把时间点告诉平台负责人查看 console 日志"), ctx);
             });
-            config.requestLogger.http((ctx, _) -> logOutcome(ctx));
+            config.requestLogger.http((ctx, _) -> logOutcome(ctx, metrics));
             more.accept(config);
         });
     }
@@ -111,6 +132,14 @@ public final class WebServer
     private static void fail(ApiException e, Context ctx)
     {
         Router.write(ctx, e.toResponse());
+        if (isApiV1(ctx.path())) {
+            ctx.header("Cache-Control", "no-store");
+        }
+    }
+
+    private static boolean isApiV1(String path)
+    {
+        return path != null && (path.startsWith("/api/v1/") || "/api/v1".equals(path));
     }
 
     /** Javalin's own refusals (no route, wrong method, body too large) in the console's error format. */
@@ -128,9 +157,12 @@ public final class WebServer
         };
     }
 
-    private static void logOutcome(Context ctx)
+    private static void logOutcome(Context ctx, ConsoleMetrics metrics)
     {
         int status = ctx.statusCode();
+        if (metrics != null) {
+            metrics.recordHttp(status);
+        }
         if (status < 400) {
             return;
         }

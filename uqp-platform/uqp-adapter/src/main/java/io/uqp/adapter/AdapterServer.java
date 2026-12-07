@@ -116,6 +116,7 @@ public final class AdapterServer
     static final long LATER_RECANCEL_MS = 60_000L;
     static final int DEFAULT_SPARK_RUN_TIME_SEC = 3 * 3600;
     static final int DEFAULT_DB_RUN_TIME_SEC = 60;
+    static final long DEFAULT_RETENTION_MS = 15_000L;
     /** Safety caps for database queries whose request carries no guard rule. */
     static final long DEFAULT_DB_MAX_ROWS = 50_000L;
     static final long DEFAULT_DB_MAX_BYTES = 50L << 20;
@@ -236,7 +237,7 @@ public final class AdapterServer
                 longEnv("UQP_IDLE_TIMEOUT_SEC", 300) * 1_000,
                 // LLD §5.3: drain_timeout_sec, 1800 s for spark-adapter and 120 s for db-adapter
                 longEnv("UQP_DRAIN_TIMEOUT_SEC", spark ? 1_800 : 120) * 1_000,
-                60_000L,
+                Math.max(0L, longEnv("UQP_SESSION_RETENTION_MS", DEFAULT_RETENTION_MS)),
                 Long.parseLong(env("UQP_RESULT_CACHE_MAX_BYTES", Long.toString(Runtime.getRuntime().maxMemory() / 8))),
                 longEnv("UQP_PRE_DRAIN_GRACE_SEC", 10) * 1_000);
 
@@ -251,20 +252,23 @@ public final class AdapterServer
                     url,
                     secretFile(Path.of(env("UQP_SCS_TOKEN_FILE", "/etc/uqp/scs-token/token")), "Spark Connect token"),
                     longEnv("UQP_ARROW_MEMORY_MB", 128) << 20,
-                    caFile.isBlank() ? null : Path.of(caFile));
+                    caFile.isBlank() ? null : Path.of(caFile),
+                    maxConcurrency);
             connections = cid -> new ConnectionCache.ConnectionSpec(cid, usage, "SPARK", "", url, "", "", 0);
         }
         else {
             // LLD §5.5: credentials per (cid, usage) from the console over HTTPS, with this adapter's internal token
             String consoleUrl = env("UQP_CONSOLE_URL", "https://uqp-console.uqp.svc.cluster.local:8443");
+            JdbcQueryDriver jdbcDriver = new JdbcQueryDriver(serving, maxConcurrency, Boolean.parseBoolean(env("UQP_JDBC_RESOURCE_TRACE_ENABLED", "false")));
             connectionCache = new ConnectionCache(
                     consoleUrl,
                     usage,
                     secretFile(Path.of(env("UQP_INTERNAL_API_TOKEN_FILE", "/etc/uqp/internal-api/token")), "internal API token"),
                     ConnectionCache.httpClient(consoleUrl, Path.of(env("UQP_CA_CERT_FILE", "/etc/uqp/ca/ca.crt"))),
                     Duration.ofSeconds(longEnv("UQP_CONN_REFRESH_SEC", 60)),
-                    settings.adapterGroup());
-            driver = new JdbcQueryDriver(serving, maxConcurrency, Boolean.parseBoolean(env("UQP_JDBC_RESOURCE_TRACE_ENABLED", "false")));
+                    settings.adapterGroup(),
+                    jdbcDriver::evict);
+            driver = jdbcDriver;
             connections = connectionCache::getOrFetch;
         }
 
@@ -355,6 +359,7 @@ public final class AdapterServer
             config.routes.get(EXECUTING_ROUTE, this::page);
             config.routes.head(EXECUTING_ROUTE, this::heartbeat);
             config.routes.delete(EXECUTING_ROUTE, this::cancel);
+            config.routes.post("/internal/v1/queries/{queryId}/cancel", this::adminCancel);
 
             config.routes.exception(NotFoundResponse.class, (e, ctx) -> {
                 // a malformed nextUri is an unknown query to the caller
@@ -502,15 +507,36 @@ public final class AdapterServer
         long syncWaitMs = Math.min(Math.max(0, parseLong(props.get("uqp_sync_wait_ms"), 200)), MAX_SYNC_WAIT_MS);
         Page first = session.page(0, syncWaitMs).page();
         if (first.terminal()) {
-            // the whole result fits in the submit response
-            removeSession(session);
+            // The whole result fits in the submit response (no nextUri). Free cached page bytes now,
+            // and keep the session in the map only while the driver is still running so reap can retry cancel.
+            session.close(System.currentTimeMillis());
+            if (!session.isDriverRunning()) {
+                removeSession(session);
+            }
+            else {
+                session.removeWhenDriverFinishes();
+                if (!session.isDriverRunning()) {
+                    removeSession(session);
+                }
+            }
         }
         sendResults(ctx, session, first);
     }
 
     private boolean resultCacheFull()
     {
+        if (cachedResultBytes.get() < settings.resultCacheMaxBytes()) {
+            return false;
+        }
+        evictClosedLastPages();
         return cachedResultBytes.get() >= settings.resultCacheMaxBytes();
+    }
+
+    private void evictClosedLastPages()
+    {
+        for (QuerySession s : sessions.values()) {
+            s.evictLastPageIfClosed();
+        }
     }
 
     private void sendFull(Context ctx, String message, CounterDataPoint rejections)
@@ -566,7 +592,21 @@ public final class AdapterServer
                 PAGE_MAX_BYTES,
                 PAGE_MAX_BYTES,
                 cachedResultBytes,
-                s -> audit.publishAsync(queryId, completedRecord(s), workers, auditHandedOff));
+                s -> {
+                    boolean handedOff = false;
+                    try {
+                        audit.publishAsync(queryId, completedRecord(s), workers, auditHandedOff);
+                        handedOff = true;
+                    }
+                    catch (Throwable t) {
+                        log.warn("Failed to hand off terminal audit record for query {}", queryId, t);
+                    }
+                    finally {
+                        if (!handedOff) {
+                            auditHandedOff.complete(null);
+                        }
+                    }
+                });
         QueryEngineDriver.ExecutionRequest request = new QueryEngineDriver.ExecutionRequest(
                 queryId, cid, catalog, schema, sql, params, user, workload, readOnly, maxRunTimeSec, maxRows);
         // Credential refresh may overlap a drain. Publish the session and start its worker
@@ -616,11 +656,22 @@ public final class AdapterServer
             session.fail("ADAPTER_ERROR", messageOf(t));
         }
         finally {
-            // no-op unless the driver returned without an outcome
-            session.fail("ADAPTER_ERROR", "执行引擎没有返回结果");
-            session.driverFinished();
-            // One permit covers both the engine call and one producer.send, including a wait for Kafka buffer space.
-            auditHandedOff.thenRun(permit::release);
+            try {
+                // no-op unless the driver returned without an outcome
+                session.fail("ADAPTER_ERROR", "执行引擎没有返回结果");
+            }
+            catch (Throwable t) {
+                log.warn("Failed to finalize query {}", session.queryId, t);
+                auditHandedOff.complete(null);
+            }
+            finally {
+                session.driverFinished();
+                if (session.shouldRemoveAfterDriver()) {
+                    removeSession(session);
+                }
+                // One permit covers both the engine call and one producer.send, including a wait for Kafka buffer space.
+                auditHandedOff.thenRun(permit::release);
+            }
         }
     }
 
@@ -689,6 +740,29 @@ public final class AdapterServer
         }
         session.close(now);
         ctx.status(204);
+    }
+
+    private void adminCancel(Context ctx)
+            throws IOException
+    {
+        DecodedJWT jwt = ctx.attribute(FORWARD_JWT);
+        if (jwt == null || !"uqp-gateway".equals(jwt.getSubject())) {
+            sendError(ctx, 403, "FORBIDDEN", "只有分析网关转发凭据可以强制终止查询");
+            return;
+        }
+        String queryId = ctx.pathParam("queryId");
+        QuerySession session = sessions.get(queryId);
+        if (session == null) {
+            sendJson(ctx, 200, Map.of("canceled", false, "queryId", queryId, "reason", "NOT_FOUND"));
+            return;
+        }
+        long now = System.currentTimeMillis();
+        boolean terminated = session.terminate("ADMIN_CANCELED", "查询已被平台管理员终止");
+        if (terminated) {
+            cancelEngineWork(session, now);
+        }
+        session.close(now);
+        sendJson(ctx, 200, Map.of("canceled", true, "queryId", queryId, "terminated", terminated));
     }
 
     /** Cancels engine work in the background so the caller never waits on the database or Spark. */

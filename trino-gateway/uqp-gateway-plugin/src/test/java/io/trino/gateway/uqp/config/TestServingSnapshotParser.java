@@ -24,6 +24,7 @@ import io.trino.gateway.uqp.config.UqpModels.ServingAccount;
 import io.trino.gateway.uqp.config.UqpModels.ServingDataSource;
 import io.trino.gateway.uqp.config.UqpModels.ServingGuardRule;
 import io.trino.gateway.uqp.config.UqpModels.ServingSnapshot;
+import io.trino.gateway.uqp.config.UqpModels.TenantGatewayMeta;
 import org.junit.jupiter.api.Test;
 
 import java.util.List;
@@ -87,6 +88,44 @@ class TestServingSnapshotParser
         assertThat(snap.guardRules()).containsOnly(
                 Map.entry("48", new ServingGuardRule(15, 10_000L, 20_971_520L, 16)),
                 Map.entry("*", new ServingGuardRule(5, null, null, 4)));
+        // Backward compatibility: snapshots without tenant / dedicatedGateways default cleanly
+        assertThat(snap.serviceAccounts().get("svc_web_portal").tenant()).isEqualTo("public");
+        assertThat(snap.dedicatedGateways()).isEmpty();
+    }
+
+    @Test
+    void parsesAccountTenantsAndDedicatedGateways()
+            throws Exception
+    {
+        ObjectNode root = (ObjectNode) MAPPER.readTree(CONSOLE_SNAPSHOT);
+        ObjectNode accounts = root.withObjectProperty("serviceAccounts");
+        accounts.putObject("svc_bi_web").put("status", "ACTIVE").put("workload", "SERVING").put("tenant", "bi");
+        accounts.putObject("svc_blank_tenant").put("status", "ACTIVE").put("workload", "SERVING").put("tenant", "  ");
+        ObjectNode dedicated = root.putObject("dedicatedGateways");
+        dedicated.putObject("bi").put("gatewayName", "uqp-gw-serving-bi").put("endpointUrl", "https://serving-bi.uqp.local:8443");
+        dedicated.putObject("risk").put("endpointUrl", "https://serving-risk.uqp.local:8443");
+        dedicated.putObject("bad_empty").put("gatewayName", "gw-bad").put("endpointUrl", " ");
+        dedicated.put("bad_shape", "not-an-object");
+
+        Parsed parsed = ServingSnapshotParser.parse(root.toString());
+        ServingSnapshot snap = parsed.snapshot();
+        assertThat(snap.serviceAccounts().get("svc_web_portal")).isEqualTo(new ServingAccount("ACTIVE", "SERVING", "public"));
+        assertThat(snap.serviceAccounts().get("svc_bi_web")).isEqualTo(new ServingAccount("ACTIVE", "SERVING", "bi"));
+        assertThat(snap.serviceAccounts().get("svc_blank_tenant")).isEqualTo(new ServingAccount("ACTIVE", "SERVING", "public"));
+        assertThat(snap.dedicatedGateways()).containsOnly(
+                Map.entry("bi", new TenantGatewayMeta("bi", "serving", "uqp-gw-serving-bi", "https://serving-bi.uqp.local:8443")),
+                Map.entry("risk", new TenantGatewayMeta("risk", "serving", "", "https://serving-risk.uqp.local:8443")));
+        assertThat(parsed.problems()).hasSize(2)
+                .anyMatch(p -> p.startsWith("dedicatedGateways.bad_empty"))
+                .anyMatch(p -> p.startsWith("dedicatedGateways.bad_shape"));
+
+        // Explicit null dedicatedGateways is treated as absent (rolling-upgrade safe)
+        Parsed nullDedicated = ServingSnapshotParser.parse(with("dedicatedGateways", null));
+        assertThat(nullDedicated.problems()).isEmpty();
+        assertThat(nullDedicated.snapshot().dedicatedGateways()).isEmpty();
+
+        // Non-object dedicatedGateways is rejected cleanly
+        assertInvalid(with("dedicatedGateways", List.of("bad")), "dedicatedGateways has the wrong type");
     }
 
     @Test
@@ -199,6 +238,10 @@ class TestServingSnapshotParser
         assertThat(snap.serviceAccounts()).isEmpty();
         assertThat(snap.datasources()).isEmpty();
         assertThat(snap.guardRules()).isEmpty();
+        assertThat(snap.dedicatedGateways()).isEmpty();
+
+        ServingSnapshot snap10 = new ServingSnapshot(null, null, null, null, null, null, null, null, null, null);
+        assertThat(snap10.dedicatedGateways()).isEmpty();
     }
 
     private static void assertInvalid(String json, String reason)

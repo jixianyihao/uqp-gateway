@@ -13,6 +13,8 @@
  */
 package io.trino.gateway.uqp.auth;
 
+import com.github.benmanes.caffeine.cache.Cache;
+import com.github.benmanes.caffeine.cache.Caffeine;
 import inet.ipaddr.AddressStringParameters.RangeParameters;
 import inet.ipaddr.IPAddress;
 import inet.ipaddr.IPAddressString;
@@ -31,6 +33,41 @@ public final class CidrMatcher
 {
     private static final IPAddressStringParameters PARSE_OPTIONS = parseOptions();
     private static final IPAddress IPV4_LOOPBACK = new IPAddressString("127.0.0.1", PARSE_OPTIONS).getAddress();
+    private static final ParsedIp IPV4_LOOPBACK_PARSED = new ParsedIp(IPV4_LOOPBACK.getBytes(), IPV4_LOOPBACK.toInetAddress());
+
+    private static final Cache<String, Optional<CidrBlock>> CIDR_CACHE = Caffeine.newBuilder()
+            .maximumSize(4_096)
+            .build();
+    private static final Cache<String, Optional<ParsedIp>> IP_CACHE = Caffeine.newBuilder()
+            .maximumSize(8_192)
+            .build();
+
+    private record ParsedIp(byte[] bytes, InetAddress inetAddress) {}
+
+    private record CidrBlock(byte[] network, int prefixLength, boolean matchAll)
+    {
+        boolean contains(byte[] address)
+        {
+            if (matchAll) {
+                return true;
+            }
+            if (address.length != network.length) {
+                return false;
+            }
+            int fullBytes = prefixLength >>> 3;
+            for (int i = 0; i < fullBytes; i++) {
+                if (address[i] != network[i]) {
+                    return false;
+                }
+            }
+            int remBits = prefixLength & 7;
+            if (remBits != 0) {
+                int mask = (0xFF << (8 - remBits)) & 0xFF;
+                return (address[fullBytes] & mask) == (network[fullBytes] & mask);
+            }
+            return true;
+        }
+    }
 
     private CidrMatcher() {}
 
@@ -69,12 +106,13 @@ public final class CidrMatcher
         if (cidrs == null || cidrs.isEmpty()) {
             return false;
         }
-        Optional<IPAddress> address = parseAddress(ip);
+        Optional<ParsedIp> address = parseAddressCached(ip);
         if (address.isEmpty()) {
             return false;
         }
+        byte[] addrBytes = address.get().bytes();
         for (String cidr : cidrs) {
-            if (matches(address.get(), cidr)) {
+            if (matches(addrBytes, cidr)) {
                 return true;
             }
         }
@@ -83,7 +121,8 @@ public final class CidrMatcher
 
     public static boolean matches(String ip, String cidr)
     {
-        return parseAddress(ip).map(address -> matches(address, cidr)).orElse(false);
+        Optional<ParsedIp> address = parseAddressCached(ip);
+        return address.isPresent() && matches(address.get().bytes(), cidr);
     }
 
     /**
@@ -92,7 +131,7 @@ public final class CidrMatcher
      */
     public static Optional<InetAddress> parseIp(String text)
     {
-        return parseAddress(text).map(IPAddress::toInetAddress);
+        return parseAddressCached(text).map(ParsedIp::inetAddress);
     }
 
     /**
@@ -100,14 +139,19 @@ public final class CidrMatcher
      */
     public static boolean isValidCidr(String text)
     {
-        return parseCidr(text).isPresent();
+        return parseCidrCached(text).isPresent();
     }
 
-    private static Optional<IPAddress> parseAddress(String text)
+    private static Optional<ParsedIp> parseAddressCached(String text)
     {
         if (text == null) {
             return Optional.empty();
         }
+        return IP_CACHE.get(text, CidrMatcher::parseAddress);
+    }
+
+    private static Optional<ParsedIp> parseAddress(String text)
+    {
         String trimmed = text.trim();
         // Jetty 12's getRemoteAddr() reports an IPv6 peer as "[2001:db8::1]"
         if (trimmed.length() > 2 && trimmed.charAt(0) == '[' && trimmed.charAt(trimmed.length() - 1) == ']') {
@@ -120,36 +164,43 @@ public final class CidrMatcher
         if (address.isIPv6()) {
             IPv6Address ipv6 = address.toIPv6();
             if (ipv6.isLoopback()) {
-                return Optional.of(IPV4_LOOPBACK);
+                return Optional.of(IPV4_LOOPBACK_PARSED);
             }
             if (ipv6.isIPv4Mapped()) {
-                return Optional.of(ipv6.getEmbeddedIPv4Address());
+                IPAddress v4 = ipv6.getEmbeddedIPv4Address();
+                return Optional.of(new ParsedIp(v4.getBytes(), v4.toInetAddress()));
             }
         }
-        return Optional.of(address);
+        return Optional.of(new ParsedIp(address.getBytes(), address.toInetAddress()));
     }
 
-    private static boolean matches(IPAddress address, String cidr)
+    private static boolean matches(byte[] addressBytes, String cidr)
     {
-        return parseCidr(cidr)
-                // A /0 entry (0.0.0.0/0 or ::/0) admits both address families
-                .map(block -> (block.isPrefixed() && block.getNetworkPrefixLength() == 0) || block.contains(address))
-                .orElse(false);
+        Optional<CidrBlock> block = parseCidrCached(cidr);
+        return block.isPresent() && block.get().contains(addressBytes);
+    }
+
+    private static Optional<CidrBlock> parseCidrCached(String text)
+    {
+        if (text == null) {
+            return Optional.empty();
+        }
+        return CIDR_CACHE.get(text, CidrMatcher::parseCidr);
     }
 
     /**
      * The CIDR as a block with its host bits ignored (10.1.2.3/8 is 10.0.0.0/8); a bare address is that one host.
      */
-    private static Optional<IPAddress> parseCidr(String text)
+    private static Optional<CidrBlock> parseCidr(String text)
     {
-        if (text == null) {
-            return Optional.empty();
-        }
         IPAddress cidr = new IPAddressString(text.trim(), PARSE_OPTIONS).getAddress();
         // Refused like the console does: a client's ::ffff:a.b.c.d is read as IPv4, so such an entry could never match
         if (cidr == null || (cidr.isIPv6() && cidr.toIPv6().isIPv4Mapped())) {
             return Optional.empty();
         }
-        return Optional.of(cidr.toPrefixBlock());
+        IPAddress block = cidr.toPrefixBlock();
+        boolean matchAll = block.isPrefixed() && block.getNetworkPrefixLength() == 0;
+        int prefixLength = block.isPrefixed() ? block.getNetworkPrefixLength() : block.getBitCount();
+        return Optional.of(new CidrBlock(block.getLower().getBytes(), prefixLength, matchAll));
     }
 }

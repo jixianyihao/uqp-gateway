@@ -19,6 +19,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.io.IOException;
+import java.sql.SQLException;
 import java.sql.Types;
 import java.util.ArrayList;
 import java.util.Comparator;
@@ -27,6 +28,7 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
@@ -169,7 +171,7 @@ public final class TrinoBackstopWriter
         public void requireEnvironment(String storedEnvironment)
         {
             if (!environment.equals(storedEnvironment)) {
-                throw new ApiException(409, "ENVIRONMENT_CHANGED", "集群 " + cluster + " 报告的 environment 为 " + environment
+                throw new ApiException(409, "ENVIRONMENT_CHANGED", "Trino Engine " + cluster + " 报告的 environment 为 " + environment
                         + "，请按实际环境重新保存兜底配置", "environment", Map.of());
             }
         }
@@ -181,15 +183,27 @@ public final class TrinoBackstopWriter
             return new Target(cluster, url, TrinoBackstop.parseEnvironment(info.environment(url)));
         }
         catch (IOException | IllegalArgumentException | ApiException e) {
-            throw new ApiException(502, "TRINO_UNREACHABLE", "读不到 Trino 集群 " + cluster + " 的 environment：" + e.getMessage());
+            throw new ApiException(502, "TRINO_UNREACHABLE", "读不到 Trino Engine " + cluster + " 的 environment：" + e.getMessage());
         }
     }
 
     public Target registeredTarget(Handle h, String cluster)
     {
-        String url = registeredUrl(h, cluster, false)
-                .orElseThrow(() -> ApiException.notFound("没有名为 " + cluster + " 的 Trino 集群，请先登记后端"));
+        String url = requireRegisteredUrl(h, cluster);
         return probe(cluster, url);
+    }
+
+    /** Reads the registered backend URL on a short handle, releases it, then probes {@code GET /v1/info}. */
+    public Target registeredTarget(String cluster)
+    {
+        String url = config.withHandle(h -> requireRegisteredUrl(h, cluster));
+        return probe(cluster, url);
+    }
+
+    public String requireRegisteredUrl(Handle h, String cluster)
+    {
+        return registeredUrl(h, cluster, false)
+                .orElseThrow(() -> ApiException.notFound("没有名为 " + cluster + " 的 Trino Engine，请先登记"));
     }
 
     private static Optional<String> registeredUrl(Handle h, String cluster, boolean lockRow)
@@ -203,23 +217,42 @@ public final class TrinoBackstopWriter
 
     public static void checkBinding(Handle h, Target target, boolean registering)
     {
-        // Only registration has no backend row yet. Prevent a conflicting insert during this short local write.
-        if (registering) {
-            h.execute("LOCK TABLE gateway_backend IN SHARE MODE");
+        // Only registration has no backend row yet. Serialize same-cluster registration with a short PostgreSQL
+        // transaction-scoped advisory lock (never a table lock on gateway_backend); skipped on H2/non-PostgreSQL.
+        if (registering && Sql.tableExists(h, "gateway_backend") && isPostgres(h)) {
+            Boolean locked = h.createQuery("SELECT pg_try_advisory_xact_lock(hashtext(:key))")
+                    .bind("key", "uqp-gateway-backend:" + target.cluster())
+                    .mapTo(Boolean.class)
+                    .one();
+            if (!Boolean.TRUE.equals(locked)) {
+                throw ApiException.conflict("BACKSTOP_BUSY", "Trino Engine " + target.cluster() + " 正在登记中，请稍后重试");
+            }
         }
         Optional<String> url = registeredUrl(h, target.cluster(), true);
         if (url.isEmpty() ? !registering : !target.url().equals(url.get())) {
-            throw ApiException.conflict("ENVIRONMENT_CHANGED", "集群 " + target.cluster() + " 的登记地址已变更，请重新读取后重试");
+            throw ApiException.conflict("ENVIRONMENT_CHANGED", "Trino Engine " + target.cluster() + " 的登记地址已变更，请重新读取后重试");
+        }
+    }
+
+    private static boolean isPostgres(Handle h)
+    {
+        try {
+            String product = h.getConnection().getMetaData().getDatabaseProductName();
+            return product != null && product.toLowerCase(Locale.ROOT).contains("postgresql");
+        }
+        catch (SQLException e) {
+            return false;
         }
     }
 
     /**
      * Writes the stored numbers of one cluster as its tree. The numbers are read after the lock is taken, so of two
-     * saves racing, the tree ends up with the numbers saved last.
+     * saves racing, the tree ends up with the numbers saved last. Never holds an open {@code uqp_gateway} transaction
+     * while executing remote {@code trino_rg} writes or outbound HTTP {@code /v1/info} probes.
      */
     public Outcome apply(String cluster)
     {
-        Target target = config.withHandle(h -> registeredTarget(h, cluster));
+        Target target = registeredTarget(cluster);
         return apply(target, false);
     }
 
@@ -231,21 +264,25 @@ public final class TrinoBackstopWriter
     private Outcome apply(Target target, boolean registering)
     {
         String cluster = target.cluster();
-        return config.inTransaction(ch -> rg.withHandle(h -> {
+        return rg.withHandle(h -> {
             lock(h);
             try {
-                checkBinding(ch, target, registering);
-                Cluster c = stored(ch, cluster, true).orElseThrow(() -> ApiException.notFound("Trino 集群 " + cluster + " 还没有兜底数值"));
-                if (c.parts().size() != Part.values().length || c.environment() == null) {
-                    throw ApiException.conflict("BACKSTOP_INCOMPLETE", "集群 " + cluster + " 的兜底配置不全或各层环境不一致，请重新保存");
-                }
-                target.requireEnvironment(c.environment());
-                Tree tree = TrinoBackstop.tree(c);
-                List<String> problems = TrinoBackstop.problems(tree);
-                if (!problems.isEmpty()) {
-                    throw new ApiException(400, "BACKSTOP_INVALID", "这些数值写进 Trino 后 Trino 会读不了，没有写入：" + String.join("；", problems),
-                            null, Map.of("problems", problems));
-                }
+                Tree tree = config.inTransaction(ch -> {
+                    checkBinding(ch, target, registering);
+                    Cluster c = stored(ch, cluster, true).orElseThrow(() -> ApiException.notFound("Trino Engine " + cluster + " 还没有兜底数值"));
+                    if (c.parts().size() != Part.values().length || c.environment() == null) {
+                        throw ApiException.conflict("BACKSTOP_INCOMPLETE", "Trino Engine " + cluster + " 的兜底配置不全或各层环境不一致，请重新保存");
+                    }
+                    target.requireEnvironment(c.environment());
+                    Tree built = TrinoBackstop.tree(c);
+                    List<String> problems = TrinoBackstop.problems(built);
+                    if (!problems.isEmpty()) {
+                        throw new ApiException(400, "BACKSTOP_INVALID", "这些数值写进 Trino 后 Trino 会读不了，没有写入：" + String.join("；", problems),
+                                null, Map.of("problems", problems));
+                    }
+                    return built;
+                });
+                // uqp_gateway transaction is closed before writing to Trino's resource-group database.
                 Outcome outcome = h.inTransaction(tx -> write(tx, cluster, tree));
                 log.info("Trino backstop of {} written to environment {}: {} inserted, {} updated, {} deleted",
                         cluster, tree.environment(), outcome.inserted(), outcome.updated(), outcome.deleted());
@@ -254,7 +291,7 @@ public final class TrinoBackstopWriter
             finally {
                 unlock(h);
             }
-        }));
+        });
     }
 
     /**
@@ -295,26 +332,27 @@ public final class TrinoBackstopWriter
             return Sync.OUT_OF_SYNC;
         }
         try {
-            Target target = config.withHandle(h -> registeredTarget(h, c.cluster()));
+            Target target = registeredTarget(c.cluster());
             if (!target.environment().equals(c.environment())) {
                 return Sync.OUT_OF_SYNC;
             }
-            return config.inTransaction(ch -> {
+            boolean matches = config.inTransaction(ch -> {
                 checkBinding(ch, target, false);
-                if (stored(ch, c.cluster(), true).filter(c::equals).isEmpty()) {
+                return stored(ch, c.cluster(), true).filter(c::equals).isPresent();
+            });
+            if (!matches) {
+                return Sync.UNKNOWN;
+            }
+            return rg.withHandle(h -> {
+                if (!tablesExist(h)) {
                     return Sync.UNKNOWN;
                 }
-                return rg.withHandle(h -> {
-                    if (!tablesExist(h)) {
-                        return Sync.UNKNOWN;
-                    }
-                    List<CurrentGroup> groups = loadGroups(h, c.environment(), false);
-                    if (groups.isEmpty()) {
-                        return Sync.NOT_WRITTEN;
-                    }
-                    Plan plan = plan(groups, loadSelectors(h, c.environment(), false), TrinoBackstop.tree(c));
-                    return plan.isEmpty() ? Sync.IN_SYNC : Sync.OUT_OF_SYNC;
-                });
+                List<CurrentGroup> groups = loadGroups(h, c.environment(), false);
+                if (groups.isEmpty()) {
+                    return Sync.NOT_WRITTEN;
+                }
+                Plan plan = plan(groups, loadSelectors(h, c.environment(), false), TrinoBackstop.tree(c));
+                return plan.isEmpty() ? Sync.IN_SYNC : Sync.OUT_OF_SYNC;
             });
         }
         catch (RuntimeException e) {
@@ -357,7 +395,7 @@ public final class TrinoBackstopWriter
         int shared = tx.createQuery("SELECT COUNT(*) FROM " + table("resource_groups") + " WHERE environment IS NULL").mapTo(Integer.class).one();
         if (shared > 0) {
             throw ApiException.conflict("TRINO_RG_SHARED_ROWS",
-                    "Trino 资源组库里有 " + shared + " 个不分集群的组（environment 为空），它们会混进每个集群的配置。请先删掉这些行，再写入");
+                    "Trino 资源组库里有 " + shared + " 个不分 Trino Engine 的组（environment 为空），它们会混进每个 Trino Engine 的配置。请先删掉这些行，再写入");
         }
         String env = tree.environment();
         List<CurrentGroup> groups = loadGroups(tx, env, true);

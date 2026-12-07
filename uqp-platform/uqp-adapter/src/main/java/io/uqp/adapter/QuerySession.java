@@ -75,11 +75,14 @@ final class QuerySession
     private String errorMessage;
     private long endTimeMs;
     private Page lastPage;
+    private long lastToken = -1;
+    private boolean lastPageTerminal;
     private long closedAtMs;
 
     private volatile List<ColumnDef> columns = List.of();
     private volatile long lastAccessedMs;
     private volatile boolean driverRunning = true;
+    private volatile boolean removeAfterDriver;
     private volatile long cpuTimeMs;
     private volatile long cancelSentAtMs;
     private volatile int cancelsSent;
@@ -161,7 +164,9 @@ final class QuerySession
                 return true;
             }
         }
-        fail("EXCEEDED_RESULT_LIMIT", guardMessage);
+        if (fail("EXCEEDED_RESULT_LIMIT", guardMessage)) {
+            cancelSent(System.currentTimeMillis());
+        }
         return false;
     }
 
@@ -265,10 +270,10 @@ final class QuerySession
             if (lastPage != null && token == lastPage.token()) {
                 return new PageResult(PageStatus.OK, lastPage);
             }
-            if (lastPage != null && token < lastPage.token()) {
+            if (lastToken >= 0 && token <= lastToken) {
                 return new PageResult(PageStatus.GONE, null);
             }
-            long expected = lastPage == null ? 0 : (lastPage.terminal() ? -1 : lastPage.token() + 1);
+            long expected = lastToken < 0 ? 0 : (lastPageTerminal ? -1 : lastToken + 1);
             if (token != expected) {
                 return new PageResult(PageStatus.NOT_FOUND, null);
             }
@@ -301,6 +306,8 @@ final class QuerySession
         // The new page's rows were already counted on offer. Only the previous retry page expires.
         adjustCachedBytes(-lastPageBytes);
         lastPageBytes = bytes;
+        lastToken = token;
+        lastPageTerminal = terminal;
         lastPage = new Page(token, rows, terminal, terminal ? state : State.RUNNING, errorName, errorMessage);
         lastAccessedMs = System.currentTimeMillis();
         if (terminal && closedAtMs == 0) {
@@ -315,14 +322,28 @@ final class QuerySession
         lastAccessedMs = System.currentTimeMillis();
     }
 
-    /** The client is done with the query: free the buffer and start the retention clock. */
+    /** The client is done with the query: free the buffer and cached retry page, and start the retention clock. */
     synchronized void close(long nowMs)
     {
         if (closedAtMs == 0) {
             closedAtMs = nowMs;
         }
         clearBuffer();
+        clearLastPage();
         notifyAll();
+    }
+
+    /** Releases the cached retry page from an already-closed or terminal session to relieve cache pressure. */
+    synchronized long evictLastPageIfClosed()
+    {
+        if (closedAtMs == 0 && (lastPage == null || !lastPage.terminal())) {
+            return 0;
+        }
+        long freed = lastPageBytes;
+        if (freed > 0 || lastPage != null) {
+            clearLastPage();
+        }
+        return freed;
     }
 
     private void clearBuffer()
@@ -330,6 +351,13 @@ final class QuerySession
         adjustCachedBytes(-bufferBytes);
         buffer.clear();
         bufferBytes = 0;
+    }
+
+    private void clearLastPage()
+    {
+        adjustCachedBytes(-lastPageBytes);
+        lastPageBytes = 0;
+        lastPage = null;
     }
 
     /** A request that already holds this session may still finish after removal. */
@@ -371,6 +399,16 @@ final class QuerySession
     boolean isDriverRunning()
     {
         return driverRunning;
+    }
+
+    void removeWhenDriverFinishes()
+    {
+        removeAfterDriver = true;
+    }
+
+    boolean shouldRemoveAfterDriver()
+    {
+        return removeAfterDriver;
     }
 
     /** Running, or finished with a final page the client has not fetched yet. */

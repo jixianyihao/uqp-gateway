@@ -25,6 +25,7 @@ import java.util.Map;
  */
 public record UqpConfig(
         Mode mode,
+        String ownerTenant,
         String ssoIntrospectionUrl,
         Duration ssoTimeout,
         String ssoAudience,
@@ -65,6 +66,16 @@ public record UqpConfig(
         int trinoRoutingSelectorCanaryPercent,
         String gatewayInstanceId)
 {
+    public UqpConfig
+    {
+        ownerTenant = (ownerTenant == null || ownerTenant.isBlank()) ? "" : ownerTenant.trim();
+    }
+
+    public boolean isDedicated()
+    {
+        return ownerTenant != null && !ownerTenant.isEmpty();
+    }
+
     public enum Mode
     {
         ANALYTIC,
@@ -84,6 +95,7 @@ public record UqpConfig(
         String podName = System.getenv("POD_NAME");
         return new UqpConfig(
                 c.getMode(),
+                c.getOwnerTenant() == null ? "" : c.getOwnerTenant().trim(),
                 c.getSsoIntrospectionUrl().trim(),
                 toJava(c.getSsoTimeout()),
                 c.getSsoAudience().trim(),

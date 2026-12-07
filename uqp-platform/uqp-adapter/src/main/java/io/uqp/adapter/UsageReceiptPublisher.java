@@ -23,6 +23,7 @@ import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 
 /** Independent copies of terminal Adapter resource metrics. The landing service acknowledges durable writes. */
 final class UsageReceiptPublisher
@@ -38,15 +39,17 @@ final class UsageReceiptPublisher
     private final boolean logEnabled;
     private final URI endpoint;
     private final Path tokenFile;
+    private final AtomicReference<String> lastValidToken;
     private final HttpClient http;
     private final ThreadPoolExecutor workers;
     private final AtomicLong failures = new AtomicLong();
 
-    private UsageReceiptPublisher(boolean logEnabled, URI endpoint, Path tokenFile, HttpClient http)
+    private UsageReceiptPublisher(boolean logEnabled, URI endpoint, Path tokenFile, String initialToken, HttpClient http)
     {
         this.logEnabled = logEnabled;
         this.endpoint = endpoint;
         this.tokenFile = tokenFile;
+        this.lastValidToken = new AtomicReference<>(initialToken);
         this.http = http;
         this.workers = http == null ? null : new ThreadPoolExecutor(4, 4, 0, TimeUnit.SECONDS,
                 new ArrayBlockingQueue<>(512), Thread.ofPlatform().daemon(true).name("uqp-usage-receipt-", 0).factory());
@@ -54,14 +57,14 @@ final class UsageReceiptPublisher
 
     static UsageReceiptPublisher disabled()
     {
-        return new UsageReceiptPublisher(false, null, null, null);
+        return new UsageReceiptPublisher(false, null, null, null, null);
     }
 
     static UsageReceiptPublisher configure(boolean logEnabled, String url, String tokenPath, String caPath)
             throws IOException
     {
         if (url.isBlank()) {
-            return new UsageReceiptPublisher(logEnabled, null, null, null);
+            return new UsageReceiptPublisher(logEnabled, null, null, null, null);
         }
         URI endpoint = URI.create(url);
         if (!"https".equalsIgnoreCase(endpoint.getScheme()) || endpoint.getHost() == null
@@ -72,7 +75,7 @@ final class UsageReceiptPublisher
             throw new IllegalArgumentException("UQP_USAGE_RECEIPT_TOKEN_FILE is required with UQP_USAGE_RECEIPT_URL");
         }
         Path tokenFile = Path.of(tokenPath);
-        readToken(tokenFile);
+        String initialToken = readToken(tokenFile);
         HttpClient.Builder client = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(3));
         if (!caPath.isBlank()) {
             try {
@@ -82,7 +85,28 @@ final class UsageReceiptPublisher
                 throw new IOException("Invalid usage receipt CA bundle", e);
             }
         }
-        return new UsageReceiptPublisher(logEnabled, endpoint, tokenFile, client.build());
+        return new UsageReceiptPublisher(logEnabled, endpoint, tokenFile, initialToken, client.build());
+    }
+
+    private String resolveToken()
+            throws IOException
+    {
+        try {
+            String current = readToken(tokenFile);
+            lastValidToken.set(current);
+            return current;
+        }
+        catch (IOException | RuntimeException e) {
+            String fallback = lastValidToken.get();
+            if (fallback != null && !fallback.isEmpty()) {
+                log.warn("Cannot re-read usage receipt token file {}; using last valid token: {}", tokenFile, e.toString());
+                return fallback;
+            }
+            if (e instanceof IOException ioe) {
+                throw ioe;
+            }
+            throw new IOException("Cannot read usage receipt token file", e);
+        }
     }
 
     private static String readToken(Path path) throws IOException
@@ -127,7 +151,7 @@ final class UsageReceiptPublisher
                 try {
                     HttpRequest request = HttpRequest.newBuilder(endpoint).timeout(Duration.ofSeconds(15))
                             .header("Content-Type", "application/json")
-                            .header("Authorization", "Bearer " + readToken(tokenFile))
+                            .header("Authorization", "Bearer " + resolveToken())
                             .POST(HttpRequest.BodyPublishers.ofString(receipt, StandardCharsets.UTF_8)).build();
                     var response = http.send(request, HttpResponse.BodyHandlers.ofInputStream());
                     // The acknowledgement is in the headers. A stalled error response body must not occupy this worker.

@@ -40,16 +40,18 @@ spec:
         app: uqp-spark-adapter
         uqp.io/adapter-controller: deployment
     spec:
+      automountServiceAccountToken: false
       terminationGracePeriodSeconds: 1860   # LLD 8.2: the drain below plus a minute
       securityContext:
         runAsNonRoot: true
         runAsUser: 10001
         runAsGroup: 10001
+        fsGroup: 10001
         seccompProfile:
           type: RuntimeDefault
       containers:
         - name: adapter
-          image: uqp-adapter:local   # tag set by deploy.ps1
+          image: uqp-adapter:local   # tag set by deploy.sh
           imagePullPolicy: IfNotPresent
           env:
             - name: POD_NAME
@@ -74,8 +76,8 @@ spec:
               value: "sc://uqp-spark-connect.uqp.svc.cluster.local:15002"
             - name: UQP_ARROW_MEMORY_MB   # off-heap memory for decoding result batches of all running queries
               value: "96"
-            - name: JAVA_TOOL_OPTIONS   # heap 55% of the limit; the rest holds Arrow batches and gRPC buffers
-              value: "-XX:MaxRAMPercentage=55.0"
+            - name: JAVA_TOOL_OPTIONS   # heap 50% of the 768Mi limit; the rest holds Arrow batches and gRPC buffers
+              value: "-XX:InitialRAMPercentage=30.0 -XX:MaxRAMPercentage=50.0 -XX:MaxGCPauseMillis=100 -XX:MaxDirectMemorySize=128m"
             - name: UQP_KAFKA_BOOTSTRAP_SERVERS
               value: "uqp-kafka.uqp.svc.cluster.local:9092"
             - name: UQP_AUDIT_TOPIC
@@ -112,10 +114,10 @@ spec:
           resources:
             requests:
               cpu: 100m
-              memory: 384Mi
+              memory: 512Mi
             limits:
-              cpu: 500m
-              memory: 640Mi   # 8 concurrent 100,000-row queries peaked at about 500 MiB in tests
+              cpu: "1"
+              memory: 768Mi   # 8 concurrent 100,000-row queries peaked at about 500 MiB in tests
       volumes:
         - name: tmp
           emptyDir:
@@ -123,6 +125,8 @@ spec:
         - name: gateway-keys
           secret:
             secretName: uqp-forward-sign-public
+            defaultMode: 0440
         - name: scs-token
           secret:
             secretName: uqp-scs-token
+            defaultMode: 0440

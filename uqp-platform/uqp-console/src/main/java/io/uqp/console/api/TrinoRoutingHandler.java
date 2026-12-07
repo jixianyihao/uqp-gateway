@@ -8,6 +8,7 @@ import io.uqp.console.http.ApiException;
 import io.uqp.console.http.Json;
 import io.uqp.console.http.Request;
 import io.uqp.console.http.Router;
+import io.uqp.console.http.SafeOutboundHttp;
 import io.uqp.console.policy.QuotaOverride;
 import io.uqp.console.policy.ResourceGroup;
 import io.uqp.console.policy.ResourceGroupMatcher;
@@ -45,6 +46,8 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.Semaphore;
+import java.util.concurrent.TimeUnit;
 
 import static io.uqp.console.http.Router.Access.ADMIN;
 import static io.uqp.console.http.Router.Access.PLATFORM_ADMIN;
@@ -58,6 +61,8 @@ import static io.uqp.console.http.Router.Access.PLATFORM_ADMIN;
 public final class TrinoRoutingHandler
 {
     static final String TARGET = "trino-routing-policy";
+    static final int MAX_EXTERNAL_RESPONSE_BYTES = 256 * 1024;
+    static final int MAX_CONCURRENT_EXTERNAL_CALLS = 4;
 
     private record PolicyInput(
             @NotBlank(message = "路由策略模式不能为空")
@@ -129,6 +134,7 @@ public final class TrinoRoutingHandler
     private final HttpClient http;
     private final ZoneOffset dayOffset;
     private final Clock clock;
+    private final Semaphore externalCallPermits = new Semaphore(MAX_CONCURRENT_EXTERNAL_CALLS);
 
     public TrinoRoutingHandler(
             Jdbi jdbi,
@@ -141,7 +147,9 @@ public final class TrinoRoutingHandler
         this.jdbi = jdbi;
         this.audit = audit;
         this.directory = directory;
-        this.http = http == null ? HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(3)).build() : http;
+        this.http = http == null
+                ? HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(3)).followRedirects(HttpClient.Redirect.NEVER).build()
+                : http;
         this.dayOffset = dayOffset == null ? ZoneOffset.ofHours(8) : dayOffset;
         this.clock = clock == null ? Clock.systemUTC() : clock;
     }
@@ -211,10 +219,14 @@ public final class TrinoRoutingHandler
     {
         JsonNode body = req.json();
         DryRunInput in = Validation.bind(body, DryRunInput.class);
+        Validation.requireSafeAccount("account", in.account());
         ConsoleUser user = req.user();
         if (in.externalUrlOverride() != null && !in.externalUrlOverride().isBlank()) {
             user.requirePlatformAdmin("自定义外部路由服务地址试算");
             validateHttpUrl("externalUrlOverride", in.externalUrlOverride().trim());
+        }
+        if (in.timeoutMsOverride() != null) {
+            user.requirePlatformAdmin("自定义外部路由超时时间试算");
         }
         Instant now = clock.instant();
         DryRunFacts facts = jdbi.withHandle(h -> {
@@ -249,7 +261,7 @@ public final class TrinoRoutingHandler
         Set<String> dataRoles = fetchDataRoles(in.account(), warnings);
         String tenantId = TenantResolver.resolve(facts.tenancy(), in.account(), service, deptPath);
         if (!user.canSee(tenantId)) {
-            throw ApiException.forbidden("NOT_YOUR_TENANT", in.account() + " 属于租户 " + tenantId + "，你无权试算该租户的路由决策");
+            throw ApiException.forbidden("NOT_YOUR_TENANT", "你无权试算该账号的路由决策");
         }
         Tenant tenant = facts.tenantsById().get(tenantId);
         List<String> allowedGroups = tenant == null ? List.of() : tenant.trinoGroups();
@@ -290,7 +302,7 @@ public final class TrinoRoutingHandler
         return out;
     }
 
-    private Map<String, Object> simulateExternal(
+    Map<String, Object> simulateExternal(
             String url,
             int timeoutMs,
             String account,
@@ -309,37 +321,62 @@ public final class TrinoRoutingHandler
             res.put("effectiveRoutingGroup", staticTrinoGroup);
             res.put("changed", false);
             res.put("guardrailStatus", "SKIPPED");
-            res.put("guardrailReason", "未配置外部路由服务地址，继续使用静态转发组（或内置 MVEL 文件规则）");
+            res.put("guardrailReason", "未配置外部路由服务地址，继续使用静态路由组（或内置 MVEL 文件规则）");
             return res;
         }
         res.put("attempted", true);
-        Map<String, Object> headers = new LinkedHashMap<>();
-        headers.put("X-Trino-User", List.of(account));
-        if (staticTrinoGroup != null) {
-            headers.put("X-Trino-Routing-Group", List.of(staticTrinoGroup));
+        URI targetUri;
+        try {
+            targetUri = URI.create(url);
+            SafeOutboundHttp.validateOutboundUri(targetUri);
         }
-        headers.put("X-Uqp-Tenant", List.of(tenantId));
-        if (rgName != null) {
-            headers.put("X-Uqp-Resource-Group", List.of(rgName));
+        catch (IllegalArgumentException e) {
+            res.put("latencyMs", 0L);
+            res.put("effectiveRoutingGroup", staticTrinoGroup);
+            res.put("changed", false);
+            res.put("guardrailStatus", "FALLBACK_ERROR");
+            res.put("guardrailReason", "外部路由地址未通过安全校验，安全回退到静态路由组");
+            return res;
         }
-        headers.put("X-Uqp-Workload", List.of(workload));
-        headers.put("X-Uqp-Vip-Tier", List.of(vipTier));
-        headers.put("X-Uqp-Allowed-Groups", List.of(String.join(",", allowedGroups)));
 
-        Map<String, Object> payload = new LinkedHashMap<>();
-        payload.put("trinoRequestUser", Map.of("user", account));
-        payload.put("routingGroupHeader", staticTrinoGroup);
-        payload.put("queryText", sql == null ? "" : sql);
-        payload.put("headers", headers);
-
+        boolean acquired = false;
         long started = System.nanoTime();
         try {
-            HttpRequest request = HttpRequest.newBuilder(URI.create(url))
+            acquired = externalCallPermits.tryAcquire(500, TimeUnit.MILLISECONDS);
+            if (!acquired) {
+                res.put("latencyMs", 0L);
+                res.put("effectiveRoutingGroup", staticTrinoGroup);
+                res.put("changed", false);
+                res.put("guardrailStatus", "FALLBACK_ERROR");
+                res.put("guardrailReason", "外部路由试算并发已达上限，请稍后再试");
+                return res;
+            }
+            Map<String, Object> queryProps = new LinkedHashMap<>();
+            queryProps.put("body", sql == null ? "" : sql);
+            Map<String, Object> payload = new LinkedHashMap<>();
+            payload.put("trinoQueryProperties", queryProps);
+            payload.put("trinoRequestUser", Map.of("user", account));
+            payload.put("remoteUser", account);
+            payload.put("requestURI", "/v1/statement");
+
+            HttpRequest.Builder reqBuilder = HttpRequest.newBuilder(targetUri)
                     .timeout(Duration.ofMillis(timeoutMs))
                     .header("Content-Type", "application/json")
+                    .header("X-Trino-User", account)
+                    .header("X-Uqp-Tenant", tenantId)
+                    .header("X-Uqp-Workload", workload)
+                    .header("X-Uqp-Vip-Tier", vipTier)
+                    .header("X-Uqp-Allowed-Groups", String.join(",", allowedGroups));
+            if (staticTrinoGroup != null) {
+                reqBuilder.header("X-Trino-Routing-Group", staticTrinoGroup);
+            }
+            if (rgName != null) {
+                reqBuilder.header("X-Uqp-Resource-Group", rgName);
+            }
+            HttpRequest request = reqBuilder
                     .POST(HttpRequest.BodyPublishers.ofString(Json.write(payload), StandardCharsets.UTF_8))
                     .build();
-            HttpResponse<String> response = http.send(request, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+            HttpResponse<String> response = http.send(request, SafeOutboundHttp.boundedString(MAX_EXTERNAL_RESPONSE_BYTES));
             long latencyMs = (System.nanoTime() - started) / 1_000_000L;
             res.put("latencyMs", latencyMs);
             res.put("httpStatus", response.statusCode());
@@ -347,7 +384,7 @@ public final class TrinoRoutingHandler
                 res.put("effectiveRoutingGroup", staticTrinoGroup);
                 res.put("changed", false);
                 res.put("guardrailStatus", "FALLBACK_ERROR");
-                res.put("guardrailReason", "外部路由返回 HTTP " + response.statusCode() + "，安全回退到静态转发组");
+                res.put("guardrailReason", "外部路由返回 HTTP " + response.statusCode() + "，安全回退到静态路由组");
                 return res;
             }
             JsonNode json = Json.tryParse(response.body());
@@ -355,19 +392,19 @@ public final class TrinoRoutingHandler
                 res.put("effectiveRoutingGroup", staticTrinoGroup);
                 res.put("changed", false);
                 res.put("guardrailStatus", "FALLBACK_ERROR");
-                res.put("guardrailReason", "外部路由返回非 JSON 响应，安全回退到静态转发组");
+                res.put("guardrailReason", "外部路由返回非 JSON 响应，安全回退到静态路由组");
                 return res;
             }
             String candidate = json.path("routingGroup").isTextual() ? json.path("routingGroup").asText().trim() : "";
             res.put("rawRoutingGroup", candidate.isEmpty() ? null : candidate);
             if (json.has("externalHeaders") && json.get("externalHeaders").isObject()) {
-                res.put("externalHeaders", json.get("externalHeaders"));
-                JsonNode tags = json.get("externalHeaders").get("X-Trino-Client-Tags");
-                if (tags != null && tags.isTextual() && containsReservedUqpTag(tags.asText())) {
+                JsonNode extHeaders = json.get("externalHeaders");
+                res.put("externalHeaders", extHeaders);
+                if (hasReservedClientTagHeader(extHeaders)) {
                     res.put("effectiveRoutingGroup", staticTrinoGroup);
                     res.put("changed", false);
                     res.put("guardrailStatus", "REJECTED_FORBIDDEN_TAG");
-                    res.put("guardrailReason", "外部路由尝试注入保留前缀 uqp.* 标签，已拦截并回退静态转发组");
+                    res.put("guardrailReason", "外部路由尝试注入保留前缀 uqp.* 标签，已拦截并回退静态路由组");
                     return res;
                 }
             }
@@ -375,14 +412,14 @@ public final class TrinoRoutingHandler
                 res.put("effectiveRoutingGroup", staticTrinoGroup);
                 res.put("changed", false);
                 res.put("guardrailStatus", "NO_CHANGE");
-                res.put("guardrailReason", "外部路由未返回候选转发组，保持静态转发组");
+                res.put("guardrailReason", "外部路由未返回候选路由组，保持静态路由组");
                 return res;
             }
             if (!allowedGroups.contains(candidate)) {
                 res.put("effectiveRoutingGroup", staticTrinoGroup);
                 res.put("changed", false);
                 res.put("guardrailStatus", "REJECTED_NOT_ALLOWED");
-                res.put("guardrailReason", "候选转发组 " + candidate + " 不在租户 " + tenantId + " 的允许清单 " + allowedGroups + " 中，护栏已拦截并回退静态转发组");
+                res.put("guardrailReason", "候选路由组 " + candidate + " 不在租户 " + tenantId + " 的允许清单 " + allowedGroups + " 中，护栏已拦截并回退静态路由组");
                 return res;
             }
             boolean changed = !Objects.equals(candidate, staticTrinoGroup);
@@ -391,7 +428,7 @@ public final class TrinoRoutingHandler
             res.put("guardrailStatus", changed ? "APPLIED" : "NO_CHANGE");
             res.put("guardrailReason", changed
                     ? "通过租户允许清单护栏校验，路由变更：" + staticTrinoGroup + " → " + candidate
-                    : "与静态转发组一致，无需变更");
+                    : "与静态路由组一致，无需变更");
             return res;
         }
         catch (InterruptedException e) {
@@ -400,7 +437,7 @@ public final class TrinoRoutingHandler
             res.put("effectiveRoutingGroup", staticTrinoGroup);
             res.put("changed", false);
             res.put("guardrailStatus", "FALLBACK_ERROR");
-            res.put("guardrailReason", "试算请求被中断，安全回退到静态转发组");
+            res.put("guardrailReason", "试算请求被中断，安全回退到静态路由组");
             return res;
         }
         catch (Exception e) {
@@ -408,9 +445,41 @@ public final class TrinoRoutingHandler
             res.put("effectiveRoutingGroup", staticTrinoGroup);
             res.put("changed", false);
             res.put("guardrailStatus", "FALLBACK_ERROR");
-            res.put("guardrailReason", "调用外部路由失败（" + e.getMessage() + "），安全回退到静态转发组");
+            res.put("guardrailReason", "调用外部路由失败（" + e.getClass().getSimpleName() + "），安全回退到静态路由组");
             return res;
         }
+        finally {
+            if (acquired) {
+                externalCallPermits.release();
+            }
+        }
+    }
+
+    static boolean hasReservedClientTagHeader(JsonNode externalHeaders)
+    {
+        if (externalHeaders == null || !externalHeaders.isObject()) {
+            return false;
+        }
+        for (var entry : externalHeaders.properties()) {
+            if (!"x-trino-client-tags".equalsIgnoreCase(entry.getKey())) {
+                continue;
+            }
+            JsonNode val = entry.getValue();
+            if (val == null || val.isNull()) {
+                continue;
+            }
+            if (val.isTextual() && containsReservedUqpTag(val.asText())) {
+                return true;
+            }
+            if (val.isArray()) {
+                for (JsonNode item : val) {
+                    if (item != null && item.isTextual() && containsReservedUqpTag(item.asText())) {
+                        return true;
+                    }
+                }
+            }
+        }
+        return false;
     }
 
     private static boolean containsReservedUqpTag(String tagHeader)
@@ -423,19 +492,25 @@ public final class TrinoRoutingHandler
         return false;
     }
 
-    private static void validateHttpUrl(String field, String raw)
+    void validateHttpUrl(String field, String raw)
     {
         URI uri;
         try {
             uri = URI.create(raw);
         }
         catch (IllegalArgumentException e) {
-            throw ApiException.invalid(field, "外部路由地址格式不对：" + e.getMessage());
+            throw ApiException.invalid(field, "外部路由地址格式不对");
         }
         String scheme = uri.getScheme();
         if (scheme == null || (!"http".equalsIgnoreCase(scheme) && !"https".equalsIgnoreCase(scheme))
                 || uri.getHost() == null || uri.getHost().isBlank()) {
             throw ApiException.invalid(field, "外部路由地址必须为有效的 http:// 或 https:// URL");
+        }
+        try {
+            SafeOutboundHttp.validateOutboundHostSyntaxOrResolved(uri.getHost());
+        }
+        catch (IllegalArgumentException e) {
+            throw ApiException.invalid(field, "外部路由地址不允许指向受保护目标：" + e.getMessage());
         }
     }
 

@@ -63,6 +63,11 @@ class SessionServiceTest
         String cookie = service(T0).encode(service(T0).start("vip_admin"));
         SessionService otherReplica = new SessionService(KEY::clone, Set.of("vip_admin"), Clock.fixed(T0, ZoneOffset.UTC));
         assertTrue(otherReplica.verify(cookie).isPresent());
+        // Modest clock skew (replica slightly behind issuer) is tolerated on iat, while far-future iat is rejected.
+        SessionService slightlyBehind = new SessionService(KEY::clone, Set.of("vip_admin"), Clock.fixed(T0.minusSeconds(5), ZoneOffset.UTC));
+        assertTrue(slightlyBehind.verify(cookie).isPresent());
+        SessionService farBehind = new SessionService(KEY::clone, Set.of("vip_admin"), Clock.fixed(T0.minusSeconds(120), ZoneOffset.UTC));
+        assertEquals(Optional.empty(), farBehind.verify(cookie));
     }
 
     @Test
@@ -159,5 +164,28 @@ class SessionServiceTest
 
         assertEquals(Optional.empty(), guard.user("dmlwX2FkbWlu.9999999999.AAAA"));
         assertEquals(Optional.empty(), guard.user(null));
+    }
+
+    @Test
+    void sessionIncludesIssuedAtAndGuardHonorsPersonRevocation(@TempDir Path dir)
+    {
+        SessionService s = service(T0);
+        Session earlier = s.start("vip_admin");
+        assertEquals(Instant.parse("2026-12-01T08:00:00Z"), earlier.issuedAt());
+
+        SessionService laterService = service(T0.plusSeconds(120));
+        Session later = laterService.start("vip_admin");
+        assertEquals(Instant.parse("2026-12-01T08:02:00Z"), later.issuedAt());
+
+        String earlierCookie = s.encode(earlier);
+        DecodedJWT jwt = JWT.decode(earlierCookie);
+        assertEquals(earlier.issuedAt(), jwt.getIssuedAtAsInstant());
+
+        Instant revokedBefore = T0.plusSeconds(60);
+        AccessGuard guard = new AccessGuard(laterService, new InternalTokens(dir, Clock.fixed(T0.plusSeconds(120), ZoneOffset.UTC)),
+                account -> new ConsoleUser(account, laterService.isPlatformAdmin(account), Set.of()),
+                session -> session.issuedAt() == null || !session.issuedAt().isAfter(revokedBefore));
+        assertEquals(Optional.empty(), guard.user(earlierCookie), "session issued before revoked_before must be rejected");
+        assertEquals(Optional.of("vip_admin"), guard.user(laterService.encode(later)).map(ConsoleUser::account));
     }
 }

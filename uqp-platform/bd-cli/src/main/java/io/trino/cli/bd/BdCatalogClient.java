@@ -10,8 +10,11 @@ import okhttp3.HttpUrl;
 import okhttp3.OkHttpClient;
 import okhttp3.Request;
 import okhttp3.Response;
+import okhttp3.ResponseBody;
 
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.io.InputStream;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -32,6 +35,7 @@ import static io.trino.client.UserAgentBuilder.createUserAgent;
 public final class BdCatalogClient
 {
     static final Duration CACHE_TTL = Duration.ofHours(1);
+    static final int MAX_RESPONSE_BYTES = 8 * 1024 * 1024;
     private static final String USER_AGENT = createUserAgent("bd-cli");
     private static final ObjectMapper MAPPER = new ObjectMapper();
 
@@ -66,7 +70,7 @@ public final class BdCatalogClient
             HttpUrl url = HttpUrl.get(uri.getHttpUri()).newBuilder().encodedPath("/uqp/v1/catalogs").build();
             Request request = new Request.Builder().url(url).get().build();
             try (Response response = client.newCall(request).execute()) {
-                String body = response.body().string();
+                String body = readBody(response, MAX_RESPONSE_BYTES);
                 if (response.code() != 200) {
                     throw new GatewayException(BdCli.gatewayRejection(response.code(), body));
                 }
@@ -79,6 +83,38 @@ public final class BdCatalogClient
             client.dispatcher().executorService().shutdown();
             client.connectionPool().evictAll();
         }
+    }
+
+    private static String readBody(Response response, int maxBytes)
+            throws IOException
+    {
+        ResponseBody responseBody = response.body();
+        if (responseBody == null) {
+            return "";
+        }
+        try (InputStream in = responseBody.byteStream()) {
+            return readBody(in, responseBody.contentLength(), maxBytes);
+        }
+    }
+
+    static String readBody(InputStream in, long contentLength, int maxBytes)
+            throws IOException
+    {
+        if (contentLength > maxBytes) {
+            throw new IOException("网关返回的数据源目录过大（超过 " + maxBytes + " 字节）");
+        }
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        byte[] buffer = new byte[8192];
+        int total = 0;
+        int read;
+        while ((read = in.read(buffer)) != -1) {
+            total += read;
+            if (total > maxBytes) {
+                throw new IOException("网关返回的数据源目录过大（超过 " + maxBytes + " 字节）");
+            }
+            out.write(buffer, 0, read);
+        }
+        return new String(out.toByteArray(), StandardCharsets.UTF_8);
     }
 
     /** Accepts the directory as a JSON array, or as {"datasources": [...]}. */

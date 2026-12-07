@@ -50,6 +50,8 @@ final class MeterLoop
     // Leave room for a processing batch and the Redis retry back-off between checks.
     static final long READINESS_MAX_AGE_MS = 90_000;
     static final Duration OFFSET_FETCH_TIMEOUT = Duration.ofSeconds(2);
+    static final Duration COMMIT_TIMEOUT = Duration.ofSeconds(10);
+    static final Duration SHUTDOWN_COMMIT_TIMEOUT = Duration.ofSeconds(5);
 
     record Readiness(boolean kafkaReady, boolean redisReady, long checkedAtMs)
     {
@@ -92,6 +94,9 @@ final class MeterLoop
         try {
             while (running.get()) {
                 boolean applied = pollOnce();
+                if (!running.get()) {
+                    break;
+                }
                 checkReadiness(probePartitions);
                 if (applied) {
                     backoffMs = 0;
@@ -175,7 +180,9 @@ final class MeterLoop
         ConsumerRecords<String, String> records = consumer.poll(POLL_TIMEOUT);
         lastPollMs = clock.millis();
         if (records.isEmpty()) {
-            metrics.emptyPoll();
+            if (!consumer.assignment().isEmpty()) {
+                metrics.emptyPoll();
+            }
             return true;
         }
         long deadline = lastPollMs + BATCH_BUDGET_MS;
@@ -184,7 +191,7 @@ final class MeterLoop
         for (TopicPartition tp : records.partitions()) {
             List<ConsumerRecord<String, String>> list = records.records(tp);
             int next = 0;
-            while (redisUp && next < list.size() && clock.millis() < deadline) {
+            while (running.get() && redisUp && next < list.size() && clock.millis() < deadline) {
                 ConsumerRecord<String, String> rec = list.get(next);
                 redisUp = apply(rec);
                 if (redisUp) {
@@ -257,7 +264,19 @@ final class MeterLoop
             return;
         }
         try {
-            consumer.commitSync(offsets);
+            consumer.commitSync(offsets, COMMIT_TIMEOUT);
+        }
+        catch (WakeupException e) {
+            if (running.get()) {
+                throw e;
+            }
+            // The first WakeupException clears KafkaConsumer's wakeup flag, so retry once to commit applied offsets before shutdown.
+            try {
+                consumer.commitSync(offsets, SHUTDOWN_COMMIT_TIMEOUT);
+            }
+            catch (CommitFailedException | RebalanceInProgressException | RetriableException | WakeupException retryFailure) {
+                log.warn("Offset commit on shutdown failed; these records may be applied again: {}", retryFailure.toString());
+            }
         }
         catch (CommitFailedException | RebalanceInProgressException | RetriableException e) {
             // Applying is idempotent: whoever reads these records again re-applies them harmlessly.

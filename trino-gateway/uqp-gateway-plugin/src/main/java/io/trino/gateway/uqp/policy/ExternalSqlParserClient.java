@@ -18,6 +18,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.github.benmanes.caffeine.cache.Cache;
 import com.github.benmanes.caffeine.cache.Caffeine;
 import io.trino.gateway.uqp.config.UqpConfig;
+import jakarta.annotation.Nullable;
 
 import java.io.IOException;
 import java.net.URI;
@@ -49,13 +50,19 @@ public class ExternalSqlParserClient
             boolean readOnly,
             List<ParsedTable> tables) {}
 
+    private record ParsedAnswer(ExternalParseResult result, boolean retryable) {}
+
     private final UqpConfig config;
+    @Nullable
+    private final URI analyzeUri;
     private final HttpClient httpClient;
     private final Cache<String, ExternalParseResult> parseCache;
 
     public ExternalSqlParserClient(UqpConfig config)
     {
         this.config = requireNonNull(config, "config is null");
+        String baseUrl = config.parserUrl();
+        this.analyzeUri = baseUrl.isBlank() ? null : URI.create(stripTrailingSlashes(baseUrl) + "/v1/analyze");
         this.httpClient = HttpClient.newBuilder().connectTimeout(config.parserTimeout()).build();
         this.parseCache = Caffeine.newBuilder()
                 .maximumSize(100_000)
@@ -66,26 +73,32 @@ public class ExternalSqlParserClient
     public ExternalParseResult analyze(String dialect, String sql, String defaultSchema)
             throws IOException
     {
+        return analyze(dialect, sql, defaultSchema, null);
+    }
+
+    public ExternalParseResult analyze(String dialect, String sql, String defaultSchema, @Nullable String precomputedSqlHash)
+            throws IOException
+    {
         if (sql.length() > 512 * 1024) {
             return new ExternalParseResult(false, "SQL_TOO_LONG", "SQL 超过 512KB 上限", "UNKNOWN", false, List.of());
         }
         String cacheKey = null;
         if (sql.length() <= config.parseCacheMaxSqlChars()) {
-            cacheKey = dialect + ":" + (defaultSchema == null ? "" : defaultSchema) + ":" + sha256(sql);
+            String hash = (precomputedSqlHash != null && !precomputedSqlHash.isEmpty()) ? precomputedSqlHash : sha256(sql);
+            cacheKey = dialect + ":" + (defaultSchema == null ? "" : defaultSchema) + ":" + hash;
             ExternalParseResult cached = parseCache.getIfPresent(cacheKey);
             if (cached != null) {
                 return cached;
             }
         }
-        if (config.parserUrl().isBlank()) {
+        if (analyzeUri == null) {
             throw new IOException("uqp-sql-parser URL is not configured");
         }
-        String url = config.parserUrl().replaceAll("/+$", "") + "/v1/analyze";
         String body = MAPPER.writeValueAsString(Map.of(
                 "dialect", dialect,
                 "sql", sql,
                 "defaultSchema", defaultSchema == null ? "" : defaultSchema));
-        HttpRequest req = HttpRequest.newBuilder(URI.create(url))
+        HttpRequest req = HttpRequest.newBuilder(analyzeUri)
                 .timeout(config.parserTimeout())
                 .header("Content-Type", "application/json")
                 .POST(HttpRequest.BodyPublishers.ofString(body, StandardCharsets.UTF_8))
@@ -95,9 +108,10 @@ public class ExternalSqlParserClient
             if (resp.statusCode() != 200) {
                 throw new IOException("uqp-sql-parser returned HTTP " + resp.statusCode());
             }
-            ExternalParseResult result = parseResponse(resp.body());
+            ParsedAnswer parsed = parseAnswer(resp.body());
+            ExternalParseResult result = parsed.result();
             // A retryable failure (the parser's time budget) must not stick for the cache lifetime
-            if (cacheKey != null && (result.ok() || !retryable(resp.body()))) {
+            if (cacheKey != null && (result.ok() || !parsed.retryable())) {
                 parseCache.put(cacheKey, result);
             }
             return result;
@@ -115,19 +129,26 @@ public class ExternalSqlParserClient
     static ExternalParseResult parseResponse(String body)
             throws IOException
     {
+        return parseAnswer(body).result();
+    }
+
+    private static ParsedAnswer parseAnswer(String body)
+            throws IOException
+    {
         JsonNode root = MAPPER.readTree(body);
         if (root == null || !root.path("ok").isBoolean()) {
             throw new IOException("uqp-sql-parser answer has no boolean 'ok'");
         }
         if (!root.path("ok").asBoolean()) {
             String code = root.path("errorCode").asText("");
-            return new ExternalParseResult(
+            ExternalParseResult failed = new ExternalParseResult(
                     false,
                     code.isBlank() ? "PARSE_INCOMPLETE" : code,
                     root.path("errorMessage").asText("SQL 没有通过解析检查"),
                     "UNKNOWN",
                     false,
                     List.of());
+            return new ParsedAnswer(failed, root.path("retryable").asBoolean(false));
         }
         JsonNode statementType = root.path("statementType");
         JsonNode readOnly = root.path("readOnly");
@@ -135,7 +156,7 @@ public class ExternalSqlParserClient
         if (!statementType.isTextual() || statementType.asText().isBlank() || !readOnly.isBoolean() || !tables.isArray()) {
             throw new IOException("uqp-sql-parser answer lacks statementType, readOnly or tables");
         }
-        List<ParsedTable> parsed = new ArrayList<>();
+        List<ParsedTable> parsed = new ArrayList<>(tables.size());
         for (JsonNode t : tables) {
             String access = t.path("access").asText("");
             if (!"READ".equals(access) && !"WRITE".equals(access)) {
@@ -147,17 +168,18 @@ public class ExternalSqlParserClient
             }
             parsed.add(new ParsedTable(t.path("schema").asText(""), table, "WRITE".equals(access)));
         }
-        return new ExternalParseResult(true, null, null, statementType.asText().toUpperCase(Locale.ENGLISH), readOnly.asBoolean(), List.copyOf(parsed));
+        return new ParsedAnswer(
+                new ExternalParseResult(true, null, null, statementType.asText().toUpperCase(Locale.ENGLISH), readOnly.asBoolean(), List.copyOf(parsed)),
+                false);
     }
 
-    private static boolean retryable(String body)
+    private static String stripTrailingSlashes(String url)
     {
-        try {
-            return MAPPER.readTree(body).path("retryable").asBoolean(false);
+        int end = url.length();
+        while (end > 0 && url.charAt(end - 1) == '/') {
+            end--;
         }
-        catch (IOException e) {
-            return true;
-        }
+        return url.substring(0, end);
     }
 
     private static String sha256(String s)

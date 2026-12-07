@@ -36,6 +36,11 @@ import java.io.UncheckedIOException;
 import java.time.Duration;
 import java.util.Map;
 import java.util.Properties;
+import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 
 import static java.util.Objects.requireNonNull;
@@ -50,6 +55,8 @@ public class KafkaAuditPublisher
     private static final Logger log = Logger.get(KafkaAuditPublisher.class);
     private static final ObjectMapper MAPPER = new ObjectMapper();
     private static final Duration CLOSE_TIMEOUT = Duration.ofSeconds(5);
+    private static final int ASYNC_QUEUE_CAPACITY = 4096;
+    static final String MAX_BLOCK_MS = "2000";
 
     private final UqpConfig config;
     private final AtomicLong droppedCount = new AtomicLong();
@@ -59,6 +66,7 @@ public class KafkaAuditPublisher
         }
     };
     private volatile Producer<String, byte[]> producer;
+    private volatile ExecutorService asyncExecutor;
     private volatile MBeanExport mbeanExport;
 
     public KafkaAuditPublisher(UqpConfig config)
@@ -89,6 +97,8 @@ public class KafkaAuditPublisher
         props.put(ProducerConfig.BATCH_SIZE_CONFIG, "65536");
         props.put(ProducerConfig.COMPRESSION_TYPE_CONFIG, "zstd");
         props.put(ProducerConfig.MAX_REQUEST_SIZE_CONFIG, "5242880");
+        props.put(ProducerConfig.MAX_BLOCK_MS_CONFIG, MAX_BLOCK_MS);
+        useExecutor(newAsyncExecutor(ASYNC_QUEUE_CAPACITY));
         useProducer(new KafkaProducer<>(props));
         try {
             // LLD 9.1: uqp_audit_dropped_total, scraped through JMX
@@ -104,12 +114,46 @@ public class KafkaAuditPublisher
         this.producer = requireNonNull(producer, "producer is null");
     }
 
+    void useExecutor(ExecutorService executor)
+    {
+        this.asyncExecutor = executor;
+    }
+
+    static ExecutorService newAsyncExecutor(int capacity)
+    {
+        return new ThreadPoolExecutor(
+                1,
+                1,
+                0L,
+                TimeUnit.MILLISECONDS,
+                new ArrayBlockingQueue<>(capacity),
+                r -> {
+                    Thread t = new Thread(r, "uqp-kafka-audit-publisher");
+                    t.setDaemon(true);
+                    return t;
+                },
+                new ThreadPoolExecutor.AbortPolicy());
+    }
+
     /**
-     * Closes the producer, which first sends what it still buffers (for up to a few seconds).
+     * Shuts down the async publisher queue and closes the producer, flushing buffered records briefly.
      */
     @PreDestroy
     public void stop()
     {
+        ExecutorService exec = asyncExecutor;
+        if (exec != null) {
+            exec.shutdown();
+            try {
+                if (!exec.awaitTermination(3, TimeUnit.SECONDS)) {
+                    exec.shutdownNow();
+                }
+            }
+            catch (InterruptedException e) {
+                exec.shutdownNow();
+                Thread.currentThread().interrupt();
+            }
+        }
         Producer<String, byte[]> p = producer;
         if (p != null) {
             try {
@@ -132,12 +176,35 @@ public class KafkaAuditPublisher
         if (p == null) {
             return;
         }
+        byte[] encoded;
         try {
-            // A send Kafka refuses (timeout, record too large) is reported to the callback, not thrown
-            var _ = p.send(new ProducerRecord<>(topic, key, MAPPER.writeValueAsBytes(payload)), countFailedSend);
+            encoded = MAPPER.writeValueAsBytes(payload);
         }
         catch (Exception _) {
-            // Not serializable, or the producer is closed
+            droppedCount.incrementAndGet();
+            return;
+        }
+        ExecutorService exec = asyncExecutor;
+        if (exec != null) {
+            try {
+                exec.execute(() -> sendBytes(p, topic, key, encoded));
+            }
+            catch (RejectedExecutionException _) {
+                droppedCount.incrementAndGet();
+            }
+            return;
+        }
+        sendBytes(p, topic, key, encoded);
+    }
+
+    private void sendBytes(Producer<String, byte[]> p, String topic, String key, byte[] encoded)
+    {
+        try {
+            // A send Kafka refuses (timeout, record too large) is reported to the callback, not thrown
+            var _ = p.send(new ProducerRecord<>(topic, key, encoded), countFailedSend);
+        }
+        catch (Exception _) {
+            // Producer closed or blocked past max.block.ms
             droppedCount.incrementAndGet();
         }
     }

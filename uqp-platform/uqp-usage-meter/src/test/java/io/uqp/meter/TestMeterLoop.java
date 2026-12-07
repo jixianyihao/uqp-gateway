@@ -40,12 +40,14 @@ import java.time.Duration;
 import java.time.Instant;
 import java.time.LocalDate;
 import java.time.ZoneOffset;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Properties;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Predicate;
 import java.util.stream.Collectors;
@@ -53,7 +55,9 @@ import java.util.stream.Collectors;
 import static io.uqp.meter.Fixtures.WEBSITE_TAGS;
 import static io.uqp.meter.Fixtures.adapter;
 import static io.uqp.meter.Fixtures.trino;
+import static io.uqp.meter.UsageStore.accountSetKey;
 import static io.uqp.meter.UsageStore.poolSetKey;
+import static io.uqp.meter.UsageStore.rgSetKey;
 import static io.uqp.meter.UsageStore.rgUsageKey;
 import static io.uqp.meter.UsageStore.slotKey;
 import static io.uqp.meter.UsageStore.tenantSetKey;
@@ -151,6 +155,44 @@ class TestMeterLoop
         assertEquals(1, processed(MeterEvent.CPU, MeterMetrics.OK));
         assertEquals(1, processed(MeterEvent.SPARK, MeterMetrics.OK));
         assertEquals(1, processed(MeterEvent.NONE, MeterMetrics.SKIPPED));
+    }
+
+    @Test
+    void releasesPerEngineSlotsAcrossTrinoSparkAndDbEvents()
+    {
+        MockConsumer<String, String> consumer = new MockConsumer<>(OffsetResetStrategy.EARLIEST);
+        MeterLoop loop = loop(consumer);
+        long expiry = NOW.getEpochSecond() + 360;
+        redis.hset(slotKey("q1"), Map.of("rg", "rg_default", "acct", "alice", "rgEngine", "trino", "tenant", "public", "engine", "trino"));
+        redis.zadd(rgSetKey("rg_default", "trino"), expiry, "q1");
+        redis.zadd(accountSetKey("rg_default", "trino", "alice"), expiry, "q1");
+        redis.zadd(rgSetKey("rg_default", "trino"), expiry, "q1-stay");
+
+        redis.hset(slotKey("q2"), Map.of("rg", "rg_default", "acct", "alice", "rgEngine", "db"));
+        redis.zadd(rgSetKey("rg_default", "db"), expiry, "q2");
+        redis.zadd(accountSetKey("rg_default", "db", "alice"), expiry, "q2");
+
+        redis.hset(slotKey("q3"), Map.of("rg", "rg_default", "acct", "alice", "rgEngine", "spark", "pool", "pool-a", "tenant", "public", "engine", "spark"));
+        redis.zadd(rgSetKey("rg_default", "spark"), expiry, "q3");
+        redis.zadd(accountSetKey("rg_default", "spark", "alice"), expiry, "q3");
+        redis.zadd(poolSetKey("pool-a"), expiry, "q3");
+
+        add(consumer, 0, trino("q1", "1.500000000", END));
+        add(consumer, 1, adapter("q2", "MYSQL", "FINISHED", 0, 4, END));
+        add(consumer, 2, adapter("q3", "SPARK", "FINISHED", 0, 2_000, END));
+
+        assertTrue(loop.pollOnce());
+
+        assertEquals(3, committed(consumer));
+        assertNull(redis.zscore(rgSetKey("rg_default", "trino"), "q1"));
+        assertNull(redis.zscore(accountSetKey("rg_default", "trino", "alice"), "q1"));
+        assertEquals((double) expiry, redis.zscore(rgSetKey("rg_default", "trino"), "q1-stay"));
+        assertNull(redis.zscore(rgSetKey("rg_default", "db"), "q2"));
+        assertNull(redis.zscore(accountSetKey("rg_default", "db", "alice"), "q2"));
+        assertNull(redis.zscore(rgSetKey("rg_default", "spark"), "q3"));
+        assertNull(redis.zscore(accountSetKey("rg_default", "spark", "alice"), "q3"));
+        assertNull(redis.zscore(poolSetKey("pool-a"), "q3"));
+        assertEquals(3L, metrics.slotsReleased.labelValues(MeterMetrics.METER_FALLBACK).getLongValue());
     }
 
     @Test
@@ -554,23 +596,130 @@ class TestMeterLoop
     void aFailedCommitIsNotFatal()
     {
         AtomicBoolean failNext = new AtomicBoolean(true);
+        List<Duration> timeouts = new ArrayList<>();
         MockConsumer<String, String> consumer = new MockConsumer<>(OffsetResetStrategy.EARLIEST)
         {
             @Override
-            public synchronized void commitSync(Map<TopicPartition, OffsetAndMetadata> offsets)
+            public synchronized void commitSync(Map<TopicPartition, OffsetAndMetadata> offsets, Duration timeout)
             {
+                timeouts.add(timeout);
                 if (failNext.getAndSet(false)) {
                     throw new CommitFailedException();
                 }
-                super.commitSync(offsets);
+                super.commitSync(offsets, timeout);
             }
         };
         MeterLoop loop = loop(consumer);
         add(consumer, 0, trino("q1", "1.0", END));
 
         assertTrue(loop.pollOnce());
+        assertEquals(List.of(Duration.ofSeconds(10)), timeouts);
         assertEquals(-1, committed(consumer));
         assertEquals("1000", redis.get(rgUsageKey("rg_default", "cpu", TODAY)));
+    }
+
+    @Test
+    void stopMidBatchRewindsUnappliedAndRetriesCommitAfterWakeup()
+    {
+        List<Duration> commitTimeouts = new ArrayList<>();
+        AtomicBoolean firstCommitThrowsWakeup = new AtomicBoolean(true);
+        MockConsumer<String, String> consumer = new MockConsumer<>(OffsetResetStrategy.EARLIEST)
+        {
+            @Override
+            public synchronized void commitSync(Map<TopicPartition, OffsetAndMetadata> offsets, Duration timeout)
+            {
+                commitTimeouts.add(timeout);
+                if (firstCommitThrowsWakeup.getAndSet(false)) {
+                    throw new WakeupException();
+                }
+                super.commitSync(offsets, timeout);
+            }
+        };
+        MeterLoop loop = loop(consumer);
+        add(consumer, 0, trino("q1", "1.0", END));
+        add(consumer, 1, trino("q2", "2.0", END));
+
+        commandHandler.set((state, command, params) -> {
+            Slice result = MockExecutor.proceed(state, command, params);
+            if ((command.equalsIgnoreCase("EVAL") || command.equalsIgnoreCase("EVALSHA"))
+                    && params.stream().anyMatch(slice -> slice.toString().contains("{q1}"))) {
+                loop.stop();
+            }
+            return result;
+        });
+
+        assertTrue(loop.pollOnce());
+        assertEquals(1, committed(consumer));
+        assertEquals(1, consumer.position(TP));
+        assertEquals("1000", redis.get(rgUsageKey("rg_default", "cpu", TODAY)));
+        assertEquals(List.of(Duration.ofSeconds(10), Duration.ofSeconds(5)), commitTimeouts);
+    }
+
+    @Test
+    void unexpectedWakeupDuringCommitWhileRunningPropagates()
+    {
+        MockConsumer<String, String> consumer = new MockConsumer<>(OffsetResetStrategy.EARLIEST)
+        {
+            @Override
+            public synchronized void commitSync(Map<TopicPartition, OffsetAndMetadata> offsets, Duration timeout)
+            {
+                throw new WakeupException();
+            }
+        };
+        MeterLoop loop = loop(consumer);
+        add(consumer, 0, trino("q1", "1.0", END));
+
+        assertThrows(WakeupException.class, loop::pollOnce);
+    }
+
+    @Test
+    void closeConsumerRetriesOnceAfterWakeupException()
+    {
+        List<Duration> closeTimeouts = new ArrayList<>();
+        AtomicInteger closeAttempts = new AtomicInteger();
+        MockConsumer<String, String> consumer = new MockConsumer<>(OffsetResetStrategy.EARLIEST)
+        {
+            @Override
+            public synchronized void close(Duration timeout)
+            {
+                closeTimeouts.add(timeout);
+                if (closeAttempts.incrementAndGet() == 1) {
+                    throw new WakeupException();
+                }
+                super.close(timeout);
+            }
+        };
+
+        UsageMeterApp.closeConsumer(consumer);
+
+        assertEquals(2, closeAttempts.get());
+        assertEquals(List.of(Duration.ofSeconds(5), Duration.ofSeconds(5)), closeTimeouts);
+        assertTrue(consumer.closed());
+    }
+
+    @Test
+    void emptyPollWithoutAssignmentDoesNotMaskLag()
+    {
+        MockConsumer<String, String> consumer = new MockConsumer<>(OffsetResetStrategy.EARLIEST);
+        MeterLoop loop = loop(consumer);
+        add(consumer, 0, trino("q1", "1.0", END));
+        outage.set(command -> command.contains("{q1}"));
+
+        assertFalse(loop.pollOnce());
+        assertEquals(5.0, metrics.lagSeconds());
+
+        // Partition revoked / unassigned: an empty poll must not clear observed lag to 0.
+        outage.set(command -> false);
+        consumer.rebalance(List.of());
+        assertTrue(consumer.assignment().isEmpty());
+        assertTrue(loop.pollOnce());
+        assertEquals(5.0, metrics.lagSeconds());
+
+        // Once reassigned and caught up, an empty poll clears the lag gauge.
+        consumer.rebalance(List.of(TP));
+        consumer.updateBeginningOffsets(Map.of(TP, 0L));
+        assertTrue(loop.pollOnce());
+        assertEquals(0.0, metrics.lagSeconds());
     }
 
     @Test

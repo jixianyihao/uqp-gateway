@@ -1,6 +1,6 @@
 # 用量收据接收器
 
-这是可选的内网服务。Trino HTTP listener、Spark 和三种数据库的 Adapter 可以把完成事件直接发到这里。接收器与归档作业使用同一套规则，保留查询 ID、身份维度、状态、已报告的资源指标、配额用量和结束时间。接入示例见[归档部署说明](../README.md)。
+这是可选的内网服务。Trino HTTP listener、Spark Proxy（`uqp-spark-adapter`）和三种数据库的 DB Proxy（`uqp-db-adapter`）可以把完成事件直接发到这里。接收器与归档作业使用同一套规则，保留查询 ID、身份维度、状态、已报告的资源指标、配额用量和结束时间。接入示例见[归档部署说明](../README.md)。
 
 ## 部署和权限
 
@@ -22,7 +22,7 @@
 | `POST /v1/receipts/trino` | 原生 QueryCompletedEvent，`Content-Type: application/json`，带 Trino 专用 `Authorization: Bearer …`。 |
 | `POST /v1/receipts/adapter` | Adapter 原生 COMPLETED JSON，带 Adapter 专用令牌。 |
 | 204 | 已写入完整对象，或已经读回并逐字节核实相同对象。 |
-| 200 | 原生完成事件不属于平台采集范围，例如没有治理标签的外部 Trino 查询。已识别的网站服务查询进入资源明细。 |
+| 200 | 原生完成事件不属于平台采集范围，例如没有治理标签的外部 Trino 查询。已识别的在线服务查询进入资源明细。 |
 | 400、401、413、415 | 分别表示输入不合法、令牌错误、请求过大、错误媒体类型。检查现场配置或独立留存的事件。 |
 | 503 | 存储出错、权限不满足，或内容寻址键上的既有对象不一致。保留来源事件并重试。日志只记录来源和异常类别，`ReceiptConflictError` 需及时排查。 |
 

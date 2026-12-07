@@ -38,12 +38,12 @@ final class UsageStore
 
     // KEYS: slot record, tombstone. Mark the record so renewals stop but retries can still read its sets.
     // The tombstone prevents a bind racing with the final deletion from recreating the slot.
-    // Returns rg, acct, pool, tenant, engine, tenantExtra; missing legacy fields are empty.
+    // Returns rg, acct, pool, tenant, engine, tenantExtra, rgEngine; missing legacy fields are empty.
     // One HGET per field: jedis-mock, used by the tests, misreads an HMGET reply after an empty value.
     private static final Script CLAIM_SLOT = new Script("""
             local v = {}
             if redis.call('EXISTS', KEYS[1]) == 1 then
-              for i, f in ipairs({'rg', 'acct', 'pool', 'tenant', 'engine', 'tenantExtra'}) do
+              for i, f in ipairs({'rg', 'acct', 'pool', 'tenant', 'engine', 'tenantExtra', 'rgEngine'}) do
                 v[i] = redis.call('HGET', KEYS[1], f) or ''
               end
               redis.call('HSET', KEYS[1], 'releasing', '1')
@@ -101,12 +101,22 @@ final class UsageStore
 
     record Result(Status status, boolean slotReleased) {}
 
-    /** The gateway's slot record (LLD §3.2): {@code engine} is {@code trino} or {@code spark}; '' when absent. */
-    record Slot(String rg, String account, String pool, String tenant, String engine, boolean tenantExtra)
+    /** The gateway's slot record (LLD §3.2): {@code engine} is {@code trino} or {@code spark}; {@code rgEngine} is {@code trino}, {@code spark}, or {@code db} ('' when absent on legacy records). */
+    record Slot(String rg, String account, String pool, String tenant, String engine, boolean tenantExtra, String rgEngine)
     {
+        Slot
+        {
+            rgEngine = rgEngine == null ? "" : rgEngine;
+        }
+
         Slot(String rg, String account, String pool, String tenant, String engine)
         {
-            this(rg, account, pool, tenant, engine, false);
+            this(rg, account, pool, tenant, engine, false, "");
+        }
+
+        Slot(String rg, String account, String pool, String tenant, String engine, boolean tenantExtra)
+        {
+            this(rg, account, pool, tenant, engine, tenantExtra, "");
         }
 
         // null for CLAIM_SLOT's empty reply: there was no record.
@@ -115,7 +125,14 @@ final class UsageStore
             if (reply == null || reply.isEmpty()) {
                 return null;
             }
-            return new Slot(field(reply, 0), field(reply, 1), field(reply, 2), field(reply, 3), field(reply, 4), "1".equals(field(reply, 5)));
+            return new Slot(
+                    field(reply, 0),
+                    field(reply, 1),
+                    field(reply, 2),
+                    field(reply, 3),
+                    field(reply, 4),
+                    "1".equals(field(reply, 5)),
+                    field(reply, 6));
         }
 
         private static String field(List<?> reply, int i)
@@ -213,9 +230,17 @@ final class UsageStore
         if (!slot.pool().isEmpty()) {
             sets.add(poolSetKey(slot.pool()));
         }
-        if (!slot.rg().isEmpty() && (!slot.rg().equals(e.resourceGroup()) || !slot.account().equals(e.account()))) {
-            sets.add(rgSetKey(slot.rg()));
-            sets.add(accountSetKey(slot.rg(), slot.account()));
+        if (!slot.rg().isEmpty()) {
+            if (slot.rgEngine().isEmpty()) {
+                sets.add(rgSetKey(slot.rg()));
+                sets.add(accountSetKey(slot.rg(), slot.account()));
+            }
+            else if (!slot.rg().equals(e.resourceGroup())
+                    || !slot.account().equals(e.account())
+                    || !slot.rgEngine().equals(engineOfMeter(e.meter()))) {
+                sets.add(rgSetKey(slot.rg(), slot.rgEngine()));
+                sets.add(accountSetKey(slot.rg(), slot.rgEngine(), slot.account()));
+            }
         }
         return sets;
     }
@@ -255,14 +280,35 @@ final class UsageStore
         return "uqp:done:{" + queryId + "}";
     }
 
+    static String engineOfMeter(String meter)
+    {
+        if (MeterEvent.CPU.equals(meter)) {
+            return "trino";
+        }
+        if (MeterEvent.SPARK.equals(meter)) {
+            return "spark";
+        }
+        return "db";
+    }
+
     static String rgSetKey(String rg)
     {
         return "uqp:conc:rg_z:{" + rg + "}";
     }
 
+    static String rgSetKey(String rg, String engine)
+    {
+        return "uqp:conc:rg_z:{" + rg + "}:" + engine;
+    }
+
     static String accountSetKey(String rg, String account)
     {
         return "uqp:conc:acct_z:{" + rg + "}:" + account;
+    }
+
+    static String accountSetKey(String rg, String engine, String account)
+    {
+        return "uqp:conc:acct_z:{" + rg + "}:" + engine + ":" + account;
     }
 
     static String poolSetKey(String pool)
@@ -310,7 +356,8 @@ final class UsageStore
     static List<String> usageKeys(MeterEvent e, LocalDate day, boolean meter)
     {
         String rg = e.resourceGroup();
-        List<String> keys = new ArrayList<>(List.of(rgSetKey(rg), accountSetKey(rg, e.account())));
+        String engine = engineOfMeter(e.meter());
+        List<String> keys = new ArrayList<>(List.of(rgSetKey(rg, engine), accountSetKey(rg, engine, e.account())));
         if (meter) {
             keys.add(meteredKey(rg, e.queryId()));
             keys.add(rgUsageKey(rg, e.meter(), day));

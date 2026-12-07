@@ -15,15 +15,17 @@ spec:
       labels:
         app: uqp-client
     spec:
+      automountServiceAccountToken: false
       securityContext:
         runAsNonRoot: true
         runAsUser: 10001
         runAsGroup: 10001
+        fsGroup: 10001
         seccompProfile:
           type: RuntimeDefault
       containers:
         - name: client
-          image: uqp-client:local   # tag set by deploy.ps1
+          image: uqp-client:local   # tag set by deploy.sh
           imagePullPolicy: IfNotPresent
           env:
             - name: BD_CLI_SERVER
@@ -49,7 +51,7 @@ spec:
               memory: 128Mi
             limits:
               cpu: 500m
-              memory: 384Mi
+              memory: 512Mi
       volumes:
         - name: ca-bundle
           configMap:

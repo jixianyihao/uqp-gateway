@@ -31,12 +31,21 @@ import io.trino.gateway.uqp.config.UqpModels.ResourceGroupMeta;
 import io.trino.gateway.uqp.config.UqpModels.TrinoRoutingPolicyMeta;
 import jakarta.annotation.Nullable;
 import jakarta.annotation.PreDestroy;
+import jakarta.servlet.ReadListener;
+import jakarta.servlet.ServletInputStream;
+import jakarta.servlet.http.Cookie;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletRequestWrapper;
 import jakarta.servlet.http.HttpSession;
 
+import java.io.BufferedReader;
+import java.io.StringReader;
 import java.net.URLDecoder;
 import java.nio.charset.StandardCharsets;
+import java.security.Principal;
+import java.time.ZonedDateTime;
+import java.time.format.DateTimeFormatter;
+import java.time.format.DateTimeParseException;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Enumeration;
@@ -178,6 +187,12 @@ public class TrinoRoutingPolicyAdapter
     private final Object dynamicSelectorLock = new Object();
     @Nullable
     private volatile DynamicExternalSelector dynamicExternal;
+    private final java.util.Set<JettyHttpClient> retiringClients = java.util.concurrent.ConcurrentHashMap.newKeySet();
+    private final java.util.concurrent.ScheduledExecutorService clientCloser = java.util.concurrent.Executors.newSingleThreadScheduledExecutor(r -> {
+        Thread t = new Thread(r, "uqp-routing-client-closer");
+        t.setDaemon(true);
+        return t;
+    });
 
     private final AtomicLong invocations = new AtomicLong();
     private final AtomicLong applied = new AtomicLong();
@@ -218,6 +233,17 @@ public class TrinoRoutingPolicyAdapter
         }
         if (ext != null) {
             ext.client().close();
+        }
+        clientCloser.shutdownNow();
+        for (JettyHttpClient retiring : List.copyOf(retiringClients)) {
+            if (retiringClients.remove(retiring)) {
+                try {
+                    retiring.close();
+                }
+                catch (RuntimeException e) {
+                    log.debug(e, "Error closing retiring routing HttpClient during shutdown");
+                }
+            }
         }
     }
 
@@ -267,33 +293,64 @@ public class TrinoRoutingPolicyAdapter
                     .setConnectTimeout(timeout)
                     .setRequestTimeout(timeout);
             JettyHttpClient client = new JettyHttpClient(clientConfig);
-            RulesExternalConfiguration externalConfig = new RulesExternalConfiguration();
-            externalConfig.setUrlPath(externalUrl);
-            externalConfig.setExcludeHeaders(List.of("Authorization", "Cookie", "Proxy-Authorization"));
-            externalConfig.setPropagateErrors(false);
-            RequestAnalyzerConfig analyzerConfig = new RequestAnalyzerConfig();
-            analyzerConfig.setAnalyzeRequest(true);
-            RoutingGroupSelector built = RoutingGroupSelector.byRoutingExternal(client, externalConfig, analyzerConfig);
+            RoutingGroupSelector built;
+            try {
+                RulesExternalConfiguration externalConfig = new RulesExternalConfiguration();
+                externalConfig.setUrlPath(externalUrl);
+                externalConfig.setExcludeHeaders(List.of("Authorization", "Cookie", "Proxy-Authorization"));
+                externalConfig.setPropagateErrors(false);
+                RequestAnalyzerConfig analyzerConfig = new RequestAnalyzerConfig();
+                analyzerConfig.setAnalyzeRequest(true);
+                built = RoutingGroupSelector.byRoutingExternal(client, externalConfig, analyzerConfig);
+            }
+            catch (RuntimeException e) {
+                try {
+                    client.close();
+                }
+                catch (RuntimeException closeEx) {
+                    e.addSuppressed(closeEx);
+                }
+                throw e;
+            }
             DynamicExternalSelector next = new DynamicExternalSelector(key, client, built);
             dynamicExternal = next;
             if (current != null) {
-                current.client().close();
+                JettyHttpClient oldClient = current.client();
+                retiringClients.add(oldClient);
+                var _ = clientCloser.schedule(() -> {
+                    if (retiringClients.remove(oldClient)) {
+                        try {
+                            oldClient.close();
+                        }
+                        catch (RuntimeException e) {
+                            log.debug(e, "Error closing retired routing HttpClient");
+                        }
+                    }
+                }, 15, TimeUnit.SECONDS);
             }
             return built;
         }
     }
 
     /**
-     * All non-blank Trino routing groups configured on resource groups belonging to {@code tenant},
-     * always including {@code staticTrinoGroup}.
+     * Allowed Trino routing groups for {@code tenant}: when {@code uqp_tenant_allow} has loaded, enforces that exact
+     * allow-list; otherwise falls back to groups referenced by the tenant's resource groups plus {@code staticTrinoGroup}.
      */
     public static Set<String> allowedTrinoGroups(AnalyticSnapshot snapshot, String tenant, String staticTrinoGroup)
     {
+        if (snapshot != null && tenant != null && snapshot.tenantAllowLoaded()) {
+            Set<String> explicit = snapshot.tenantAllowedTrinoGroups().get(tenant);
+            return explicit == null ? Set.of() : Set.copyOf(explicit);
+        }
         Set<String> allowed = new TreeSet<>();
         if (staticTrinoGroup != null && !staticTrinoGroup.isBlank()) {
             allowed.add(staticTrinoGroup.trim());
         }
         if (snapshot != null && tenant != null) {
+            Set<String> explicit = snapshot.tenantAllowedTrinoGroups().get(tenant);
+            if (explicit != null) {
+                allowed.addAll(explicit);
+            }
             for (ResourceGroupMeta rg : snapshot.resourceGroups().values()) {
                 if (tenant.equals(rg.tenant()) && rg.trinoGroup() != null && !rg.trinoGroup().isBlank()) {
                     allowed.add(rg.trinoGroup().trim());
@@ -303,6 +360,20 @@ public class TrinoRoutingPolicyAdapter
         return Set.copyOf(allowed);
     }
 
+    /**
+     * Fast pre-check so callers skip copying allowed groups, tags, limits, and building a Context when dynamic routing is OFF.
+     */
+    public boolean isEnabled(@Nullable TrinoRoutingPolicyMeta dynamic)
+    {
+        boolean useDynamic = dynamic != null && (dynamic.mode() != TrinoRoutingSelectorMode.OFF || this.mode == TrinoRoutingSelectorMode.OFF);
+        TrinoRoutingSelectorMode effectiveMode = useDynamic ? dynamic.mode() : this.mode;
+        if (effectiveMode == TrinoRoutingSelectorMode.OFF) {
+            return false;
+        }
+        boolean hasExternalUrl = useDynamic && dynamic != null && !dynamic.externalUrl().isBlank();
+        return hasExternalUrl || this.selector != null;
+    }
+
     public Selection select(Context ctx)
     {
         requireNonNull(ctx, "ctx is null");
@@ -310,15 +381,33 @@ public class TrinoRoutingPolicyAdapter
         boolean useDynamic = dynamic != null && (dynamic.mode() != TrinoRoutingSelectorMode.OFF || this.mode == TrinoRoutingSelectorMode.OFF);
         TrinoRoutingSelectorMode effectiveMode = useDynamic ? dynamic.mode() : this.mode;
         int effectiveCanary = useDynamic ? dynamic.canaryPercent() : this.canaryPercent;
-        RoutingGroupSelector activeSelector = resolveSelector(useDynamic ? dynamic : null);
 
-        if (effectiveMode == TrinoRoutingSelectorMode.OFF || activeSelector == null) {
+        if (effectiveMode == TrinoRoutingSelectorMode.OFF) {
+            return staticSelection(ctx, "OFF", null);
+        }
+        boolean hasExternalUrl = useDynamic && dynamic != null && !dynamic.externalUrl().isBlank();
+        if (!hasExternalUrl && this.selector == null) {
             return staticSelection(ctx, "OFF", null);
         }
         if (effectiveMode == TrinoRoutingSelectorMode.CANARY) {
             if (effectiveCanary <= 0 || (effectiveCanary < 100 && canarySampler.getAsInt() >= effectiveCanary)) {
                 return staticSelection(ctx, "CANARY_SKIP", null);
             }
+        }
+
+        RoutingGroupSelector activeSelector;
+        try {
+            activeSelector = resolveSelector(useDynamic ? dynamic : null);
+        }
+        catch (RuntimeException e) {
+            fallbacks.incrementAndGet();
+            log.warn(e, "Trino routing selector initialization failed for tenant=%s rg=%s; falling back to static group %s",
+                    ctx.tenant(), ctx.resourceGroup(), ctx.staticTrinoGroup());
+            return staticSelection(ctx, "FALLBACK_ERROR",
+                    auditRecord(effectiveMode, "FALLBACK_ERROR", ctx.staticTrinoGroup(), null, 0, e.getClass().getSimpleName(), List.of()));
+        }
+        if (activeSelector == null) {
+            return staticSelection(ctx, "OFF", null);
         }
 
         SanitizedSelectorRequest sanitized = SanitizedSelectorRequest.from(ctx);
@@ -658,11 +747,37 @@ public class TrinoRoutingPolicyAdapter
         private final String method;
         private final String requestUri;
         @Nullable
+        private final String requestUrl;
+        @Nullable
         private final String queryString;
+        @Nullable
+        private final String scheme;
+        @Nullable
+        private final String serverName;
+        private final int serverPort;
+        @Nullable
+        private final String protocol;
+        @Nullable
+        private final String contextPath;
+        @Nullable
+        private final String servletPath;
+        @Nullable
+        private final String pathInfo;
+        @Nullable
+        private final String contentType;
+        @Nullable
+        private final String characterEncoding;
         @Nullable
         private final String remoteAddr;
         @Nullable
         private final String remoteHost;
+        private final int remotePort;
+        @Nullable
+        private final String localName;
+        @Nullable
+        private final String localAddr;
+        private final int localPort;
+        private final boolean secure;
         private final String remoteUser;
         private final Map<String, String[]> parameters;
         private final Map<String, List<String>> headers;
@@ -672,9 +787,24 @@ public class TrinoRoutingPolicyAdapter
                 HttpServletRequest original,
                 String method,
                 String requestUri,
+                @Nullable String requestUrl,
                 @Nullable String queryString,
+                @Nullable String scheme,
+                @Nullable String serverName,
+                int serverPort,
+                @Nullable String protocol,
+                @Nullable String contextPath,
+                @Nullable String servletPath,
+                @Nullable String pathInfo,
+                @Nullable String contentType,
+                @Nullable String characterEncoding,
                 @Nullable String remoteAddr,
                 @Nullable String remoteHost,
+                int remotePort,
+                @Nullable String localName,
+                @Nullable String localAddr,
+                int localPort,
+                boolean secure,
                 String remoteUser,
                 Map<String, String[]> parameters,
                 Map<String, List<String>> headers,
@@ -683,9 +813,24 @@ public class TrinoRoutingPolicyAdapter
             super(original);
             this.method = method;
             this.requestUri = requestUri;
+            this.requestUrl = requestUrl;
             this.queryString = queryString;
+            this.scheme = scheme;
+            this.serverName = serverName;
+            this.serverPort = serverPort;
+            this.protocol = protocol;
+            this.contextPath = contextPath;
+            this.servletPath = servletPath;
+            this.pathInfo = pathInfo;
+            this.contentType = contentType;
+            this.characterEncoding = characterEncoding;
             this.remoteAddr = remoteAddr;
             this.remoteHost = remoteHost;
+            this.remotePort = remotePort;
+            this.localName = localName;
+            this.localAddr = localAddr;
+            this.localPort = localPort;
+            this.secure = secure;
             this.remoteUser = remoteUser;
             this.parameters = parameters;
             this.headers = headers;
@@ -769,13 +914,29 @@ public class TrinoRoutingPolicyAdapter
                 });
             }
 
+            StringBuffer urlBuf = req.getRequestURL();
             return new SanitizedSelectorRequest(
                     req,
                     req.getMethod(),
                     req.getRequestURI(),
+                    urlBuf == null ? null : urlBuf.toString(),
                     req.getQueryString(),
+                    req.getScheme(),
+                    req.getServerName(),
+                    req.getServerPort(),
+                    req.getProtocol(),
+                    req.getContextPath(),
+                    req.getServletPath(),
+                    req.getPathInfo(),
+                    req.getContentType(),
+                    req.getCharacterEncoding(),
                     req.getRemoteAddr(),
                     req.getRemoteHost(),
+                    req.getRemotePort(),
+                    req.getLocalName(),
+                    req.getLocalAddr(),
+                    req.getLocalPort(),
+                    req.isSecure(),
                     ctx.account(),
                     Collections.unmodifiableMap(safeParams),
                     sanitizedHeaders,
@@ -806,9 +967,81 @@ public class TrinoRoutingPolicyAdapter
         }
 
         @Override
+        public StringBuffer getRequestURL()
+        {
+            return requestUrl == null ? null : new StringBuffer(requestUrl);
+        }
+
+        @Override
         public String getQueryString()
         {
             return queryString;
+        }
+
+        @Override
+        public String getScheme()
+        {
+            return scheme;
+        }
+
+        @Override
+        public String getServerName()
+        {
+            return serverName;
+        }
+
+        @Override
+        public int getServerPort()
+        {
+            return serverPort;
+        }
+
+        @Override
+        public String getProtocol()
+        {
+            return protocol;
+        }
+
+        @Override
+        public String getContextPath()
+        {
+            return contextPath;
+        }
+
+        @Override
+        public String getServletPath()
+        {
+            return servletPath;
+        }
+
+        @Override
+        public String getPathInfo()
+        {
+            return pathInfo;
+        }
+
+        @Override
+        public String getContentType()
+        {
+            return contentType;
+        }
+
+        @Override
+        public String getCharacterEncoding()
+        {
+            return characterEncoding;
+        }
+
+        @Override
+        public int getContentLength()
+        {
+            return 0;
+        }
+
+        @Override
+        public long getContentLengthLong()
+        {
+            return 0L;
         }
 
         @Override
@@ -824,9 +1057,57 @@ public class TrinoRoutingPolicyAdapter
         }
 
         @Override
+        public int getRemotePort()
+        {
+            return remotePort;
+        }
+
+        @Override
+        public String getLocalName()
+        {
+            return localName;
+        }
+
+        @Override
+        public String getLocalAddr()
+        {
+            return localAddr;
+        }
+
+        @Override
+        public int getLocalPort()
+        {
+            return localPort;
+        }
+
+        @Override
+        public boolean isSecure()
+        {
+            return secure;
+        }
+
+        @Override
         public String getRemoteUser()
         {
             return remoteUser;
+        }
+
+        @Override
+        public String getAuthType()
+        {
+            return null;
+        }
+
+        @Override
+        public Principal getUserPrincipal()
+        {
+            return null;
+        }
+
+        @Override
+        public Cookie[] getCookies()
+        {
+            return null;
         }
 
         @Override
@@ -855,6 +1136,19 @@ public class TrinoRoutingPolicyAdapter
         }
 
         @Override
+        public String[] getParameterValues(String name)
+        {
+            String[] values = parameters.get(name);
+            return values == null ? null : values.clone();
+        }
+
+        @Override
+        public Enumeration<String> getParameterNames()
+        {
+            return Collections.enumeration(new LinkedHashSet<>(parameters.keySet()));
+        }
+
+        @Override
         public String getHeader(String name)
         {
             if (name == null) {
@@ -862,6 +1156,28 @@ public class TrinoRoutingPolicyAdapter
             }
             List<String> values = headers.get(name);
             return values == null || values.isEmpty() ? null : values.getFirst();
+        }
+
+        @Override
+        public int getIntHeader(String name)
+        {
+            String value = getHeader(name);
+            return value == null ? -1 : Integer.parseInt(value.trim());
+        }
+
+        @Override
+        public long getDateHeader(String name)
+        {
+            String value = getHeader(name);
+            if (value == null) {
+                return -1L;
+            }
+            try {
+                return ZonedDateTime.parse(value.trim(), DateTimeFormatter.RFC_1123_DATE_TIME).toInstant().toEpochMilli();
+            }
+            catch (DateTimeParseException e) {
+                throw new IllegalArgumentException("Cannot parse date header " + name + ": " + value, e);
+            }
         }
 
         @Override
@@ -890,5 +1206,41 @@ public class TrinoRoutingPolicyAdapter
         {
             return Collections.enumeration(new LinkedHashSet<>(attributes.keySet()));
         }
+
+        @Override
+        public ServletInputStream getInputStream()
+        {
+            return EMPTY_INPUT_STREAM;
+        }
+
+        @Override
+        public BufferedReader getReader()
+        {
+            return new BufferedReader(new StringReader(""));
+        }
+
+        private static final ServletInputStream EMPTY_INPUT_STREAM = new ServletInputStream()
+        {
+            @Override
+            public boolean isFinished()
+            {
+                return true;
+            }
+
+            @Override
+            public boolean isReady()
+            {
+                return true;
+            }
+
+            @Override
+            public void setReadListener(ReadListener listener) {}
+
+            @Override
+            public int read()
+            {
+                return -1;
+            }
+        };
     }
 }

@@ -5,6 +5,11 @@ metadata:
   namespace: uqp
 spec:
   replicas: 1
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
   selector:
     matchLabels:
       app: uqp-console
@@ -13,15 +18,17 @@ spec:
       labels:
         app: uqp-console
     spec:
+      automountServiceAccountToken: false
       securityContext:
         runAsNonRoot: true
         runAsUser: 10001
         runAsGroup: 10001
+        fsGroup: 10001
         seccompProfile:
           type: RuntimeDefault
       containers:
         - name: console
-          image: uqp-console:local   # tag set by deploy.ps1
+          image: uqp-console:local   # tag set by deploy.sh
           imagePullPolicy: IfNotPresent
           env:
             # HTTPS only (LLD 8.2): certificate from Secret uqp-console-tls, signed by the platform CA.
@@ -93,6 +100,8 @@ spec:
             # Local demo only: a new config database gets the demo data sources, accounts and the local Trino cluster.
             - name: UQP_SEED_DEMO
               value: "true"
+            - name: JAVA_TOOL_OPTIONS
+              value: "-XX:InitialRAMPercentage=30.0 -XX:MaxRAMPercentage=55.0 -XX:MaxGCPauseMillis=100"
           ports:
             - containerPort: 8443
               name: https
@@ -137,13 +146,17 @@ spec:
             periodSeconds: 20
             timeoutSeconds: 3
             failureThreshold: 3
+          lifecycle:
+            preStop:
+              exec:
+                command: ["sh", "-c", "sleep 5"]
           resources:
             requests:
               cpu: 100m
-              memory: 192Mi
+              memory: 256Mi
             limits:
               cpu: 500m
-              memory: 384Mi
+              memory: 512Mi
       volumes:
         - name: tmp
           emptyDir:
@@ -151,15 +164,19 @@ spec:
         - name: tls
           secret:
             secretName: uqp-console-tls
+            defaultMode: 0440
         - name: master-key
           secret:
             secretName: uqp-console-master-key
+            defaultMode: 0440
         - name: console-sign
           secret:
             secretName: uqp-console-sign-private
+            defaultMode: 0440
         - name: internal-tokens
           secret:
             secretName: uqp-internal-tokens
+            defaultMode: 0440
         - name: ca-bundle
           configMap:
             name: uqp-ca-bundle

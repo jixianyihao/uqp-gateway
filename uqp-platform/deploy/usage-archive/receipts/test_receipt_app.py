@@ -1,13 +1,16 @@
 import io
 import json
 import sys
+import types
 import unittest
 from pathlib import Path
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 HERE = Path(__file__).resolve().parent
 sys.path[:0] = [str(HERE), str(HERE.parent)]
-from receipt_app import ReceiptApp, receipt_line
+import receipt_app
+import usage_events
+from receipt_app import ReceiptApp, ReceiptConflictError, S3ReceiptStore, receipt_line
 from usage_events import normalize_event
 
 
@@ -132,6 +135,92 @@ class ReceiptTest(unittest.TestCase):
         self.assertEqual(self.call(**{"CONTENT_LENGTH": None, "wsgi.input_terminated": True})[0], 204)
         self.app.max_bytes = 16
         self.assertEqual(self.call(**{"CONTENT_LENGTH": None, "wsgi.input_terminated": True})[0], 413)
+
+    def test_receipt_line_parses_json_payload_once(self):
+        real_loads = json.loads
+        calls = []
+
+        def counting_loads(*args, **kwargs):
+            calls.append(1)
+            return real_loads(*args, **kwargs)
+
+        raw_adapter = json.dumps(self.sample).encode("utf-8")
+        with patch.object(usage_events.json, "loads", side_effect=counting_loads), \
+                patch.object(receipt_app.json, "loads", side_effect=counting_loads):
+            line = receipt_line(raw_adapter, "adapter")
+        self.assertIsNotNone(line)
+        self.assertEqual(len(calls), 1)
+
+        calls.clear()
+        fixture = HERE.parents[2] / "uqp-usage-meter/src/test/resources/trino-query-completed.json"
+        raw_trino = fixture.read_bytes()
+        with patch.object(usage_events.json, "loads", side_effect=counting_loads), \
+                patch.object(receipt_app.json, "loads", side_effect=counting_loads):
+            line = receipt_line(raw_trino, "trino")
+        self.assertIsNotNone(line)
+        self.assertEqual(len(calls), 1)
+
+
+class S3ReceiptStoreTest(unittest.TestCase):
+    def _fake_botocore(self):
+        class FakeClientError(Exception):
+            def __init__(self, response, operation_name="PutObject"):
+                super().__init__(str(response))
+                self.response = response
+                self.operation_name = operation_name
+
+        botocore_mod = types.ModuleType("botocore")
+        exc_mod = types.ModuleType("botocore.exceptions")
+        exc_mod.ClientError = FakeClientError
+        botocore_mod.exceptions = exc_mod
+        return FakeClientError, {"botocore": botocore_mod, "botocore.exceptions": exc_mod}
+
+    def test_put_attempts_conditional_put_first_and_only_reads_on_412(self):
+        ClientError, fake_modules = self._fake_botocore()
+        line = b'{"queryId":"q1"}\n'
+        client = Mock()
+        store = S3ReceiptStore(client, "audit-bucket", "receipts/prod")
+
+        with patch.dict(sys.modules, fake_modules):
+            # Hot path: PutObject with IfNoneMatch="*" succeeds without any GetObject call.
+            store.put(line)
+            self.assertEqual(client.put_object.call_count, 1)
+            self.assertEqual(client.put_object.call_args.kwargs["IfNoneMatch"], "*")
+            client.get_object.assert_not_called()
+
+            # Duplicate (412 PreconditionFailed): GetObject verifies identical bytes idempotently.
+            client.reset_mock()
+            client.put_object.side_effect = ClientError({
+                "Error": {"Code": "PreconditionFailed"},
+                "ResponseMetadata": {"HTTPStatusCode": 412},
+            })
+            client.get_object.return_value = {"Body": io.BytesIO(line)}
+            store.put(line)
+            self.assertEqual(client.put_object.call_count, 1)
+            self.assertEqual(client.get_object.call_count, 1)
+
+            # Conflict (412 with different stored bytes): raises ReceiptConflictError.
+            client.reset_mock()
+            client.put_object.side_effect = ClientError({
+                "Error": {"Code": "PreconditionFailed"},
+                "ResponseMetadata": {"HTTPStatusCode": 412},
+            })
+            client.get_object.return_value = {"Body": io.BytesIO(b"corrupted\n")}
+            with self.assertRaises(ReceiptConflictError):
+                store.put(line)
+            self.assertEqual(client.put_object.call_count, 1)
+            self.assertEqual(client.get_object.call_count, 1)
+
+            # Non-412 failure (403 AccessDenied): propagates without calling GetObject.
+            client.reset_mock()
+            client.put_object.side_effect = ClientError({
+                "Error": {"Code": "AccessDenied"},
+                "ResponseMetadata": {"HTTPStatusCode": 403},
+            })
+            with self.assertRaises(ClientError):
+                store.put(line)
+            self.assertEqual(client.put_object.call_count, 1)
+            client.get_object.assert_not_called()
 
 
 if __name__ == "__main__":

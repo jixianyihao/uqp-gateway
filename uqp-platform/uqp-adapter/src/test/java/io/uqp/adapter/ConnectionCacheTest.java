@@ -31,6 +31,7 @@ class ConnectionCacheTest
     Path dir;
 
     private final AtomicInteger version = new AtomicInteger(1);
+    private final AtomicInteger statusOverride = new AtomicInteger(0);
     private final AtomicInteger calls = new AtomicInteger();
     private final AtomicInteger notModified = new AtomicInteger();
     private final List<String> authorizations = new CopyOnWriteArrayList<>();
@@ -48,6 +49,15 @@ class ConnectionCacheTest
         console.createContext("/internal/v1/datasources/", ex -> {
             calls.incrementAndGet();
             authorizations.add(ex.getRequestHeaders().getFirst("Authorization"));
+            int forcedStatus = statusOverride.get();
+            if (forcedStatus > 0) {
+                byte[] err = ("{\"code\":\"FORCED_" + forcedStatus + "\"}").getBytes(StandardCharsets.UTF_8);
+                ex.sendResponseHeaders(forcedStatus, err.length);
+                try (OutputStream os = ex.getResponseBody()) {
+                    os.write(err);
+                }
+                return;
+            }
             boolean known = ex.getRequestURI().getPath().equals("/internal/v1/datasources/48/connection");
             String etag = "\"v" + version.get() + "\"";
             if (known && etag.equals(ex.getRequestHeaders().getFirst("If-None-Match"))) {
@@ -188,5 +198,66 @@ class ConnectionCacheTest
         assertThrows(IllegalStateException.class, () -> AdapterServer.readSecret(dir.resolve("empty"), "internal API token"));
         Files.writeString(dir.resolve("token"), "abc\n");
         assertEquals("abc", AdapterServer.readSecret(dir.resolve("token"), "internal API token"));
+    }
+
+    @Test
+    void revokedStatusEvictsAndNotifiesListenerWhile5xxKeepsCachedSpec()
+            throws Exception
+    {
+        List<String> evicted = new CopyOnWriteArrayList<>();
+        try (ConnectionCache cache = new ConnectionCache(
+                consoleUrl, "analytic", () -> "adapter-token",
+                ConnectionCache.httpClient(consoleUrl, tls.certificatePem()),
+                Duration.ofHours(1), null, evicted::add)) {
+            assertEquals(1, cache.getOrFetch("48").secretVersion());
+
+            // 5xx transient console error must keep cached spec and not evict
+            statusOverride.set(503);
+            cache.refreshKnown();
+            assertTrue(evicted.isEmpty());
+            assertEquals(1, cache.getOrFetch("48").secretVersion());
+
+            statusOverride.set(500);
+            cache.refreshKnown();
+            assertTrue(evicted.isEmpty());
+            assertEquals(1, cache.getOrFetch("48").secretVersion());
+
+            // 403 revokes the cached spec and notifies the eviction listener
+            statusOverride.set(403);
+            cache.refreshKnown();
+            assertEquals(List.of("48"), evicted);
+            assertThrows(IllegalStateException.class, () -> cache.getOrFetch("48"));
+
+            // Re-fetch once restored, then verify 404 also revokes and evicts
+            statusOverride.set(0);
+            assertEquals(1, cache.getOrFetch("48").secretVersion());
+            statusOverride.set(404);
+            cache.refreshKnown();
+            assertEquals(List.of("48", "48"), evicted);
+            assertThrows(IllegalStateException.class, () -> cache.getOrFetch("48"));
+        }
+    }
+
+    @Test
+    void secretVersionNeverDowngrades()
+            throws Exception
+    {
+        try (ConnectionCache cache = cache("analytic", () -> "adapter-token")) {
+            version.set(3);
+            assertEquals(3, cache.getOrFetch("48").secretVersion());
+            assertEquals("s3cret-pw-3", cache.getOrFetch("48").password());
+
+            // Stale console replica serving an older secretVersion must be ignored
+            version.set(2);
+            cache.refreshKnown();
+            assertEquals(3, cache.getOrFetch("48").secretVersion());
+            assertEquals("s3cret-pw-3", cache.getOrFetch("48").password());
+
+            // Higher version still applies
+            version.set(4);
+            cache.refreshKnown();
+            assertEquals(4, cache.getOrFetch("48").secretVersion());
+            assertEquals("s3cret-pw-4", cache.getOrFetch("48").password());
+        }
     }
 }

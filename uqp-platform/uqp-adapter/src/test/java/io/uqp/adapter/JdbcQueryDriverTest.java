@@ -1,5 +1,6 @@
 package io.uqp.adapter;
 
+import com.zaxxer.hikari.HikariConfig;
 import com.zaxxer.hikari.HikariDataSource;
 import io.uqp.adapter.QueryEngineDriver.ColumnDef;
 import io.uqp.adapter.QueryEngineDriver.ExecutionRequest;
@@ -11,15 +12,19 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import java.lang.reflect.Proxy;
+import java.net.InetAddress;
+import java.net.ServerSocket;
 import java.sql.Connection;
 import java.sql.DriverManager;
 import java.sql.Statement;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Properties;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 
+import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
@@ -27,6 +32,7 @@ import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNotSame;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /** JDBC driver against H2, with optional Connector/J integration tests when UQP_TEST_MYSQL_URL is supplied. */
@@ -128,7 +134,7 @@ class JdbcQueryDriverTest
     void sessionSchemaIsUsedAndThenRestored()
     {
         // Unqualified names resolve in X-Trino-Schema, and the pooled connection goes back unchanged
-        JdbcQueryDriver driver = new JdbcQueryDriver(false, 1);
+        JdbcQueryDriver driver = JdbcQueryDriver.forTesting(false, 1);
         try {
             Sink reporting = new Sink();
             driver.execute(request("q1", "SELECT NOTE FROM ORDERS", "REPORTING"), spec(1), reporting);
@@ -152,7 +158,7 @@ class JdbcQueryDriverTest
     @Test
     void columnsAndValuesUseTrinoTypes()
     {
-        JdbcQueryDriver driver = new JdbcQueryDriver(false, 1);
+        JdbcQueryDriver driver = JdbcQueryDriver.forTesting(false, 1);
         try {
             Sink sink = new Sink();
             driver.execute(request("q1", "SELECT AMOUNT, CREATED, DT, NAME, N FROM TYPED", null), spec(1), sink);
@@ -169,7 +175,7 @@ class JdbcQueryDriverTest
     @Test
     void otherJdbcDriversKeepTheirTimeWithTimezoneConversion()
     {
-        try (JdbcQueryDriver driver = new JdbcQueryDriver(false, 1)) {
+        try (JdbcQueryDriver driver = JdbcQueryDriver.forTesting(false, 1)) {
             Sink sink = new Sink();
             driver.execute(request("other-time", "SELECT CAST('12:34:56.123456+02:00' AS TIME(6) WITH TIME ZONE)", null), spec(1), sink);
             assertTrue(sink.completed, sink.error);
@@ -227,7 +233,7 @@ class JdbcQueryDriverTest
             throws Exception
     {
         // A new secretVersion must not abort queries still using the old pool
-        JdbcQueryDriver driver = new JdbcQueryDriver(false, 2);
+        JdbcQueryDriver driver = JdbcQueryDriver.forTesting(false, 2);
         try {
             Sink slow = new Sink();
             slow.gate = new CountDownLatch(1);
@@ -256,7 +262,7 @@ class JdbcQueryDriverTest
     void changedConnectionGetsANewPoolEvenWithTheSameVersion()
     {
         // The pool follows the console's connection, not only its version number
-        JdbcQueryDriver driver = new JdbcQueryDriver(false, 1);
+        JdbcQueryDriver driver = JdbcQueryDriver.forTesting(false, 1);
         try {
             Sink first = new Sink();
             driver.execute(request("q1", "SELECT 1", null), spec(1), first);
@@ -284,7 +290,7 @@ class JdbcQueryDriverTest
     void stoppingTheSinkEndsTheQueryEarly()
     {
         // When the shell refuses a row the driver stops reading and frees the connection
-        JdbcQueryDriver driver = new JdbcQueryDriver(false, 1);
+        JdbcQueryDriver driver = JdbcQueryDriver.forTesting(false, 1);
         try {
             Sink sink = new Sink();
             sink.stopAfter = 10;
@@ -304,7 +310,7 @@ class JdbcQueryDriverTest
     @Test
     void cancelBeforeTheStatementRunsExecutesNothing()
     {
-        JdbcQueryDriver driver = new JdbcQueryDriver(false, 1);
+        JdbcQueryDriver driver = JdbcQueryDriver.forTesting(false, 1);
         try {
             Object original = sessionId(driver);
             Sink sink = new Sink();
@@ -325,7 +331,7 @@ class JdbcQueryDriverTest
     {
         // parser-cli o5: a SET, write or transaction statement must not leave its state on a pooled connection
         // A read-only flag different from the pool default exercises Hikari's state reset on ordinary returns.
-        JdbcQueryDriver driver = new JdbcQueryDriver(true, 1);
+        JdbcQueryDriver driver = JdbcQueryDriver.forTesting(true, 1);
         try {
             Object session = sessionId(driver);
             assertEquals(session, sessionId(driver), "a plain read keeps its pooled connection");
@@ -401,9 +407,128 @@ class JdbcQueryDriverTest
         assertFalse(JdbcQueryDriver.isPlainRead("/*!50000 DELETE FROM t */"));
         // MySQL runs the text of an executable comment: this is INSERT INTO t SELECT 1
         assertFalse(JdbcQueryDriver.isPlainRead("/*!50000 INSERT INTO t */ SELECT 1"));
+        assertFalse(JdbcQueryDriver.isPlainRead("/*M!50000 INSERT INTO t */ SELECT 1"));
+        assertFalse(JdbcQueryDriver.isPlainRead("-- line continuation \\\nSELECT 1"));
+        assertFalse(JdbcQueryDriver.isPlainRead("-- line continuation \\\r\nSELECT 1"));
+        assertFalse(JdbcQueryDriver.isPlainRead("// ClickHouse comment\nSELECT 1"));
+        assertFalse(JdbcQueryDriver.isPlainRead("/* outer /* inner */ */ SELECT 1"));
+        assertFalse(JdbcQueryDriver.isPlainRead("/* unclosed comment SELECT 1"));
         assertFalse(JdbcQueryDriver.isPlainRead("CALL p()"));
         assertFalse(JdbcQueryDriver.isPlainRead(""));
         assertFalse(JdbcQueryDriver.isPlainRead(null));
+    }
+
+    @Test
+    void jdbcUrlValidatorEnforcesSchemeAllowlistAndRejectsDangerousParams()
+    {
+        assertDoesNotThrow(() -> JdbcQueryDriver.validateJdbcUrl("jdbc:mysql://db:3306/uqp_biz?useSSL=true&serverTimezone=UTC"));
+        assertDoesNotThrow(() -> JdbcQueryDriver.validateJdbcUrl("jdbc:mariadb://db:3306/uqp_biz"));
+        assertDoesNotThrow(() -> JdbcQueryDriver.validateJdbcUrl("jdbc:clickhouse://ch:8123/default?compress=1&sslrootcert=/etc/uqp/ca/ca.crt"));
+        assertDoesNotThrow(() -> JdbcQueryDriver.validateJdbcUrl("jdbc:mysql://db:3306/uqp_biz?trustCertificateKeyStoreUrl=file:///etc/uqp/ca/truststore.jks"));
+        assertDoesNotThrow(() -> JdbcQueryDriver.validateJdbcUrl("jdbc:ch://ch:8123/default"));
+
+        for (String bad : List.of(
+                "",
+                "   ",
+                "jdbc:h2:mem:test;INIT=RUNSCRIPT FROM '/tmp/x.sql'",
+                "jdbc:postgresql://pg:5432/db",
+                "jdbc:sqlite:/tmp/x.db",
+                "jdbc:mysql://db:3306/uqp_biz?allowLoadLocalInfile=true",
+                "jdbc:mysql://db:3306/uqp_biz?ALLOWURLINLOCALINFILE=true",
+                "jdbc:mysql://db:3306/uqp_biz?allowLoadLocalInfileInPath=/etc",
+                "jdbc:mysql://db:3306/uqp_biz?autoDeserialize=true",
+                "jdbc:mysql://db:3306/uqp_biz?queryInterceptors=com.evil.Interceptor",
+                "jdbc:mysql://db:3306/uqp_biz?statementInterceptors=com.evil.Interceptor",
+                "jdbc:mysql://db:3306/uqp_biz?exceptionInterceptors=com.evil.Interceptor",
+                "jdbc:mysql://db:3306/uqp_biz?detectCustomCollations=true",
+                "jdbc:mysql://db:3306/uqp_biz?allowMultiQueries=true",
+                "jdbc:mysql://db:3306/uqp_biz?socketFactory=com.evil.SocketFactory",
+                "jdbc:clickhouse://ch:8123/default?localFile=/etc/passwd",
+                "jdbc:clickhouse://ch:8123/default?custom_http_params=session_id=1",
+                "jdbc:mysql://(host=db,port=3306,allowLoadLocalInfile=true)/uqp_biz",
+                "jdbc:mysql://db:3306/uqp_biz?%61utoDeserialize=true",
+                "jdbc:mysql://db:3306/uqp_biz\n?useSSL=false")) {
+            assertThrows(IllegalArgumentException.class, () -> JdbcQueryDriver.validateJdbcUrl(bad), bad);
+        }
+        assertThrows(IllegalArgumentException.class, () -> JdbcQueryDriver.validateJdbcUrl(null));
+
+        // Production driver must reject H2 URLs too
+        try (JdbcQueryDriver prod = new JdbcQueryDriver(false, 1)) {
+            Sink sink = new Sink();
+            prod.execute(request("q-h2", "SELECT 1", null), spec(1), sink);
+            assertFalse(sink.completed);
+            assertNotNull(sink.error);
+            assertTrue(sink.error.startsWith("JDBC_EXECUTION_ERROR"), sink.error);
+        }
+    }
+
+    @Test
+    void mysqlHikariConfigForciblyDisablesDangerousPropertiesAndSetsTimeouts()
+    {
+        try (JdbcQueryDriver driver = new JdbcQueryDriver(false, 2)) {
+            var mysqlSpec = new ConnectionCache.ConnectionSpec("48", "analytic", "MYSQL",
+                    "jdbc:mysql://db:3306/uqp_biz", "", "u", "p", 1);
+            HikariConfig hc = driver.hikariConfig(mysqlSpec);
+            Properties props = hc.getDataSourceProperties();
+            assertEquals("false", props.getProperty("allowLoadLocalInfile"));
+            assertEquals("false", props.getProperty("allowUrlInLocalInfile"));
+            assertEquals("false", props.getProperty("autoDeserialize"));
+            assertEquals("false", props.getProperty("allowMultiQueries"));
+            assertEquals("false", props.getProperty("detectCustomCollations"));
+            assertEquals("5000", props.getProperty("connectTimeout"));
+            assertEquals("300000", props.getProperty("socketTimeout"));
+        }
+    }
+
+    @Test
+    void evictRetiresAndClosesPoolAndLetsInFlightQueryFinish()
+            throws Exception
+    {
+        try (JdbcQueryDriver driver = JdbcQueryDriver.forTesting(false, 2)) {
+            Sink slow = new Sink();
+            slow.gate = new CountDownLatch(1);
+            Thread running = Thread.ofVirtual().start(() -> driver.execute(request("q-evict", "SELECT X FROM SYSTEM_RANGE(1, 20)", null), spec(1), slow));
+            assertTrue(slow.firstRow.await(10, TimeUnit.SECONDS));
+            HikariDataSource pool = driver.currentPool("48");
+            assertNotNull(pool);
+
+            driver.evict("48");
+            assertNull(driver.currentPool("48"), "evicted cid is removed from active pools immediately");
+            assertFalse(pool.isClosed(), "in-flight query keeps pool open until it finishes");
+
+            slow.gate.countDown();
+            running.join(10_000);
+            assertTrue(slow.completed, slow.error);
+            assertTrue(pool.isClosed(), "retired pool closes once active query finishes");
+        }
+    }
+
+    @Test
+    void perCidLockingPreventsSlowDatasourceFromBlockingHealthyDatasource()
+            throws Exception
+    {
+        // A hanging TCP socket on cid=99 must not block pool rotation/execution for healthy cid=48
+        try (ServerSocket blackhole = new ServerSocket(0, 1, InetAddress.getLoopbackAddress());
+                JdbcQueryDriver driver = JdbcQueryDriver.forTesting(false, 2)) {
+            ConnectionCache.ConnectionSpec stalledSpec = new ConnectionCache.ConnectionSpec(
+                    "99", "analytic", "MYSQL",
+                    "jdbc:mysql://127.0.0.1:" + blackhole.getLocalPort() + "/db", "", "u", "p", 1);
+            Sink stalledSink = new Sink();
+            Thread stalled = Thread.ofVirtual().start(() -> driver.execute(
+                    new ExecutionRequest("q-stall", "99", "c99", null, "SELECT 1", List.of(), "alice", "ADHOC", true, 5, 10),
+                    stalledSpec, stalledSink));
+            // Give the stalled datasource a moment to enter rotate() and open its Hikari connection attempt
+            Thread.sleep(200);
+
+            long startNs = System.nanoTime();
+            Sink healthy = new Sink();
+            driver.execute(request("q-healthy", "SELECT 1", null), spec(1), healthy);
+            long elapsedMs = (System.nanoTime() - startNs) / 1_000_000L;
+            assertTrue(healthy.completed, healthy.error);
+            assertTrue(elapsedMs < 2_500, "healthy cid was blocked by unrelated cid: " + elapsedMs + " ms");
+
+            stalled.join(15_000);
+        }
     }
 
     @Test

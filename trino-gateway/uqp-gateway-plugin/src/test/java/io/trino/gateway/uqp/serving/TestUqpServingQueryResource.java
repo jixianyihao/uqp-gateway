@@ -53,9 +53,13 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -82,6 +86,9 @@ class TestUqpServingQueryResource
     private final AtomicReference<String> submitBody = new AtomicReference<>();
     private final AtomicReference<Integer> cancelStatus = new AtomicReference<>(204);
     private final AtomicReference<Long> pageDelayMs = new AtomicReference<>(0L);
+    private final AtomicBoolean chunkedResponse = new AtomicBoolean(false);
+    private final AtomicReference<CountDownLatch> submitStarted = new AtomicReference<>();
+    private final AtomicReference<CountDownLatch> submitRelease = new AtomicReference<>();
     private final RecordingAuditPublisher audit = new RecordingAuditPublisher();
     private UqpServingSnapshotStore store;
     private HeadlessAdapterDiscovery discovery;
@@ -108,10 +115,20 @@ class TestUqpServingQueryResource
                     // A backend that is slow to answer a page
                     Thread.sleep(pageDelayMs.get());
                 }
+                if ("POST".equals(exchange.getRequestMethod())) {
+                    CountDownLatch started = submitStarted.get();
+                    if (started != null) {
+                        started.countDown();
+                    }
+                    CountDownLatch release = submitRelease.get();
+                    if (release != null) {
+                        release.await(5, TimeUnit.SECONDS);
+                    }
+                }
                 String body = submitBody.get() != null ? submitBody.get()
                         : "{\"id\":\"20261201_000000_00001_dbsg1x0\",\"columns\":[{\"name\":\"n\",\"type\":\"bigint\"}],\"data\":[[1]],\"stats\":{\"state\":\"FINISHED\"}}";
                 byte[] bytes = body.getBytes(StandardCharsets.UTF_8);
-                exchange.sendResponseHeaders(submitStatus.get(), bytes.length);
+                exchange.sendResponseHeaders(submitStatus.get(), chunkedResponse.get() ? 0 : bytes.length);
                 exchange.getResponseBody().write(bytes);
             }
             catch (InterruptedException e) {
@@ -351,6 +368,111 @@ class TestUqpServingQueryResource
         assertThat(code(api.pollAsync(get, queryId, cursor))).isEqualTo("INVALID_QUERY_ID");
         assertThat(code(api.cancelAsync(delete, queryId, cursor))).isEqualTo("INVALID_QUERY_ID");
         assertThat(received).hasSize(3).allSatisfy(call -> assertThat(call).containsEntry("method", "POST"));
+    }
+
+    @Test
+    void rejectsSqlExceedingMaxChars()
+    {
+        UqpServingQueryResource api = resource(true);
+        String hugeSql = "SELECT '" + "a".repeat(UqpServingQueryResource.MAX_SQL_CHARS) + "'";
+        Response resp = api.executeSync(request("POST", "/uqp/v1/query/sync"), query("48", hugeSql, null));
+        assertThat(resp.getStatus()).isEqualTo(400);
+        assertThat(code(resp)).isEqualTo("SQL_TOO_LONG");
+        assertThat(received).isEmpty();
+        assertThat(audit.records("REJECTED").getLast()).containsEntry("reason", "SQL_TOO_LONG");
+    }
+
+    @Test
+    void rejectsOversizedBackendPageWithContentLengthOrChunked()
+    {
+        UqpServingQueryResource api = customResource(64, 2048, 100, 1024 * 1024);
+        String big = "{\"id\":\"20261201_000000_00009_dbsg1x0\",\"columns\":[{\"name\":\"v\",\"type\":\"varchar\"}],\"data\":[[\""
+                + "x".repeat(3000) + "\"]],\"stats\":{\"state\":\"FINISHED\"}}";
+        submitBody.set(big);
+
+        chunkedResponse.set(false);
+        Response withLength = api.executeSync(request("POST", "/uqp/v1/query/sync"), query("48", "SELECT 1", null));
+        assertThat(withLength.getStatus()).isEqualTo(502);
+        assertThat(code(withLength)).isEqualTo("BACKEND_RESPONSE_TOO_LARGE");
+
+        chunkedResponse.set(true);
+        Response chunked = api.executeSync(request("POST", "/uqp/v1/query/sync"), query("48", "SELECT 1", null));
+        assertThat(chunked.getStatus()).isEqualTo(502);
+        assertThat(code(chunked)).isEqualTo("BACKEND_RESPONSE_TOO_LARGE");
+    }
+
+    @Test
+    void syncQueryEnforcesDefaultRowAndByteCapsAndCancelsBackend()
+    {
+        String nextPage = "/v1/statement/executing/20261201_000000_00010_k3x9q/s1/1";
+        // Trino guard rule '*' has null maxRows/maxBytes, so defaultSyncMaxRows=2 applies
+        UqpServingQueryResource rowCapped = customResource(64, 4 * 1024 * 1024, 2, 1024 * 1024);
+        submitBody.set("{\"id\":\"20261201_000000_00010_k3x9q\",\"nextUri\":\"https://gw" + nextPage + "\","
+                + "\"columns\":[{\"name\":\"n\",\"type\":\"bigint\"}],\"data\":[[1],[2],[3]],\"stats\":{\"state\":\"RUNNING\"}}");
+        Response tooManyRows = rowCapped.executeSync(request("POST", "/uqp/v1/query/sync"), query("10", "SELECT 1", null));
+        assertThat(tooManyRows.getStatus()).isEqualTo(422);
+        assertThat(code(tooManyRows)).isEqualTo("EXCEEDED_RESULT_LIMIT");
+        assertThat(received).anySatisfy(r -> assertThat(r).containsEntry("method", "DELETE").containsEntry("path", nextPage));
+
+        received.clear();
+        UqpServingQueryResource byteCapped = customResource(64, 4 * 1024 * 1024, 1000, 1024);
+        submitBody.set("{\"id\":\"20261201_000000_00011_k3x9q\",\"nextUri\":\"https://gw" + nextPage + "\","
+                + "\"columns\":[{\"name\":\"v\",\"type\":\"varchar\"}],\"data\":[[\"" + "y".repeat(1500) + "\"]],\"stats\":{\"state\":\"RUNNING\"}}");
+        Response tooManyBytes = byteCapped.executeSync(request("POST", "/uqp/v1/query/sync"), query("10", "SELECT 1", null));
+        assertThat(tooManyBytes.getStatus()).isEqualTo(422);
+        assertThat(code(tooManyBytes)).isEqualTo("EXCEEDED_RESULT_LIMIT");
+        assertThat(received).anySatisfy(r -> assertThat(r).containsEntry("method", "DELETE").containsEntry("path", nextPage));
+    }
+
+    @Test
+    void syncQuerySemaphoreLimitsConcurrencyAndReleasesPermit()
+            throws Exception
+    {
+        UqpServingQueryResource api = customResource(1, 4 * 1024 * 1024, 100, 1024 * 1024);
+        CountDownLatch started = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        submitStarted.set(started);
+        submitRelease.set(release);
+
+        CompletableFuture<Response> first = CompletableFuture.supplyAsync(
+                () -> api.executeSync(request("POST", "/uqp/v1/query/sync"), query("48", "SELECT 1", null)));
+        try {
+            assertThat(started.await(5, TimeUnit.SECONDS)).isTrue();
+            Response saturated = api.executeSync(request("POST", "/uqp/v1/query/sync"), query("48", "SELECT 1", null));
+            assertThat(saturated.getStatus()).isEqualTo(429);
+            assertThat(saturated.getHeaderString("Retry-After")).isEqualTo("1");
+            assertThat(code(saturated)).isEqualTo("SYNC_CONCURRENCY_FULL");
+        }
+        finally {
+            release.countDown();
+            submitStarted.set(null);
+            submitRelease.set(null);
+        }
+
+        assertThat(first.get(5, TimeUnit.SECONDS).getStatus()).isEqualTo(200);
+        // Permit was released cleanly
+        assertThat(api.executeSync(request("POST", "/uqp/v1/query/sync"), query("48", "SELECT 1", null)).getStatus()).isEqualTo(200);
+    }
+
+    private UqpServingQueryResource customResource(int maxConcurrentSync, int maxBackendPageBytes, long defaultSyncMaxRows, long defaultSyncMaxBytes)
+    {
+        UqpConfig config = UqpConfig.fromProperties(Map.of(
+                "uqp.mode", "serving",
+                "uqp.serving.http-api.enabled", "true",
+                "uqp.serving.trino-protocol.require-single-coordinator", "true",
+                "uqp.serving.query-id-hmac-key-file", dir.resolve("hmac").toString()));
+        return new UqpServingQueryResource(
+                config,
+                authService,
+                signer,
+                store,
+                discovery,
+                audit,
+                dir.resolve("missing-ca.crt"),
+                maxConcurrentSync,
+                maxBackendPageBytes,
+                defaultSyncMaxRows,
+                defaultSyncMaxBytes);
     }
 
     private UqpServingQueryResource resource(boolean enabled)

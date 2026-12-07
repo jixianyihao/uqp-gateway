@@ -5,6 +5,7 @@ import com.fasterxml.jackson.databind.node.ObjectNode;
 import io.uqp.console.auth.ConsoleUser;
 import io.uqp.console.clients.EnterpriseDirectory;
 import io.uqp.console.db.Rows;
+import io.uqp.console.db.Sql;
 import io.uqp.console.http.ApiException;
 import io.uqp.console.http.Json;
 import io.uqp.console.http.Request;
@@ -24,6 +25,7 @@ import org.jdbi.v3.core.Handle;
 import org.jdbi.v3.core.Jdbi;
 
 import java.io.IOException;
+import java.net.URI;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.LinkedHashMap;
@@ -49,9 +51,11 @@ public final class TenantHandler
 {
     static final String TARGET = "tenant";
     static final String MEMBER_TARGET = "tenant-member";
+    static final String GATEWAY_TARGET = "tenant-gateway";
     static final String MEMBER_VALUE_REGEX = "^\\S{1,128}$";
     /** Accounts and department ids: no blanks, at most 128 characters. */
     static final Pattern MEMBER_VALUE = Pattern.compile(MEMBER_VALUE_REGEX);
+    private static final Pattern GATEWAY_NAME = Pattern.compile("^[a-z0-9]([-a-z0-9]{0,62}[a-z0-9])?$");
     static final Set<String> MEMBER_KINDS = Set.of("DEPT", "PERSON");
 
     private record TenantIdInput(
@@ -74,11 +78,11 @@ public final class TenantHandler
             @Min(value = 0, message = "Spark 配额（最多同时跑几个查询）不能小于 0")
             @Max(value = Tenants.MAX_QUOTA, message = "Spark 配额（最多同时跑几个查询）不能大于 " + Tenants.MAX_QUOTA)
             Integer sparkQuota,
-            @NotEmpty(message = "允许清单里至少要有一个 Trino 转发组：每个资源组都要指定一个，只用 Spark 的租户也一样（表结构探测发到这里，Trino 配额可以是 0）")
+            @NotEmpty(message = "允许清单里至少要有一个 Trino 路由组：每个资源组都要指定一个，只用 Spark 的租户也一样（表结构探测发到这里，Trino 配额可以是 0）")
             List<@jakarta.validation.constraints.Pattern(regexp = Validation.ROUTING_GROUP_REGEX,
-                    message = "Trino 转发组只能用字母、数字、点、下划线和短横线，最多 64 个字符") String> trinoGroups,
+                    message = "Trino 路由组只能用字母、数字、点、下划线和短横线，最多 64 个字符") String> trinoGroups,
             List<@jakarta.validation.constraints.Pattern(regexp = Validation.SPARK_POOL_NAME_REGEX,
-                    message = "Spark 池名只能用小写字母、数字、下划线和短横线，2 到 64 个字符") String> sparkPools,
+                    message = "Spark Engine 名称只能用小写字母、数字、下划线和短横线，2 到 64 个字符") String> sparkPools,
             List<@jakarta.validation.constraints.Pattern(regexp = MEMBER_VALUE_REGEX, message = "账号里不能有空格，最多 128 个字符")
                  @jakarta.validation.constraints.Pattern(regexp = "^(?i)(?!svc_).*$", message = "服务账号不能当租户管理员：租户管理员要用人的账号登录控制台") String> admins,
             @OneOf(value = {"NONE", "P0", "P1", "P2"}, message = "VIP 等级只能是 NONE、P0、P1、P2")
@@ -107,6 +111,11 @@ public final class TenantHandler
             @NotBlank(message = "请指明是部门（DEPT）还是人（PERSON）")
             @OneOf(value = {"DEPT", "PERSON"}, message = "归属类型只能是 DEPT、PERSON")
             String kind) {}
+
+    private record GatewayInput(
+            String endpointUrl,
+            String gatewayName,
+            String deliveryRef) {}
 
     private final Jdbi jdbi;
     private final AuditLog audit;
@@ -140,6 +149,11 @@ public final class TenantHandler
                     return jdbi.inTransaction(h -> update(h, req.user(), req.path("id"), body).json());
                 })
                 .delete("/api/v1/tenants/{id}", PLATFORM_ADMIN, req -> jdbi.inTransaction(h -> delete(h, req.user(), req.path("id"))))
+                .put("/api/v1/tenants/{id}/gateways/{mode}", PLATFORM_ADMIN, req -> {
+                    JsonNode body = req.json();
+                    return jdbi.inTransaction(h -> saveDedicatedGateway(h, req.user(), req.path("id"), req.path("mode"), body));
+                })
+                .delete("/api/v1/tenants/{id}/gateways/{mode}", PLATFORM_ADMIN, req -> jdbi.inTransaction(h -> deleteDedicatedGateway(h, req.user(), req.path("id"), req.path("mode"))))
                 .post("/api/v1/tenants/{id}/members", PLATFORM_ADMIN, req -> {
                     JsonNode body = req.json();
                     return jdbi.inTransaction(h -> addMember(h, req.user(), req.path("id"), member(body), false));
@@ -208,6 +222,30 @@ public final class TenantHandler
                 .forEach(r -> accounts.put(String.valueOf(r.get("tenant")), Rows.longOrNull(r.get("n"))));
         Map<String, Map<String, Object>> meta = new TreeMap<>();
         h.createQuery("SELECT id, updated_by, updated_at FROM uqp_tenant").mapToMap().forEach(r -> meta.put(String.valueOf(r.get("id")), r));
+        Map<String, List<Map<String, Object>>> dedicatedAdapters = new TreeMap<>();
+        h.createQuery("SELECT name, kind, entry, spark_pool, owner_tenant FROM uqp_adapter_group WHERE owner_tenant IS NOT NULL ORDER BY owner_tenant, name")
+                .mapToMap()
+                .forEach(r -> {
+                    Map<String, Object> item = new LinkedHashMap<>();
+                    item.put("name", String.valueOf(r.get("name")));
+                    item.put("kind", r.get("kind") == null ? "DB" : String.valueOf(r.get("kind")));
+                    item.put("entry", r.get("entry") == null ? "analytic" : String.valueOf(r.get("entry")));
+                    item.put("sparkPool", r.get("spark_pool"));
+                    dedicatedAdapters.computeIfAbsent(String.valueOf(r.get("owner_tenant")), _ -> new ArrayList<>()).add(item);
+                });
+        Map<String, Map<String, Map<String, Object>>> dedicatedGateways = new TreeMap<>();
+        if (Sql.tableExists(h, "uqp_tenant_gateway")) {
+            h.createQuery("SELECT tenant, mode, gateway_name, endpoint_url, delivery_ref, updated_by, updated_at FROM uqp_tenant_gateway ORDER BY tenant, mode")
+                    .mapToMap()
+                    .forEach(r -> {
+                        String tenant = Rows.text(r.get("tenant"));
+                        String mode = Rows.text(r.get("mode"));
+                        if (tenant != null && mode != null) {
+                            dedicatedGateways.computeIfAbsent(tenant, _ -> new LinkedHashMap<>())
+                                    .put(mode, dedicatedGatewayJson(r));
+                        }
+                    });
+        }
 
         List<Map<String, Object>> out = new ArrayList<>();
         for (Tenant t : Tenants.all(h)) {
@@ -220,6 +258,8 @@ public final class TenantHandler
             m.put("resourceGroups", groupNames.getOrDefault(t.id(), List.of()));
             m.put("defaultResourceGroup", defaults.get(t.id()));
             m.put("serviceAccounts", accounts.getOrDefault(t.id(), 0L));
+            m.put("dedicatedAdapters", dedicatedAdapters.getOrDefault(t.id(), List.of()));
+            m.put("dedicatedGateways", dedicatedGateways.getOrDefault(t.id(), Map.of()));
             Map<String, Object> row = meta.getOrDefault(t.id(), Map.of());
             m.put("updatedBy", row.get("updated_by"));
             m.put("updatedAt", Rows.instant(row.get("updated_at")));
@@ -358,7 +398,7 @@ public final class TenantHandler
                 List<String> using = Tenants.groupsUsing(h, id, kind, target);
                 if (!using.isEmpty()) {
                     throw new ApiException(409, "IN_USE", "租户 " + id + " 的资源组 " + String.join("、", using) + " 还在用" + Tenants.label(kind, target)
-                            + "，不能把它从允许清单里拿掉。先把这些资源组改到清单里别的" + (Tenants.TRINO.equals(kind) ? "转发组" : "池"),
+                            + "，不能把它从允许清单里拿掉。先把这些资源组改到清单里别的" + (Tenants.TRINO.equals(kind) ? "路由组" : "Spark Engine"),
                             Tenants.TRINO.equals(kind) ? "trinoGroups" : "sparkPools", Map.of("resourceGroups", using));
                 }
             }
@@ -381,6 +421,15 @@ public final class TenantHandler
         writeAllow(h, id, Tenants.TRINO, before.trinoGroups(), in.trinoGroups());
         writeAllow(h, id, Tenants.SPARK, before.sparkPools(), in.sparkPools());
         writeAdmins(h, id, before.admins(), in.admins());
+        if (Sql.tableExists(h, "uqp_tenant_gateway")) {
+            for (String[] pair : new String[][] {{"gatewayAnalytic", "analytic"}, {"gatewayServing", "serving"}}) {
+                String dim = pair[0];
+                String mode = pair[1];
+                if ("DEDICATED".equals(before.isolation().get(dim)) && !"DEDICATED".equals(in.isolation().get(dim))) {
+                    deleteDedicatedGatewayRow(h, user, id, mode);
+                }
+            }
+        }
         Tenant after = Tenants.find(h, id).orElseThrow();
         audit.recordFor(h, id, user.account(), "UPDATE", TARGET, id, AuditLog.change(before.json(), after.json()));
         return after;
@@ -447,7 +496,10 @@ public final class TenantHandler
         Tenant before = Tenants.find(h, id).orElseThrow();
         List<String> accounts = h.createQuery("SELECT account FROM uqp_service_account WHERE tenant = :t ORDER BY account").bind("t", id).mapTo(String.class).list();
         int members = h.createQuery("SELECT COUNT(*) FROM uqp_tenant_member WHERE tenant = :t").bind("t", id).mapTo(Integer.class).one();
-        if (!accounts.isEmpty() || members > 0) {
+        int pendingApprovals = Sql.tableExists(h, "uqp_approval_request")
+                ? h.createQuery("SELECT COUNT(*) FROM uqp_approval_request WHERE tenant = :t AND status IN ('PENDING', 'DELIVERY_PENDING')").bind("t", id).mapTo(Integer.class).one()
+                : 0;
+        if (!accounts.isEmpty() || members > 0 || pendingApprovals > 0) {
             List<String> reasons = new ArrayList<>();
             if (members > 0) {
                 reasons.add(members + " 个部门或人归它");
@@ -455,11 +507,15 @@ public final class TenantHandler
             if (!accounts.isEmpty()) {
                 reasons.add("服务账号 " + String.join("、", accounts) + " 属于它");
             }
+            if (pendingApprovals > 0) {
+                reasons.add(pendingApprovals + " 条未完结的审批/待交付申请");
+            }
             Map<String, Object> details = new LinkedHashMap<>();
             details.put("members", members);
             details.put("serviceAccounts", accounts);
+            details.put("pendingApprovals", pendingApprovals);
             throw new ApiException(409, "IN_USE", "租户 " + id + " 还有" + String.join("，", reasons)
-                    + "。先把归属删掉、把服务账号迁到别的租户，再删这个租户；删掉归属后，这些人按上级部门的租户或公共租户算", null, details);
+                    + "。先清理归属、迁移服务账号并处理完未完结审批，再删这个租户", null, details);
         }
         List<Map<String, Object>> groupRows = h.createQuery("SELECT * FROM uqp_resource_group WHERE tenant = :t ORDER BY name FOR UPDATE").bind("t", id).mapToMap().list();
         List<String> groupNames = groupRows.stream().map(r -> String.valueOf(r.get("name"))).toList();
@@ -496,6 +552,44 @@ public final class TenantHandler
         h.createUpdate("DELETE FROM uqp_tenant_admin WHERE tenant = :t").bind("t", id).execute();
         h.createUpdate("DELETE FROM uqp_datasource_tenant_grant WHERE tenant = :t").bind("t", id).execute();
         h.createUpdate("UPDATE uqp_adapter_group SET owner_tenant = NULL WHERE owner_tenant = :t").bind("t", id).execute();
+        if (Sql.tableExists(h, "uqp_tenant_gateway")) {
+            for (Map<String, Object> gw : h.createQuery("""
+                            SELECT tenant, mode, gateway_name, endpoint_url, delivery_ref, updated_by, updated_at
+                            FROM uqp_tenant_gateway WHERE tenant = :t ORDER BY mode FOR UPDATE
+                            """).bind("t", id).mapToMap().list()) {
+                String mode = Rows.text(gw.get("mode"));
+                h.createUpdate("DELETE FROM uqp_tenant_gateway WHERE tenant = :t AND mode = :m")
+                        .bind("t", id).bind("m", mode).execute();
+                audit.recordFor(h, id, user.account(), "DELETE", GATEWAY_TARGET, id + ":" + mode, dedicatedGatewayJson(gw));
+            }
+        }
+        if (Sql.tableExists(h, "uqp_tenant_query_ceiling")) {
+            h.createQuery("SELECT tenant, trino_max_run_time_sec, spark_max_run_time_sec FROM uqp_tenant_query_ceiling WHERE tenant = :t FOR UPDATE")
+                    .bind("t", id).mapToMap().findOne().ifPresent(tc -> {
+                        Map<String, Object> beforeTc = new LinkedHashMap<>();
+                        beforeTc.put("tenant", tc.get("tenant"));
+                        beforeTc.put("trinoMaxRunTimeSec", Rows.intOrNull(tc.get("trino_max_run_time_sec")));
+                        beforeTc.put("sparkMaxRunTimeSec", Rows.intOrNull(tc.get("spark_max_run_time_sec")));
+                        h.createUpdate("DELETE FROM uqp_tenant_query_ceiling WHERE tenant = :t").bind("t", id).execute();
+                        audit.recordFor(h, id, user.account(), "DELETE", "tenant-query-ceiling", id, AuditLog.change(beforeTc, null));
+                    });
+        }
+        for (Map<String, Object> guard : h.createQuery("SELECT * FROM uqp_guard_rule WHERE tenant = :t ORDER BY data_source, workload FOR UPDATE")
+                .bind("t", id).mapToMap().list()) {
+            String ds = String.valueOf(guard.get("data_source"));
+            String wl = String.valueOf(guard.get("workload"));
+            Map<String, Object> beforeGuard = new LinkedHashMap<>();
+            beforeGuard.put("tenant", id);
+            beforeGuard.put("dataSource", ds);
+            beforeGuard.put("workload", wl);
+            beforeGuard.put("maxRunTimeSec", Rows.intOrNull(guard.get("max_run_time_sec")));
+            beforeGuard.put("maxRows", Rows.longOrNull(guard.get("max_rows")));
+            beforeGuard.put("maxBytes", Rows.longOrNull(guard.get("max_bytes")));
+            beforeGuard.put("maxConcurrencyPerInstance", Rows.intOrNull(guard.get("max_concurrency_per_instance")));
+            h.createUpdate("DELETE FROM uqp_guard_rule WHERE tenant = :t AND data_source = :ds AND workload = :wl")
+                    .bind("t", id).bind("ds", ds).bind("wl", wl).execute();
+            audit.recordFor(h, id, user.account(), "DELETE", "guard-rule", id + "/" + ds + "/" + wl, AuditLog.change(beforeGuard, null));
+        }
         h.createUpdate("DELETE FROM uqp_tenant WHERE id = :t").bind("t", id).execute();
         audit.recordFor(h, id, user.account(), "DELETE", TARGET, id, AuditLog.change(before.json(), null));
         Map<String, Object> out = new LinkedHashMap<>();
@@ -518,6 +612,196 @@ public final class TenantHandler
             throw ApiException.conflict("NOT_RESTORABLE", "租户 " + id + " 已经删掉了，不能从变更记录恢复；请在「租户」页重新新建");
         }
         update(h, user, id, value);
+    }
+
+    // ------------------------------------------------------------------ dedicated gateways
+
+    private static Map<String, Object> dedicatedGatewayJson(Map<String, Object> r)
+    {
+        Map<String, Object> gw = new LinkedHashMap<>();
+        gw.put("mode", Rows.text(r.get("mode")));
+        gw.put("gatewayName", Rows.text(r.get("gateway_name")));
+        gw.put("endpointUrl", Rows.text(r.get("endpoint_url")));
+        gw.put("deliveryRef", Rows.text(r.get("delivery_ref")));
+        gw.put("updatedBy", Rows.text(r.get("updated_by")));
+        gw.put("updatedAt", Rows.instant(r.get("updated_at")));
+        return gw;
+    }
+
+    static String normalizeGatewayMode(String rawMode)
+    {
+        String mode = rawMode == null ? "" : rawMode.trim().toLowerCase(Locale.ROOT);
+        if (!"analytic".equals(mode) && !"serving".equals(mode)) {
+            throw ApiException.invalid("mode", "网关模式只能是 analytic 或 serving");
+        }
+        return mode;
+    }
+
+    static String validateGatewayEndpointUrl(String rawEndpointUrl)
+    {
+        String url = rawEndpointUrl == null ? "" : rawEndpointUrl.trim();
+        if (url.isEmpty()) {
+            throw ApiException.invalid("endpointUrl", "请填写合法的入口地址（以 https:// 或 http:// 开头，包含主机名）");
+        }
+        if (url.length() > 255) {
+            throw ApiException.invalid("endpointUrl", "独占入口地址最多 255 个字符");
+        }
+        for (int i = 0; i < url.length(); i++) {
+            char c = url.charAt(i);
+            if (Character.isWhitespace(c) || Character.isISOControl(c)) {
+                throw ApiException.invalid("endpointUrl", "请填写合法的入口地址（以 https:// 或 http:// 开头，包含主机名）");
+            }
+        }
+        try {
+            URI uri = URI.create(url);
+            String scheme = uri.getScheme() == null ? "" : uri.getScheme().toLowerCase(Locale.ROOT);
+            if ((!"https".equals(scheme) && !"http".equals(scheme))
+                    || uri.getHost() == null
+                    || uri.getHost().isBlank()) {
+                throw ApiException.invalid("endpointUrl", "请填写合法的入口地址（以 https:// 或 http:// 开头，包含主机名）");
+            }
+        }
+        catch (IllegalArgumentException e) {
+            throw ApiException.invalid("endpointUrl", "请填写合法的入口地址（以 https:// 或 http:// 开头，包含主机名）");
+        }
+        return url;
+    }
+
+    static String validateGatewayName(String rawGatewayName)
+    {
+        if (rawGatewayName == null || rawGatewayName.isBlank()) {
+            return null;
+        }
+        String name = rawGatewayName.trim();
+        if (name.length() > 64 || !GATEWAY_NAME.matcher(name).matches()) {
+            throw ApiException.invalid("gatewayName", "工作负载名只能包含小写字母、数字和连字符，以字母或数字开头和结尾");
+        }
+        return name;
+    }
+
+    static String validateDeliveryRef(String rawDeliveryRef)
+    {
+        if (rawDeliveryRef == null || rawDeliveryRef.isBlank()) {
+            return null;
+        }
+        String ref = rawDeliveryRef.trim();
+        if (ref.length() > 255) {
+            throw ApiException.invalid("deliveryRef", "交付单号或 PR 引用最多 255 个字符");
+        }
+        return ref;
+    }
+
+    Map<String, Object> saveDedicatedGateway(Handle h, ConsoleUser user, String tenantId, String rawMode, JsonNode body)
+    {
+        user.requirePlatformAdmin("登记租户独占网关");
+        GatewayInput in = Validation.bind(body, GatewayInput.class);
+        Map<String, Object> gwMap = upsertDedicatedGateway(h, user, tenantId, rawMode, in.gatewayName(), in.endpointUrl(), in.deliveryRef());
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("status", "ok");
+        out.put("gateway", gwMap);
+        return out;
+    }
+
+    Map<String, Object> upsertDedicatedGateway(
+            Handle h,
+            ConsoleUser user,
+            String tenantId,
+            String rawMode,
+            String rawGatewayName,
+            String rawEndpointUrl,
+            String rawDeliveryRef)
+    {
+        user.requirePlatformAdmin("登记租户独占网关");
+        String mode = normalizeGatewayMode(rawMode);
+        if (Tenants.PUBLIC.equals(tenantId)) {
+            throw ApiException.invalid("tenant", "公共租户不能绑定独占网关");
+        }
+        if (!Tenants.lock(h, tenantId)) {
+            throw ApiException.notFound("租户 " + tenantId + " 不存在");
+        }
+        String endpointUrl = validateGatewayEndpointUrl(rawEndpointUrl);
+        String gatewayName = validateGatewayName(rawGatewayName);
+        String deliveryRef = validateDeliveryRef(rawDeliveryRef);
+
+        h.createUpdate("""
+                        INSERT INTO uqp_tenant_gateway (tenant, mode, gateway_name, endpoint_url, delivery_ref, updated_by, updated_at)
+                        VALUES (:tenant, :mode, :gatewayName, :endpointUrl, :deliveryRef, :updatedBy, CURRENT_TIMESTAMP(3) AT TIME ZONE 'UTC')
+                        ON CONFLICT (tenant, mode) DO UPDATE
+                        SET gateway_name = EXCLUDED.gateway_name,
+                            endpoint_url = EXCLUDED.endpoint_url,
+                            delivery_ref = EXCLUDED.delivery_ref,
+                            updated_by = EXCLUDED.updated_by,
+                            updated_at = CURRENT_TIMESTAMP(3) AT TIME ZONE 'UTC'
+                        """)
+                .bind("tenant", tenantId)
+                .bind("mode", mode)
+                .bind("gatewayName", gatewayName)
+                .bind("endpointUrl", endpointUrl)
+                .bind("deliveryRef", deliveryRef)
+                .bind("updatedBy", user.account())
+                .execute();
+
+        Tenant before = Tenants.find(h, tenantId).orElseThrow();
+        String dim = "analytic".equals(mode) ? "gatewayAnalytic" : "gatewayServing";
+        if (!"DEDICATED".equals(before.isolation().get(dim))) {
+            Map<String, String> nextIso = new LinkedHashMap<>(before.isolation());
+            nextIso.put(dim, "DEDICATED");
+            h.createUpdate("""
+                            UPDATE uqp_tenant
+                            SET isolation_json = :iso, updated_by = :by, updated_at = CURRENT_TIMESTAMP(3) AT TIME ZONE 'UTC'
+                            WHERE id = :id
+                            """)
+                    .bind("iso", Tenants.encodeIsolation(nextIso))
+                    .bind("by", user.account())
+                    .bind("id", tenantId)
+                    .execute();
+            Tenant after = Tenants.find(h, tenantId).orElseThrow();
+            audit.recordFor(h, tenantId, user.account(), "UPDATE", TARGET, tenantId, AuditLog.change(before.json(), after.json()));
+        }
+
+        Map<String, Object> saved = h.createQuery("""
+                        SELECT tenant, mode, gateway_name, endpoint_url, delivery_ref, updated_by, updated_at
+                        FROM uqp_tenant_gateway WHERE tenant = :t AND mode = :m
+                        """)
+                .bind("t", tenantId)
+                .bind("m", mode)
+                .mapToMap()
+                .one();
+        Map<String, Object> gwMap = dedicatedGatewayJson(saved);
+        audit.recordFor(h, tenantId, user.account(), "UPSERT", GATEWAY_TARGET, tenantId + ":" + mode, gwMap);
+        return gwMap;
+    }
+
+    Map<String, Object> deleteDedicatedGateway(Handle h, ConsoleUser user, String tenantId, String rawMode)
+    {
+        user.requirePlatformAdmin("解绑租户独占网关");
+        String mode = normalizeGatewayMode(rawMode);
+        if (!Tenants.lock(h, tenantId)) {
+            throw ApiException.notFound("租户 " + tenantId + " 不存在");
+        }
+        deleteDedicatedGatewayRow(h, user, tenantId, mode);
+        return Map.of("status", "ok");
+    }
+
+    private void deleteDedicatedGatewayRow(Handle h, ConsoleUser user, String tenantId, String mode)
+    {
+        Optional<Map<String, Object>> existing = h.createQuery("""
+                        SELECT tenant, mode, gateway_name, endpoint_url, delivery_ref, updated_by, updated_at
+                        FROM uqp_tenant_gateway WHERE tenant = :t AND mode = :m FOR UPDATE
+                        """)
+                .bind("t", tenantId)
+                .bind("m", mode)
+                .mapToMap()
+                .findOne();
+        int deleted = h.createUpdate("DELETE FROM uqp_tenant_gateway WHERE tenant = :t AND mode = :m")
+                .bind("t", tenantId)
+                .bind("m", mode)
+                .execute();
+        if (deleted > 0) {
+            Map<String, Object> detail = existing.map(TenantHandler::dedicatedGatewayJson)
+                    .orElseGet(() -> Map.of("tenant", tenantId, "mode", mode));
+            audit.recordFor(h, tenantId, user.account(), "DELETE", GATEWAY_TARGET, tenantId + ":" + mode, detail);
+        }
     }
 
     // ------------------------------------------------------------------ members
@@ -675,6 +959,7 @@ public final class TenantHandler
         if (account.length() > 128 || !MEMBER_VALUE.matcher(account).matches()) {
             throw ApiException.invalid("account", "账号里不能有空格，最多 128 个字符");
         }
+        Validation.requireSafeAccount("account", account);
         List<String> warnings = new ArrayList<>();
         List<String> deptPath = List.of();
         boolean knownInHr = false;
@@ -711,7 +996,7 @@ public final class TenantHandler
         });
         ConsoleUser user = req.user();
         if (!user.canSee(tenant)) {
-            throw ApiException.forbidden("NOT_YOUR_TENANT", acc + " 归属租户 " + tenant + "，你无权查看该账号的 HR 归属信息");
+            throw ApiException.forbidden("NOT_YOUR_TENANT", "你无权查看该账号的归属信息");
         }
         Map<String, Object> out = new LinkedHashMap<>();
         out.put("account", acc);

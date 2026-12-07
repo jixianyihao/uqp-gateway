@@ -144,4 +144,119 @@ class TestTrinoSqlAnalyzer
         assertThat(show.showCatalogs().matches("c48")).isFalse();
         assertThat(analyze("SHOW CATALOGS").showCatalogs().matches("anything")).isTrue();
     }
+
+    @Test
+    void genericAstTraversalCoversMatchRecognizeAndTableChildren()
+    {
+        // PatternRecognitionRelation (MATCH_RECOGNIZE) was previously skipped by DefaultTraversalVisitor
+        AnalysisResult matchRecognize = analyze("""
+                SELECT * FROM lake.hr.salaries
+                MATCH_RECOGNIZE (
+                    ORDER BY id
+                    MEASURES (SELECT max(v) FROM lake.secret.bonus) AS b
+                    PATTERN (A+)
+                    DEFINE A AS id > 0
+                )
+                """);
+        assertThat(matchRecognize.ok()).isTrue();
+        assertThat(tables(matchRecognize)).containsExactlyInAnyOrder("lake.hr.salaries:R", "lake.secret.bonus:R");
+
+        // Subquery inside Table QueryPeriod (FOR TIMESTAMP AS OF) is also traversed
+        AnalysisResult queryPeriod = analyze(
+                "SELECT * FROM lake.sales.orders FOR TIMESTAMP AS OF (SELECT max(ts) FROM lake.secret.audit_log)");
+        assertThat(queryPeriod.ok()).isTrue();
+        assertThat(tables(queryPeriod)).containsExactlyInAnyOrder("lake.sales.orders:R", "lake.secret.audit_log:R");
+    }
+
+    @Test
+    void nestingDepthPreCheckBlocksDeeplyNestedSqlBeforeParser()
+    {
+        String deepParens = "SELECT " + "(".repeat(TrinoSqlAnalyzer.MAX_NESTING_DEPTH + 1) + "1" + ")".repeat(TrinoSqlAnalyzer.MAX_NESTING_DEPTH + 1);
+        assertRejected(deepParens, "PARSE_INCOMPLETE");
+
+        // Deep parens inside string literals or comments do not count toward nesting depth
+        String insideQuotes = "SELECT '" + "(".repeat(TrinoSqlAnalyzer.MAX_NESTING_DEPTH + 50) + "' /* " + "[".repeat(TrinoSqlAnalyzer.MAX_NESTING_DEPTH + 50) + " */";
+        assertThat(analyze(insideQuotes).ok()).isTrue();
+    }
+
+    @Test
+    void showAndDescribeMetadataStatementsAreOpenWithoutTableAuthz()
+    {
+        for (String sql : List.of(
+                "DESCRIBE lake.hr.salaries",
+                "DESCRIBE orders",
+                "SHOW COLUMNS FROM lake.hr.salaries",
+                "SHOW CREATE TABLE lake.hr.salaries",
+                "SHOW CREATE VIEW lake.hr.v",
+                "SHOW CREATE SCHEMA lake.hr",
+                "SHOW SCHEMAS",
+                "SHOW SCHEMAS FROM other_cat",
+                "SHOW TABLES",
+                "SHOW TABLES FROM other_cat.hr",
+                "SHOW FUNCTIONS",
+                "SHOW SESSION",
+                "SHOW STATS FOR lake.hr.salaries",
+                "SHOW BRANCHES FROM TABLE lake.hr.salaries")) {
+            AnalysisResult res = TrinoSqlAnalyzer.analyze(sql, null, null);
+            assertThat(res.ok()).as(sql).isTrue();
+            assertThat(res.readOnly()).as(sql).isTrue();
+            assertThat(res.bypassSlotAndAuthz()).as(sql).isTrue();
+            assertThat(res.tables()).as(sql).isEmpty();
+        }
+    }
+
+    @Test
+    void trivialLiteralQueryDistinguishesCheapLiteralsFromExpensiveTablelessCompute()
+    {
+        assertThat(analyze("SELECT 1").trivialLiteralQuery()).isTrue();
+        assertThat(analyze("EXPLAIN SELECT 1").trivialLiteralQuery()).isTrue();
+        assertThat(analyze("SELECT * FROM UNNEST(ARRAY[1, 2, 3])").trivialLiteralQuery()).isFalse();
+        assertThat(analyze("WITH RECURSIVE t(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM t WHERE n < 10) SELECT * FROM t").trivialLiteralQuery()).isFalse();
+        assertThat(analyze("SELECT repeat('a', 100)").trivialLiteralQuery()).isFalse();
+        assertThat(analyze("SELECT * FROM (VALUES (1)) a CROSS JOIN (VALUES (2)) b").trivialLiteralQuery()).isFalse();
+        assertThat(analyze("SELECT * FROM lake.sales.orders").trivialLiteralQuery()).isFalse();
+    }
+
+    @Test
+    void lexicalPreChecksIdentifyLocalStatementsAndSystemProbes()
+    {
+        assertThat(TrinoSqlAnalyzer.couldBeLocalUseOrShowCatalogs("USE hive.sales")).isTrue();
+        assertThat(TrinoSqlAnalyzer.couldBeLocalUseOrShowCatalogs("  /* lead */ use hive.sales")).isTrue();
+        assertThat(TrinoSqlAnalyzer.couldBeLocalUseOrShowCatalogs("-- comment\nSHOW /* mid */ CATALOGS LIKE 'h%'")).isTrue();
+        assertThat(TrinoSqlAnalyzer.couldBeLocalUseOrShowCatalogs("SHOW TABLES FROM sales")).isFalse();
+        assertThat(TrinoSqlAnalyzer.couldBeLocalUseOrShowCatalogs("SELECT * FROM `sales`.`orders`")).isFalse();
+        assertThat(TrinoSqlAnalyzer.couldBeLocalUseOrShowCatalogs("/* unclosed comment")).isFalse();
+
+        assertThat(TrinoSqlAnalyzer.couldBeSystemProbe("SELECT * FROM system.jdbc.tables", "c48")).isTrue();
+        assertThat(TrinoSqlAnalyzer.couldBeSystemProbe("SELECT * FROM \"SYSTEM\".\"metadata\".\"tables\"", "c48")).isTrue();
+        assertThat(TrinoSqlAnalyzer.couldBeSystemProbe("SELECT * FROM jdbc.tables", "system")).isTrue();
+        assertThat(TrinoSqlAnalyzer.couldBeSystemProbe("SELECT * FROM sales.orders", "c48")).isFalse();
+    }
+
+    @Test
+    void analyzeCachedReusesResultAndRespectsSessionContext()
+    {
+        TrinoSqlAnalyzer.clearCacheForTesting();
+        long before = TrinoSqlAnalyzer.parseInvocationCountForTesting();
+
+        AnalysisResult r1 = TrinoSqlAnalyzer.analyzeCached("SELECT * FROM orders", "lake", "sales", "h1", 65_536);
+        AnalysisResult r2 = TrinoSqlAnalyzer.analyzeCached("SELECT * FROM orders", "lake", "sales", "h1", 65_536);
+        assertThat(r2).isSameAs(r1);
+        assertThat(TrinoSqlAnalyzer.parseInvocationCountForTesting()).isEqualTo(before + 1);
+
+        // Different session catalog/schema must not share cached result
+        AnalysisResult r3 = TrinoSqlAnalyzer.analyzeCached("SELECT * FROM orders", "lake", "hr", "h1", 65_536);
+        assertThat(r3.tables().getFirst().schema()).isEqualTo("hr");
+        assertThat(TrinoSqlAnalyzer.parseInvocationCountForTesting()).isEqualTo(before + 2);
+
+        // SQL exceeding cache char cap bypasses cache
+        TrinoSqlAnalyzer.analyzeCached("SELECT * FROM orders", "lake", "sales", "h1", 5);
+        assertThat(TrinoSqlAnalyzer.parseInvocationCountForTesting()).isEqualTo(before + 3);
+
+        // ShowCatalogsInfo.matcher() compiles regex once and matches identically
+        TrinoSqlAnalyzer.ShowCatalogsInfo info = new TrinoSqlAnalyzer.ShowCatalogsInfo("hive\\_%", "\\");
+        var matcher = info.matcher();
+        assertThat(matcher.test("hive_prod")).isTrue();
+        assertThat(matcher.test("hivexprod")).isFalse();
+    }
 }

@@ -5,8 +5,8 @@
 | 来源 | 用量含义 | 恢复途径 |
 | --- | --- | --- |
 | Trino coordinator 的完成事件 | 引擎统计的 CPU 毫秒，包含实际消耗了 CPU 的失败查询 | 原有 Kafka listener；再启用独立 HTTP listener 向 S3 留存收据 |
-| 分析侧 Spark Adapter 的完成事件 | Adapter 记录的占用毫秒，可包含等待或拉取结果的时间 | 原有 Kafka 审计；独立 HTTPS 收据可在 Kafka 故障时送达 |
-| MySQL、Doris、ClickHouse 和网站服务流量 | 保存实际可观察的资源指标，`meter`、`usage_ms` 留空 | 对应引擎的 Kafka 完成事件和独立 HTTPS 收据 |
+| 分析入口 Spark Proxy（`uqp-spark-adapter`）的完成事件 | Adapter 记录的占用毫秒，可包含等待或拉取结果的时间 | 原有 Kafka 审计；独立 HTTPS 收据可在 Kafka 故障时送达 |
+| MySQL、Doris、ClickHouse 和在线服务流量 | 保存实际可观察的资源指标，`meter`、`usage_ms` 留空 | 对应引擎的 Kafka 完成事件和独立 HTTPS 收据 |
 
 多次收到同一 `(source_id, engine, query_id)` 只记一笔。老事件缺少的租户、资源指标等可由同一查询的可信记录补齐。两个非空值有分歧会中止该批，保留原值和可重试进度。旧记录的租户保持 NULL，直到有当时的凭据可以确定归属。
 
@@ -49,7 +49,7 @@ clickhouse-client --config-file /run/secrets/clickhouse-readonly.xml \
 
 ### Spark Connect 在线 stage CPU
 
-有真实计算 stage 的平台查询可以在 Connect 服务仍运行时得到 executor CPU。生产目标池使用 Spark 4.3.0，对应的 Driver classpath 包含用 4.3.0 编译的 `uqp-spark-stage-listener.jar` 和 Kafka clients 3.9.2。在租户池启用 `io.uqp.spark.StageCpuListener`。实际 SQL 请求已包含 `uqp-<queryId>` 标签。Driver 累加实际执行的 stage CPU 纳秒，每个查询最多异步发送一条毫秒总值。归档将它与 Adapter 的完成记录关联，Spark 占用毫秒继续由 Adapter 提供。[租户池配置](../../../docs/production-deployment.md#5-租户-spark-connect-池) · [listener 构建说明](../../uqp-spark-stage-listener/README.md)
+有真实计算 stage 的平台查询可以在 Connect 服务仍运行时得到 executor CPU。生产目标 Spark Engine 使用 Spark 4.3.0，对应的 Driver classpath 包含用 4.3.0 编译的 `uqp-spark-stage-listener.jar` 和 Kafka clients 3.9.2。在租户 Spark Engine 启用 `io.uqp.spark.StageCpuListener`。实际 SQL 请求已包含 `uqp-<queryId>` 标签。Driver 累加实际执行的 stage CPU 纳秒，每个查询最多异步发送一条毫秒总值。归档将它与 Adapter 的完成记录关联，Spark 占用毫秒继续由 Adapter 提供。[租户池配置](../../../docs/production-deployment.md#5-租户-spark-connect-池) · [listener 构建说明](../../uqp-spark-stage-listener/README.md)
 
 首次启用时排空并重启 Driver。之后单条 SQL 成功完成、相关 stage 结束即可发送 Kafka。报表在归档消费 CPU 和完成事件后可见，默认调度间隔五分钟，积压和作业耗时会增加可见延迟。本地验收采用真实 Spark Connect 4.3.0、Kafka broker 3.9.0、Spark 4.0.5 归档作业和 Iceberg 1.10.2。扫描查询的 2 个 stage、7 个 task 合计 245,597,800 ns，shuffle 查询的 3 个 stage、10 个 task 合计 432,207,182 ns；换算后 **246 ms 和 432 ms** 均与 Kafka 及 Iceberg 读数相符。两条查询的 Adapter 占用时长分别为 2,508 ms 和 1,836 ms。验收在 Connect 运行期间读回两条记录，并覆盖 CPU 先到、后到、重复和错误账号。保留的 4.0.5 Connect 对照值为 255 ms、436 ms。[端到端验收脚本](tests/real_stage_cpu_e2e.py)
 
@@ -106,7 +106,7 @@ WHERE h.engine = 'SPARK' AND h.ended_at >= TIMESTAMP '2026-12-01 00:00:00'
 
 ### Doris 与 MySQL 原生审计
 
-将生产 ConfigMap `uqp-production-settings` 的 `UQP_JDBC_RESOURCE_TRACE_ENABLED` 设为 `true`，滚动更新对应的 DB Adapter。启用后，它在提交给 Doris/MySQL 的用户 SQL 最前面放置平台生成的 `/*uqp:<queryId>*/`，并在后端已响应后把 `jdbc_trace_id` 记入完成事件。正常执行路径无需额外查询。使用这个选项会改变服务端见到的 SQL 文本，需要用现场代理、日志保留长度、语句归一化与预处理设置验证标记仍在。只有平台专用数据库账号的事件可以用于补录，每个 CID 的来源和数据库账号应可唯一确定。
+将生产 ConfigMap `uqp-production-settings` 的 `UQP_JDBC_RESOURCE_TRACE_ENABLED` 设为 `true`，滚动更新对应的 DB Proxy（`uqp-db-adapter`）。启用后，它在提交给 Doris/MySQL 的用户 SQL 最前面放置平台生成的 `/*uqp:<queryId>*/`，并在后端已响应后把 `jdbc_trace_id` 记入完成事件。正常执行路径无需额外查询。使用这个选项会改变服务端见到的 SQL 文本，需要用现场代理、日志保留长度、语句归一化与预处理设置验证标记仍在。只有平台专用数据库账号的事件可以用于补录，每个 CID 的来源和数据库账号应可唯一确定。
 
 | 引擎 | 导出位置及要求 | 能恢复的指标 |
 | --- | --- | --- |

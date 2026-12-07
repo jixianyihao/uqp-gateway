@@ -18,6 +18,7 @@ import picocli.CommandLine.ParameterException;
 
 import javax.net.ssl.SSLException;
 
+import java.io.File;
 import java.io.IOException;
 import java.net.ConnectException;
 import java.net.NoRouteToHostException;
@@ -79,6 +80,14 @@ public final class BdCli
                 BdEnv.get(BdEnv.CONFIG),
                 Optional.of(BdEnv.home().resolve("config").toString()),
                 Optional.ofNullable(userHome).filter(home -> !home.isBlank()).map(home -> Path.of(home, ".trino_config").toString()));
+    }
+
+    /** Warns on stderr if a config file with credentials is readable/writable by group or others on POSIX. */
+    public static void warnIfConfigReadableByOthers(File file)
+    {
+        if (file != null) {
+            BdFiles.warnIfReadableByOthers(file.toPath());
+        }
     }
 
     /**

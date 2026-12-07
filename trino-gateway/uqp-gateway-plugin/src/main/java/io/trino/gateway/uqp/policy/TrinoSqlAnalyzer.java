@@ -13,22 +13,32 @@
  */
 package io.trino.gateway.uqp.policy;
 
+import com.github.benmanes.caffeine.cache.Cache;
+import com.github.benmanes.caffeine.cache.Caffeine;
+import com.google.common.annotations.VisibleForTesting;
 import io.trino.sql.parser.ParsingException;
 import io.trino.sql.parser.SqlParser;
+import jakarta.annotation.Nullable;
+import io.trino.sql.tree.AstVisitor;
 import io.trino.sql.tree.Call;
 import io.trino.sql.tree.CreateTable;
 import io.trino.sql.tree.CreateTableAsSelect;
 import io.trino.sql.tree.CreateView;
-import io.trino.sql.tree.DefaultTraversalVisitor;
 import io.trino.sql.tree.Delete;
+import io.trino.sql.tree.DescribeInput;
+import io.trino.sql.tree.DescribeOutput;
 import io.trino.sql.tree.DropTable;
 import io.trino.sql.tree.DropView;
 import io.trino.sql.tree.Explain;
 import io.trino.sql.tree.ExplainAnalyze;
+import io.trino.sql.tree.FunctionCall;
 import io.trino.sql.tree.Insert;
+import io.trino.sql.tree.Join;
+import io.trino.sql.tree.LambdaExpression;
 import io.trino.sql.tree.LikeClause;
 import io.trino.sql.tree.Merge;
 import io.trino.sql.tree.Node;
+import io.trino.sql.tree.PatternRecognitionRelation;
 import io.trino.sql.tree.Property;
 import io.trino.sql.tree.QualifiedName;
 import io.trino.sql.tree.Query;
@@ -36,27 +46,41 @@ import io.trino.sql.tree.ResetSession;
 import io.trino.sql.tree.SessionProperty;
 import io.trino.sql.tree.SetPath;
 import io.trino.sql.tree.SetSession;
+import io.trino.sql.tree.ShowBranches;
 import io.trino.sql.tree.ShowCatalogs;
 import io.trino.sql.tree.ShowColumns;
 import io.trino.sql.tree.ShowCreate;
+import io.trino.sql.tree.ShowFunctions;
+import io.trino.sql.tree.ShowGrants;
+import io.trino.sql.tree.ShowRoleGrants;
+import io.trino.sql.tree.ShowRoles;
 import io.trino.sql.tree.ShowSchemas;
+import io.trino.sql.tree.ShowSession;
+import io.trino.sql.tree.ShowStats;
 import io.trino.sql.tree.ShowTables;
 import io.trino.sql.tree.Statement;
 import io.trino.sql.tree.Table;
 import io.trino.sql.tree.TableFunctionInvocation;
 import io.trino.sql.tree.TruncateTable;
+import io.trino.sql.tree.Unnest;
 import io.trino.sql.tree.Update;
 import io.trino.sql.tree.Use;
 import io.trino.sql.tree.With;
 import io.trino.sql.tree.WithQuery;
 
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.time.Duration;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Deque;
 import java.util.HashSet;
+import java.util.HexFormat;
 import java.util.List;
 import java.util.Locale;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.Predicate;
 import java.util.regex.Pattern;
 
 /**
@@ -65,6 +89,13 @@ import java.util.regex.Pattern;
 public final class TrinoSqlAnalyzer
 {
     private static final SqlParser PARSER = new SqlParser();
+    static final int MAX_NESTING_DEPTH = 1000;
+    private static final int DEFAULT_CACHE_MAX_SQL_CHARS = 65_536;
+    private static final Cache<String, AnalysisResult> PARSE_CACHE = Caffeine.newBuilder()
+            .maximumSize(100_000)
+            .expireAfterWrite(Duration.ofMinutes(15))
+            .build();
+    private static final AtomicLong PARSE_INVOCATIONS = new AtomicLong();
     // Table properties that point a new table at existing files (Hive external_location; Iceberg and Delta location)
     private static final Set<String> LOCATION_PROPERTIES = Set.of("location", "external_location");
 
@@ -75,6 +106,15 @@ public final class TrinoSqlAnalyzer
      */
     public record ShowCatalogsInfo(String likePattern, String escape)
     {
+        public Predicate<String> matcher()
+        {
+            if (likePattern == null) {
+                return _ -> true;
+            }
+            Pattern compiled = likeToRegex(likePattern, escape);
+            return catalog -> compiled.matcher(catalog).matches();
+        }
+
         public boolean matches(String catalog)
         {
             return likePattern == null || likeToRegex(likePattern, escape).matcher(catalog).matches();
@@ -90,7 +130,30 @@ public final class TrinoSqlAnalyzer
             boolean bypassSlotAndAuthz,
             UseInfo useInfo,
             ShowCatalogsInfo showCatalogs,
-            List<RawTableRef> tables) {}
+            List<RawTableRef> tables,
+            List<String> targetCatalogs,
+            boolean trivialLiteralQuery)
+    {
+        public AnalysisResult
+        {
+            tables = tables == null ? List.of() : List.copyOf(tables);
+            targetCatalogs = targetCatalogs == null ? List.of() : List.copyOf(targetCatalogs);
+        }
+
+        public AnalysisResult(
+                boolean ok,
+                String errorCode,
+                String errorMessage,
+                String statementType,
+                boolean readOnly,
+                boolean bypassSlotAndAuthz,
+                UseInfo useInfo,
+                ShowCatalogsInfo showCatalogs,
+                List<RawTableRef> tables)
+        {
+            this(ok, errorCode, errorMessage, statementType, readOnly, bypassSlotAndAuthz, useInfo, showCatalogs, tables, List.of(), false);
+        }
+    }
 
     public record UseInfo(String catalog, String schema) {}
 
@@ -110,10 +173,165 @@ public final class TrinoSqlAnalyzer
                 || ("system".equalsIgnoreCase(ref.catalog()) && ("jdbc".equals(schema) || "metadata".equals(schema)));
     }
 
+    /**
+     * Fast comment-aware lexical pre-check: returns {@code true} only when the statement could be a local
+     * {@code USE ...} or {@code SHOW CATALOGS ...} command handled directly by the analytic gateway.
+     * Avoids invoking Trino's ANTLR4 parser before datasource resolution for normal Spark/DB queries.
+     */
+    public static boolean couldBeLocalUseOrShowCatalogs(@Nullable String sql)
+    {
+        if (sql == null) {
+            return false;
+        }
+        int len = sql.length();
+        int i = skipWhitespaceAndSqlComments(sql, 0, len);
+        if (i < 0 || i >= len) {
+            return false;
+        }
+        int w1End = scanWordEnd(sql, i, len);
+        int w1Len = w1End - i;
+        if (w1Len == 3 && sql.regionMatches(true, i, "USE", 0, 3)) {
+            return true;
+        }
+        if (w1Len == 4 && sql.regionMatches(true, i, "SHOW", 0, 4)) {
+            int j = skipWhitespaceAndSqlComments(sql, w1End, len);
+            if (j < 0 || j >= len) {
+                return false;
+            }
+            int w2End = scanWordEnd(sql, j, len);
+            return (w2End - j) == 8 && sql.regionMatches(true, j, "CATALOGS", 0, 8);
+        }
+        return false;
+    }
+
+    /**
+     * Fast pre-check for Trino JDBC metadata probes ({@code system.jdbc.*} / {@code system.metadata.*}) issued
+     * while the session is pointed at a Spark or DB datasource.
+     */
+    public static boolean couldBeSystemProbe(@Nullable String sql, @Nullable String sessionCatalog)
+    {
+        if ("system".equalsIgnoreCase(sessionCatalog)) {
+            return true;
+        }
+        return sql != null && containsIgnoreCaseAscii(sql, "system");
+    }
+
+    private static int skipWhitespaceAndSqlComments(String sql, int start, int len)
+    {
+        int i = start;
+        while (i < len) {
+            char c = sql.charAt(i);
+            if (Character.isWhitespace(c)) {
+                i++;
+            }
+            else if (c == '-' && i + 1 < len && sql.charAt(i + 1) == '-') {
+                i += 2;
+                while (i < len && sql.charAt(i) != '\n') {
+                    i++;
+                }
+            }
+            else if (c == '/' && i + 1 < len && sql.charAt(i + 1) == '*') {
+                i += 2;
+                while (i + 1 < len && !(sql.charAt(i) == '*' && sql.charAt(i + 1) == '/')) {
+                    i++;
+                }
+                if (i + 1 >= len) {
+                    return -1;
+                }
+                i += 2;
+            }
+            else {
+                break;
+            }
+        }
+        return i;
+    }
+
+    private static int scanWordEnd(String sql, int start, int len)
+    {
+        int i = start;
+        while (i < len) {
+            char c = sql.charAt(i);
+            if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_') {
+                i++;
+            }
+            else {
+                break;
+            }
+        }
+        return i;
+    }
+
+    private static boolean containsIgnoreCaseAscii(String haystack, String needleLower)
+    {
+        int nLen = needleLower.length();
+        int max = haystack.length() - nLen;
+        if (max < 0) {
+            return false;
+        }
+        char firstLower = needleLower.charAt(0);
+        char firstUpper = (char) (firstLower - 32);
+        for (int i = 0; i <= max; i++) {
+            char c = haystack.charAt(i);
+            if ((c == firstLower || c == firstUpper) && haystack.regionMatches(true, i, needleLower, 0, nLen)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Cached variant of {@link #analyze(String, String, String)} bounded by {@code maxCacheSqlChars}.
+     * Reuses a precomputed {@code sqlHash} when the caller already hashed the SQL for audit.
+     */
+    public static AnalysisResult analyzeCached(
+            String sql,
+            @Nullable String sessionCatalog,
+            @Nullable String sessionSchema,
+            @Nullable String sqlHash,
+            int maxCacheSqlChars)
+    {
+        if (sql == null || sql.isBlank() || maxCacheSqlChars <= 0 || sql.length() > maxCacheSqlChars) {
+            return analyze(sql, sessionCatalog, sessionSchema);
+        }
+        String hash = (sqlHash != null && !sqlHash.isEmpty()) ? sqlHash : sha256(sql);
+        String key = (sessionCatalog == null ? "\1" : sessionCatalog) + "\0"
+                + (sessionSchema == null ? "\1" : sessionSchema) + "\0"
+                + hash;
+        AnalysisResult cached = PARSE_CACHE.getIfPresent(key);
+        if (cached != null) {
+            return cached;
+        }
+        AnalysisResult result = analyze(sql, sessionCatalog, sessionSchema);
+        PARSE_CACHE.put(key, result);
+        return result;
+    }
+
+    public static AnalysisResult analyzeCached(String sql, @Nullable String sessionCatalog, @Nullable String sessionSchema, @Nullable String sqlHash)
+    {
+        return analyzeCached(sql, sessionCatalog, sessionSchema, sqlHash, DEFAULT_CACHE_MAX_SQL_CHARS);
+    }
+
+    @VisibleForTesting
+    public static long parseInvocationCountForTesting()
+    {
+        return PARSE_INVOCATIONS.get();
+    }
+
+    @VisibleForTesting
+    public static void clearCacheForTesting()
+    {
+        PARSE_CACHE.invalidateAll();
+    }
+
     public static AnalysisResult analyze(String sql, String sessionCatalog, String sessionSchema)
     {
+        PARSE_INVOCATIONS.incrementAndGet();
         if (sql == null || sql.isBlank()) {
             return err("SYNTAX_ERROR", "SQL 为空");
+        }
+        if (exceedsMaxNestingDepth(sql, MAX_NESTING_DEPTH)) {
+            return err("PARSE_INCOMPLETE", "SQL 嵌套层级超过上限（" + MAX_NESTING_DEPTH + "）");
         }
         Statement stmt;
         try {
@@ -146,8 +364,21 @@ public final class TrinoSqlAnalyzer
             // Clears a client-side value; Trino answers with X-Trino-Clear-Session
             return new AnalysisResult(true, null, null, "RESET_SESSION", true, true, null, null, List.of());
         }
-        if (stmt instanceof ShowSchemas || stmt instanceof ShowTables || stmt instanceof ShowColumns || stmt instanceof ShowCreate) {
-            return new AnalysisResult(true, null, null, stmt.getClass().getSimpleName().toUpperCase(Locale.ENGLISH), true, true, null, null, List.of());
+        // Read-only metadata browsing (SHOW / DESCRIBE): open without table authz or concurrency slots
+        if (stmt instanceof ShowCreate
+                || stmt instanceof ShowColumns
+                || stmt instanceof ShowSchemas
+                || stmt instanceof ShowTables
+                || stmt instanceof ShowFunctions
+                || stmt instanceof ShowSession
+                || stmt instanceof ShowStats
+                || stmt instanceof ShowBranches
+                || stmt instanceof ShowGrants
+                || stmt instanceof ShowRoles
+                || stmt instanceof ShowRoleGrants
+                || stmt instanceof DescribeInput
+                || stmt instanceof DescribeOutput) {
+            return new AnalysisResult(true, null, null, stmt.getClass().getSimpleName().toUpperCase(Locale.ENGLISH), true, true, null, null, List.of(), List.of(), false);
         }
         if (stmt instanceof Call || stmt instanceof SetPath) {
             return err("UNSUPPORTED_STATEMENT", "网关不支持 " + stmt.getClass().getSimpleName() + " 语句");
@@ -212,7 +443,83 @@ public final class TrinoSqlAnalyzer
         }
 
         boolean allProbes = !visitor.tables.isEmpty() && visitor.tables.stream().allMatch(TrinoSqlAnalyzer::isSchemaProbe);
-        return new AnalysisResult(true, null, null, stmtType, readOnly, allProbes, null, null, List.copyOf(visitor.tables));
+        boolean trivialLiteralQuery = readOnly && visitor.tables.isEmpty() && !visitor.nonTrivialCompute;
+        return new AnalysisResult(true, null, null, stmtType, readOnly, allProbes, null, null, List.copyOf(visitor.tables), List.of(), trivialLiteralQuery);
+    }
+
+    /**
+     * Linear-time lexical nesting depth check before invoking ANTLR4 to prevent CPU/OOM/StackOverflow DoS.
+     * Skips SQL single-quoted strings, double-quoted identifiers, {@code --} line comments, and {@code /* *\/} block comments.
+     */
+    static boolean exceedsMaxNestingDepth(String sql, int maxDepth)
+    {
+        int len = sql.length();
+        int depth = 0;
+        boolean inSingleQuote = false;
+        boolean inDoubleQuote = false;
+        for (int i = 0; i < len; i++) {
+            char c = sql.charAt(i);
+            if (inSingleQuote) {
+                if (c == '\'') {
+                    if (i + 1 < len && sql.charAt(i + 1) == '\'') {
+                        i++;
+                    }
+                    else {
+                        inSingleQuote = false;
+                    }
+                }
+                continue;
+            }
+            if (inDoubleQuote) {
+                if (c == '"') {
+                    if (i + 1 < len && sql.charAt(i + 1) == '"') {
+                        i++;
+                    }
+                    else {
+                        inDoubleQuote = false;
+                    }
+                }
+                continue;
+            }
+            if (c == '-' && i + 1 < len && sql.charAt(i + 1) == '-') {
+                i += 2;
+                while (i < len && sql.charAt(i) != '\n') {
+                    i++;
+                }
+                continue;
+            }
+            if (c == '/' && i + 1 < len && sql.charAt(i + 1) == '*') {
+                i += 2;
+                while (i + 1 < len && !(sql.charAt(i) == '*' && sql.charAt(i + 1) == '/')) {
+                    i++;
+                }
+                if (i + 1 < len) {
+                    i++;
+                }
+                else {
+                    break;
+                }
+                continue;
+            }
+            switch (c) {
+                case '\'' -> inSingleQuote = true;
+                case '"' -> inDoubleQuote = true;
+                case '(', '[', '{' -> {
+                    depth++;
+                    if (depth > maxDepth) {
+                        return true;
+                    }
+                }
+                case ')', ']', '}' -> {
+                    if (depth > 0) {
+                        depth--;
+                    }
+                }
+                default -> {
+                }
+            }
+        }
+        return false;
     }
 
     private static boolean setsLocation(List<Property> properties)
@@ -223,6 +530,16 @@ public final class TrinoSqlAnalyzer
     private static AnalysisResult err(String code, String msg)
     {
         return new AnalysisResult(false, code, msg, "UNKNOWN", false, false, null, null, List.of());
+    }
+
+    private static String sha256(String s)
+    {
+        try {
+            return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(s.getBytes(StandardCharsets.UTF_8)));
+        }
+        catch (Exception e) {
+            throw new IllegalStateException(e);
+        }
     }
 
     static Pattern likeToRegex(String pattern, String escape)
@@ -253,12 +570,13 @@ public final class TrinoSqlAnalyzer
     }
 
     private static final class ScopeVisitor
-            extends DefaultTraversalVisitor<Void>
+            extends AstVisitor<Void, Void>
     {
         private final String sessionCatalog;
         private final String sessionSchema;
         private final Deque<Set<String>> cteScopes = new ArrayDeque<>();
         private final List<RawTableRef> tables = new ArrayList<>();
+        private boolean nonTrivialCompute;
         private String errorCode;
         private String errorMessage;
 
@@ -266,6 +584,15 @@ public final class TrinoSqlAnalyzer
         {
             this.sessionCatalog = sessionCatalog;
             this.sessionSchema = sessionSchema;
+        }
+
+        @Override
+        protected Void visitNode(Node node, Void context)
+        {
+            for (Node child : node.getChildren()) {
+                process(child, null);
+            }
+            return null;
         }
 
         @Override
@@ -286,6 +613,9 @@ public final class TrinoSqlAnalyzer
             }
             if (node.getWith().isPresent()) {
                 With with = node.getWith().get();
+                if (with.isRecursive()) {
+                    nonTrivialCompute = true;
+                }
                 Set<String> currentScope = new HashSet<>();
                 cteScopes.push(currentScope);
                 try {
@@ -300,29 +630,29 @@ public final class TrinoSqlAnalyzer
                             currentScope.add(cteName);
                         }
                     }
-                    node.getSessionProperties().forEach(p -> process(p.getValue(), null));
-                    process(node.getQueryBody(), null);
-                    node.getOrderBy().ifPresent(ob -> process(ob, null));
-                    node.getOffset().ifPresent(of -> process(of, null));
-                    node.getLimit().ifPresent(lm -> process(lm, null));
+                    for (Node child : node.getChildren()) {
+                        if (!child.equals(with)) {
+                            process(child, null);
+                        }
+                    }
                 }
                 finally {
                     cteScopes.pop();
                 }
                 return null;
             }
-            return super.visitQuery(node, null);
+            return visitNode(node, null);
         }
 
         @Override
         protected Void visitTable(Table node, Void context)
         {
             QualifiedName qn = node.getName();
-            if (qn.getParts().size() == 1 && isInCteScope(qn.getParts().getFirst())) {
-                return null;
+            if (!(qn.getParts().size() == 1 && isInCteScope(qn.getParts().getFirst()))) {
+                recordName(qn, false);
             }
-            recordName(qn, false);
-            return null;
+            // Always traverse Table children (e.g. QueryPeriod FOR TIMESTAMP AS OF <subquery>)
+            return visitNode(node, null);
         }
 
         @Override
@@ -335,7 +665,7 @@ public final class TrinoSqlAnalyzer
             }
             // The source's columns are read
             recordName(node.getTableName(), false);
-            return null;
+            return visitNode(node, null);
         }
 
         @Override
@@ -343,6 +673,41 @@ public final class TrinoSqlAnalyzer
         {
             fail("UNSUPPORTED_STATEMENT", "网关不支持表函数");
             return null;
+        }
+
+        @Override
+        protected Void visitUnnest(Unnest node, Void context)
+        {
+            nonTrivialCompute = true;
+            return visitNode(node, null);
+        }
+
+        @Override
+        protected Void visitFunctionCall(FunctionCall node, Void context)
+        {
+            nonTrivialCompute = true;
+            return visitNode(node, null);
+        }
+
+        @Override
+        protected Void visitLambdaExpression(LambdaExpression node, Void context)
+        {
+            nonTrivialCompute = true;
+            return visitNode(node, null);
+        }
+
+        @Override
+        protected Void visitPatternRecognitionRelation(PatternRecognitionRelation node, Void context)
+        {
+            nonTrivialCompute = true;
+            return visitNode(node, null);
+        }
+
+        @Override
+        protected Void visitJoin(Join node, Void context)
+        {
+            nonTrivialCompute = true;
+            return visitNode(node, null);
         }
 
         @Override

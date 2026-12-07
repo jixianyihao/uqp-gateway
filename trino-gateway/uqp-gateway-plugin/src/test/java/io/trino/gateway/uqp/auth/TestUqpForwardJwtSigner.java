@@ -85,17 +85,33 @@ class TestUqpForwardJwtSigner
                 "Authorization", "Bearer client-token",
                 "X-Trino-User", "uqp",
                 "X-Trino-Original-User", "uqp",
-                "X-Trino-Original-Roles", "system=ROLE{admin}");
+                "X-Trino-Original-Roles", "system=ROLE{admin}",
+                "X-Trino-Path", "lake.secret",
+                "X-Trino-Role", "system=ROLE{admin}",
+                "X-Trino-Extra-Credential", "k=v",
+                "X-Trino-Prepared-Statement", "p1=SELECT%201",
+                "X-Trino-Transaction-Id", "tx-1",
+                "X-Trino-Resource-Estimate", "EXECUTION_TIME=1d");
         HttpServletRequest submit = withHeaderLists(request("POST", "/v1/statement", "10.0.0.1", clientHeaders), clientHeaders);
         when(submit.getAttribute(UqpForwardJwtSigner.ATTR_VERIFIED_ACCOUNT)).thenReturn("alice");
         HttpServletRequest page = withHeaderLists(request("GET", "/v1/statement/executing/" + QUERY_ID + "/y0f3a9c/2", "10.0.0.1", clientHeaders), clientHeaders);
 
+        List<String> strippedHeaders = List.of(
+                "X-Trino-Original-Roles",
+                "X-Trino-Path",
+                "X-Trino-Role",
+                "X-Trino-Extra-Credential",
+                "X-Trino-Prepared-Statement",
+                "X-Trino-Transaction-Id",
+                "X-Trino-Resource-Estimate");
         for (HttpServletRequest forwarded : List.of(signer.authenticate(submit), signer.authenticate(page))) {
             String subject = backendToken(forwarded).getSubject();
             assertThat(List.of(forwarded.getHeader("X-Trino-User"), forwarded.getHeader("X-Trino-Original-User"))).containsExactly(subject, subject);
             assertThat(Collections.list(forwarded.getHeaders("X-Trino-Original-User"))).containsExactly(subject);
-            assertThat(forwarded.getHeader("X-Trino-Original-Roles")).isNull();
-            assertThat(Collections.list(forwarded.getHeaderNames())).doesNotContain("X-Trino-Original-Roles");
+            for (String stripped : strippedHeaders) {
+                assertThat(forwarded.getHeader(stripped)).as(stripped).isNull();
+                assertThat(Collections.list(forwarded.getHeaderNames())).as(stripped).doesNotContain(stripped);
+            }
         }
     }
 
@@ -121,6 +137,12 @@ class TestUqpForwardJwtSigner
             HttpServletRequest forwarded = signer.authenticate(request(call.get(0), call.get(1), "10.0.0.1", Map.of("Authorization", "Bearer client-token")));
             assertThat(backendToken(forwarded).getSubject()).as(call.toString()).isEqualTo(UqpForwardJwtSigner.INTERNAL_SUBJECT);
         }
+        assertThat(UqpForwardJwtSigner.extractPagingQueryId("GET", "/v1/statement/queued/" + QUERY_ID + "/y0f3a9c/1")).isEqualTo(QUERY_ID);
+        assertThat(UqpForwardJwtSigner.extractPagingQueryId("DELETE", "/v1/statement/executing/partialCancel/" + QUERY_ID + "/3/y0f3a9c/2")).isEqualTo(QUERY_ID);
+        assertThat(UqpForwardJwtSigner.extractPagingQueryId("GET", "/v1/statement/executing/20261201_101500_00042_dbsg1x0/xa1b2c3d4e5f6/0"))
+                .isEqualTo("20261201_101500_00042_dbsg1x0");
+        assertThat(UqpForwardJwtSigner.extractPagingQueryId("POST", "/v1/statement/executing/" + QUERY_ID + "/y0f3a9c/2")).isNull();
+        assertThat(UqpForwardJwtSigner.extractPagingQueryId("GET", "/v1/statement/executing/" + QUERY_ID + "/y0f3a9c/2/extra")).isNull();
     }
 
     @Test
@@ -134,6 +156,11 @@ class TestUqpForwardJwtSigner
                 List.of("PUT", "/v1/statement/executing/" + QUERY_ID + "/y0f3a9c/2"),
                 List.of("GET", "/v1/statement"),
                 List.of("GET", "/v1/statement/other/" + QUERY_ID + "/y0f3a9c/2"),
+                List.of("GET", "/v1/statement/executing/not_a_query_id"),
+                List.of("GET", "/v1/statement/executing/" + QUERY_ID),
+                List.of("GET", "/v1/statement/executing/" + QUERY_ID + "/y0f3a9c/notanumber"),
+                List.of("DELETE", "/v1/statement/executing/partialCancel/" + QUERY_ID + "/y0f3a9c/2"),
+                List.of("GET", "/v1/statement/executing/20261201_000000_00001_uqpaabcd_invalid/abc/1"),
                 List.of("GET", "/v1/query/" + QUERY_ID),
                 List.of("POST", "/v1/info"));
         for (List<String> call : calls) {

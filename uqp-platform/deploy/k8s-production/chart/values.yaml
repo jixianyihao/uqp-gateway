@@ -21,14 +21,24 @@ replicas:
 
 # Override individual requests or limits by workload. Other defaults stay in effect.
 resources: {}
+# Override JAVA_TOOL_OPTIONS for individual JVM workloads when sizing custom heaps or GC flags.
+jvmOptions: {}
 imagePullSecrets: []
 # Require a Redis replica acknowledgement before admitting a query or committing its metering offset.
 redisRequireReplicaAck: false
 # Supply masterName and three stable host:port addresses to use Sentinel discovery.
 redisSentinel: {}
+# Optional PVC for uqp-gateway-serving snapshot cache so restarts survive Console outages.
+# Supply existingClaim, or set enabled: true (optionally storageClassName, accessModes, size) to create a PVC.
+servingSnapshotCache: {}
 trustedProxyCidrs:
   analytic: []
   serving: []
+
+# Dedicated per-tenant gateway deployments isolated from the shared gateways.
+# Item fields: name, tenant, mode (analytic|serving), replicas, resources, jvmOptions,
+# nodeSelector, tolerations, affinity, tlsSecret, trustedProxyCidrs, clientNamespaceLabels.
+dedicatedGateways: []
 
 archive:
   enabled: false
@@ -37,5 +47,18 @@ archive:
   settingsConfigMap: uqp-usage-archive-settings
   configSecret: uqp-usage-archive-config
   s3Secret: uqp-usage-archive-s3
+  reconcileDir: ""
   stageCPU:
     enabled: false
+
+monitoring:
+  podMonitor:
+    enabled: false
+    # Default to insecureSkipVerify: true when no CA ConfigMap is configured so internal Prometheus instances
+    # can scrape uqp-console without mirroring uqp-ca-bundle into the monitoring namespace.
+    # Supply caConfigMap (and optional caConfigMapKey / serverName) to enable TLS CA verification.
+    consoleTls: {}
+  prometheusRule:
+    enabled: false
+  interval: "30s"
+  labels: {}

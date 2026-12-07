@@ -91,9 +91,20 @@ public final class SparkConnectDriver
     private static final String CLIENT_TYPE = "uqp-adapter";
     private static final Metadata.Key<String> AUTHORIZATION = Metadata.Key.of("authorization", Metadata.ASCII_STRING_MARSHALLER);
     private static final long CONTROL_DEADLINE_SEC = 10;
+    private static final int DEFAULT_MAX_CONCURRENCY = 4;
+    private static final long MIN_PER_QUERY_ARROW_BYTES = 16L * 1024 * 1024;
     /** LLD §5.4: session statements are not supported. */
     private static final Set<String> SESSION_KEYWORDS = Set.of(
             "SET", "RESET", "USE", "BEGIN", "START", "COMMIT", "ROLLBACK", "ADD", "CACHE", "UNCACHE", "CLEAR", "DECLARE");
+    private static final Set<String> FORBIDDEN_FUNCTIONS = Set.of("REFLECT", "JAVA_METHOD");
+    private static final Set<String> READ_HEAD_KEYWORDS = Set.of("SELECT", "WITH", "EXPLAIN", "SHOW", "DESCRIBE", "DESC");
+    private static final Set<String> WRITE_AND_SESSION_KEYWORDS = Set.of(
+            "INSERT", "UPDATE", "DELETE", "MERGE", "UPSERT", "CREATE", "DROP", "ALTER", "TRUNCATE", "LOAD",
+            "SET", "RESET", "USE", "BEGIN", "START", "COMMIT", "ROLLBACK", "ADD", "CACHE", "UNCACHE", "CLEAR",
+            "DECLARE", "GRANT", "REVOKE", "REFRESH", "MSCK", "REPAIR", "TRANSFORM");
+    private static final Set<String> NESTED_WRITE_KEYWORDS = Set.of(
+            "INSERT", "UPDATE", "DELETE", "MERGE", "UPSERT", "DROP", "ALTER", "TRUNCATE", "LOAD", "CACHE", "UNCACHE",
+            "GRANT", "REVOKE");
 
     /** Where the Spark Connect server listens, from {@code sc://host:port[/;use_ssl=true]}. */
     record Target(String host, int port, boolean tls)
@@ -121,6 +132,7 @@ public final class SparkConnectDriver
     private final ManagedChannel channel;
     private final Supplier<String> token;
     private final BufferAllocator allocator;
+    private final long perQueryArrowLimit;
     private final Map<String, Running> running = new ConcurrentHashMap<>();
 
     /**
@@ -129,25 +141,49 @@ public final class SparkConnectDriver
      */
     public SparkConnectDriver(String url, Supplier<String> token, long arrowMemoryBytes)
     {
-        this(url, token, arrowMemoryBytes, null);
+        this(url, token, arrowMemoryBytes, null, DEFAULT_MAX_CONCURRENCY);
     }
 
     SparkConnectDriver(String url, Supplier<String> token, long arrowMemoryBytes, Path caFile)
     {
-        this(channel(Target.parse(url), caFile), token, arrowMemoryBytes);
+        this(url, token, arrowMemoryBytes, caFile, DEFAULT_MAX_CONCURRENCY);
+    }
+
+    SparkConnectDriver(String url, Supplier<String> token, long arrowMemoryBytes, Path caFile, int maxConcurrency)
+    {
+        this(channel(Target.parse(url), caFile), token, arrowMemoryBytes, maxConcurrency);
     }
 
     SparkConnectDriver(ManagedChannel channel, Supplier<String> token, long arrowMemoryBytes)
     {
+        this(channel, token, arrowMemoryBytes, DEFAULT_MAX_CONCURRENCY);
+    }
+
+    SparkConnectDriver(ManagedChannel channel, Supplier<String> token, long arrowMemoryBytes, int maxConcurrency)
+    {
         this.channel = channel;
         this.token = token;
         this.allocator = new RootAllocator(arrowMemoryBytes);
+        this.perQueryArrowLimit = perQueryArrowLimit(arrowMemoryBytes, maxConcurrency);
+    }
+
+    static long perQueryArrowLimit(long arrowMemoryBytes, int maxConcurrency)
+    {
+        long share = arrowMemoryBytes / Math.max(2, Math.min(maxConcurrency, 4));
+        return Math.min(arrowMemoryBytes, Math.max(MIN_PER_QUERY_ARROW_BYTES, share));
+    }
+
+    // visible for tests
+    long perQueryArrowLimit()
+    {
+        return perQueryArrowLimit;
     }
 
     private static ManagedChannel channel(Target target, Path caFile)
     {
-        ChannelCredentials credentials = target.tls() ? TlsChannelCredentials.create() : InsecureChannelCredentials.create();
-        if (target.tls() && caFile != null) {
+        boolean useTls = target.tls() || caFile != null;
+        ChannelCredentials credentials = useTls ? TlsChannelCredentials.create() : InsecureChannelCredentials.create();
+        if (caFile != null) {
             try {
                 credentials = TlsChannelCredentials.newBuilder().trustManager(caFile.toFile()).build();
             }
@@ -173,6 +209,14 @@ public final class SparkConnectDriver
         long startNs = System.nanoTime();
         if (isSessionStatement(req.sql())) {
             sink.onFailed("SESSION_STATEMENT", "Spark 查询不支持 SET、USE、事务、临时表、ADD、CACHE 这类会话语句；请用库名.表名指定表");
+            return;
+        }
+        if (hasForbiddenFunction(req.sql())) {
+            sink.onFailed("UNSUPPORTED_STATEMENT", "Spark 查询不支持 reflect / java_method 反射调用");
+            return;
+        }
+        if (req.readOnly() && !isReadOnlySql(req.sql())) {
+            sink.onFailed("READ_ONLY_MODE", "只读模式下不允许执行非只读 Spark SQL");
             return;
         }
         List<Expression> args;
@@ -260,19 +304,21 @@ public final class SparkConnectDriver
         long deadlineSec = req.maxRunTimeSec() > 0 ? req.maxRunTimeSec() + 60L : 4 * 3600L;
         Iterator<ExecutePlanResponse> responses = stub.withDeadlineAfter(deadlineSec, SECONDS)
                 .executePlan(request(run, query, run.operationId(), req.queryId()));
-        ArrowRows rows = new ArrowRows(sink, allocator);
-        SparkExecutionMetrics metrics = new SparkExecutionMetrics();
-        while (responses.hasNext()) {
-            ExecutePlanResponse response = responses.next();
-            metrics.observe(response);
-            if (response.hasArrowBatch() && !rows.read(response.getArrowBatch().getData())) {
-                // the shell refused a row (cancel or result limit): stop the engine work
-                stop(run);
-                return;
+        try (BufferAllocator queryAllocator = allocator.newChildAllocator("query-" + req.queryId(), 0, perQueryArrowLimit)) {
+            ArrowRows rows = new ArrowRows(sink, queryAllocator);
+            SparkExecutionMetrics metrics = new SparkExecutionMetrics();
+            while (responses.hasNext()) {
+                ExecutePlanResponse response = responses.next();
+                metrics.observe(response);
+                if (response.hasArrowBatch() && !rows.read(response.getArrowBatch().getData())) {
+                    // the shell refused a row (cancel or result limit): stop the engine work
+                    stop(run);
+                    return;
+                }
             }
+            rows.finish();
+            sink.onCompleted(Math.max(1L, (System.nanoTime() - startNs) / 1_000_000L), metrics.result());
         }
-        rows.finish();
-        sink.onCompleted(Math.max(1L, (System.nanoTime() - startNs) / 1_000_000L), metrics.result());
     }
 
     private static ExecutePlanRequest request(Running run, Relation root, String operationId, String queryId)
@@ -368,22 +414,34 @@ public final class SparkConnectDriver
         }
     }
 
-    /** First keyword SET/USE/BEGIN/..., or CREATE [OR REPLACE] [GLOBAL] TEMP|TEMPORARY. */
+    /**
+     * First keyword SET/USE/BEGIN/..., or CREATE/DROP [OR REPLACE] [GLOBAL] TEMP|TEMPORARY,
+     * or unsafe comment lexing (line-continued -- comments, nested/executable/unclosed block comments).
+     */
     static boolean isSessionStatement(String sql)
     {
+        if (sql == null || sql.isBlank()) {
+            return false;
+        }
+        if (hasUnsafeSparkComments(sql)) {
+            return true;
+        }
         List<String> words = leadingWords(sql, 5);
+        if (words == null) {
+            return true;
+        }
         if (words.isEmpty()) {
             return false;
         }
         if (SESSION_KEYWORDS.contains(words.getFirst())) {
             return true;
         }
-        if (words.getFirst().equals("CREATE")) {
+        if (words.getFirst().equals("CREATE") || words.getFirst().equals("DROP")) {
             for (String w : words.subList(1, words.size())) {
                 if (w.equals("TEMP") || w.equals("TEMPORARY")) {
                     return true;
                 }
-                if (!w.equals("OR") && !w.equals("REPLACE") && !w.equals("GLOBAL")) {
+                if (!w.equals("OR") && !w.equals("REPLACE") && !w.equals("GLOBAL") && !w.equals("IF") && !w.equals("EXISTS")) {
                     break;
                 }
             }
@@ -391,7 +449,498 @@ public final class SparkConnectDriver
         return false;
     }
 
-    /** Upper-cased leading words of a statement, skipping blanks, comments and opening parentheses. */
+    /** True if the Spark SQL invokes reflect(...) or java_method(...) (bare or backticked), or fails safe lexing. */
+    static boolean hasForbiddenFunction(String sql)
+    {
+        if (sql == null || sql.isBlank()) {
+            return false;
+        }
+        int len = sql.length();
+        int p = 0;
+        while (p < len) {
+            char c = sql.charAt(p);
+            if (c == '\'') {
+                int next = scanQuotedString(sql, p, '\'');
+                if (next < 0) {
+                    return true;
+                }
+                p = next;
+                continue;
+            }
+            if (c == '"') {
+                int next = scanQuotedString(sql, p, '"');
+                if (next < 0) {
+                    return true;
+                }
+                p = next;
+                continue;
+            }
+            if (c == '-' && p + 1 < len && sql.charAt(p + 1) == '-') {
+                int next = scanLineComment(sql, p);
+                if (next < 0) {
+                    return true;
+                }
+                p = next;
+                continue;
+            }
+            if (c == '/' && p + 1 < len && sql.charAt(p + 1) == '*') {
+                int next = scanBlockComment(sql, p);
+                if (next < 0) {
+                    return true;
+                }
+                p = next;
+                continue;
+            }
+            if (c == '`') {
+                StringBuilder ident = new StringBuilder();
+                int next = scanBacktickIdentifier(sql, p, ident);
+                if (next < 0) {
+                    return true;
+                }
+                if (FORBIDDEN_FUNCTIONS.contains(ident.toString().toUpperCase(Locale.ENGLISH))) {
+                    int after = skipLeadingSpark(sql, next);
+                    if (after < 0 || (after < len && sql.charAt(after) == '(')) {
+                        return true;
+                    }
+                }
+                p = next;
+                continue;
+            }
+            if (Character.isLetter(c) || c == '_') {
+                int start = p;
+                while (p < len && (Character.isLetterOrDigit(sql.charAt(p)) || sql.charAt(p) == '_')) {
+                    p++;
+                }
+                String word = sql.substring(start, p).toUpperCase(Locale.ENGLISH);
+                if (FORBIDDEN_FUNCTIONS.contains(word)) {
+                    int after = skipLeadingSpark(sql, p);
+                    if (after < 0 || (after < len && sql.charAt(after) == '(')) {
+                        return true;
+                    }
+                }
+                continue;
+            }
+            p++;
+        }
+        return false;
+    }
+
+    /** Strict read-only lexical check for Spark Connect SQL when {@code req.readOnly()} is true. */
+    static boolean isReadOnlySql(String sql)
+    {
+        if (sql == null || sql.isBlank()) {
+            return false;
+        }
+        int len = sql.length();
+        int i = skipLeadingSpark(sql, 0);
+        if (i < 0 || i >= len) {
+            return false;
+        }
+        while (i < len && sql.charAt(i) == '(') {
+            i = skipLeadingSpark(sql, i + 1);
+            if (i < 0 || i >= len) {
+                return false;
+            }
+        }
+        int kwEnd = i;
+        while (kwEnd < len && (Character.isLetter(sql.charAt(kwEnd)) || sql.charAt(kwEnd) == '_')) {
+            kwEnd++;
+        }
+        String head = sql.substring(i, kwEnd).toUpperCase(Locale.ENGLISH);
+        if (!READ_HEAD_KEYWORDS.contains(head)) {
+            return false;
+        }
+        boolean seenSemicolon = false;
+        StringBuilder unquoted = new StringBuilder(len);
+        int p = i;
+        while (p < len) {
+            char c = sql.charAt(p);
+            if (c == '\'') {
+                int next = scanQuotedString(sql, p, '\'');
+                if (next < 0) {
+                    return false;
+                }
+                if (seenSemicolon) {
+                    return false;
+                }
+                p = next;
+                unquoted.append(' ');
+                continue;
+            }
+            if (c == '"') {
+                int next = scanQuotedString(sql, p, '"');
+                if (next < 0) {
+                    return false;
+                }
+                if (seenSemicolon) {
+                    return false;
+                }
+                p = next;
+                unquoted.append(' ');
+                continue;
+            }
+            if (c == '`') {
+                StringBuilder ident = new StringBuilder();
+                int next = scanBacktickIdentifier(sql, p, ident);
+                if (next < 0 || seenSemicolon) {
+                    return false;
+                }
+                if (FORBIDDEN_FUNCTIONS.contains(ident.toString().toUpperCase(Locale.ENGLISH))) {
+                    int after = skipLeadingSpark(sql, next);
+                    if (after < 0 || (after < len && sql.charAt(after) == '(')) {
+                        return false;
+                    }
+                }
+                p = next;
+                unquoted.append(' ');
+                continue;
+            }
+            if (c == '-' && p + 1 < len && sql.charAt(p + 1) == '-') {
+                int next = scanLineComment(sql, p);
+                if (next < 0) {
+                    return false;
+                }
+                p = next;
+                unquoted.append(' ');
+                continue;
+            }
+            if (c == '/' && p + 1 < len && sql.charAt(p + 1) == '*') {
+                int next = scanBlockComment(sql, p);
+                if (next < 0) {
+                    return false;
+                }
+                p = next;
+                unquoted.append(' ');
+                continue;
+            }
+            if (c == ';') {
+                if (seenSemicolon) {
+                    return false;
+                }
+                seenSemicolon = true;
+                p++;
+                continue;
+            }
+            if (seenSemicolon) {
+                if (!Character.isWhitespace(c)) {
+                    return false;
+                }
+                p++;
+                continue;
+            }
+            unquoted.append(c);
+            p++;
+        }
+        String normalized = unquoted.toString().toUpperCase(Locale.ENGLISH).replaceAll("\\s+", " ");
+        if (containsForbiddenCallInNormalized(normalized)) {
+            return false;
+        }
+        List<String> topWords = topLevelSparkWords(normalized);
+        if ("EXPLAIN".equals(head)) {
+            for (String w : topWords) {
+                if ("ANALYZE".equals(w) || WRITE_AND_SESSION_KEYWORDS.contains(w)) {
+                    return false;
+                }
+            }
+            return !containsNestedWriteKeyword(normalized, true);
+        }
+        if ("WITH".equals(head) || "SELECT".equals(head)) {
+            for (String w : topWords) {
+                if (WRITE_AND_SESSION_KEYWORDS.contains(w)) {
+                    return false;
+                }
+            }
+            return !containsNestedWriteKeyword(normalized, true);
+        }
+        // SHOW / DESCRIBE / DESC
+        for (String w : topWords) {
+            if (SESSION_KEYWORDS.contains(w) || NESTED_WRITE_KEYWORDS.contains(w)) {
+                return false;
+            }
+        }
+        return !containsNestedWriteKeyword(normalized, false);
+    }
+
+    private static boolean hasUnsafeSparkComments(String sql)
+    {
+        int len = sql.length();
+        int p = 0;
+        while (p < len) {
+            char c = sql.charAt(p);
+            if (c == '\'') {
+                int next = scanQuotedString(sql, p, '\'');
+                if (next < 0) {
+                    return true;
+                }
+                p = next;
+            }
+            else if (c == '"') {
+                int next = scanQuotedString(sql, p, '"');
+                if (next < 0) {
+                    return true;
+                }
+                p = next;
+            }
+            else if (c == '`') {
+                int next = scanBacktickIdentifier(sql, p, null);
+                if (next < 0) {
+                    return true;
+                }
+                p = next;
+            }
+            else if (c == '-' && p + 1 < len && sql.charAt(p + 1) == '-') {
+                int next = scanLineComment(sql, p);
+                if (next < 0) {
+                    return true;
+                }
+                p = next;
+            }
+            else if (c == '/' && p + 1 < len && sql.charAt(p + 1) == '*') {
+                int next = scanBlockComment(sql, p);
+                if (next < 0) {
+                    return true;
+                }
+                p = next;
+            }
+            else {
+                p++;
+            }
+        }
+        return false;
+    }
+
+    /** Scans a single- or double-quoted string; rejects unclosed quotes and odd backslash escapes before quotes. */
+    private static int scanQuotedString(String sql, int start, char quote)
+    {
+        int len = sql.length();
+        int p = start + 1;
+        while (p < len) {
+            char c = sql.charAt(p);
+            if (c == '\\') {
+                int slashes = 0;
+                while (p < len && sql.charAt(p) == '\\') {
+                    slashes++;
+                    p++;
+                }
+                if (p < len && sql.charAt(p) == quote && (slashes % 2 == 1)) {
+                    return -1;
+                }
+                continue;
+            }
+            if (c == quote) {
+                if (p + 1 < len && sql.charAt(p + 1) == quote) {
+                    p += 2;
+                    continue;
+                }
+                return p + 1;
+            }
+            p++;
+        }
+        return -1;
+    }
+
+    private static int scanBacktickIdentifier(String sql, int start, StringBuilder out)
+    {
+        int len = sql.length();
+        int p = start + 1;
+        while (p < len) {
+            char c = sql.charAt(p);
+            if (c == '`') {
+                if (p + 1 < len && sql.charAt(p + 1) == '`') {
+                    if (out != null) {
+                        out.append('`');
+                    }
+                    p += 2;
+                    continue;
+                }
+                return p + 1;
+            }
+            if (out != null) {
+                out.append(c);
+            }
+            p++;
+        }
+        return -1;
+    }
+
+    /** Scans a Spark -- line comment; rejects line continuations ending with \ before a line break. */
+    private static int scanLineComment(String sql, int start)
+    {
+        int len = sql.length();
+        int i = start + 2;
+        while (i < len && sql.charAt(i) != '\n' && sql.charAt(i) != '\r') {
+            i++;
+        }
+        if (i < len) {
+            if (i > start + 2 && sql.charAt(i - 1) == '\\') {
+                return -1;
+            }
+            if (sql.charAt(i) == '\r' && i + 1 < len && sql.charAt(i + 1) == '\n') {
+                return i + 2;
+            }
+            return i + 1;
+        }
+        return len;
+    }
+
+    /** Scans a block comment; rejects executable (/*!), nested (depth > 1), and unclosed block comments. */
+    private static int scanBlockComment(String sql, int start)
+    {
+        int len = sql.length();
+        if (start + 2 < len && sql.charAt(start + 2) == '!') {
+            return -1;
+        }
+        int i = start + 2;
+        while (i + 1 < len) {
+            if (sql.charAt(i) == '/' && sql.charAt(i + 1) == '*') {
+                return -1;
+            }
+            if (sql.charAt(i) == '*' && sql.charAt(i + 1) == '/') {
+                return i + 2;
+            }
+            i++;
+        }
+        return -1;
+    }
+
+    private static int skipLeadingSpark(String sql, int start)
+    {
+        int len = sql.length();
+        int i = start;
+        while (i < len) {
+            char c = sql.charAt(i);
+            if (Character.isWhitespace(c)) {
+                i++;
+            }
+            else if (c == '-' && i + 1 < len && sql.charAt(i + 1) == '-') {
+                int next = scanLineComment(sql, i);
+                if (next < 0) {
+                    return -1;
+                }
+                i = next;
+            }
+            else if (c == '/' && i + 1 < len && sql.charAt(i + 1) == '*') {
+                int next = scanBlockComment(sql, i);
+                if (next < 0) {
+                    return -1;
+                }
+                i = next;
+            }
+            else {
+                break;
+            }
+        }
+        return i;
+    }
+
+    private static boolean containsForbiddenCallInNormalized(String code)
+    {
+        int len = code.length();
+        int p = 0;
+        while (p < len) {
+            char c = code.charAt(p);
+            if (Character.isLetter(c) || c == '_') {
+                int start = p;
+                while (p < len && (Character.isLetterOrDigit(code.charAt(p)) || code.charAt(p) == '_')) {
+                    p++;
+                }
+                String word = code.substring(start, p);
+                if (FORBIDDEN_FUNCTIONS.contains(word) || "TRANSFORM".equals(word)) {
+                    int next = p;
+                    while (next < len && code.charAt(next) == ' ') {
+                        next++;
+                    }
+                    if (next < len && code.charAt(next) == '(') {
+                        return true;
+                    }
+                }
+            }
+            else {
+                p++;
+            }
+        }
+        return false;
+    }
+
+    private static boolean containsNestedWriteKeyword(String code, boolean disallowCreate)
+    {
+        int len = code.length();
+        int p = 0;
+        while (p < len) {
+            char c = code.charAt(p);
+            if (Character.isLetter(c) || c == '_') {
+                int start = p;
+                while (p < len && (Character.isLetterOrDigit(code.charAt(p)) || code.charAt(p) == '_')) {
+                    p++;
+                }
+                int prev = start - 1;
+                while (prev >= 0 && code.charAt(prev) == ' ') {
+                    prev--;
+                }
+                if (prev >= 0 && code.charAt(prev) == '.') {
+                    continue;
+                }
+                int next = p;
+                while (next < len && code.charAt(next) == ' ') {
+                    next++;
+                }
+                if (next < len && code.charAt(next) == '(') {
+                    continue;
+                }
+                String word = code.substring(start, p);
+                if (NESTED_WRITE_KEYWORDS.contains(word) || (disallowCreate && "CREATE".equals(word))) {
+                    return true;
+                }
+            }
+            else {
+                p++;
+            }
+        }
+        return false;
+    }
+
+    private static List<String> topLevelSparkWords(String code)
+    {
+        List<String> out = new ArrayList<>();
+        int depth = 0;
+        int p = 0;
+        while (p < code.length()) {
+            char c = code.charAt(p);
+            if (c == '(') {
+                depth++;
+                p++;
+            }
+            else if (c == ')') {
+                depth--;
+                p++;
+            }
+            else if (Character.isLetter(c) || c == '_') {
+                int start = p;
+                while (p < code.length() && (Character.isLetterOrDigit(code.charAt(p)) || code.charAt(p) == '_')) {
+                    p++;
+                }
+                if (depth <= 0) {
+                    int prev = start - 1;
+                    while (prev >= 0 && code.charAt(prev) == ' ') {
+                        prev--;
+                    }
+                    int next = p;
+                    while (next < code.length() && code.charAt(next) == ' ') {
+                        next++;
+                    }
+                    if (!(prev >= 0 && code.charAt(prev) == '.') && !(next < code.length() && code.charAt(next) == '(')) {
+                        out.add(code.substring(start, p));
+                    }
+                }
+            }
+            else {
+                p++;
+            }
+        }
+        return out;
+    }
+
+    /** Upper-cased leading words of a statement, or null if comment lexing fails. */
     private static List<String> leadingWords(String sql, int max)
     {
         List<String> words = new ArrayList<>();
@@ -403,28 +952,18 @@ public final class SparkConnectDriver
                 i++;
             }
             else if (c == '-' && i + 1 < n && sql.charAt(i + 1) == '-') {
-                int end = sql.indexOf('\n', i);
-                i = end < 0 ? n : end + 1;
+                int next = scanLineComment(sql, i);
+                if (next < 0) {
+                    return null;
+                }
+                i = next;
             }
             else if (c == '/' && i + 1 < n && sql.charAt(i + 1) == '*') {
-                // Spark allows nested bracketed comments
-                int depth = 0;
-                while (i < n) {
-                    if (sql.startsWith("/*", i)) {
-                        depth++;
-                        i += 2;
-                    }
-                    else if (sql.startsWith("*/", i)) {
-                        depth--;
-                        i += 2;
-                        if (depth == 0) {
-                            break;
-                        }
-                    }
-                    else {
-                        i++;
-                    }
+                int next = scanBlockComment(sql, i);
+                if (next < 0) {
+                    return null;
                 }
+                i = next;
             }
             else if (Character.isLetter(c) || c == '_') {
                 int start = i;

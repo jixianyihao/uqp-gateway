@@ -5,6 +5,8 @@ import com.zaxxer.hikari.HikariDataSource;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.net.URLDecoder;
+import java.nio.charset.StandardCharsets;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
@@ -39,6 +41,28 @@ public final class JdbcQueryDriver
     private static final Pattern RESOURCE_TRACE_ID = Pattern.compile("[0-9]{8}_[0-9]{6}_[0-9]{5}_[a-z0-9]+x[0-9]+");
     /** Statements that only read and leave no state on the connection. */
     private static final Set<String> READ_KEYWORDS = Set.of("SELECT", "WITH", "SHOW", "DESC", "DESCRIBE", "EXPLAIN", "VALUES", "TABLE");
+    private static final List<String> ALLOWED_JDBC_PREFIXES = List.of(
+            "jdbc:mysql://",
+            "jdbc:mariadb://",
+            "jdbc:clickhouse://",
+            "jdbc:ch://");
+    private static final Set<String> FORBIDDEN_JDBC_PARAMS = Set.of(
+            "allowloadlocalinfile",
+            "allowurlinlocalinfile",
+            "allowloadlocalinfileinpath",
+            "autodeserialize",
+            "queryinterceptors",
+            "statementinterceptors",
+            "exceptioninterceptors",
+            "detectcustomcollations",
+            "allowmultiqueries",
+            "socketfactory",
+            "localfile",
+            "custom_http_params");
+    private static final Set<String> ALLOWED_TEST_H2_PARAMS = Set.of(
+            "db_close_delay",
+            "trace_level_system_out",
+            "mode");
 
     /** How the driver behind a JDBC URL names the default database and streams rows. */
     enum Dialect
@@ -87,20 +111,34 @@ public final class JdbcQueryDriver
 
     private final boolean forceReadOnly;
     private final boolean resourceTrace;
+    private final boolean allowTestH2;
     private final int maxPoolSize;
     private final Map<String, Pool> pools = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<String, Object> cidLocks = new ConcurrentHashMap<>();
     private final Map<String, Statement> activeStatements = new ConcurrentHashMap<>();
 
     public JdbcQueryDriver(boolean forceReadOnly, int maxPoolSize)
     {
-        this(forceReadOnly, maxPoolSize, false);
+        this(forceReadOnly, maxPoolSize, false, false);
     }
 
     JdbcQueryDriver(boolean forceReadOnly, int maxPoolSize, boolean resourceTrace)
     {
+        this(forceReadOnly, maxPoolSize, resourceTrace, false);
+    }
+
+    private JdbcQueryDriver(boolean forceReadOnly, int maxPoolSize, boolean resourceTrace, boolean allowTestH2)
+    {
         this.forceReadOnly = forceReadOnly;
         this.maxPoolSize = Math.max(1, maxPoolSize);
         this.resourceTrace = resourceTrace;
+        this.allowTestH2 = allowTestH2;
+    }
+
+    // visible for H2-backed unit tests only
+    static JdbcQueryDriver forTesting(boolean forceReadOnly, int maxPoolSize)
+    {
+        return new JdbcQueryDriver(forceReadOnly, maxPoolSize, false, true);
     }
 
     @Override
@@ -363,7 +401,8 @@ public final class JdbcQueryDriver
 
     /**
      * Whether a statement only reads: its first keyword (after blanks, comments and parentheses) is SELECT, WITH,
-     * SHOW, DESC(RIBE), EXPLAIN, VALUES or TABLE. A MySQL executable comment (slash, star, bang) counts as not.
+     * SHOW, DESC(RIBE), EXPLAIN, VALUES or TABLE. Executable comments, line-continued comments, C++ comments and
+     * nested or unclosed block comments fail closed.
      */
     static boolean isPlainRead(String sql)
     {
@@ -374,16 +413,48 @@ public final class JdbcQueryDriver
             if (Character.isWhitespace(c) || c == '(') {
                 i++;
             }
-            else if (c == '#' || (c == '-' && sql.startsWith("--", i))) {
+            else if (c == '#') {
                 int end = sql.indexOf('\n', i);
                 i = end < 0 ? n : end + 1;
             }
+            else if (c == '-' && sql.startsWith("--", i)) {
+                int j = i + 2;
+                while (j < n && sql.charAt(j) != '\n' && sql.charAt(j) != '\r') {
+                    j++;
+                }
+                if (j < n) {
+                    if (j > i + 2 && sql.charAt(j - 1) == '\\') {
+                        return false;
+                    }
+                    i = (sql.charAt(j) == '\r' && j + 1 < n && sql.charAt(j + 1) == '\n') ? j + 2 : j + 1;
+                }
+                else {
+                    i = n;
+                }
+            }
+            else if (c == '/' && sql.startsWith("//", i)) {
+                return false;
+            }
             else if (sql.startsWith("/*", i)) {
-                if (sql.startsWith("/*!", i)) {
+                if (sql.startsWith("/*!", i) || sql.startsWith("/*M!", i) || sql.startsWith("/*m!", i)) {
                     return false;
                 }
-                int end = sql.indexOf("*/", i + 2);
-                i = end < 0 ? n : end + 2;
+                int j = i + 2;
+                int close = -1;
+                while (j + 1 < n) {
+                    if (sql.charAt(j) == '/' && sql.charAt(j + 1) == '*') {
+                        return false;
+                    }
+                    if (sql.charAt(j) == '*' && sql.charAt(j + 1) == '/') {
+                        close = j + 2;
+                        break;
+                    }
+                    j++;
+                }
+                if (close < 0) {
+                    return false;
+                }
+                i = close;
             }
             else {
                 int start = i;
@@ -394,6 +465,97 @@ public final class JdbcQueryDriver
             }
         }
         return false;
+    }
+
+    /** Validates production JDBC URLs: strict allowed driver schemes and forbidden dangerous parameters. */
+    static void validateJdbcUrl(String jdbcUrl)
+    {
+        if (jdbcUrl == null || jdbcUrl.isBlank()) {
+            throw new IllegalArgumentException("JDBC URL must not be blank");
+        }
+        String trimmed = jdbcUrl.trim();
+        for (int i = 0; i < trimmed.length(); i++) {
+            char c = trimmed.charAt(i);
+            if (c < 0x20 || c == 0x7f) {
+                throw new IllegalArgumentException("JDBC URL contains invalid control character");
+            }
+        }
+        String lower = trimmed.toLowerCase(Locale.ENGLISH);
+        boolean allowedPrefix = false;
+        int prefixLen = 0;
+        for (String prefix : ALLOWED_JDBC_PREFIXES) {
+            if (lower.startsWith(prefix)) {
+                allowedPrefix = true;
+                prefixLen = prefix.length();
+                break;
+            }
+        }
+        if (!allowedPrefix) {
+            throw new IllegalArgumentException("Unsupported JDBC URL scheme; only MySQL, MariaDB and ClickHouse are allowed");
+        }
+        String rest = trimmed.substring(prefixLen);
+        int q = rest.indexOf('?');
+        String beforeQuery = q >= 0 ? rest.substring(0, q) : rest;
+        String query = q >= 0 ? rest.substring(q + 1) : "";
+        checkForbiddenParams(query);
+        // Connector/J also parses parenthesized authority properties and semicolon-delimited attributes.
+        int paren = beforeQuery.indexOf('(');
+        if (paren >= 0) {
+            checkForbiddenParams(beforeQuery.substring(paren));
+        }
+        int semi = beforeQuery.indexOf(';');
+        if (semi >= 0) {
+            checkForbiddenParams(beforeQuery.substring(semi + 1));
+        }
+    }
+
+    private static void checkForbiddenParams(String segment)
+    {
+        if (segment == null || segment.isEmpty()) {
+            return;
+        }
+        for (String token : segment.split("[&;,()]")) {
+            if (token.isBlank()) {
+                continue;
+            }
+            int eq = token.indexOf('=');
+            String rawKey = (eq >= 0 ? token.substring(0, eq) : token).trim();
+            if (rawKey.isEmpty()) {
+                continue;
+            }
+            String decodedKey;
+            try {
+                decodedKey = URLDecoder.decode(rawKey, StandardCharsets.UTF_8).trim().toLowerCase(Locale.ENGLISH);
+            }
+            catch (IllegalArgumentException e) {
+                throw new IllegalArgumentException("Malformed percent-encoding in JDBC URL parameter: " + rawKey, e);
+            }
+            if (FORBIDDEN_JDBC_PARAMS.contains(decodedKey)) {
+                throw new IllegalArgumentException("Forbidden JDBC URL parameter: " + decodedKey);
+            }
+        }
+    }
+
+    private void validateUrl(String jdbcUrl)
+    {
+        if (allowTestH2 && jdbcUrl != null && jdbcUrl.trim().toLowerCase(Locale.ENGLISH).startsWith("jdbc:h2:mem:")) {
+            String trimmed = jdbcUrl.trim();
+            int semi = trimmed.indexOf(';');
+            if (semi >= 0) {
+                for (String token : trimmed.substring(semi + 1).split(";")) {
+                    if (token.isBlank()) {
+                        continue;
+                    }
+                    int eq = token.indexOf('=');
+                    String key = (eq >= 0 ? token.substring(0, eq) : token).trim().toLowerCase(Locale.ENGLISH);
+                    if (!ALLOWED_TEST_H2_PARAMS.contains(key)) {
+                        throw new IllegalArgumentException("Forbidden H2 test parameter: " + key);
+                    }
+                }
+            }
+            return;
+        }
+        validateJdbcUrl(jdbcUrl);
     }
 
     /** Rolls back an open transaction and evicts the connection, so its session state dies with it. */
@@ -441,19 +603,14 @@ public final class JdbcQueryDriver
 
     private Pool rotate(ConnectionCache.ConnectionSpec spec)
     {
-        synchronized (pools) {
+        validateUrl(spec.jdbcUrl());
+        Object lock = cidLocks.computeIfAbsent(spec.cid(), ignored -> new Object());
+        synchronized (lock) {
             Pool current = pools.get(spec.cid());
             if (current != null && current.serves(spec)) {
                 return current;
             }
-            HikariConfig hc = new HikariConfig();
-            hc.setJdbcUrl(spec.jdbcUrl());
-            hc.setUsername(spec.username());
-            hc.setPassword(spec.password());
-            hc.setMaximumPoolSize(maxPoolSize);
-            hc.setMinimumIdle(1);
-            hc.setConnectionTimeout(5_000);
-            hc.setPoolName("uqp-cid-" + spec.cid() + "-v" + spec.secretVersion());
+            HikariConfig hc = hikariConfig(spec);
             Pool fresh = new Pool(spec, new HikariDataSource(hc));
             pools.put(spec.cid(), fresh);
             if (current != null) {
@@ -462,6 +619,47 @@ public final class JdbcQueryDriver
                 current.retire();
             }
             return fresh;
+        }
+    }
+
+    // visible for tests
+    HikariConfig hikariConfig(ConnectionCache.ConnectionSpec spec)
+    {
+        validateUrl(spec.jdbcUrl());
+        HikariConfig hc = new HikariConfig();
+        hc.setJdbcUrl(spec.jdbcUrl());
+        hc.setUsername(spec.username());
+        hc.setPassword(spec.password());
+        hc.setMaximumPoolSize(maxPoolSize);
+        hc.setMinimumIdle(1);
+        hc.setConnectionTimeout(5_000);
+        hc.setPoolName("uqp-cid-" + spec.cid() + "-v" + spec.secretVersion());
+        if (Dialect.of(spec.jdbcUrl()) == Dialect.MYSQL) {
+            hc.addDataSourceProperty("allowLoadLocalInfile", "false");
+            hc.addDataSourceProperty("allowUrlInLocalInfile", "false");
+            hc.addDataSourceProperty("autoDeserialize", "false");
+            hc.addDataSourceProperty("allowMultiQueries", "false");
+            hc.addDataSourceProperty("detectCustomCollations", "false");
+            hc.addDataSourceProperty("connectTimeout", "5000");
+            hc.addDataSourceProperty("socketTimeout", "300000");
+        }
+        return hc;
+    }
+
+    /** Retires and removes the pool of a revoked datasource; active queries finish before it closes. */
+    void evict(String cid)
+    {
+        if (cid == null || cid.isBlank()) {
+            return;
+        }
+        Object lock = cidLocks.computeIfAbsent(cid, ignored -> new Object());
+        synchronized (lock) {
+            Pool removed = pools.remove(cid);
+            if (removed != null) {
+                log.info("Evicting JDBC pool for revoked cid={} (v{})", cid, removed.secretVersion);
+                removed.retire();
+            }
+            cidLocks.remove(cid, lock);
         }
     }
 
@@ -527,6 +725,7 @@ public final class JdbcQueryDriver
     {
         pools.values().forEach(p -> p.ds.close());
         pools.clear();
+        cidLocks.clear();
     }
 
     /** A pool and the number of queries using it; a retired pool closes when the last one ends. */

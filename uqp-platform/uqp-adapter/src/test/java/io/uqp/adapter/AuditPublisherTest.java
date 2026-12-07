@@ -350,6 +350,57 @@ class AuditPublisherTest
     }
 
     @Test
+    void usageReceiptPublisherFallsBackToLastValidTokenOnReadGlitch(@TempDir Path directory)
+            throws Exception
+    {
+        TestTls tls = TestTls.create(directory, "landing");
+        Path token = Files.writeString(directory.resolve("receipt-token"), "initial-token");
+        HttpsServer landing = HttpsServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        landing.setHttpsConfigurator(new HttpsConfigurator(tls.serverContext()));
+        List<String> tokens = new CopyOnWriteArrayList<>();
+        landing.createContext("/v1/receipts/adapter", exchange -> {
+            try (exchange) {
+                tokens.add(exchange.getRequestHeaders().getFirst("Authorization"));
+                exchange.getRequestBody().readAllBytes();
+                exchange.sendResponseHeaders(204, -1);
+            }
+        });
+        landing.start();
+        try {
+            String url = "https://127.0.0.1:" + landing.getAddress().getPort() + "/v1/receipts/adapter";
+            UsageReceiptPublisher receipts = UsageReceiptPublisher.configure(false, url, token.toString(), tls.certificatePem().toString());
+            Map<String, Object> receipt = Map.of("recordType", "COMPLETED", "queryId", "q-tok", "engine", "SPARK",
+                    "state", "FINISHED", "usage", "analytic", "endTime", 1000);
+            try {
+                // First delivery reads initial-token, then token rotates to rotated-token
+                Files.writeString(token, "rotated-token");
+                receipts.capture(receipt);
+                TestAdapter.await(() -> tokens.size() == 1, "first receipt delivered with rotated token");
+                assertEquals("Bearer rotated-token", tokens.getFirst());
+
+                // Transient deletion while mounted secret is swapped: falls back to last valid token
+                Files.delete(token);
+                receipts.capture(receipt);
+                TestAdapter.await(() -> tokens.size() == 2, "second receipt delivered using fallback token");
+                assertEquals("Bearer rotated-token", tokens.get(1));
+
+                // Transient empty file during non-atomic write: also falls back to last valid token
+                Files.writeString(token, "   \n");
+                receipts.capture(receipt);
+                TestAdapter.await(() -> tokens.size() == 3, "third receipt delivered using fallback token");
+                assertEquals("Bearer rotated-token", tokens.get(2));
+                assertEquals(0, receipts.failures());
+            }
+            finally {
+                receipts.close(5_000);
+            }
+        }
+        finally {
+            landing.stop(0);
+        }
+    }
+
+    @Test
     void withoutKafkaRecordsAreDiscarded()
             throws IOException
     {

@@ -21,6 +21,7 @@ import io.airlift.log.Logger;
 import io.trino.gateway.ha.handler.HeaderOverrideRequestWrapper;
 import io.trino.gateway.ha.security.ProxyRequestAuthenticator;
 import io.trino.gateway.uqp.config.UqpConfig;
+import jakarta.annotation.Nullable;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.ws.rs.WebApplicationException;
 import jakarta.ws.rs.core.MediaType;
@@ -36,7 +37,6 @@ import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
-import java.util.regex.Pattern;
 
 import static java.util.Objects.requireNonNull;
 
@@ -56,17 +56,32 @@ public class UqpForwardJwtSigner
     // A signed token is reused for 1 minute, so every token handed out still has at least 4 minutes left
     private static final Duration TOKEN_REUSE = Duration.ofMinutes(1);
     private static final long KEY_RETRY_NANOS = Duration.ofSeconds(10).toNanos();
-    // Trino paging, cancel and heartbeat URIs: /v1/statement/{queued|executing}/<queryId>/<slug>/<token>,
-    // plus /v1/statement/executing/partialCancel/<queryId>/<stage>/<slug>/<token>; Adapters use the same shape
-    private static final Pattern PAGING_PATH = Pattern.compile("/v1/statement/(?:queued|executing)(?:/[A-Za-z0-9_]+)+");
+    private static final String STATEMENT_PREFIX = "/v1/statement/";
+    private static final String QUEUED_PREFIX = "queued/";
+    private static final String EXECUTING_PREFIX = "executing/";
+    private static final String PARTIAL_CANCEL_PREFIX = "partialCancel/";
     private static final Set<String> PAGING_METHODS = Set.of("GET", "HEAD", "DELETE");
-    // The client's own identity headers never reach a backend: the forwarding JWT's subject is the only identity, sent as
-    // both X-Trino-User and X-Trino-Original-User. trino-cli sends X-Trino-Original-User with its local user name, which
-    // Trino would otherwise read as that user impersonating the account.
-    private static final Set<String> REMOVED_HEADERS = Set.of("X-Forwarded-For", "X-Forwarded-Proto", "X-Forwarded-Host", "X-Forwarded-Port", "Forwarded",
-            "X-Trino-Original-Roles");
+    // The client's own identity and privilege headers never reach a backend: the forwarding JWT's subject is the only
+    // identity, sent as both X-Trino-User and X-Trino-Original-User. trino-cli sends X-Trino-Original-User with its
+    // local user name, which Trino would otherwise read as that user impersonating the account.
+    private static final Set<String> REMOVED_HEADERS = Set.of(
+            "X-Forwarded-For", "X-Forwarded-Proto", "X-Forwarded-Host", "X-Forwarded-Port", "Forwarded",
+            "X-Trino-Original-Roles",
+            "X-Trino-Path",
+            "X-Trino-Role",
+            "X-Trino-Extra-Credential",
+            "X-Trino-Prepared-Statement",
+            "X-Trino-Transaction-Id",
+            "X-Trino-Resource-Estimate");
     private static final Set<String> HEADERS_REMOVED_WITHOUT_CREDENTIAL = Set.of(
-            "Authorization", "X-Forwarded-For", "X-Forwarded-Proto", "X-Forwarded-Host", "X-Forwarded-Port", "Forwarded");
+            "Authorization", "X-Forwarded-For", "X-Forwarded-Proto", "X-Forwarded-Host", "X-Forwarded-Port", "Forwarded",
+            "X-Trino-Original-Roles",
+            "X-Trino-Path",
+            "X-Trino-Role",
+            "X-Trino-Extra-Credential",
+            "X-Trino-Prepared-Statement",
+            "X-Trino-Transaction-Id",
+            "X-Trino-Resource-Estimate");
 
     private final UqpConfig config;
     private final String activeKid;
@@ -137,7 +152,120 @@ public class UqpForwardJwtSigner
      */
     public static boolean isPagingRequest(String method, String path)
     {
-        return method != null && path != null && PAGING_METHODS.contains(method) && PAGING_PATH.matcher(path).matches();
+        return extractPagingQueryId(method, path) != null;
+    }
+
+    /**
+     * Single-pass validator and extractor for Trino/Adapter paging, cancel, and heartbeat URIs:
+     * {@code /v1/statement/{queued|executing}/<queryId>/<slug>/<token>} and
+     * {@code /v1/statement/executing/partialCancel/<queryId>/<stage>/<slug>/<token>}.
+     * Returns the validated query id, or {@code null} if the method or path does not match.
+     */
+    @Nullable
+    public static String extractPagingQueryId(@Nullable String method, @Nullable String path)
+    {
+        if (method == null || path == null || !PAGING_METHODS.contains(method) || !path.startsWith(STATEMENT_PREFIX)) {
+            return null;
+        }
+        int len = path.length();
+        int i = STATEMENT_PREFIX.length();
+        boolean partialCancel = false;
+        if (path.startsWith(EXECUTING_PREFIX, i)) {
+            i += EXECUTING_PREFIX.length();
+            if (path.startsWith(PARTIAL_CANCEL_PREFIX, i)) {
+                i += PARTIAL_CANCEL_PREFIX.length();
+                partialCancel = true;
+            }
+        }
+        else if (path.startsWith(QUEUED_PREFIX, i)) {
+            i += QUEUED_PREFIX.length();
+        }
+        else {
+            return null;
+        }
+
+        // <queryId> = [0-9]+_[0-9]+_[0-9]+_[a-z0-9]+
+        int qidStart = i;
+        i = scanDigits(path, i, len);
+        if (i < 0 || i >= len || path.charAt(i) != '_') {
+            return null;
+        }
+        i = scanDigits(path, i + 1, len);
+        if (i < 0 || i >= len || path.charAt(i) != '_') {
+            return null;
+        }
+        i = scanDigits(path, i + 1, len);
+        if (i < 0 || i >= len || path.charAt(i) != '_') {
+            return null;
+        }
+        i = scanLowerAlnum(path, i + 1, len);
+        if (i < 0 || i >= len || path.charAt(i) != '/') {
+            return null;
+        }
+        int qidEnd = i;
+        i++;
+
+        // optional <stage> = [0-9]+ for partialCancel
+        if (partialCancel) {
+            i = scanDigits(path, i, len);
+            if (i < 0 || i >= len || path.charAt(i) != '/') {
+                return null;
+            }
+            i++;
+        }
+
+        // <slug> = [A-Za-z0-9_]+
+        int slugStart = i;
+        while (i < len) {
+            char c = path.charAt(i);
+            if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_') {
+                i++;
+            }
+            else {
+                break;
+            }
+        }
+        if (i == slugStart || i >= len || path.charAt(i) != '/') {
+            return null;
+        }
+        i++;
+
+        // <token> = [0-9]+ at end of path
+        int tokenEnd = scanDigits(path, i, len);
+        if (tokenEnd != len) {
+            return null;
+        }
+        return path.substring(qidStart, qidEnd);
+    }
+
+    private static int scanDigits(String s, int start, int len)
+    {
+        int i = start;
+        while (i < len) {
+            char c = s.charAt(i);
+            if (c >= '0' && c <= '9') {
+                i++;
+            }
+            else {
+                break;
+            }
+        }
+        return i > start ? i : -1;
+    }
+
+    private static int scanLowerAlnum(String s, int start, int len)
+    {
+        int i = start;
+        while (i < len) {
+            char c = s.charAt(i);
+            if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')) {
+                i++;
+            }
+            else {
+                break;
+            }
+        }
+        return i > start ? i : -1;
     }
 
     /**

@@ -24,7 +24,6 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
-import java.util.stream.Stream;
 
 public class HeaderOverrideRequestWrapper
         extends HttpServletRequestWrapper
@@ -40,20 +39,35 @@ public class HeaderOverrideRequestWrapper
     public HeaderOverrideRequestWrapper(HttpServletRequest request, Map<String, String> customHeaders, Set<String> removedHeaders)
     {
         super(request);
-        this.customHeaders = new LinkedHashMap<>();
-        customHeaders.forEach((name, value) -> this.customHeaders.put(normalize(name), value));
-        this.removedHeaders = new LinkedHashSet<>();
-        removedHeaders.forEach(name -> this.removedHeaders.add(normalize(name)));
+        if (customHeaders.isEmpty()) {
+            this.customHeaders = Map.of();
+        }
+        else {
+            Map<String, String> normalized = LinkedHashMap.newLinkedHashMap(customHeaders.size());
+            customHeaders.forEach((name, value) -> normalized.put(normalize(name), value));
+            this.customHeaders = normalized;
+        }
+        if (removedHeaders.isEmpty()) {
+            this.removedHeaders = Set.of();
+        }
+        else {
+            Set<String> normalized = LinkedHashSet.newLinkedHashSet(removedHeaders.size());
+            removedHeaders.forEach(name -> normalized.add(normalize(name)));
+            this.removedHeaders = normalized;
+        }
     }
 
     @Override
     public String getHeader(String name)
     {
+        if (customHeaders.isEmpty() && removedHeaders.isEmpty()) {
+            return super.getHeader(name);
+        }
         String normalizedName = normalize(name);
-        if (customHeaders.containsKey(normalizedName)) {
+        if (!customHeaders.isEmpty() && customHeaders.containsKey(normalizedName)) {
             return customHeaders.get(normalizedName);
         }
-        if (removedHeaders.contains(normalizedName)) {
+        if (!removedHeaders.isEmpty() && removedHeaders.contains(normalizedName)) {
             return null;
         }
         return super.getHeader(name);
@@ -62,11 +76,14 @@ public class HeaderOverrideRequestWrapper
     @Override
     public Enumeration<String> getHeaders(String name)
     {
+        if (customHeaders.isEmpty() && removedHeaders.isEmpty()) {
+            return super.getHeaders(name);
+        }
         String normalizedName = normalize(name);
-        if (customHeaders.containsKey(normalizedName)) {
+        if (!customHeaders.isEmpty() && customHeaders.containsKey(normalizedName)) {
             return Collections.enumeration(List.of(customHeaders.get(normalizedName)));
         }
-        if (removedHeaders.contains(normalizedName)) {
+        if (!removedHeaders.isEmpty() && removedHeaders.contains(normalizedName)) {
             return Collections.emptyEnumeration();
         }
         return super.getHeaders(name);
@@ -75,16 +92,22 @@ public class HeaderOverrideRequestWrapper
     @Override
     public Enumeration<String> getHeaderNames()
     {
-        return Collections.enumeration(
-                Stream.concat(
-                                Collections.list(super.getHeaderNames()).stream()
-                                        .filter(name -> {
-                                            String normalized = normalize(name);
-                                            return !customHeaders.containsKey(normalized) && !removedHeaders.contains(normalized);
-                                        }),
-                                customHeaders.keySet().stream())
-                        .distinct()
-                        .toList());
+        if (customHeaders.isEmpty() && removedHeaders.isEmpty()) {
+            return super.getHeaderNames();
+        }
+        Set<String> names = new LinkedHashSet<>();
+        Enumeration<String> parent = super.getHeaderNames();
+        if (parent != null) {
+            while (parent.hasMoreElements()) {
+                String name = parent.nextElement();
+                String normalized = normalize(name);
+                if (!customHeaders.containsKey(normalized) && !removedHeaders.contains(normalized)) {
+                    names.add(name);
+                }
+            }
+        }
+        names.addAll(customHeaders.keySet());
+        return Collections.enumeration(names);
     }
 
     private static String normalize(String name)

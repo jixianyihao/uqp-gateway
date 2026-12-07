@@ -186,7 +186,7 @@ final class TestAdapter
         if (!headers.containsKey("X-Trino-Catalog") && !headers.containsKey("X-Uqp-Data-Source")) {
             builder.header("X-Uqp-Data-Source", "48");
         }
-        headers.forEach(builder::header);
+        headers.forEach(builder::setHeader);
         return http.send(builder.build(), HttpResponse.BodyHandlers.ofString());
     }
 
@@ -205,7 +205,7 @@ final class TestAdapter
                 .timeout(Duration.ofSeconds(30))
                 .header("Authorization", "Bearer " + keys.sign("uqp-gateway"))
                 .method(method, HttpRequest.BodyPublishers.noBody());
-        headers.forEach(builder::header);
+        headers.forEach(builder::setHeader);
         return http.send(builder.build(), HttpResponse.BodyHandlers.ofString());
     }
 

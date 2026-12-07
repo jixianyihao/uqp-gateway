@@ -2,6 +2,7 @@ package io.uqp.console.api;
 
 import io.uqp.console.db.Rows;
 import io.uqp.console.db.Sql;
+import io.uqp.console.http.Json;
 import org.jdbi.v3.core.Handle;
 
 import java.util.ArrayList;
@@ -20,13 +21,14 @@ import java.util.TreeSet;
  * It holds only what the website entry needs and nothing secret:
  * <ul>
  *   <li>{@code allowedNetworks}: the serving entry's networks; an empty list admits no standard token;</li>
- *   <li>{@code serviceAccounts}: only ACTIVE accounts with workload SERVING, as {@code {status, workload}};</li>
+ *   <li>{@code serviceAccounts}: only ACTIVE accounts with workload SERVING, as {@code {status, workload, tenant}};</li>
  *   <li>{@code revokedJtis}: revoked tokens and every token of an account that is not ACTIVE (or not registered),
  *       leaving out tokens that expired more than a day ago;</li>
  *   <li>{@code servingGrants}: the data sources each of those accounts may query;</li>
  *   <li>{@code guardRules}: per data source (or {@code *}), its SERVING rule else its {@code *} rule, with the adapter
  *       group's per-instance cap folded in where one is set;</li>
- *   <li>{@code datasources}, {@code adapterGroups}, {@code trinoBackends}: where each data source runs.</li>
+ *   <li>{@code datasources}, {@code adapterGroups}, {@code trinoBackends}: where each data source runs;</li>
+ *   <li>{@code dedicatedGateways}: per-tenant dedicated serving gateways ({@code {gatewayName, endpointUrl}}).</li>
  * </ul>
  * Rows are read in {@link #load} and assembled in {@link #content}, which has no database access.
  */
@@ -42,13 +44,14 @@ final class ServingSnapshot
             List<Map<String, Object>> datasources,
             List<Map<String, Object>> grants,
             List<Map<String, Object>> guardRules,
-            List<Map<String, Object>> adapterCaps) {}
+            List<Map<String, Object>> adapterCaps,
+            List<Map<String, Object>> dedicatedGateways) {}
 
     private ServingSnapshot() {}
 
     static Facts load(Handle h)
     {
-        // Active Trino clusters as managed on the Trino 转发组 page (trino-gateway's own table, created by the analytic
+        // Active Trino engines as managed on the 资源池管理 page (trino-gateway's own table, created by the analytic
         // gateway on its first start; none before that).
         Map<String, String> trinoBackends = new LinkedHashMap<>();
         if (Sql.tableExists(h, "gateway_backend")) {
@@ -56,9 +59,13 @@ final class ServingSnapshot
                     .mapToMap()
                     .forEach(r -> trinoBackends.put(String.valueOf(r.get("name")), String.valueOf(r.get("backend_url"))));
         }
+        List<Map<String, Object>> dedicatedGateways = Sql.tableExists(h, "uqp_tenant_gateway")
+                ? h.createQuery("SELECT tenant, gateway_name, endpoint_url FROM uqp_tenant_gateway WHERE mode = 'serving' ORDER BY tenant")
+                        .mapToMap().list()
+                : List.of();
         return new Facts(
                 h.createQuery("SELECT cidr FROM uqp_allowed_network WHERE entry = 'serving' ORDER BY cidr").mapTo(String.class).list(),
-                h.createQuery("SELECT account, workload, status FROM uqp_service_account ORDER BY account").mapToMap().list(),
+                h.createQuery("SELECT account, workload, status, tenant FROM uqp_service_account ORDER BY account").mapToMap().list(),
                 // A day of margin past expiry covers any clock difference; older tokens fail the expiry check anyway.
                 h.createQuery("""
                                 SELECT jti, account, revoked_at IS NOT NULL AS revoked FROM uqp_sa_token
@@ -71,16 +78,17 @@ final class ServingSnapshot
                                 """)
                         .mapToMap().list(),
                 trinoBackends,
-                h.createQuery("SELECT cid, engine, adapter_group_serving, trino_cluster_serving FROM uqp_datasource WHERE status = 'ACTIVE' ORDER BY cid")
+                h.createQuery("SELECT cid, engine, catalogs_json, adapter_group_serving, trino_cluster_serving FROM uqp_datasource WHERE status = 'ACTIVE' ORDER BY cid")
                         .mapToMap().list(),
                 h.createQuery("SELECT account, cid FROM uqp_serving_grant ORDER BY account, cid").mapToMap().list(),
                 h.createQuery("""
                                 SELECT data_source, workload, max_run_time_sec, max_rows, max_bytes, max_concurrency_per_instance
-                                FROM uqp_guard_rule WHERE workload IN ('SERVING', '*')
+                                FROM uqp_guard_rule WHERE tenant = '*' AND workload IN ('SERVING', '*')
                                 ORDER BY data_source, CASE WHEN workload = 'SERVING' THEN 0 ELSE 1 END
                                 """)
                         .mapToMap().list(),
-                h.createQuery("SELECT adapter_group, data_source, max_concurrency_per_instance FROM uqp_adapter_cap").mapToMap().list());
+                h.createQuery("SELECT adapter_group, data_source, max_concurrency_per_instance FROM uqp_adapter_cap").mapToMap().list(),
+                dedicatedGateways);
     }
 
     /** Everything in the snapshot except its version, in a stable order (the ETag is a hash of it). */
@@ -95,9 +103,11 @@ final class ServingSnapshot
             }
             activeAccounts.add(account);
             if ("SERVING".equalsIgnoreCase(Objects.toString(a.get("workload"), "").trim())) {
+                String tenant = Rows.text(a.get("tenant"));
                 Map<String, Object> entry = new LinkedHashMap<>();
                 entry.put("status", "ACTIVE");
                 entry.put("workload", "SERVING");
+                entry.put("tenant", tenant == null || tenant.isBlank() ? "public" : tenant);
                 servingAccounts.put(account, entry);
             }
         }
@@ -134,6 +144,12 @@ final class ServingSnapshot
                 d.put("engine", r.get("engine"));
                 d.put("adapterGroup", group);
                 d.put("trinoCluster", cluster);
+                if ("TRINO".equalsIgnoreCase(Objects.toString(r.get("engine"), "").trim())) {
+                    List<String> catalogs = parseTrinoCatalogs(Rows.text(r.get("catalogs_json")));
+                    if (!catalogs.isEmpty()) {
+                        d.put("catalogs", catalogs);
+                    }
+                }
                 datasources.put(String.valueOf(r.get("cid")), d);
             }
         }
@@ -146,6 +162,26 @@ final class ServingSnapshot
             }
         }
 
+        Map<String, Map<String, Object>> dedicatedGateways = new TreeMap<>();
+        if (f.dedicatedGateways() != null) {
+            for (Map<String, Object> r : f.dedicatedGateways()) {
+                String mode = Rows.text(r.get("mode"));
+                if (mode != null && !"serving".equalsIgnoreCase(mode)) {
+                    continue;
+                }
+                String tenant = Rows.text(r.get("tenant"));
+                String endpointUrl = Rows.text(r.get("endpoint_url"));
+                if (tenant == null || endpointUrl == null) {
+                    continue;
+                }
+                String gwName = Rows.text(r.get("gateway_name"));
+                Map<String, Object> entry = new LinkedHashMap<>();
+                entry.put("gatewayName", gwName == null ? "" : gwName);
+                entry.put("endpointUrl", endpointUrl);
+                dedicatedGateways.put(tenant, entry);
+            }
+        }
+
         Map<String, Object> content = new LinkedHashMap<>();
         content.put("allowedNetworks", List.copyOf(f.servingNetworks()));
         content.put("serviceAccounts", servingAccounts);
@@ -155,6 +191,7 @@ final class ServingSnapshot
         content.put("datasources", datasources);
         content.put("servingGrants", grants);
         content.put("guardRules", guardRules(f.guardRules(), f.adapterCaps(), datasources));
+        content.put("dedicatedGateways", new LinkedHashMap<>(dedicatedGateways));
         return content;
     }
 
@@ -168,6 +205,10 @@ final class ServingSnapshot
     {
         Map<String, Map<String, Object>> rules = new TreeMap<>();
         for (Map<String, Object> r : rows) {
+            Object tenant = r.get("tenant");
+            if (tenant != null && !"*".equals(String.valueOf(tenant))) {
+                continue;
+            }
             Map<String, Object> g = new LinkedHashMap<>();
             g.put("maxRunTimeSec", Rows.intOr(r.get("max_run_time_sec"), 60));
             g.put("maxRows", Rows.longOrNull(r.get("max_rows")));
@@ -197,5 +238,24 @@ final class ServingSnapshot
             }
         });
         return new LinkedHashMap<>(rules);
+    }
+
+    private static List<String> parseTrinoCatalogs(String catalogsJson)
+    {
+        if (catalogsJson == null || catalogsJson.isBlank()) {
+            return List.of();
+        }
+        com.fasterxml.jackson.databind.JsonNode node = Json.tryParse(catalogsJson);
+        if (node == null || !node.isArray()) {
+            return List.of();
+        }
+        Set<String> names = new TreeSet<>();
+        for (com.fasterxml.jackson.databind.JsonNode item : node) {
+            String name = item.path("name").asText("").trim().toLowerCase(java.util.Locale.ROOT);
+            if (!name.isEmpty()) {
+                names.add(name);
+            }
+        }
+        return List.copyOf(names);
     }
 }

@@ -12,6 +12,7 @@ import org.bouncycastle.openssl.jcajce.JcaPEMWriter;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
+import java.io.IOException;
 import java.io.Writer;
 import java.net.ConnectException;
 import java.net.http.HttpClient;
@@ -27,6 +28,7 @@ import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class GatewayClientTest
@@ -102,5 +104,23 @@ class GatewayClientTest
         assertEquals(502, unreachable.status());
         assertFalse(unreachable.body().containsKey("gatewayStatus"), "there is no gateway status when nothing answered");
         assertTrue(unreachable.getMessage().contains("连不上分析网关（ConnectException）"), unreachable.getMessage());
+    }
+
+    @Test
+    void gatewayClientBlocksCloudMetadataTargets(@TempDir Path dir)
+            throws Exception
+    {
+        KeyPairGenerator generator = KeyPairGenerator.getInstance("RSA");
+        generator.initialize(2048);
+        KeyPair pair = generator.generateKeyPair();
+        Files.writeString(dir.resolve("c1.key"), "-----BEGIN PRIVATE KEY-----\n"
+                + Base64.getMimeEncoder().encodeToString(pair.getPrivate().getEncoded()) + "\n-----END PRIVATE KEY-----\n");
+        ServiceTokenService tokens = new ServiceTokenService(dir, "c1");
+        HttpClient http = HttpClient.newHttpClient();
+        for (String blocked : new String[] {"http://169.254.169.254", "http://metadata.google.internal"}) {
+            GatewayClient gw = new GatewayClient(blocked, http, tokens);
+            IOException ex = assertThrows(IOException.class, () -> gw.get("/uqp/readyz"), blocked);
+            assertTrue(ex.getMessage().contains("blocked outbound"), ex.getMessage());
+        }
     }
 }

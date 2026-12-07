@@ -139,12 +139,12 @@ final class BdSqlText
         return names;
     }
 
-    /** Replaces every ${var}; a placeholder without a value is an error that names all missing ones. */
+    /** Replaces every ${var}; a placeholder without a value or with unsafe SQL tokens is an error. */
     static String substitute(String sql, Map<String, String> values)
     {
         List<String> missing = new ArrayList<>();
         for (String name : placeholders(sql)) {
-            if (!values.containsKey(name)) {
+            if (!values.containsKey(name) || values.get(name) == null) {
                 missing.add(name);
             }
         }
@@ -154,10 +154,101 @@ final class BdSqlText
         Matcher matcher = PLACEHOLDER.matcher(sql);
         StringBuilder out = new StringBuilder();
         while (matcher.find()) {
-            matcher.appendReplacement(out, Matcher.quoteReplacement(values.get(matcher.group(1))));
+            String name = matcher.group(1);
+            String value = values.get(name);
+            validateVariableValue(name, value, inSingleQuotedLiteral(sql, matcher.start()));
+            matcher.appendReplacement(out, Matcher.quoteReplacement(value));
         }
         matcher.appendTail(out);
         return out.toString();
+    }
+
+    private static void validateVariableValue(String name, String value, boolean insideSingleQuotes)
+    {
+        if (value.indexOf('\0') >= 0
+                || value.indexOf('\n') >= 0
+                || value.indexOf('\r') >= 0
+                || value.indexOf(';') >= 0
+                || value.contains("--")
+                || value.contains("/*")
+                || value.contains("*/")) {
+            throw new IllegalArgumentException("变量 " + name + " 的值包含不允许的 SQL 字符或注释标记（;、--、/*、*/、换行、NUL）");
+        }
+        if (value.indexOf('\'') >= 0) {
+            if (insideSingleQuotes || !isSingleQuotedLiteral(value)) {
+                throw new IllegalArgumentException("变量 " + name + " 的值包含不安全的单引号（可能破坏 SQL 字符串边界）");
+            }
+        }
+    }
+
+    /** True when value is a single complete SQL single-quoted literal (any inner quotes must be doubled). */
+    private static boolean isSingleQuotedLiteral(String value)
+    {
+        if (value.length() < 2 || value.charAt(0) != '\'' || value.charAt(value.length() - 1) != '\'') {
+            return false;
+        }
+        int i = 1;
+        int end = value.length() - 1;
+        while (i < end) {
+            if (value.charAt(i) == '\'') {
+                if (i + 1 < end && value.charAt(i + 1) == '\'') {
+                    i += 2;
+                    continue;
+                }
+                return false;
+            }
+            i++;
+        }
+        return true;
+    }
+
+    /** True when the given offset in sql lies inside a single-quoted SQL string literal. */
+    private static boolean inSingleQuotedLiteral(String sql, int position)
+    {
+        int i = 0;
+        boolean inSingle = false;
+        while (i < position) {
+            char c = sql.charAt(i);
+            if (inSingle) {
+                if (c == '\'') {
+                    if (i + 1 < position && sql.charAt(i + 1) == '\'') {
+                        i += 2;
+                        continue;
+                    }
+                    inSingle = false;
+                }
+                i++;
+            }
+            else if (c == '\'') {
+                inSingle = true;
+                i++;
+            }
+            else if (c == '"' || c == '`') {
+                int close = sql.indexOf(c, i + 1);
+                if (close < 0 || close >= position) {
+                    return false;
+                }
+                i = close + 1;
+            }
+            else if (c == '-' && i + 1 < position && sql.charAt(i + 1) == '-') {
+                int newline = sql.indexOf('\n', i);
+                if (newline < 0 || newline >= position) {
+                    return false;
+                }
+                i = newline + 1;
+            }
+            else if (c == '/' && i + 1 < position && sql.charAt(i + 1) == '*') {
+                int close = sql.indexOf("*/", i + 2);
+                if (close < 0 || close + 2 > position) {
+                    return false;
+                }
+                i = close + 2;
+            }
+            else {
+                i++;
+            }
+        }
+        return inSingle;
     }
 
     /** At most maxBytes of UTF-8, cut on a character boundary. */

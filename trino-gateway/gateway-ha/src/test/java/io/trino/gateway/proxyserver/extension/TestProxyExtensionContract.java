@@ -475,6 +475,21 @@ final class TestProxyExtensionContract
     }
 
     @Test
+    void testPreSendSetupFailureReportsSubmitFailureOnce()
+    {
+        RecordingInterceptor interceptor = new RecordingInterceptor(InterceptResult.PASS);
+        ProxyRequestHandler handler = proxyHandler(interceptor, new HaGatewayConfiguration());
+        HttpServletRequest brokenRequest = request("POST", "/v1/statement", null, Map.of("pending", "p_presend"));
+        when(brokenRequest.getHeaderNames()).thenThrow(new IllegalStateException("broken servlet headers"));
+
+        CapturingAsyncResponse response = new CapturingAsyncResponse(true);
+        assertThatThrownBy(() -> handler.postRequest("SELECT 1", brokenRequest, response, destination("adhoc", backendUri("/v1/statement"))))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessage("broken servlet headers");
+        assertThat(interceptor.events).containsExactly("submit-failed 500 p_presend " + backendHost());
+    }
+
+    @Test
     void testCancelIsReportedOnlyWhenTheBackendConfirmsIt()
             throws Exception
     {

@@ -38,10 +38,8 @@ java -jar /out/bd-cli.jar --help >/tmp/cli-help
 grep -q -- --access-token /tmp/cli-help
 grep -q -- --agent /tmp/cli-help
 """
-STOCK_BUILD = """$ErrorActionPreference='Stop'
-& './uqp-platform/deploy/k8s-local/scripts/build.ps1' -Only @('gateway','adapter','console','meter','parser') -Tag $env:UQP_RELEASE_STAGE -Builder $env:UQP_RELEASE_BUILDER -M2Volume $env:UQP_RELEASE_CACHE
-if (!$?) { exit 1 }
-"""
+STOCK_BUILD_SCRIPT = "uqp-platform/deploy/k8s-local/scripts/build.sh"
+STOCK_BUILD_COMPONENTS = "gateway,adapter,console,meter,parser"
 
 
 def run(args, *, capture=False, **kwargs):
@@ -228,9 +226,9 @@ def build(args):
             run(["docker", "run", "--rm", "--network", "none", "--pull", "never",
                  "--mount", f"type=volume,source={args.seed_cache},target=/seed,readonly",
                  "--mount", f"type=volume,source={volume},target=/clean", "--entrypoint", "sh", builder, "-c", seed])
-        env = dict(os.environ, UQP_RELEASE_STAGE=run_id, UQP_RELEASE_BUILDER=builder,
-                   UQP_RELEASE_CACHE=volume, DOCKER_DEFAULT_PLATFORM=PLATFORM)
-        run(["pwsh", "-NoProfile", "-NonInteractive", "-Command", STOCK_BUILD], cwd=src, env=env)
+        env = dict(os.environ, DOCKER_DEFAULT_PLATFORM=PLATFORM)
+        run(["bash", STOCK_BUILD_SCRIPT, "--only", STOCK_BUILD_COMPONENTS,
+             "--tag", run_id, "--builder", builder, "--m2-volume", volume], cwd=src, env=env)
         run(["docker", "run", "--rm", "--pull", "never", "--platform", PLATFORM,
              "--mount", f"type=bind,source={src / 'uqp-platform'},target=/src,readonly",
              "--mount", f"type=volume,source={volume},target=/root/.m2",

@@ -11,15 +11,17 @@ from http import HTTPStatus
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from usage_events import ADAPTER_COUNTS, ADAPTER_DURATIONS, TRINO_COUNTS, TRINO_DURATIONS, normalize_event
+from usage_events import (ADAPTER_COUNTS, ADAPTER_DURATIONS, TRINO_COUNTS, TRINO_DURATIONS,
+                          normalize_parsed_event, parse_event)
 
 
 LOG = logging.getLogger("uqp.usage_receipts")
 ROUTES = {"/v1/receipts/trino": "trino", "/v1/receipts/adapter": "adapter"}
 
 
-def _require_completion(raw, source):
-    obj = json.loads(raw)
+def _require_completion(obj, source):
+    if isinstance(obj, (str, bytes, bytearray)):
+        obj = parse_event(obj)
     if not isinstance(obj, dict):
         raise ValueError("invalid event")
     event = obj.get("eventPayload", obj)
@@ -37,8 +39,9 @@ def _require_completion(raw, source):
 
 def receipt_line(raw, source):
     """Rebuild a native completion from validated dimensions and numeric resource observations."""
-    _require_completion(raw, source)
-    row = normalize_event(raw)
+    obj = parse_event(raw)
+    _require_completion(obj, source)
+    row = normalize_parsed_event(obj)
     if row is None:
         return None
     end = row["ended_at"].isoformat()
@@ -103,14 +106,14 @@ class S3ReceiptStore:
         from botocore.exceptions import ClientError
         digest = hashlib.sha256(line).hexdigest()
         location = {"Bucket": self.bucket, "Key": f"{self.directory}/{digest}.jsonl"}
-        if self._matches_existing(location, line):
-            return
         try:
             self.client.put_object(**location, Body=line, IfNoneMatch="*",
                                    ContentMD5=b64encode(hashlib.md5(line, usedforsecurity=False).digest()).decode("ascii"),
                                    ContentType="application/x-ndjson")
         except ClientError as exc:
-            if exc.response["ResponseMetadata"]["HTTPStatusCode"] != 412 or not self._matches_existing(location, line):
+            status = exc.response.get("ResponseMetadata", {}).get("HTTPStatusCode")
+            code = exc.response.get("Error", {}).get("Code")
+            if (status != 412 and code != "PreconditionFailed") or not self._matches_existing(location, line):
                 raise
 
 

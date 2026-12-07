@@ -253,8 +253,8 @@ class TestServingGatewayBoot
                                      "svc_off": {"status": "DISABLED", "workload": "SERVING"}},
                  "revokedJtis": [], "adapterGroups": {},
                  "trinoBackends": {"trino-test": "http://127.0.0.1:%s", "trino-other": "http://127.0.0.1:%s"},
-                 "datasources": {"10": {"engine": "TRINO", "adapterGroup": null, "trinoCluster": "trino-test"},
-                                 "11": {"engine": "TRINO", "adapterGroup": null, "trinoCluster": "trino-other"}},
+                 "datasources": {"10": {"engine": "TRINO", "adapterGroup": null, "trinoCluster": "trino-test", "catalogs": ["tpch", "memory"]},
+                                 "11": {"engine": "TRINO", "adapterGroup": null, "trinoCluster": "trino-other", "catalogs": ["tpch"]}},
                  "servingGrants": {"svc_web": ["10"], "svc_off": ["10"]},
                  "guardRules": {"*": {"maxRunTimeSec": 7, "maxRows": null, "maxBytes": null, "maxConcurrencyPerInstance": 4}}}
                 """.formatted(primaryPort, otherPort), StandardCharsets.UTF_8);

@@ -72,6 +72,12 @@ public final class Request
         return ctx.cookie(name);
     }
 
+    /** Caller IP as seen by Jetty. */
+    public String ip()
+    {
+        return ctx.ip();
+    }
+
     /** Who is acting: the console account of the session, or {@code internal-serving} / {@code internal-adapter}. */
     public String operator()
     {

@@ -23,6 +23,8 @@ import io.trino.gateway.uqp.config.UqpModels.ServingAccount;
 import io.trino.gateway.uqp.config.UqpModels.ServingDataSource;
 import io.trino.gateway.uqp.config.UqpModels.ServingGuardRule;
 import io.trino.gateway.uqp.config.UqpModels.ServingSnapshot;
+import io.trino.gateway.uqp.config.UqpModels.TenantGatewayMeta;
+import io.trino.gateway.uqp.config.UqpModels.TenantMeta;
 
 import java.io.IOException;
 import java.net.URI;
@@ -94,10 +96,17 @@ public final class ServingSnapshotParser
         if (version.isEmpty()) {
             throw new InvalidSnapshotException("blank version");
         }
+        JsonNode dedicatedNode = root.get("dedicatedGateways");
+        if (dedicatedNode != null && !dedicatedNode.isNull() && !dedicatedNode.isObject()) {
+            throw new InvalidSnapshotException("dedicatedGateways has the wrong type");
+        }
 
         List<String> problems = new ArrayList<>();
         Map<String, AdapterGroupMeta> adapterGroups = adapterGroups(root.get("adapterGroups"), problems);
         Map<String, String> trinoBackends = trinoBackends(root.get("trinoBackends"), problems);
+        Map<String, TenantGatewayMeta> dedicatedGateways = dedicatedNode != null && dedicatedNode.isObject()
+                ? dedicatedGateways(dedicatedNode, problems)
+                : Map.of();
         ServingSnapshot snapshot = new ServingSnapshot(
                 version,
                 allowedNetworks(root.get("allowedNetworks"), problems),
@@ -107,7 +116,8 @@ public final class ServingSnapshotParser
                 trinoBackends,
                 datasources(root.get("datasources"), adapterGroups, trinoBackends, problems),
                 servingGrants(root.get("servingGrants"), problems),
-                guardRules(root.get("guardRules"), problems));
+                guardRules(root.get("guardRules"), problems),
+                dedicatedGateways);
         return new Parsed(snapshot, List.copyOf(problems));
     }
 
@@ -146,13 +156,42 @@ public final class ServingSnapshotParser
         object.properties().forEach(entry -> {
             JsonNode account = entry.getValue();
             if (account.isObject()) {
-                accounts.put(entry.getKey(), new ServingAccount(text(account, "status"), text(account, "workload")));
+                String tenant = text(account, "tenant");
+                accounts.put(entry.getKey(), new ServingAccount(
+                        text(account, "status"),
+                        text(account, "workload"),
+                        tenant.isEmpty() ? TenantMeta.PUBLIC : tenant));
             }
             else {
                 problems.add("serviceAccounts." + entry.getKey() + " is not an object");
             }
         });
         return accounts;
+    }
+
+    private static Map<String, TenantGatewayMeta> dedicatedGateways(JsonNode object, List<String> problems)
+    {
+        Map<String, TenantGatewayMeta> gateways = new HashMap<>();
+        object.properties().forEach(entry -> {
+            String tenant = entry.getKey() == null ? "" : entry.getKey().trim();
+            if (tenant.isEmpty()) {
+                problems.add("dedicatedGateways has a blank tenant key");
+                return;
+            }
+            JsonNode node = entry.getValue();
+            if (!node.isObject()) {
+                problems.add("dedicatedGateways." + tenant + " is not an object");
+                return;
+            }
+            String endpointUrl = text(node, "endpointUrl");
+            if (endpointUrl.isEmpty()) {
+                problems.add("dedicatedGateways." + tenant + " has no endpointUrl");
+                return;
+            }
+            String gatewayName = text(node, "gatewayName");
+            gateways.put(tenant, new TenantGatewayMeta(tenant, "serving", gatewayName, endpointUrl));
+        });
+        return gateways;
     }
 
     // Sorted by name, so a duplicated slug keeps the same owner on every pod
@@ -248,7 +287,17 @@ public final class ServingSnapshotParser
                     problems.add(where + " is a Trino data source whose trinoCluster " + trinoCluster + " is not in trinoBackends");
                 }
                 else {
-                    datasources.put(cid, new ServingDataSource(engine, null, trinoCluster));
+                    Set<String> catalogs = new java.util.HashSet<>();
+                    JsonNode catNode = ds.get("catalogs");
+                    if (catNode != null && catNode.isArray()) {
+                        for (JsonNode item : catNode) {
+                            String c = item.isTextual() ? item.asText().trim().toLowerCase(Locale.ENGLISH) : "";
+                            if (!c.isEmpty()) {
+                                catalogs.add(c);
+                            }
+                        }
+                    }
+                    datasources.put(cid, new ServingDataSource(engine, null, trinoCluster, catalogs));
                 }
             }
             else if (adapterGroup == null || !adapterGroups.containsKey(adapterGroup)) {

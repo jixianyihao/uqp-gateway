@@ -205,7 +205,21 @@ def test_gateways_roll_without_refusing_connections(name, deployment):
     d = one(name, "Deployment", deployment)
     assert d["spec"]["strategy"]["rollingUpdate"]["maxUnavailable"] == 0
     assert container(d)["lifecycle"]["preStop"] == {"sleep": {"seconds": 25}}
-    assert d["spec"]["template"]["spec"].get("terminationGracePeriodSeconds", 30) > 25
+    assert d["spec"]["template"]["spec"]["terminationGracePeriodSeconds"] == 45
+
+
+def test_all_app_deployments_harden_service_account_and_secret_modes():
+    deployments = [d for f in sorted(K8S.glob("apps/*.yaml")) for d in load(f"apps/{f.name}") if d["kind"] == "Deployment"]
+    assert len(deployments) == 9
+    for d in deployments:
+        name = d["metadata"]["name"]
+        pod = d["spec"]["template"]["spec"]
+        assert pod.get("automountServiceAccountToken") is False, name
+        secret_vols = [v for v in pod.get("volumes") or [] if "secret" in v]
+        if secret_vols:
+            assert pod["securityContext"].get("fsGroup") == 10001, name
+        for v in secret_vols:
+            assert v["secret"].get("defaultMode") == 0o440, (name, v["name"])
 
 
 def test_parser_requests_equal_limits_and_one_worker_per_cpu():
@@ -251,6 +265,23 @@ def test_trino_runs_g1_under_its_cpu_limit():
     # With a 1-CPU limit the JVM would pick the serial collector; Trino warns and recommends G1
     jvm = one("infra/04-trino.yaml", "ConfigMap", "uqp-trino-config")["data"]["jvm.config"].split()
     assert "-XX:+UseG1GC" in jvm
+    assert "-Xmx1g" in jvm
+    # -Xmx and MaxRAMPercentage conflict; HeapDumpOnOutOfMemoryError fails on readOnlyRootFilesystem
+    assert not any(flag.startswith("-XX:MaxRAMPercentage") for flag in jvm)
+    assert "-XX:G1HeapRegionSize=32M" not in jvm
+    assert "-XX:+HeapDumpOnOutOfMemoryError" not in jvm
+
+
+def test_jvm_dockerfiles_allow_java_tool_options_overrides():
+    for dockerfile in ("Dockerfile.gateway", "Dockerfile.adapter", "Dockerfile.console", "Dockerfile.meter"):
+        text = (K8S / "docker" / dockerfile).read_text(encoding="utf-8")
+        entrypoint = re.search(r"^ENTRYPOINT (.*?\])\s*$", text.replace("\\\n", " "), re.M | re.S).group(1)
+        args = json.loads(entrypoint)
+        assert not any(arg.startswith("-XX:MaxRAMPercentage") for arg in args), dockerfile
+        assert "-XX:+UseG1GC" in args, dockerfile
+        assert "-XX:+ExplicitGCInvokesConcurrent" in args, dockerfile
+        assert "-XX:+ExitOnOutOfMemoryError" in args, dockerfile
+        assert re.search(r'^ENV JAVA_TOOL_OPTIONS=".*-XX:MaxRAMPercentage=', text, re.M), dockerfile
 
 
 def test_trino_backstop_seed_is_global_analytic_serving_other():

@@ -16,12 +16,17 @@ RUN mkdir -p /usr/lib/trino-gateway/var && chown 10001:10001 /usr/lib/trino-gate
 USER 10001:10001
 EXPOSE 8443 9404
 
+# Heap/GC percentages live in JAVA_TOOL_OPTIONS so Kubernetes manifests can override them per deployment.
+ENV JAVA_TOOL_OPTIONS="-XX:InitialRAMPercentage=25.0 -XX:MaxRAMPercentage=60.0 -XX:MaxGCPauseMillis=100"
+
 # --enable-native-access: brotli4j (HTTP compression) and the Kafka client's zstd-jni load native libraries
 # (JDK 25 warns, later JDKs refuse)
 ENTRYPOINT ["java", \
   "-XX:+UseG1GC", \
-  "-XX:MaxRAMPercentage=75.0", \
+  "-XX:+ExplicitGCInvokesConcurrent", \
+  "-XX:+UseStringDeduplication", \
   "-XX:+ExitOnOutOfMemoryError", \
+  "-Djava.io.tmpdir=/tmp", \
   "--enable-native-access=ALL-UNNAMED", \
   "-javaagent:/usr/lib/trino-gateway/jmx_prometheus_javaagent.jar=9404:/usr/lib/trino-gateway/jmx-exporter.yaml", \
   "-Dsun.net.inetaddr.ttl=3", \

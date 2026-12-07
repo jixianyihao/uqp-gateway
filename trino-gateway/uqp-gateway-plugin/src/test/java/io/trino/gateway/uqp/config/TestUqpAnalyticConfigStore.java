@@ -14,6 +14,7 @@
 package io.trino.gateway.uqp.config;
 
 import io.trino.gateway.uqp.config.UqpAnalyticConfigStore.LoadResult;
+import io.trino.gateway.uqp.config.UqpConfig.TrinoRoutingSelectorMode;
 import io.trino.gateway.uqp.config.UqpModels.AnalyticSnapshot;
 import io.trino.gateway.uqp.config.UqpModels.CatalogMeta;
 import io.trino.gateway.uqp.config.UqpModels.ConcurrencyGrant;
@@ -23,6 +24,7 @@ import io.trino.gateway.uqp.config.UqpModels.QueryCeiling;
 import io.trino.gateway.uqp.config.UqpModels.SelectionStrategy;
 import io.trino.gateway.uqp.config.UqpModels.TenantAccount;
 import io.trino.gateway.uqp.config.UqpModels.TenantEngine;
+import io.trino.gateway.uqp.config.UqpModels.TenantGatewayMeta;
 import io.trino.gateway.uqp.config.UqpModels.TenantMember;
 import io.trino.gateway.uqp.config.UqpModels.TenantMemberKind;
 import io.trino.gateway.uqp.config.UqpModels.TenantMeta;
@@ -42,6 +44,7 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.TimeZone;
 import java.util.concurrent.atomic.AtomicBoolean;
 
@@ -338,10 +341,13 @@ class TestUqpAnalyticConfigStore
         UqpAnalyticConfigStore.Fetched fetched = UqpAnalyticConfigStore.readTables(handle);
         List<String> expectedQueries = new ArrayList<>(UqpAnalyticConfigStore.QUERIES.values());
         expectedQueries.add(UqpAnalyticConfigStore.OPTIONAL_ROUTING_POLICY_QUERY);
+        expectedQueries.add(UqpAnalyticConfigStore.OPTIONAL_TENANT_ALLOW_QUERY);
+        expectedQueries.add(UqpAnalyticConfigStore.OPTIONAL_TENANT_QUERY_CEILING_QUERY);
+        expectedQueries.add(UqpAnalyticConfigStore.OPTIONAL_TENANT_GATEWAY_QUERY);
         assertThat(readInTransaction).containsExactlyInAnyOrderElementsOf(expectedQueries);
         // A table that fails rolls back its savepoint and still lets the others load
         assertThat(fetched.errors()).containsOnlyKeys("uqp_tenant_member");
-        assertThat(fetched.rows()).hasSize(UqpAnalyticConfigStore.QUERIES.size());
+        assertThat(fetched.rows()).hasSize(UqpAnalyticConfigStore.QUERIES.size() + 3);
         verify(handle).rollbackToSavepoint("sp_uqp_tenant_member");
         InOrder order = inOrder(handle);
         order.verify(handle).setReadOnly(true);
@@ -506,6 +512,161 @@ class TestUqpAnalyticConfigStore
         finally {
             TimeZone.setDefault(original);
         }
+    }
+
+    @Test
+    void loadsOwnerTenantAndOptionalTenantAllowLists()
+    {
+        Map<String, List<Map<String, Object>>> rows = goodRows();
+        rows.put("uqp_adapter_group", List.of(row(
+                "name", "db-bi-dedicated",
+                "group_slug", "dbbi1",
+                "kind", "DB",
+                "entry", "analytic",
+                "stateful_set", "uqp-db-adapter-bi",
+                "headless_service", "uqp-db-adapter-bi.uqp.svc.cluster.local",
+                "port", 8080,
+                "strategy", "ROUND_ROBIN",
+                "owner_tenant", "bi")));
+        rows.put(UqpAnalyticConfigStore.OPTIONAL_TENANT_ALLOW_TABLE, List.of(
+                row("tenant", "bi", "kind", "TRINO", "target", "bi_trino"),
+                row("tenant", "bi", "kind", "SPARK", "target", "pool-bi")));
+        rows.put(UqpAnalyticConfigStore.OPTIONAL_TENANT_QUERY_CEILING_TABLE, List.of(
+                row("tenant", "bi", "trino_max_run_time_sec", 7200, "spark_max_run_time_sec", null)));
+        rows.put("uqp_guard_rule", List.of(
+                row("tenant", "*", "data_source", "48", "workload", "ADHOC", "max_run_time_sec", 60, "max_rows", 50_000L, "max_bytes", 52_428_800L, "max_concurrency_per_instance", 8),
+                row("tenant", "bi", "data_source", "48", "workload", "ADHOC", "max_run_time_sec", 120, "max_rows", 100_000L, "max_bytes", 104_857_600L, "max_concurrency_per_instance", 4)));
+        AnalyticSnapshot snap = UqpAnalyticConfigStore.build(rows, AnalyticSnapshot.EMPTY).snapshot();
+        assertThat(snap.adapterGroupsByName().get("db-bi-dedicated").ownerTenant()).isEqualTo("bi");
+        assertThat(snap.tenantAllowedTrinoGroups()).containsEntry("bi", Set.of("bi_trino"));
+        assertThat(snap.tenantAllowedSparkPools()).containsEntry("bi", Set.of("pool-bi"));
+        assertThat(snap.tenantQueryCeilings()).containsEntry("bi", new UqpModels.QueryCeiling(7200, null));
+        assertThat(snap.guardRules()).containsExactly(
+                new GuardRuleMeta("*", "48", "ADHOC", 60, 50_000L, 52_428_800L, 8),
+                new GuardRuleMeta("bi", "48", "ADHOC", 120, 100_000L, 104_857_600L, 4));
+    }
+
+    @Test
+    void routingPolicyValidatesExternalUrlSyntaxAndScheme()
+    {
+        for (String badUrl : List.of("ftp://router.internal/route", "not a url", "http://", "javascript:alert(1)", "/relative/path")) {
+            Map<String, List<Map<String, Object>>> rows = goodRows();
+            rows.put(UqpAnalyticConfigStore.OPTIONAL_ROUTING_POLICY_TABLE, List.of(row(
+                    "mode", "ACTIVE",
+                    "canary_percent", 100,
+                    "external_url", badUrl,
+                    "timeout_ms", 150)));
+            LoadResult result = UqpAnalyticConfigStore.build(rows, AnalyticSnapshot.EMPTY);
+            assertThat(result.snapshot().trinoRoutingPolicy().mode()).as(badUrl).isEqualTo(TrinoRoutingSelectorMode.OFF);
+            assertThat(result.problems()).as(badUrl).anySatisfy(p -> assertThat(p).contains(UqpAnalyticConfigStore.OPTIONAL_ROUTING_POLICY_TABLE, "invalid external_url"));
+        }
+
+        Map<String, List<Map<String, Object>>> validRows = goodRows();
+        validRows.put(UqpAnalyticConfigStore.OPTIONAL_ROUTING_POLICY_TABLE, List.of(row(
+                "mode", "ACTIVE",
+                "canary_percent", 50,
+                "external_url", "https://router.internal:8443/v1/route",
+                "timeout_ms", 200)));
+        LoadResult valid = UqpAnalyticConfigStore.build(validRows, AnalyticSnapshot.EMPTY);
+        assertThat(valid.problems()).isEmpty();
+        assertThat(valid.snapshot().trinoRoutingPolicy().mode()).isEqualTo(TrinoRoutingSelectorMode.ACTIVE);
+        assertThat(valid.snapshot().trinoRoutingPolicy().externalUrl()).isEqualTo("https://router.internal:8443/v1/route");
+    }
+
+    @Test
+    void loadsPerEngineConcurrencyColumnsAndHandlesUnmigratedRows()
+    {
+        Map<String, List<Map<String, Object>>> rows = goodRows();
+        LocalDateTime end = LocalDateTime.parse("2027-01-05T12:00:00");
+        rows.put("uqp_resource_group", List.of(
+                row("name", "rg_default", "tenant", "public", "is_default", 1, "max_concurrency", 10, "max_concurrency_per_account", 3,
+                        "trino_group", "adhoc",
+                        "trino_max_concurrency", 25, "trino_max_concurrency_per_account", 6,
+                        "spark_max_concurrency", 8, "spark_max_concurrency_per_account", 2,
+                        "db_max_concurrency", 40, "db_max_concurrency_per_account", 10),
+                row("name", "bi_default", "tenant", "bi", "is_default", 1, "max_concurrency", 12, "max_concurrency_per_account", 4,
+                        "trino_group", "adhoc")));
+        rows.put("uqp_quota_override", List.of(
+                row("resource_group", "rg_default", "account", "alice", "expires_at", end,
+                        "trino_max_concurrency", 30, "trino_max_concurrency_per_account", 9,
+                        "spark_max_concurrency", 12, "spark_max_concurrency_per_account", 4,
+                        "db_max_concurrency", 50, "db_max_concurrency_per_account", 15),
+                row("resource_group", "bi_default", "max_concurrency", 20, "expires_at", end)));
+
+        LoadResult result = UqpAnalyticConfigStore.build(rows, AnalyticSnapshot.EMPTY);
+        assertThat(result.problems()).isEmpty();
+        UqpModels.ResourceGroupMeta migrated = result.snapshot().resourceGroups().get("rg_default");
+        assertThat(migrated.trinoMaxConcurrency()).isEqualTo(25);
+        assertThat(migrated.trinoMaxConcurrencyPerAccount()).isEqualTo(6);
+        assertThat(migrated.sparkMaxConcurrency()).isEqualTo(8);
+        assertThat(migrated.sparkMaxConcurrencyPerAccount()).isEqualTo(2);
+        assertThat(migrated.dbMaxConcurrency()).isEqualTo(40);
+        assertThat(migrated.dbMaxConcurrencyPerAccount()).isEqualTo(10);
+
+        UqpModels.ResourceGroupMeta unmigrated = result.snapshot().resourceGroups().get("bi_default");
+        assertThat(unmigrated.trinoMaxConcurrency()).isNull();
+        assertThat(unmigrated.maxConcurrencyFor("trino")).isEqualTo(12);
+        assertThat(unmigrated.maxConcurrencyFor("spark")).isEqualTo(12);
+        assertThat(unmigrated.maxConcurrencyFor("db")).isEqualTo(12);
+        assertThat(unmigrated.maxConcurrencyPerAccountFor("db")).isEqualTo(4);
+
+        assertThat(result.snapshot().quotaOverrides()).hasSize(2);
+        UqpModels.QuotaOverrideMeta engineOverride = result.snapshot().quotaOverrides().getFirst();
+        assertThat(engineOverride.trinoMaxConcurrency()).isEqualTo(30);
+        assertThat(engineOverride.trinoMaxConcurrencyPerAccount()).isEqualTo(9);
+        assertThat(engineOverride.sparkMaxConcurrency()).isEqualTo(12);
+        assertThat(engineOverride.sparkMaxConcurrencyPerAccount()).isEqualTo(4);
+        assertThat(engineOverride.dbMaxConcurrency()).isEqualTo(50);
+        assertThat(engineOverride.dbMaxConcurrencyPerAccount()).isEqualTo(15);
+
+        UqpModels.QuotaOverrideMeta legacyOverride = result.snapshot().quotaOverrides().get(1);
+        assertThat(legacyOverride.maxConcurrency()).isEqualTo(20);
+        assertThat(legacyOverride.trinoMaxConcurrency()).isNull();
+        assertThat(legacyOverride.sparkMaxConcurrency()).isNull();
+        assertThat(legacyOverride.dbMaxConcurrency()).isNull();
+    }
+
+    @Test
+    void loadsDedicatedAnalyticGatewaysIgnoresServingSkipsBadRowsAndFallsBackWhenTableMissing()
+    {
+        Map<String, List<Map<String, Object>>> rows = goodRows();
+        rows.put(UqpAnalyticConfigStore.OPTIONAL_TENANT_GATEWAY_TABLE, List.of(
+                row("tenant", "bi", "mode", "analytic", "gateway_name", "uqp-gateway-analytic-bi", "endpoint_url", "https://trino-bi.uqp.local:8443"),
+                row("tenant", "risk", "mode", "ANALYTIC", "gateway_name", null, "endpoint_url", "https://trino-risk.uqp.local:8443"),
+                row("tenant", "bi", "mode", "serving", "gateway_name", "uqp-gateway-serving-bi", "endpoint_url", "https://serving-bi.uqp.local:8443"),
+                row("tenant", "ops", "mode", "SERVING", "gateway_name", "uqp-gateway-serving-ops", "endpoint_url", "https://serving-ops.uqp.local:8443")));
+        LoadResult loaded = UqpAnalyticConfigStore.build(rows, AnalyticSnapshot.EMPTY);
+        assertThat(loaded.failedTables()).isEmpty();
+        assertThat(loaded.problems()).isEmpty();
+        assertThat(loaded.snapshot().dedicatedAnalyticGateways()).containsOnly(
+                entry("bi", new TenantGatewayMeta("bi", "analytic", "uqp-gateway-analytic-bi", "https://trino-bi.uqp.local:8443")),
+                entry("risk", new TenantGatewayMeta("risk", "analytic", "", "https://trino-risk.uqp.local:8443")));
+
+        // withTenantConcurrency preserves dedicatedAnalyticGateways
+        AnalyticSnapshot updatedPolicy = loaded.snapshot().withTenantConcurrency(UqpModels.TenantConcurrencyPolicy.EMPTY);
+        assertThat(updatedPolicy.dedicatedAnalyticGateways()).isEqualTo(loaded.snapshot().dedicatedAnalyticGateways());
+
+        // Missing optional table keeps previous snapshot's dedicatedAnalyticGateways without failing reload
+        Map<String, List<Map<String, Object>>> missingTable = goodRows();
+        LoadResult fallback = UqpAnalyticConfigStore.build(missingTable, loaded.snapshot());
+        assertThat(fallback.failedTables()).isEmpty();
+        assertThat(fallback.problems()).isEmpty();
+        assertThat(fallback.snapshot().dedicatedAnalyticGateways()).isEqualTo(loaded.snapshot().dedicatedAnalyticGateways());
+
+        // Malformed analytic rows are skipped and reported; valid rows still load
+        Map<String, List<Map<String, Object>>> withBadRows = goodRows();
+        withBadRows.put(UqpAnalyticConfigStore.OPTIONAL_TENANT_GATEWAY_TABLE, List.of(
+                row("tenant", "bi", "mode", "analytic", "gateway_name", "gw-bi", "endpoint_url", "https://trino-bi.uqp.local:8443"),
+                row("tenant", " ", "mode", "analytic", "gateway_name", "gw-empty", "endpoint_url", "https://bad.local:8443"),
+                row("tenant", "broken", "mode", "analytic", "gateway_name", "gw-no-url", "endpoint_url", " "),
+                row("tenant", "weird", "mode", "hybrid", "gateway_name", "gw-hybrid", "endpoint_url", "https://hybrid.local:8443")));
+        LoadResult partial = UqpAnalyticConfigStore.build(withBadRows, AnalyticSnapshot.EMPTY);
+        assertThat(partial.failedTables()).isEmpty();
+        assertThat(partial.snapshot().dedicatedAnalyticGateways()).containsOnlyKeys("bi");
+        assertThat(partial.problems()).hasSize(3)
+                .anyMatch(p -> p.contains("uqp_tenant_gateway") && p.contains("tenant is empty"))
+                .anyMatch(p -> p.contains("uqp_tenant_gateway [broken]") && p.contains("endpoint_url is empty"))
+                .anyMatch(p -> p.contains("uqp_tenant_gateway [weird]") && p.contains("invalid mode"));
     }
 
     // A query that returns no rows: createQuery(sql).setQueryTimeout(..).mapToMap().list()

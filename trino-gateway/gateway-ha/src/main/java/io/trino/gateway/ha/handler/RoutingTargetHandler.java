@@ -178,9 +178,16 @@ public class RoutingTargetHandler
 
     private boolean isStatementSubmission(HttpServletRequest request)
     {
-        return HttpMethod.POST.equalsIgnoreCase(request.getMethod())
-                && request.getRequestURI() != null
-                && statementPaths.stream().anyMatch(request.getRequestURI()::startsWith);
+        String uri = request.getRequestURI();
+        if (uri == null || !HttpMethod.POST.equalsIgnoreCase(request.getMethod())) {
+            return false;
+        }
+        for (String statementPath : statementPaths) {
+            if (uri.startsWith(statementPath)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /**
@@ -301,12 +308,17 @@ public class RoutingTargetHandler
 
     private void logRewrite(String newBackend, HttpServletRequest request)
     {
-        log.info("Rerouting [%s://%s:%s%s]--> [%s]",
+        if (!log.isInfoEnabled()) {
+            return;
+        }
+        String redactedPath = OAuth2RoutingUtils.redactForLog(request.getRequestURI(), request.getQueryString());
+        log.info("Rerouting [%s://%s:%s%s]--> [%s%s]",
                 request.getScheme(),
                 request.getRemoteHost(),
                 request.getServerPort(),
-                OAuth2RoutingUtils.redactForLog(request.getRequestURI(), request.getQueryString()),
-                redactedRewriteTarget(newBackend, request));
+                redactedPath,
+                newBackend,
+                redactedPath);
     }
 
     /**

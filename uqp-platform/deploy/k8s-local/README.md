@@ -2,44 +2,44 @@
 
 ## 构建与部署
 
-```powershell
-cd uqp-platform\deploy\k8s-local\scripts
-.\build.ps1     # 构建全部 jar 和镜像，镜像标签是构建时刻（如 20261201-193000），旧镜像不会被覆盖
-.\deploy.ps1    # 按顺序部署上一次构建出的镜像，每一步等就绪再继续
+```bash
+cd uqp-platform/deploy/k8s-local/scripts
+./build.sh      # 构建全部 jar 和镜像，镜像标签是构建时刻（如 20261201-193000），旧镜像不会被覆盖
+./deploy.sh     # 按顺序部署上一次构建出的镜像，每一步等就绪再继续
 ```
 
-- 只构建一部分：`.\build.ps1 -Only gateway,adapter`；跳过单元测试：`-SkipTests`。
-- 部署指定标签：`.\deploy.ps1 -Tag 20261201-193000`。
+- 只构建一部分：`./build.sh --only gateway,adapter`；跳过单元测试：`--skip-tests`。
+- 部署指定标签：`./deploy.sh --tag 20261201-193000`。
 - 部署顺序：Secret 和网络隔离规则 → PostgreSQL 15、Redis、Kafka、Spark Connect、模拟服务 → 建 Kafka 审计主题（任务 `uqp-kafka-topics`）→ 建库建用户（任务 `uqp-postgres-setup`）与 Trino → 平台服务。
-- 平台服务的镜像标签由 deploy.ps1 通过 kustomize 写入；`apps/` 下新增清单时同时加进 `apps/kustomization.yaml`。
-- PostgreSQL、Redis、Kafka 的数据，以及网站入口最近一次拿到的配置快照，都在 PVC 上，重启不丢。
+- 平台服务的镜像标签由 `deploy.sh` 通过 kustomize 写入；`apps/` 下新增清单时同时加进 `apps/kustomization.yaml`。
+- PostgreSQL、Redis、Kafka 的数据，以及在线网关（`uqp-gateway-serving`）最近一次拿到的配置快照，都在 PVC 上，重启不丢。
 
 ## 端到端测试
 
 在能用 kubectl 的机器上运行。脚本先把自己拷进 uqp-client Pod，在那里发网络请求；看日志、Kafka、Redis、指标和扩缩容的检查在本机用 kubectl 做：
 
-```powershell
-python scripts\verify-all-e2e.py            # 全部
-python scripts\verify-all-e2e.py --list     # 各部分和它们的前提
-python scripts\verify-all-e2e.py spark e2   # 只跑这几部分
+```bash
+python3 scripts/verify-all-e2e.py            # 全部
+python3 scripts/verify-all-e2e.py --list     # 各部分和它们的前提
+python3 scripts/verify-all-e2e.py spark e2   # 只跑这几部分
 ```
 
 - 每部分结束时报 PASS、FAIL（第一处失败）或 SKIP（原因），有 FAIL 时退出码为 1。
-- `--tenancy` 加跑租户 E7；`--no-outage` 跳过 E3（把 console 缩到 0 约一分钟，并重启网站网关）。
-- 会改共享设置的部分（限额、网段、网站账号、租户）结束时改回原值，失败时也一样。
+- `--tenancy` 加跑租户 E7；`--no-outage` 跳过 E3（把 console 缩到 0 约一分钟，并重启在线网关 `uqp-gateway-serving`）。
+- 会改共享设置的部分（限额、网段、在线服务账号、租户）结束时改回原值，失败时也一样。
 
 ## 证书、密钥和密码
 
-全部由 `scripts/init-certs-and-secrets.py` 生成，放在 `.generated/`（不进 git，也不进 Docker 构建上下文）。deploy.ps1 每次先运行它：
+全部由 `scripts/init-certs-and-secrets.py` 生成，放在 `.generated/`（不进 git，也不进 Docker 构建上下文）。`deploy.sh` 每次先运行它：
 
 - 只补缺少的，已有的一律保留，然后写出 `.generated/00-secrets.yaml` 供部署使用。
-- 包括：内部 CA（10 年）和 4 张叶子证书（5 年：网关、console、两个跨集群中转）、转发签名密钥 `k1`、console 签发密钥 `c1`、数据源加密主密钥（按版本保存）、两个 console 内部 token、SCS token、网站查询号 HMAC 密钥、Redis 密码、PostgreSQL 的 postgres / uqp_admin / trino_rg / uqp_console_rg 密码、Trino 节点间共享密钥、业务模拟库 root 密码。token 和密码都是随机生成的。
-- console 内部 token 一个调用方一份（Secret `uqp-internal-tokens`）：网站网关只挂 `serving`，只能取配置快照；db-adapter 只挂 `adapter`，只能取数据源凭据；console 两份都挂；Spark adapter 不需要。两份都打不开 console 的管理接口，管理接口要先登录。
-- console 写 Trino 资源组用自己的数据库账号（Secret `uqp-console-trino-rg`，含 `url`、`user`、`password`）：角色 `uqp_console_rg` 只能增删改查 `trino_rg` 库里的行（及对应序列），表由 Trino 自己建。
+- 包括：内部 CA（10 年）和 4 张叶子证书（5 年：网关、console、两个跨集群中转）、转发签名密钥 `k1`、console 签发密钥 `c1`、数据源加密主密钥（按版本保存）、两个 console 内部 token、SCS token、在线入口查询号 HMAC 密钥、Redis 密码、PostgreSQL 的 postgres / uqp_admin / trino_rg / uqp_console_rg 密码、Trino 节点间共享密钥、业务模拟库 root 密码。token 和密码都是随机生成的。
+- console 内部 token 一个调用方一份（Secret `uqp-internal-tokens`）：在线网关（`uqp-gateway-serving`）只挂 `serving`，只能取配置快照；DB Proxy（`uqp-db-adapter`）只挂 `adapter`，只能取数据源凭据；console 两份都挂；Spark Proxy（`uqp-spark-adapter`）不需要。两份都打不开 console 的管理接口，管理接口要先登录。
+- console 写 Trino Engine 保护上限（底层 Trino 原生资源组）用自己的数据库账号（Secret `uqp-console-trino-rg`，含 `url`、`user`、`password`）：角色 `uqp_console_rg` 只能增删改查 `trino_rg` 库里的行（及对应序列），表由 Trino 自己建。
 - 部署前会核对集群里正在用的主密钥、console 签发私钥、PostgreSQL 超级用户密码和内部 CA：内容变了、或本地少了最新的一版就停下（`.generated/` 丢了重新生成或换成旧备份，会让已加密的数据源密码解不开、数据库进不去）。轮换新增的版本、按下表删掉的旧版本不受影响。所以 `.generated/` 要单独备份。
 - 业务模拟库（uqp-biz-mysql）的 `biz_ro` / `biz_rw` 密码是测试固定值，console 种子数据和 e2e 脚本都用它们，不属于平台密钥。
 
-轮换某一项：`python init-certs-and-secrets.py --rotate <名称>`，然后运行 deploy.ps1，再按脚本提示重启相关服务。
+轮换某一项：`python3 init-certs-and-secrets.py --rotate <名称>`，然后运行 `deploy.sh`，再按脚本提示重启相关服务。
 
 | 名称 | 做法 |
 |---|---|
@@ -57,13 +57,13 @@ python scripts\verify-all-e2e.py spark e2   # 只跑这几部分
 
 在 `scripts` 目录下依次执行，例如：
 
-```powershell
-python init-certs-and-secrets.py --rotate scs-token postgres-admin-password postgres-superuser-password
-.\deploy.ps1
+```bash
+python3 init-certs-and-secrets.py --rotate scs-token postgres-admin-password postgres-superuser-password
+./deploy.sh
 kubectl --context docker-desktop -n uqp rollout restart <上一步脚本打印的服务>
 ```
 
-部署时 `uqp-postgres-setup` 先把 PostgreSQL 超级用户换成新密码（日志里有 `superuser password switched to the rotated one`），再把 uqp_admin 设成新密码；重启后的 console、网关、Spark adapter 和 Spark Connect 用上新值。核对：`kubectl -n uqp logs job/uqp-postgres-setup` 没有报错，e2e 全部通过。
+部署时 `uqp-postgres-setup` 先把 PostgreSQL 超级用户换成新密码（日志里有 `superuser password switched to the rotated one`），再把 uqp_admin 设成新密码；重启后的 console、网关、Spark Proxy（`uqp-spark-adapter`）和 Spark Connect 用上新值。核对：`kubectl -n uqp logs job/uqp-postgres-setup` 没有报错，e2e 全部通过。
 
 ## Redis
 
@@ -80,13 +80,13 @@ kubectl --context docker-desktop -n uqp rollout restart <上一步脚本打印�
 
 | 服务 | 只接受 |
 |---|---|
-| 分析网关 8443 | uqp-client、console、跨集群中转 Pod（标签 `uqp.io/relay=true`）、带标签 `uqp.io/gateway-client=true` 的命名空间 |
-| 网站网关 8443 | uqp-client（本地充当网站）、中转 Pod、带上述标签的命名空间 |
+| 分析网关（`uqp-gateway`）8443 | uqp-client、console、跨集群中转 Pod（标签 `uqp.io/relay=true`）、带标签 `uqp.io/gateway-client=true` 的命名空间 |
+| 在线网关（`uqp-gateway-serving`）8443 | uqp-client（本地模拟在线服务调用方）、中转 Pod、带上述标签的命名空间 |
 | 两个网关的指标端口 9404 | `monitoring` 命名空间（Prometheus） |
-| console 8443 | 网站网关、两组 db-adapter、uqp-client（e2e 登录后调管理接口） |
-| db-adapter、Spark adapter 8080 | 两个网关 |
-| Trino 8080 | 两个网关；console（登记 Trino 集群时读 `/v1/info` 里的 environment，这个接口不用登录，其余接口都要网关签名）；uqp-client 只为 e2e 检查“不带网关签名直连 Trino 会被拒” |
-| Spark Connect 15002 | Spark adapter |
+| console 8443 | 在线网关、两组 DB Proxy（`uqp-db-adapter`）、uqp-client（e2e 登录后调管理接口） |
+| DB Proxy（`uqp-db-adapter`）、Spark Proxy（`uqp-spark-adapter`）8080 | 分析网关与在线网关 |
+| Trino 8080 | 分析网关与在线网关；console（登记 Trino Engine 时读 `/v1/info` 里的 environment，这个接口不用登录，其余接口都要网关签名）；uqp-client 只为 e2e 检查“不带网关签名直连 Trino 会被拒” |
+| Spark Connect 15002 | Spark Proxy（`uqp-spark-adapter`） |
 | SQL 解析服务 8090 | 分析网关 |
 | Redis 6379 | 分析网关、usage meter |
 | PostgreSQL 5432 | 分析网关、console、Trino、`uqp-postgres-setup` |
@@ -106,7 +106,7 @@ kubectl --context docker-desktop -n uqp rollout restart <上一步脚本打印�
 |---|---|---|
 | `uqp_config_age_seconds > 120`，持续 5 分钟 | 工单 | 分析网关读不到配置库，正用上一份配置 |
 | `increase(uqp_config_reload_failures_total[10m]) > 0` | 工单 | 配置库有表读失败，同上 |
-| `uqp_serving_snapshot_age_seconds > 300` | 工单 | 网站网关拿不到 console 快照，正用 PVC 上的缓存 |
+| `uqp_serving_snapshot_age_seconds > 300` | 工单 | 在线网关拿不到 console 快照，正用 PVC 上的缓存 |
 | `increase(uqp_audit_dropped_total[5m]) > 0`，持续 5 分钟 | 工单 | 审计记录在丢，查 Kafka |
 | `increase(uqp_slot_bypassed_total[5m]) > 0` | 工单 | Redis 不可用，查询未经并发和用量检查直接放行 |
 | `uqp_usage_meter_lag_seconds > 300`，持续 10 分钟 | 工单 | 本实例上次取到的完成事件已超过五分钟，检查 Redis 入账重试，并核对 Kafka 消费组各分区的积压 |
@@ -115,21 +115,21 @@ kubectl --context docker-desktop -n uqp rollout restart <上一步脚本打印�
 
 ## Trino
 
-- 自带资源组只给整个集群兜底：Trino 从 PostgreSQL 的 `trino_rg` 库读取资源组（每秒刷新），按网关写入的 `uqp.wl` 标签把查询分到 `global` 下的三部分：`ETL`、`ADHOC`、`AGENT` 进 `analytic`，`SERVING` 进 `serving`，其余进 `other`。内存写绝对值。
-- 表由 Trino 启动时自己创建。`uqp-postgres-setup` 只在这个集群（environment `uqp_local_trino`）还没有任何组时写入初始值，按本机单节点（堆 1GB，查询可用约 0.7GB）定；重跑不会重复写，也不会覆盖 console 写过的值。之后在 console 的 Trino 集群兜底页面改，写入后约 1 秒生效。
+- **Trino Engine 保护上限**（底层由 Trino 原生资源组实现）只给单个 Trino Engine 兜底：Trino 从 PostgreSQL 的 `trino_rg` 库读取原生资源组配置（每秒刷新），按网关写入的 `uqp.wl` 标签把查询分到 `global` 下的三部分：`ETL`、`ADHOC`、`AGENT` 进 `analytic`，`SERVING` 进 `serving`，其余进 `other`。内存写绝对值。
+- 表由 Trino 启动时自己创建。`uqp-postgres-setup` 只在这个 Trino Engine（environment `uqp_local_trino`）还没有任何原生资源组配置时写入初始值，按本机单节点（堆 1GB，查询可用约 0.7GB）定；重跑不会重复写，也不会覆盖 console 写过的值。之后在 console 的「资源池管理 → Trino Engine」（Trino Engine 保护上限）页面改，写入后约 1 秒生效。
 - 本地只有 `tpch` 和 `memory` 两个 catalog。加 Hive catalog 时必须设 `hive.non-managed-table-creates-enabled=false`，否则建表时指定已有数据的存储位置，就能读到自己没有权限的数据。
 
-## 网站入口
+## 在线入口
 
-- 网站网关走标准 Trino 协议；自定义的同步/异步 HTTP 接口（`/uqp/v1/query/**`）默认关闭，返回 403。
+- 在线网关（`uqp-gateway-serving`）走标准 Trino 协议；自定义的同步/异步 HTTP 接口（`/uqp/v1/query/**`）默认关闭，返回 403。
 - 它不连配置库、Redis 和解析服务，每 30 秒通过 HTTPS 从 console 拉一次配置快照，存到 PVC `uqp-gateway-serving-cache`。console、PostgreSQL、Redis 都停了也照常服务；重启后先用 PVC 上的快照，PVC 也没有时才用 `apps/02-gateway-serving.yaml` 里的种子快照。
 
 ## 演示业务线租户初始化
 
 新环境默认只有 `public`（公共租户）。开启 `port-forward svc/uqp-console 8443` 后，可幂等导入 7 个演示业务线租户（平板PC测试、IOT、Nova、穿戴测试、旗舰测试、2012海思、软工）及其资源组、分组规则与服务账号：
 
-```powershell
-python scripts\seed-realistic-tenants.py
+```bash
+python3 scripts/seed-realistic-tenants.py
 ```
 
 - 不会修改 `public` 租户及 `alice`/`bob` 的测试归属，执行后 `verify-all-e2e.py --tenancy` 依然全量通过。

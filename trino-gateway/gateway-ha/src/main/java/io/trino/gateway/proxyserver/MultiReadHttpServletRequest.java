@@ -27,19 +27,35 @@ import java.nio.charset.StandardCharsets;
 public class MultiReadHttpServletRequest
         extends HttpServletRequestWrapper
 {
-    private final byte[] content;
+    private final String body;
+    private volatile byte[] content;
 
     public MultiReadHttpServletRequest(HttpServletRequest request, String body)
     {
         super(request);
-        content = body.getBytes(StandardCharsets.UTF_8);
+        this.body = body == null ? "" : body;
+    }
+
+    public String getBody()
+    {
+        return body;
+    }
+
+    private byte[] contentBytes()
+    {
+        byte[] bytes = content;
+        if (bytes == null) {
+            bytes = body.getBytes(StandardCharsets.UTF_8);
+            content = bytes;
+        }
+        return bytes;
     }
 
     @Override
     public ServletInputStream getInputStream()
             throws IOException
     {
-        final ByteArrayInputStream byteArrayInputStream = new ByteArrayInputStream(content);
+        final ByteArrayInputStream byteArrayInputStream = new ByteArrayInputStream(contentBytes());
         return new ServletInputStream()
         {
             @Override
@@ -87,6 +103,6 @@ public class MultiReadHttpServletRequest
     public BufferedReader getReader()
             throws IOException
     {
-        return new BufferedReader(Reader.of(new String(content, StandardCharsets.UTF_8)));
+        return new BufferedReader(Reader.of(body));
     }
 }

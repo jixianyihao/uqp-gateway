@@ -36,7 +36,7 @@ class TestSessionProperties
     void readsEveryHeaderAndRefusesForbiddenProperties()
     {
         assertThat(parse("a=1, b=2", "", "c=x%3Dy")).containsExactly(new Property("a", "1"), new Property("b", "2"), new Property("c", "x%3Dy"));
-        for (String header : List.of("query_max_run_time=1d", "RESOURCE_OVERCOMMIT=true", "uqp_max_result_rows=1", "query%5Fmax%5Frun%5Ftime=1d", "retry_policy=TASK")) {
+        for (String header : List.of("query_max_run_time=1d", "query_max_total_memory=100GB", "QUERY_MAX_MEMORY_PER_NODE=50GB", "RESOURCE_OVERCOMMIT=true", "uqp_max_result_rows=1", "query%5Fmax%5Frun%5Ftime=1d", "retry_policy=TASK")) {
             assertThatThrownBy(() -> parse("a=1", header)).as(header).isInstanceOf(InvalidSessionException.class);
         }
         assertThatThrownBy(() -> parse("a=1=2")).isInstanceOf(InvalidSessionException.class);
@@ -57,6 +57,10 @@ class TestSessionProperties
                 .isEqualTo("query_max_cpu_time=30s,query_max_scan_physical_bytes=1073741824B,query_max_memory=100MB,query_max_run_time=120s");
         assertThat(SessionProperties.merge(parse("query_max_cpu_time=1h"), Map.of("query_max_cpu_time", "60s")))
                 .isEqualTo("query_max_cpu_time=60s");
+        assertThat(SessionProperties.merge(parse("Query_Max_Cpu_Time=1h"), Map.of("query_max_cpu_time", "60s")))
+                .isEqualTo("query_max_cpu_time=60s");
+        assertThat(SessionProperties.merge(parse("QUERY_MAX_CPU_TIME=15s"), Map.of("query_max_cpu_time", "60s")))
+                .isEqualTo("query_max_cpu_time=15s");
         assertThat(SessionProperties.merge(List.of(), Map.of())).isEmpty();
         assertThatThrownBy(() -> SessionProperties.merge(parse("query_max_memory=lots"), Map.of("query_max_memory", "1GB")))
                 .isInstanceOf(InvalidSessionException.class);
@@ -70,5 +74,12 @@ class TestSessionProperties
         assertThat(SessionProperties.isGatewayManaged("resource_overcommit")).isTrue();
         assertThat(SessionProperties.isGatewayManaged("join_distribution_type")).isFalse();
         assertThat(SessionProperties.isForbidden("query_max_memory")).isFalse();
+    }
+
+    @Test
+    void allowsClientLimitsWhenGatewayLeavesThemUnset()
+    {
+        assertThat(SessionProperties.merge(parse("query_max_memory=2GB,join_distribution_type=BROADCAST"), Map.of("query_max_run_time", "60s")))
+                .isEqualTo("query_max_memory=2GB,join_distribution_type=BROADCAST,query_max_run_time=60s");
     }
 }

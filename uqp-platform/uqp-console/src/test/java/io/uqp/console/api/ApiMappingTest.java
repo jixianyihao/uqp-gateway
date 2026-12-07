@@ -65,10 +65,20 @@ class ApiMappingTest
     void limitsUseNullForNoLimit()
     {
         Map<String, Object> limits = Governance.limitsJson(Governance.group(rgRow()));
-        assertEquals(List.of("maxConcurrency", "maxConcurrencyPerAccount", "cpu1dSec", "cpu7dSec", "accountCpu1dSec", "accountCpu7dSec",
+        assertEquals(List.of("maxConcurrency", "maxConcurrencyPerAccount",
+                "trinoMaxConcurrency", "trinoMaxConcurrencyPerAccount",
+                "sparkMaxConcurrency", "sparkMaxConcurrencyPerAccount",
+                "dbMaxConcurrency", "dbMaxConcurrencyPerAccount",
+                "cpu1dSec", "cpu7dSec", "accountCpu1dSec", "accountCpu7dSec",
                 "spark1dSec", "spark7dSec", "accountSpark1dSec", "accountSpark7dSec"), List.copyOf(limits.keySet()));
         assertNull(limits.get("maxConcurrency"), "a concurrency cap of 0 is no cap in the gateway");
         assertEquals(3, limits.get("maxConcurrencyPerAccount"));
+        assertNull(limits.get("trinoMaxConcurrency"));
+        assertEquals(3, limits.get("trinoMaxConcurrencyPerAccount"));
+        assertNull(limits.get("sparkMaxConcurrency"));
+        assertEquals(3, limits.get("sparkMaxConcurrencyPerAccount"));
+        assertNull(limits.get("dbMaxConcurrency"));
+        assertEquals(3, limits.get("dbMaxConcurrencyPerAccount"));
         assertNull(limits.get("cpu7dSec"));
         assertEquals(0L, limits.get("accountCpu1dSec"), "a usage limit of 0 blocks everything and must stay visible");
     }
@@ -77,13 +87,76 @@ class ApiMappingTest
     void resourceGroupJsonHasTheSpecFields()
     {
         Map<String, Object> rg = Governance.groupJson(Governance.group(rgRow()));
-        assertEquals(List.of("name", "tenant", "isDefault", "maxConcurrency", "maxConcurrencyPerAccount", "cpu1dSec", "cpu7dSec",
+        assertEquals(List.of("name", "tenant", "isDefault", "maxConcurrency", "maxConcurrencyPerAccount",
+                "trinoMaxConcurrency", "trinoMaxConcurrencyPerAccount",
+                "sparkMaxConcurrency", "sparkMaxConcurrencyPerAccount",
+                "dbMaxConcurrency", "dbMaxConcurrencyPerAccount",
+                "cpu1dSec", "cpu7dSec",
                 "accountCpu1dSec", "accountCpu7dSec", "spark1dSec", "spark7dSec", "accountSpark1dSec", "accountSpark7dSec",
                 "trinoMaxRunTimeSec", "trinoMaxCpuTimeSec", "trinoMaxScanBytes", "trinoMaxMemoryBytes", "sparkMaxRunTimeSec",
                 "trinoGroup", "sparkPool"), List.copyOf(rg.keySet()));
         assertEquals(true, rg.get("isDefault"));
         assertEquals("public", rg.get("tenant"), "a row from before tenancy belongs to the public tenant");
         assertEquals(1073741824L, rg.get("trinoMaxScanBytes"));
+    }
+
+    @Test
+    void perEngineResourceGroupAndOverrideConcurrencySerializeWithFallback()
+    {
+        Map<String, Object> row = rgRow();
+        row.put("max_concurrency", 30);
+        row.put("max_concurrency_per_account", 10);
+        row.put("trino_max_concurrency", 30);
+        row.put("trino_max_concurrency_per_account", 10);
+        row.put("spark_max_concurrency", 4);
+        row.put("spark_max_concurrency_per_account", 2);
+        row.put("db_max_concurrency", 0); // explicitly unlimited
+        row.put("db_max_concurrency_per_account", null); // falls back to legacy 10
+
+        ResourceGroup g = Governance.group(row);
+        assertEquals(30, g.effectiveTrinoMaxConcurrency());
+        assertEquals(10, g.effectiveTrinoMaxConcurrencyPerAccount());
+        assertEquals(4, g.effectiveSparkMaxConcurrency());
+        assertEquals(2, g.effectiveSparkMaxConcurrencyPerAccount());
+        assertEquals(0, g.effectiveDbMaxConcurrency());
+        assertEquals(10, g.effectiveDbMaxConcurrencyPerAccount());
+
+        Map<String, Object> json = Governance.groupJson(g);
+        assertEquals(30, json.get("trinoMaxConcurrency"));
+        assertEquals(10, json.get("trinoMaxConcurrencyPerAccount"));
+        assertEquals(4, json.get("sparkMaxConcurrency"));
+        assertEquals(2, json.get("sparkMaxConcurrencyPerAccount"));
+        assertNull(json.get("dbMaxConcurrency"), "0 means unlimited and renders as null");
+        assertEquals(10, json.get("dbMaxConcurrencyPerAccount"));
+
+        Map<String, Object> ovRow = new HashMap<>();
+        ovRow.put("id", 9L);
+        ovRow.put("resource_group", "rg_default");
+        ovRow.put("trino_max_concurrency", 35);
+        ovRow.put("trino_max_concurrency_per_account", 12);
+        ovRow.put("spark_max_concurrency", 6);
+        ovRow.put("spark_max_concurrency_per_account", 3);
+        ovRow.put("db_max_concurrency", 25);
+        ovRow.put("db_max_concurrency_per_account", 8);
+        ovRow.put("expires_at", LocalDateTime.of(2026, 12, 1, 10, 0));
+        ovRow.put("created_at", LocalDateTime.of(2026, 12, 1, 9, 0));
+        ovRow.put("active", true);
+
+        var ov = Governance.override(ovRow);
+        assertEquals(35, ov.trinoMaxConcurrency());
+        assertEquals(12, ov.trinoMaxConcurrencyPerAccount());
+        assertEquals(6, ov.sparkMaxConcurrency());
+        assertEquals(3, ov.sparkMaxConcurrencyPerAccount());
+        assertEquals(25, ov.dbMaxConcurrency());
+        assertEquals(8, ov.dbMaxConcurrencyPerAccount());
+
+        Map<String, Object> ovJson = QuotaOverrideHandler.json(ovRow);
+        assertEquals(35, ovJson.get("trinoMaxConcurrency"));
+        assertEquals(12, ovJson.get("trinoMaxConcurrencyPerAccount"));
+        assertEquals(6, ovJson.get("sparkMaxConcurrency"));
+        assertEquals(3, ovJson.get("sparkMaxConcurrencyPerAccount"));
+        assertEquals(25, ovJson.get("dbMaxConcurrency"));
+        assertEquals(8, ovJson.get("dbMaxConcurrencyPerAccount"));
     }
 
     @Test

@@ -49,9 +49,9 @@ public final class TrinoBackstop
     /** The fixed tree. A part with workloads is chosen by {@code uqp.wl=<workload>}; {@code other} takes the rest. */
     public enum Part
     {
-        GLOBAL("global", List.of(), "整个集群", 80, 16, 100, 0),
+        GLOBAL("global", List.of(), "整个 Trino Engine", 80, 16, 100, 0),
         ANALYTIC("analytic", List.of("ETL", "AGENT", "ADHOC"), "分析（调度作业、智能体、人工查询）", 60, 12, 60, 3),
-        SERVING("serving", List.of("SERVING"), "网站", 30, 6, 20, 2),
+        SERVING("serving", List.of("SERVING"), "在线服务", 30, 6, 20, 2),
         OTHER("other", List.of(), "其他", 10, 2, 10, 1);
 
         private final String id;
@@ -176,17 +176,17 @@ public final class TrinoBackstop
     // ---------------------------------------------------------------- API input
 
     private record RootPartInput(
-            @NotNull(message = "整个集群的同时最多不能为空")
-            @Min(value = 1, message = "整个集群的同时最多不能小于 1")
-            @Max(value = MAX_CONCURRENCY, message = "整个集群的同时最多不能大于 " + MAX_CONCURRENCY)
+            @NotNull(message = "整个 Trino Engine 的同时最多不能为空")
+            @Min(value = 1, message = "整个 Trino Engine 的同时最多不能小于 1")
+            @Max(value = MAX_CONCURRENCY, message = "整个 Trino Engine 的同时最多不能大于 " + MAX_CONCURRENCY)
             Integer maxConcurrency,
-            @NotNull(message = "整个集群的排队最多不能为空")
-            @Min(value = 0, message = "整个集群的排队最多不能小于 0")
-            @Max(value = MAX_QUEUED, message = "整个集群的排队最多不能大于 " + MAX_QUEUED)
+            @NotNull(message = "整个 Trino Engine 的排队最多不能为空")
+            @Min(value = 0, message = "整个 Trino Engine 的排队最多不能小于 0")
+            @Max(value = MAX_QUEUED, message = "整个 Trino Engine 的排队最多不能大于 " + MAX_QUEUED)
             Integer maxQueued,
-            @NotNull(message = "整个集群的内存（MB）不能为空")
-            @Min(value = 1, message = "整个集群的内存（MB）不能小于 1")
-            @Max(value = MAX_MEMORY_MB, message = "整个集群的内存（MB）不能大于 " + MAX_MEMORY_MB)
+            @NotNull(message = "整个 Trino Engine 的内存（MB）不能为空")
+            @Min(value = 1, message = "整个 Trino Engine 的内存（MB）不能小于 1")
+            @Max(value = MAX_MEMORY_MB, message = "整个 Trino Engine 的内存（MB）不能大于 " + MAX_MEMORY_MB)
             Integer memoryMb)
     {
         Numbers toNumbers()
@@ -220,9 +220,9 @@ public final class TrinoBackstop
     }
 
     private record PartsInput(
-            @NotNull(message = "整个集群这一层还没填") @Valid RootPartInput global,
+            @NotNull(message = "整个 Trino Engine 这一层还没填") @Valid RootPartInput global,
             @NotNull(message = "分析（调度作业、智能体、人工查询）这一层还没填") @Valid ChildPartInput analytic,
-            @NotNull(message = "网站这一层还没填") @Valid ChildPartInput serving,
+            @NotNull(message = "在线服务这一层还没填") @Valid ChildPartInput serving,
             @NotNull(message = "其他这一层还没填") @Valid ChildPartInput other) {}
 
     private record EnvironmentInput(
@@ -230,14 +230,14 @@ public final class TrinoBackstop
             @Size(max = 128, message = "environment 最多 128 个字符")
             @jakarta.validation.constraints.Pattern(
                     regexp = ENVIRONMENT_REGEX,
-                    message = "environment 要和这个 Trino 集群 node.properties 里的 node.environment 一样：小写字母、数字和下划线，以字母或数字开头")
+                    message = "environment 要和这个 Trino Engine node.properties 里的 node.environment 一样：小写字母、数字和下划线，以字母或数字开头")
             String environment) {}
 
     /** The cluster's numbers from {@code {global: {maxConcurrency, maxQueued, memoryMb}, analytic: {..., weight}, ...}}. */
     public static Map<Part, Numbers> parseParts(JsonNode parts)
     {
         if (parts == null || !parts.isObject()) {
-            throw ApiException.invalid("parts", "请填每一层的数值：整个集群，以及分析、网站、其他");
+            throw ApiException.invalid("parts", "请填每一层的数值：整个 Trino Engine，以及分析、在线服务、其他");
         }
         Set<String> known = new HashSet<>();
         for (Part p : Part.values()) {
@@ -344,7 +344,7 @@ public final class TrinoBackstop
             groupProblems(path, g, out);
         }
         if (roots.isEmpty()) {
-            out.add("没有根组：Trino 会拒绝这个集群的所有查询");
+            out.add("没有根组：Trino 会拒绝这个 Trino Engine 的所有查询");
         }
         for (Group g : tree.groups()) {
             if (g.parent() != null && !roots.contains(g.parent())) {
@@ -366,7 +366,7 @@ public final class TrinoBackstop
             }
         }
         if (tree.selectors().isEmpty()) {
-            out.add("没有选择器：Trino 会拒绝这个集群的所有查询");
+            out.add("没有选择器：Trino 会拒绝这个 Trino Engine 的所有查询");
         }
         Set<String> names = new HashSet<>();
         tree.groups().forEach(g -> names.add(g.name()));

@@ -27,11 +27,18 @@ import io.trino.gateway.uqp.config.UqpModels.AuthenticatedIdentity;
 import io.trino.gateway.uqp.config.UqpModels.ServiceAccountMeta;
 import io.trino.gateway.uqp.config.UqpModels.ServingAccount;
 import io.trino.gateway.uqp.config.UqpModels.ServingSnapshot;
+import io.trino.gateway.uqp.config.UqpModels.TenantGatewayMeta;
 import io.trino.gateway.uqp.config.UqpServingSnapshotStore;
 import io.trino.gateway.uqp.spi.UqpSpis.PersonTokenValidation;
 import io.trino.gateway.uqp.spi.UqpSpis.TokenAuthenticator;
 import jakarta.servlet.http.HttpServletRequest;
+import org.jdbi.v3.core.Handle;
+import org.jdbi.v3.core.HandleCallback;
 import org.jdbi.v3.core.Jdbi;
+import org.jdbi.v3.core.mapper.RowMapper;
+import org.jdbi.v3.core.result.ResultIterable;
+import org.jdbi.v3.core.statement.Query;
+import org.jdbi.v3.core.statement.Update;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -53,6 +60,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static io.trino.gateway.uqp.UqpTestSupport.CONSOLE_KID;
 import static io.trino.gateway.uqp.UqpTestSupport.analyticSnapshot;
@@ -65,6 +73,7 @@ import static io.trino.gateway.uqp.UqpTestSupport.writePkcs1Pem;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.catchThrowable;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
@@ -279,6 +288,59 @@ class TestUqpAuthService
     }
 
     @Test
+    void personTokenRespectsSsoExpiryAndRejectsExpiredIntrospection()
+            throws Exception
+    {
+        UqpAnalyticConfigStore store = store(defaultSnapshot());
+        Jdbi jdbi = mock(Jdbi.class);
+        when(jdbi.withHandle(any())).thenReturn(Optional.empty());
+        when(store.getJdbi()).thenReturn(jdbi);
+
+        // Already-expired token from SSO introspection is rejected without writing uqp_token_map
+        TokenAuthenticator expiredSso = rawToken -> new PersonTokenValidation(true, "alice", Instant.now().minusSeconds(5));
+        UqpAuthService expiredAuth = new UqpAuthService(analyticConfig(), store, null, expiredSso, audit);
+        assertFailure(() -> expiredAuth.authenticateRequest(query("expired-sso-token")), 401, "TOKEN_EXPIRED");
+
+        // Active token with an SSO expiry earlier than personTokenTtl binds :tokenExp with LEAST(...)
+        Instant ssoExp = Instant.now().plusSeconds(300);
+        AtomicReference<String> executedSql = new AtomicReference<>();
+        AtomicReference<Object> boundTokenExp = new AtomicReference<>();
+        Handle handle = mock(Handle.class);
+        Update update = mock(Update.class);
+        when(handle.createUpdate(anyString())).thenAnswer(inv -> {
+            executedSql.set(inv.getArgument(0));
+            return update;
+        });
+        when(update.bind(anyString(), anyString())).thenReturn(update);
+        when(update.bind(anyString(), anyLong())).thenReturn(update);
+        when(update.bind(anyString(), any(Object.class))).thenAnswer(inv -> {
+            if ("tokenExp".equals(inv.getArgument(0))) {
+                boundTokenExp.set(inv.getArgument(1));
+            }
+            return update;
+        });
+        when(update.execute()).thenReturn(1);
+        Query selectQuery = mock(Query.class);
+        @SuppressWarnings("unchecked")
+        ResultIterable<PersonTokenWindow> iterable = mock(ResultIterable.class);
+        when(handle.createQuery(anyString())).thenReturn(selectQuery);
+        when(selectQuery.bind(anyString(), anyString())).thenReturn(selectQuery);
+        when(selectQuery.map(any(RowMapper.class))).thenReturn(iterable);
+        when(iterable.findOne()).thenReturn(Optional.empty());
+        when(iterable.one()).thenReturn(new PersonTokenWindow("alice", Instant.now(), ssoExp));
+
+        Jdbi capJdbi = mock(Jdbi.class);
+        when(capJdbi.withHandle(any())).thenAnswer(inv -> inv.<HandleCallback<?, ?>>getArgument(0).withHandle(handle));
+        when(store.getJdbi()).thenReturn(capJdbi);
+
+        TokenAuthenticator shortLivedSso = rawToken -> new PersonTokenValidation(true, "alice", ssoExp);
+        UqpAuthService shortAuth = new UqpAuthService(analyticConfig(), store, null, shortLivedSso, audit);
+        assertThat(shortAuth.authenticateRequest(query("short-lived-sso-token")).account()).isEqualTo("alice");
+        assertThat(executedSql.get()).contains("LEAST(");
+        assertThat(boundTokenExp.get()).isEqualTo(LocalDateTime.ofInstant(ssoExp, ZoneOffset.UTC));
+    }
+
+    @Test
     void personTokenWindowIsReadAsUtcWallClock()
             throws Exception
     {
@@ -377,11 +439,17 @@ class TestUqpAuthService
     {
         UqpAuthService auth = analytic(defaultSnapshot());
 
-        // Trusted relay (10.9.0.0/16) with a literal: the header wins
+        // Trusted relay (10.9.0.0/16) with a literal: rightmost untrusted IP wins (anti-spoofing)
         assertThat(auth.extractClientIp(request("GET", "/v1/info", "10.9.0.7", Map.of("X-Real-IP", "10.244.3.4")))).isEqualTo("10.244.3.4");
-        assertThat(auth.extractClientIp(request("GET", "/v1/info", "10.9.0.7", Map.of("X-Real-IP", " 10.244.3.4 , 1.2.3.4")))).isEqualTo("10.244.3.4");
-        // Trusted relay with a host name: unknown source, never a DNS lookup
+        assertThat(auth.extractClientIp(request("GET", "/v1/info", "10.9.0.7", Map.of("X-Real-IP", " 10.244.3.4 , 1.2.3.4")))).isEqualTo("1.2.3.4");
+        // Multi-hop trusted relay chain skips trusted proxies right-to-left
+        assertThat(auth.extractClientIp(request("GET", "/v1/info", "10.9.0.7", Map.of("X-Real-IP", "1.2.3.4, 10.244.3.4, 10.9.0.8")))).isEqualTo("10.244.3.4");
+        // Missing or blank header from trusted proxy fails closed (never falls back to remoteAddr)
+        assertThat(auth.extractClientIp(request("GET", "/v1/info", "10.9.0.7", Map.of()))).isEmpty();
+        assertThat(auth.extractClientIp(request("GET", "/v1/info", "10.9.0.7", Map.of("X-Real-IP", "   ")))).isEmpty();
+        // Trusted relay with a host name or malformed rightmost entry: unknown source, never a DNS lookup
         assertThat(auth.extractClientIp(request("GET", "/v1/info", "10.9.0.7", Map.of("X-Real-IP", "attacker.example.com")))).isEmpty();
+        assertThat(auth.extractClientIp(request("GET", "/v1/info", "10.9.0.7", Map.of("X-Real-IP", "10.244.3.4, not-an-ip")))).isEmpty();
         // Direct caller: its own header is ignored
         assertThat(auth.extractClientIp(request("GET", "/v1/info", CLIENT_IP, Map.of("X-Real-IP", "10.244.9.9")))).isEqualTo(CLIENT_IP);
 
@@ -389,6 +457,10 @@ class TestUqpAuthService
                 "Authorization", "Bearer " + token("svc_etl"),
                 "X-Real-IP", "not-an-ip"));
         assertFailure(() -> auth.authenticateRequest(viaRelay), 403, "SOURCE_NOT_ALLOWED");
+        // Trusted proxy with missing header also fails source check
+        HttpServletRequest viaRelayMissingHeader = request("POST", "/v1/statement", "10.9.0.7", Map.of(
+                "Authorization", "Bearer " + token("svc_etl")));
+        assertFailure(() -> auth.authenticateRequest(viaRelayMissingHeader), 403, "SOURCE_NOT_ALLOWED");
     }
 
     @Test
@@ -461,6 +533,67 @@ class TestUqpAuthService
     {
         UqpAuthService auth = serving(servingSnapshot(Set.of(), List.of("192.168.0.0/16")));
         assertFailure(() -> auth.authenticateRequest(query(servingToken("svc_web"))), 403, "SOURCE_NOT_ALLOWED");
+    }
+
+    @Test
+    void dedicatedServingGatewayAdmitsOwnerTenantAndRejectsOtherTenants()
+    {
+        ServingSnapshot snap = new ServingSnapshot("v1", List.of("0.0.0.0/0"),
+                Map.of(
+                        "svc_bi_web", new ServingAccount("ACTIVE", "SERVING", "bi"),
+                        "svc_ops_web", new ServingAccount("ACTIVE", "SERVING", "ops"),
+                        "svc_pub_web", new ServingAccount("ACTIVE", "SERVING")),
+                Set.of(), Map.of(), Map.of(), Map.of(), Map.of(), Map.of(), Map.of());
+        UqpAuthService auth = serving(snap, "bi");
+
+        assertThat(auth.authenticateRequest(query(servingToken("svc_bi_web"))).account()).isEqualTo("svc_bi_web");
+
+        AuthFailureException opsMismatch = assertFailure(
+                () -> auth.authenticateRequest(query(servingToken("svc_ops_web"))), 403, "TENANT_GATEWAY_MISMATCH");
+        @SuppressWarnings("unchecked")
+        Map<String, Object> opsBody = (Map<String, Object>) opsMismatch.toResponse().getEntity();
+        assertThat(opsBody)
+                .containsEntry("code", "TENANT_GATEWAY_MISMATCH")
+                .containsEntry("clientIp", CLIENT_IP)
+                .containsEntry("ownerTenant", "bi")
+                .containsEntry("tenant", "ops");
+
+        AuthFailureException pubMismatch = assertFailure(
+                () -> auth.authenticateRequest(query(servingToken("svc_pub_web"))), 403, "TENANT_GATEWAY_MISMATCH");
+        @SuppressWarnings("unchecked")
+        Map<String, Object> pubBody = (Map<String, Object>) pubMismatch.toResponse().getEntity();
+        assertThat(pubBody)
+                .containsEntry("ownerTenant", "bi")
+                .containsEntry("tenant", "public");
+    }
+
+    @Test
+    void sharedServingGatewayRedirectsTenantsWithDedicatedGatewayAndAdmitsOthers()
+    {
+        String biServingUrl = "https://serving-bi.uqp.local:8443";
+        ServingSnapshot snap = new ServingSnapshot("v1", List.of("0.0.0.0/0"),
+                Map.of(
+                        "svc_bi_web", new ServingAccount("ACTIVE", "SERVING", "bi"),
+                        "svc_ops_web", new ServingAccount("ACTIVE", "SERVING", "ops"),
+                        "svc_pub_web", new ServingAccount("ACTIVE", "SERVING")),
+                Set.of(), Map.of(), Map.of(), Map.of(), Map.of(), Map.of(),
+                Map.of("bi", new TenantGatewayMeta("bi", "serving", "uqp-gw-serving-bi", biServingUrl)));
+        UqpAuthService auth = serving(snap);
+
+        AuthFailureException redirected = assertFailure(
+                () -> auth.authenticateRequest(query(servingToken("svc_bi_web"))), 403, "USE_DEDICATED_GATEWAY");
+        @SuppressWarnings("unchecked")
+        Map<String, Object> body = (Map<String, Object>) redirected.toResponse().getEntity();
+        assertThat(body)
+                .containsEntry("code", "USE_DEDICATED_GATEWAY")
+                .containsEntry("clientIp", CLIENT_IP)
+                .containsEntry("dedicatedUrl", biServingUrl)
+                .containsEntry("tenant", "bi");
+        assertThat(redirected.getMessage()).contains(biServingUrl);
+
+        // Other tenants remain admitted on the shared serving gateway
+        assertThat(auth.authenticateRequest(query(servingToken("svc_ops_web"))).account()).isEqualTo("svc_ops_web");
+        assertThat(auth.authenticateRequest(query(servingToken("svc_pub_web"))).account()).isEqualTo("svc_pub_web");
     }
 
     private static String servingToken(String account)
@@ -537,10 +670,19 @@ class TestUqpAuthService
 
     private UqpAuthService serving(ServingSnapshot snapshot)
     {
-        UqpConfig config = UqpConfig.fromProperties(Map.of(
+        return serving(snapshot, "");
+    }
+
+    private UqpAuthService serving(ServingSnapshot snapshot, String ownerTenant)
+    {
+        Map<String, String> props = new HashMap<>(Map.of(
                 "uqp.mode", "serving",
                 "uqp.auth.service-token.key-dir", keys.consoleKeyDir().toString(),
                 "uqp.forward-sign.key-dir", keys.signKeyDir().toString()));
+        if (ownerTenant != null && !ownerTenant.isEmpty()) {
+            props.put("uqp.owner-tenant", ownerTenant);
+        }
+        UqpConfig config = UqpConfig.fromProperties(props);
         UqpServingSnapshotStore store = mock(UqpServingSnapshotStore.class);
         when(store.getSnapshot()).thenReturn(snapshot);
         return new UqpAuthService(config, null, store, null, audit);

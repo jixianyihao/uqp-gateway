@@ -62,7 +62,13 @@ final class Governance
                 Rows.longOrNull(row.get("trino_max_memory_bytes")),
                 Rows.intOrNull(row.get("spark_max_run_time_sec")),
                 Rows.text(row.get("trino_group")),
-                Rows.text(row.get("spark_pool")));
+                Rows.text(row.get("spark_pool")),
+                Rows.intOrNull(row.get("trino_max_concurrency")),
+                Rows.intOrNull(row.get("trino_max_concurrency_per_account")),
+                Rows.intOrNull(row.get("spark_max_concurrency")),
+                Rows.intOrNull(row.get("spark_max_concurrency_per_account")),
+                Rows.intOrNull(row.get("db_max_concurrency")),
+                Rows.intOrNull(row.get("db_max_concurrency_per_account")));
     }
 
     /** Rules in the order they are tried: priority, then id. */
@@ -170,7 +176,13 @@ final class Governance
                 Rows.longOrNull(row.get("cpu_7d_sec")),
                 Rows.longOrNull(row.get("spark_1d_sec")),
                 Rows.longOrNull(row.get("spark_7d_sec")),
-                Rows.instant(row.get("expires_at")));
+                Rows.instant(row.get("expires_at")),
+                Rows.intOrNull(row.get("trino_max_concurrency")),
+                Rows.intOrNull(row.get("trino_max_concurrency_per_account")),
+                Rows.intOrNull(row.get("spark_max_concurrency")),
+                Rows.intOrNull(row.get("spark_max_concurrency_per_account")),
+                Rows.intOrNull(row.get("db_max_concurrency")),
+                Rows.intOrNull(row.get("db_max_concurrency_per_account")));
     }
 
     /**
@@ -182,6 +194,12 @@ final class Governance
         Map<String, Object> m = new LinkedHashMap<>();
         m.put("maxConcurrency", g.maxConcurrency() > 0 ? g.maxConcurrency() : null);
         m.put("maxConcurrencyPerAccount", g.maxConcurrencyPerAccount() > 0 ? g.maxConcurrencyPerAccount() : null);
+        m.put("trinoMaxConcurrency", g.effectiveTrinoMaxConcurrency() > 0 ? g.effectiveTrinoMaxConcurrency() : null);
+        m.put("trinoMaxConcurrencyPerAccount", g.effectiveTrinoMaxConcurrencyPerAccount() > 0 ? g.effectiveTrinoMaxConcurrencyPerAccount() : null);
+        m.put("sparkMaxConcurrency", g.effectiveSparkMaxConcurrency() > 0 ? g.effectiveSparkMaxConcurrency() : null);
+        m.put("sparkMaxConcurrencyPerAccount", g.effectiveSparkMaxConcurrencyPerAccount() > 0 ? g.effectiveSparkMaxConcurrencyPerAccount() : null);
+        m.put("dbMaxConcurrency", g.effectiveDbMaxConcurrency() > 0 ? g.effectiveDbMaxConcurrency() : null);
+        m.put("dbMaxConcurrencyPerAccount", g.effectiveDbMaxConcurrencyPerAccount() > 0 ? g.effectiveDbMaxConcurrencyPerAccount() : null);
         m.put("cpu1dSec", g.cpu1dSec());
         m.put("cpu7dSec", g.cpu7dSec());
         m.put("accountCpu1dSec", g.accountCpu1dSec());

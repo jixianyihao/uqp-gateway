@@ -5,26 +5,29 @@
 ## 入门
 
 - 初次接手项目，先了解服务对象、查询入口与生产部署顺序。[项目首页](../README.md)
+- 平台管理员与租户管理员的图文操作手册（含 26 张实机截图与 7 个高频场景 SOP）。[控制台操作手册](console-user-manual.md)
 - 使用 `bd-cli` 的 Agent 可以按引擎查目录、执行只读 SQL、处理分页和本地结果文件。[Agent 查询指南](../.agents/skills/uqp-query/SKILL.md)
 
 ## 架构与设计
 
 | 要了解什么 | 文档 |
 | --- | --- |
-| 平台业务目标、角色边界、租户隔离与配额、Trino 原生路由复用、审批闭环与 9/5 控制台信息架构 | [需求与控制台产品说明](requirements.md) |
-| 组件分层、在线查询链路、Adapter 粘滞寻址与异步计量流向 | [架构与查询链路](architecture/README.md) |
+| 概念、全链路查询与治理流程、分层限额、角色权限及已生效 vs 仅声明清单（术语唯一出处） | [概念与流程框架（术语唯一出处）](concepts.md) |
+| 平台业务目标、角色边界、租户隔离与配额、Trino 原生路由复用、审批闭环与控制台信息架构 | [需求与控制台产品说明](requirements.md) |
+| 组件分层、在线查询链路、Proxy 组粘滞寻址与异步计量流向 | [架构与查询链路](architecture/README.md) |
 | 身份与安全边界、零 K8s RBAC 控制面、Trino 路由护栏、故障降级与企业 SPI 设计原则 | [概要设计（HLD）](unified-query-gateway-hld.md) |
-| 接口契约、双模式配置、Redis Lua 脚本、V5 数据表、分页协议与各模块实现规约 | [详细设计（LLD）](unified-query-gateway-lld.md) |
+| 接口契约、双模式配置、Redis Lua 脚本、V1–V9 数据表、分页协议与各模块实现规约 | [详细设计（LLD）](unified-query-gateway-lld.md) |
 
 ## 生产部署
 
 | 工作 | 执行入口 |
 | --- | --- |
-| 在已有 K8s 命名空间安装、升级、回滚 UQP，配置镜像 digest、发布前置 Secret、维护副本 | [Kubernetes 应用发布手册](../uqp-platform/deploy/k8s-production/README.md) |
-| 分配团队责任，申请公共 Redis、PostgreSQL、Kafka、Hive Metastore、S3 与业务引擎 | [生产主手册 · 申请资源与分工](production-deployment.md#1-申请资源与分工) |
-| 对接 SSO、HR、表级权限，映射租户成员、服务账号和第三方目录 | [企业登录、权限中心和租户集成](production-deployment.md#4-企业登录权限中心和租户集成) |
-| 部署租户 Spark Connect 4.3.0，配置池 token、TLS、网络、Iceberg 与 S3 身份 | [租户 Spark Connect 池](production-deployment.md#5-租户-spark-connect-池) |
-| 配置环境拓扑，使用真实账号完成五引擎探针，分批放量 | [首次上线与放量](production-deployment.md#6-首次上线与放量) |
+| 生产总览、离线内网迁移、全量 Secret/ConfigMap 清单、企业工号对接、Helm 发布、容量监控与上线验收 | [UQP 生产部署与企业接入手册](production-deployment.md) |
+| 离线打包、Helm Chart 渲染细节、Adapter 迁移与历史验证记录 | [Kubernetes 应用发布手册](../uqp-platform/deploy/k8s-production/README.md) |
+| 无 PVC 1 主 2 从 Redis Sentinel 生产部署、切主与全量重建 | [Redis Sentinel 生产部署与恢复](redis-sentinel-production.md) |
+| 对接企业内网 SSO / HR / 权限中心（统一工号）、SPI 替换与租户接入 | [企业身份、权限中心与工号集成](production-deployment.md#4-企业身份权限中心与工号集成) |
+| 部署租户专属 Spark Engine（Spark Connect 4.3.0）、TLS/Token、Iceberg/S3 与 CPU 采集 | [租户专属 Spark Engine 部署](production-deployment.md#6-租户专属-spark-enginespark-connect-430部署) |
+| 按租户部署独占网关与双向门禁验收 | [按租户部署独占网关](production-deployment.md#按租户部署独占网关分析入口--在线入口) |
 
 ## 运维与开发
 

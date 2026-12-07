@@ -17,6 +17,7 @@ import io.uqp.console.api.Restorers;
 import io.uqp.console.api.RuleHandler;
 import io.uqp.console.api.ServiceAccountHandler;
 import io.uqp.console.api.SessionHandler;
+import io.uqp.console.api.SystemHealthHandler;
 import io.uqp.console.api.TenantHandler;
 import io.uqp.console.api.TrinoBackendHandler;
 import io.uqp.console.api.TrinoBackstopHandler;
@@ -45,6 +46,7 @@ import java.net.http.HttpClient;
 import java.sql.SQLException;
 import java.time.Clock;
 import java.time.Duration;
+import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.function.Consumer;
@@ -105,7 +107,10 @@ public final class ConsoleApp
         // Trino's resource-group database, with the console's own account (rows of trino_rg only). The console still
         // starts when it cannot be reached; the backstop page then says so and saving retries the write.
         HikariDataSource trinoRgSource = dataSource("uqp-console-trino-rg", config.trinoRgDbUrl(), config.trinoRgDbUser(), config.trinoRgDbPassword(), 2, false);
-        HttpClient plainHttp = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(3)).build();
+        HttpClient plainHttp = HttpClient.newBuilder()
+                .connectTimeout(Duration.ofSeconds(3))
+                .followRedirects(HttpClient.Redirect.NEVER)
+                .build();
         TrinoBackstopWriter backstop = new TrinoBackstopWriter(jdbi, Jdbi.create(trinoRgSource), null, 10, new TrinoInfoClient(plainHttp));
         Thread.ofVirtual().name("trino-backstop-reconcile").start(backstop::reconcileAll);
 
@@ -113,13 +118,15 @@ public final class ConsoleApp
         GatewayClient gateway = new GatewayClient(config.gatewayAnalyticUrl(), GatewayClient.httpClient(config.caCertFile()), tokens);
         SessionService sessions = new SessionService(() -> crypto.deriveKey(SessionService.KEY_LABEL), config.admins(), Clock.systemUTC());
         ConsoleUsers users = new ConsoleUsers(jdbi, sessions::isPlatformAdmin);
-        AccessGuard guard = new AccessGuard(sessions, internalTokens, users::of);
+        AccessGuard guard = new AccessGuard(sessions, internalTokens, users::of, s -> SessionService.isRevoked(jdbi, s));
         SsoClient sso = new SsoClient(config.ssoIntrospectUrl(), config.ssoAudience(), plainHttp);
         EnterpriseDirectory directory = new EnterpriseDirectory(config.hrUrl(), config.authzUrl(), plainHttp);
 
+        ConsoleMetrics metrics = new ConsoleMetrics();
         Javalin server = WebServer.create(guard::check,
-                router -> routes(router, config, jdbi, crypto, tokens, gateway, sessions, sso, directory, backstop, internalTokens, plainHttp),
-                https);
+                router -> routes(router, config, jdbi, crypto, tokens, gateway, sessions, sso, directory, backstop, internalTokens, plainHttp, metrics),
+                https,
+                metrics);
         server.start();
         log.info("uqp-console listening on HTTPS port {}; console admins: {}", config.port(), config.admins());
 
@@ -161,11 +168,31 @@ public final class ConsoleApp
             InternalTokens internalTokens,
             HttpClient plainHttp)
     {
+        routes(router, config, jdbi, crypto, tokens, gateway, sessions, sso, directory, backstop, internalTokens, plainHttp, null);
+    }
+
+    static void routes(
+            Router router,
+            ConsoleConfig config,
+            Jdbi jdbi,
+            SecretCrypto crypto,
+            ServiceTokenService tokens,
+            GatewayClient gateway,
+            SessionService sessions,
+            SsoClient sso,
+            EnterpriseDirectory directory,
+            TrinoBackstopWriter backstop,
+            InternalTokens internalTokens,
+            HttpClient plainHttp,
+            ConsoleMetrics metrics)
+    {
         Map<String, String> health = Map.of("status", "ok", "service", "uqp-console");
+        ConsoleMetrics activeMetrics = metrics != null ? metrics : new ConsoleMetrics();
         router.get("/healthz", PUBLIC, _ -> health)
                 .get("/readyz", PUBLIC, _ -> configDatabaseReady(jdbi)
                         ? health
                         : Response.json(503, Map.of("status", "unavailable", "service", "uqp-console")))
+                .get("/metrics", PUBLIC, _ -> Response.text(200, ConsoleMetrics.CONTENT_TYPE, activeMetrics.renderPrometheus(jdbi)))
                 .get("/", PUBLIC, _ -> Response.redirect("/ui/"))
                 .get("/index.html", PUBLIC, _ -> Response.redirect("/ui/"))
                 .get("/ui", PUBLIC, _ -> Response.redirect("/ui/"));
@@ -176,8 +203,9 @@ public final class ConsoleApp
         TenantHandler tenantHandler = new TenantHandler(jdbi, audit, groups, directory);
         QuotaOverrideHandler quotaOverrides = new QuotaOverrideHandler(jdbi, audit);
         ProtectionHandler protection = new ProtectionHandler(jdbi, audit);
-        new SessionHandler(sessions, new ConsoleUsers(jdbi, sessions::isPlatformAdmin), sso, config.configReloadSeconds(), config.usageDayOffset()).register(router);
+        new SessionHandler(sessions, new ConsoleUsers(jdbi, sessions::isPlatformAdmin), sso, config.configReloadSeconds(), config.usageDayOffset(), activeMetrics, jdbi).register(router);
         new OverviewHandler(jdbi, gateway, config.configReloadSeconds()).register(router);
+        new SystemHealthHandler(jdbi, gateway, config.configReloadSeconds(), config.usageDayOffset()).register(router);
         tenantHandler.register(router, restorers);
         groups.register(router, restorers);
         new RuleHandler(jdbi, audit, directory, config.usageDayOffset(), Clock.systemUTC()).register(router, restorers);
@@ -213,7 +241,7 @@ public final class ConsoleApp
      *
      * @param failFast refuse to start when the database cannot be reached now
      */
-    static HikariDataSource dataSource(String name, String url, String user, String password, int size, boolean failFast)
+    static HikariConfig hikariConfig(String name, String url, String user, String password, int size, boolean failFast)
     {
         HikariConfig hc = new HikariConfig();
         hc.setPoolName(name);
@@ -225,8 +253,18 @@ public final class ConsoleApp
         if (!failFast) {
             hc.setInitializationFailTimeout(-1);
         }
+        if (url != null && url.trim().toLowerCase(Locale.ROOT).startsWith("jdbc:postgresql:")) {
+            hc.addDataSourceProperty("connectTimeout", "5");
+            hc.addDataSourceProperty("socketTimeout", "15");
+            hc.addDataSourceProperty("options", "-c statement_timeout=15000");
+        }
         hc.setConnectionInitSql("SET TIME ZONE 'UTC'");
-        return new HikariDataSource(hc);
+        return hc;
+    }
+
+    static HikariDataSource dataSource(String name, String url, String user, String password, int size, boolean failFast)
+    {
+        return new HikariDataSource(hikariConfig(name, url, user, password, size, failFast));
     }
 
     private static void setDefault(String key, String value)

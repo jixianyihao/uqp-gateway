@@ -214,13 +214,17 @@ class QuerySessionTest
         assertEquals(one + 2 * two, instanceCachedBytes.get());
         first.terminate("ABANDONED_QUERY", "idle");
         first.close(System.currentTimeMillis());
-        assertSame(retry, first.page(0, 0).page());
-        assertEquals(one + two, instanceCachedBytes.get());
+        // Closing immediately releases the cached retry page bytes so canceled/abandoned queries do not pin cache
+        assertEquals(two, instanceCachedBytes.get());
+        assertEquals(PageStatus.GONE, first.page(0, 0).status());
         assertTrue(first.page(1, 0).page().terminal());
         assertEquals(two, instanceCachedBytes.get());
         assertTrue(second.complete(0));
         assertTrue(second.page(0, 0).page().terminal());
         assertEquals(two, instanceCachedBytes.get());
+        assertEquals(two, second.evictLastPageIfClosed());
+        assertEquals(0, instanceCachedBytes.get());
+        assertEquals(PageStatus.GONE, second.page(0, 0).status());
         second.detachFromCache();
         assertEquals(0, instanceCachedBytes.get());
     }
@@ -266,6 +270,8 @@ class QuerySessionTest
             assertTrue(byRows.offer(row(i)));
         }
         assertFalse(byRows.offer(row(5)));
+        assertEquals(1, byRows.cancelsSent(), "EXCEEDED_RESULT_LIMIT must record cancelSent so reap can retry");
+        assertTrue(byRows.cancelSentAtMs() > 0);
         Page page = byRows.page(0, 0).page();
         assertTrue(page.terminal());
         assertEquals(State.FAILED, page.state());

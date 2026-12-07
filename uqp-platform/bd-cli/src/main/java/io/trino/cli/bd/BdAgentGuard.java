@@ -16,9 +16,11 @@ import java.io.IOException;
 import java.io.StringWriter;
 import java.io.Writer;
 import java.net.URI;
+import java.nio.channels.FileChannel;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -45,6 +47,7 @@ public final class BdAgentGuard
 {
     static final String CELL_TRUNCATED = "...[truncated]";
     static final Duration SPILL_RETENTION = Duration.ofHours(24);
+    static final long DEFAULT_MAX_SPILL_BYTES = 16L * 1024 * 1024;
     private static final ObjectMapper MAPPER = new ObjectMapper();
     private static final Pattern GATEWAY_REASON = Pattern.compile("^\\[([A-Z][A-Z0-9_]*)] ");
 
@@ -65,6 +68,8 @@ public final class BdAgentGuard
     private boolean readToEnd;
     private Path fullResultFile;
     private boolean spill;
+    private boolean spillCapped;
+    private long spillCapBytes;
     private String spillProblem;
     private boolean completed;
 
@@ -76,6 +81,21 @@ public final class BdAgentGuard
         this.server = server;
         this.catalog = catalog;
         this.schema = schema;
+    }
+
+    static long maxSpillBytes()
+    {
+        Optional<String> configured = BdEnv.get(BdEnv.MAX_SPILL_BYTES);
+        if (configured.isEmpty()) {
+            return DEFAULT_MAX_SPILL_BYTES;
+        }
+        try {
+            long value = Long.parseLong(configured.get());
+            return value > 0 ? value : DEFAULT_MAX_SPILL_BYTES;
+        }
+        catch (NumberFormatException ignored) {
+            return DEFAULT_MAX_SPILL_BYTES;
+        }
     }
 
     /** Wraps the printer of a result set (Query.createOutputHandler). */
@@ -94,18 +114,28 @@ public final class BdAgentGuard
             catch (IOException e) {
                 throw new IOException("无法写入 --output-file " + fullResultFile + "：" + e.getMessage(), e);
             }
-            full = sameFormat.apply(fullWriter);
+            try {
+                full = sameFormat.apply(fullWriter);
+            }
+            catch (RuntimeException e) {
+                closeQuietly(fullWriter);
+                throw e;
+            }
         }
         else if (settings.agent() && settings.limited()) {
             try {
                 Path directory = BdFiles.directory(BdEnv.home().resolve("tmp"));
                 BdFiles.deleteOlderThan(directory, "*.jsonl", SPILL_RETENTION);
                 fullResultFile = directory.resolve(fileName(queryId()) + ".jsonl");
-                fullWriter = BdFiles.newWriter(fullResultFile);
+                spillCapBytes = maxSpillBytes();
+                fullWriter = new CappedSpillWriter(BdFiles.newWriter(fullResultFile), spillCapBytes);
                 full = new JsonPrinter(names, fullWriter);
                 spill = true;
             }
             catch (IOException | RuntimeException e) {
+                closeQuietly(fullWriter);
+                fullWriter = null;
+                deleteQuietly(fullResultFile);
                 fullResultFile = null;
                 spillProblem = e.toString();
             }
@@ -260,7 +290,14 @@ public final class BdAgentGuard
         else {
             text.append("部分单元格超过 ").append(settings.maxCellChars()).append(" 个字符，只输出了开头");
         }
-        if (fullResultFile != null) {
+        if (spillCapped) {
+            text.append("；临时结果文件已达上限（").append(spillCapBytes).append(" 字节）");
+            if (fullResultFile != null) {
+                text.append("，仅保存了部分结果到 ").append(fullResultFile.toAbsolutePath());
+            }
+            text.append("，查询已取消，其余数据没有读取");
+        }
+        else if (fullResultFile != null) {
             text.append("；完整结果（").append(rows).append(" 行）在 ").append(fullResultFile.toAbsolutePath());
         }
         else if (cancelledAtLimit) {
@@ -360,11 +397,48 @@ public final class BdAgentGuard
             try {
                 full.printRows(batch, complete);
             }
+            catch (SpillLimitExceededException e) {
+                stopSpillAtCap();
+            }
             catch (IOException | RuntimeException e) {
                 if (!spill) {
                     throw e;
                 }
                 abandonSpill(e);
+            }
+        }
+
+        private void stopSpillAtCap()
+        {
+            spillCapped = true;
+            truncated = true;
+            long keepBytes = (fullWriter instanceof CappedSpillWriter)
+                    ? ((CappedSpillWriter) fullWriter).completeLineBytes()
+                    : 0L;
+            full = null;
+            closeQuietly(fullWriter);
+            fullWriter = null;
+            if (fullResultFile != null) {
+                if (keepBytes <= 0) {
+                    deleteQuietly(fullResultFile);
+                    fullResultFile = null;
+                }
+                else {
+                    try (FileChannel channel = FileChannel.open(fullResultFile, StandardOpenOption.WRITE)) {
+                        channel.truncate(keepBytes);
+                    }
+                    catch (IOException ignored) {
+                        deleteQuietly(fullResultFile);
+                        fullResultFile = null;
+                    }
+                }
+            }
+            if (!cancelledAtLimit) {
+                cancelledAtLimit = true;
+                if (client != null) {
+                    // DELETE nextUri: the backend stops and the gateway releases the slot
+                    client.close();
+                }
             }
         }
 
@@ -444,18 +518,45 @@ public final class BdAgentGuard
         private void closeFull()
                 throws IOException
         {
-            if (full == null) {
+            if (full == null && fullWriter == null) {
                 return;
             }
+            OutputPrinter printer = full;
+            Writer writer = fullWriter;
+            full = null;
+            fullWriter = null;
+            Throwable primary = null;
             try {
-                full.finish();
-                fullWriter.close();
+                if (printer != null) {
+                    printer.finish();
+                }
             }
             catch (IOException | RuntimeException e) {
-                if (!spill) {
-                    throw e;
+                primary = e;
+            }
+            finally {
+                if (writer != null) {
+                    try {
+                        writer.close();
+                    }
+                    catch (IOException | RuntimeException closeError) {
+                        if (primary == null) {
+                            primary = closeError;
+                        }
+                        else {
+                            primary.addSuppressed(closeError);
+                        }
+                    }
                 }
-                abandonSpill(e);
+            }
+            if (primary != null) {
+                if (!spill) {
+                    if (primary instanceof IOException) {
+                        throw (IOException) primary;
+                    }
+                    throw (RuntimeException) primary;
+                }
+                abandonSpill(primary instanceof Exception ? (Exception) primary : new RuntimeException(primary));
                 return;
             }
             if (spill && !truncated) {
@@ -463,6 +564,95 @@ public final class BdAgentGuard
                 deleteQuietly(fullResultFile);
                 fullResultFile = null;
             }
+        }
+    }
+
+    private static final class SpillLimitExceededException
+            extends IOException
+    {
+        SpillLimitExceededException(long limitBytes)
+        {
+            super("spill file exceeded limit of " + limitBytes + " bytes");
+        }
+    }
+
+    static final class CappedSpillWriter
+            extends Writer
+    {
+        private final Writer delegate;
+        private final long maxBytes;
+        private long writtenBytes;
+        private long completeLineBytes;
+        private boolean exceeded;
+
+        CappedSpillWriter(Writer delegate, long maxBytes)
+        {
+            this.delegate = delegate;
+            this.maxBytes = maxBytes;
+        }
+
+        long completeLineBytes()
+        {
+            return completeLineBytes;
+        }
+
+        @Override
+        public void write(char[] cbuf, int off, int len)
+                throws IOException
+        {
+            if (exceeded) {
+                throw new SpillLimitExceededException(maxBytes);
+            }
+            long bytes = utf8Length(cbuf, off, len);
+            if (writtenBytes + bytes > maxBytes) {
+                exceeded = true;
+                throw new SpillLimitExceededException(maxBytes);
+            }
+            delegate.write(cbuf, off, len);
+            writtenBytes += bytes;
+            for (int i = off + len - 1; i >= off; i--) {
+                if (cbuf[i] == '\n') {
+                    completeLineBytes = writtenBytes - utf8Length(cbuf, i + 1, (off + len) - (i + 1));
+                    break;
+                }
+            }
+        }
+
+        @Override
+        public void flush()
+                throws IOException
+        {
+            delegate.flush();
+        }
+
+        @Override
+        public void close()
+                throws IOException
+        {
+            delegate.close();
+        }
+
+        private static long utf8Length(char[] cbuf, int off, int len)
+        {
+            long bytes = 0;
+            int end = off + len;
+            for (int i = off; i < end; i++) {
+                char c = cbuf[i];
+                if (c <= 0x7F) {
+                    bytes += 1;
+                }
+                else if (c <= 0x7FF) {
+                    bytes += 2;
+                }
+                else if (Character.isHighSurrogate(c) && i + 1 < end && Character.isLowSurrogate(cbuf[i + 1])) {
+                    bytes += 4;
+                    i++;
+                }
+                else {
+                    bytes += 3;
+                }
+            }
+            return bytes;
         }
     }
 

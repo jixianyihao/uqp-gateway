@@ -4,6 +4,7 @@ import com.fasterxml.jackson.databind.JsonNode;
 import io.uqp.console.ServiceTokenService;
 import io.uqp.console.http.ApiException;
 import io.uqp.console.http.Json;
+import io.uqp.console.http.SafeOutboundHttp;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -36,6 +37,7 @@ public final class GatewayClient
     private static final Logger log = LoggerFactory.getLogger(GatewayClient.class);
     private static final Duration TIMEOUT = Duration.ofSeconds(10);
     private static final int MAX_BODY_IN_ERROR = 2000;
+    static final int MAX_RESPONSE_BYTES = 4 * 1024 * 1024;
 
     /** One answer of the gateway. */
     public record Result(int status, String body)
@@ -96,7 +98,13 @@ public final class GatewayClient
     {
         HttpRequest request = builder.build();
         try {
-            HttpResponse<String> response = http.send(request, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+            SafeOutboundHttp.validateOutboundUri(request.uri());
+        }
+        catch (IllegalArgumentException e) {
+            throw new IOException("blocked outbound gateway target: " + e.getMessage(), e);
+        }
+        try {
+            HttpResponse<String> response = http.send(request, SafeOutboundHttp.boundedString(MAX_RESPONSE_BYTES));
             return new Result(response.statusCode(), response.body());
         }
         catch (InterruptedException e) {
@@ -162,13 +170,21 @@ public final class GatewayClient
     /** An HTTP client that trusts the platform CA when its file is present, else the JVM defaults. */
     public static HttpClient httpClient(Path caCertFile)
     {
-        HttpClient.Builder builder = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(3));
+        HttpClient.Builder builder = HttpClient.newBuilder()
+                .connectTimeout(Duration.ofSeconds(3))
+                .followRedirects(HttpClient.Redirect.NEVER);
         if (caCertFile != null && Files.isRegularFile(caCertFile)) {
             try (InputStream in = Files.newInputStream(caCertFile)) {
-                Certificate ca = CertificateFactory.getInstance("X.509").generateCertificate(in);
+                java.util.Collection<? extends Certificate> certs = CertificateFactory.getInstance("X.509").generateCertificates(in);
+                if (certs.isEmpty()) {
+                    throw new IllegalStateException("CA bundle contains no X.509 certificates");
+                }
                 KeyStore trust = KeyStore.getInstance(KeyStore.getDefaultType());
                 trust.load(null, null);
-                trust.setCertificateEntry("uqp-ca", ca);
+                int idx = 0;
+                for (Certificate ca : certs) {
+                    trust.setCertificateEntry("uqp-ca-" + idx++, ca);
+                }
                 TrustManagerFactory tmf = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm());
                 tmf.init(trust);
                 SSLContext ssl = SSLContext.getInstance("TLS");

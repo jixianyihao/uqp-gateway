@@ -33,6 +33,11 @@ public final class Response
         return new Response(status, JSON, Json.bytes(value));
     }
 
+    public static Response text(int status, String contentType, String text)
+    {
+        return new Response(status, contentType, (text == null ? "" : text).getBytes(StandardCharsets.UTF_8));
+    }
+
     /** JSON text produced elsewhere (for example an upstream answer passed through unchanged). */
     public static Response rawJson(int status, String json)
     {

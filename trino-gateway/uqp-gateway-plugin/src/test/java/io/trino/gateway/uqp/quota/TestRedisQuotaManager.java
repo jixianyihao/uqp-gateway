@@ -101,7 +101,13 @@ class TestRedisQuotaManager
         assertThat(slotKey("p1", true)).isEqualTo("uqp:slot:p:{p1}");
         assertThat(tombstoneKey("q1")).isEqualTo("uqp:done:{q1}");
         assertThat(rgSetKey("rg_default")).isEqualTo("uqp:conc:rg_z:{rg_default}");
+        assertThat(rgSetKey("rg_default", "trino")).isEqualTo("uqp:conc:rg_z:{rg_default}:trino");
+        assertThat(rgSetKey("rg_default", "spark")).isEqualTo("uqp:conc:rg_z:{rg_default}:spark");
+        assertThat(rgSetKey("rg_default", "db")).isEqualTo("uqp:conc:rg_z:{rg_default}:db");
         assertThat(accountSetKey("rg_default", "alice")).isEqualTo("uqp:conc:acct_z:{rg_default}:alice");
+        assertThat(accountSetKey("rg_default", "trino", "alice")).isEqualTo("uqp:conc:acct_z:{rg_default}:trino:alice");
+        assertThat(accountSetKey("rg_default", "spark", "alice")).isEqualTo("uqp:conc:acct_z:{rg_default}:spark:alice");
+        assertThat(accountSetKey("rg_default", "db", "alice")).isEqualTo("uqp:conc:acct_z:{rg_default}:db:alice");
         assertThat(poolSetKey("pool-a")).isEqualTo("uqp:conc:pool_z:{pool-a}");
         assertThat(rgUsageKey("rg_default", "cpu", DAY)).isEqualTo("uqp:usage:rg:{rg_default}:cpu:20261202");
         assertThat(accountUsageKey("rg_default", "spark", DAY)).isEqualTo("uqp:usage:acct:{rg_default}:spark:20261202");
@@ -116,7 +122,11 @@ class TestRedisQuotaManager
         // Redis Cluster refuses a script whose keys span hash slots
         assertSameSlot(acquireKeys("rg_default", "alice", "cpu", DAY));
         assertSameSlot(acquireKeys("rg-vip.team", "svc_etl_orders", "spark", DAY));
+        assertSameSlot(acquireKeys("rg_default", "alice", "none", DAY));
         assertSameSlot(groupKeys("rg_default", "bob"));
+        assertSameSlot(groupKeys("rg_default", "bob", "trino"));
+        assertSameSlot(groupKeys("rg_default", "bob", "spark"));
+        assertSameSlot(groupKeys("rg_default", "bob", "db"));
         assertSameSlot(List.of(slotKey("20261202_101010_00001_abcde", false), tombstoneKey("20261202_101010_00001_abcde")));
         // A tenant's two sets share its {tenant} slot; every step of a slot touches one slot only
         assertSameSlot(List.of(tenantSetKey("bi", "trino"), tenantSetKey("bi", "spark")));
@@ -125,6 +135,8 @@ class TestRedisQuotaManager
         }
         assertThat(setKeys(new SlotRef("rg_default", "alice", "bi", "spark", "pool-a")))
                 .containsExactly(groupKeys("rg_default", "alice"), List.of("uqp:conc:tenant_z:{bi}:spark"), List.of("uqp:conc:pool_z:{pool-a}"));
+        assertThat(setKeys(new SlotRef("rg_default", "alice", "bi", "spark", "pool-a", false, "spark")))
+                .containsExactly(groupKeys("rg_default", "alice", "spark"), List.of("uqp:conc:tenant_z:{bi}:spark"), List.of("uqp:conc:pool_z:{pool-a}"));
     }
 
     @Test
@@ -176,8 +188,8 @@ class TestRedisQuotaManager
             var group = group(1, 1, null);
             assertThat(manager.acquireSlot("unconfirmed", group, "alice", null, null, 0, "none").reason()).isEqualTo(QUOTA_UNAVAILABLE);
             assertThat(redis.exists(slotKey("unconfirmed", true))).isFalse();
-            assertThat(redis.zcard(rgSetKey(group.name()))).isZero();
-            assertThat(redis.zcard(accountSetKey(group.name(), "alice"))).isZero();
+            assertThat(redis.zcard(rgSetKey(group.name(), "db"))).isZero();
+            assertThat(redis.zcard(accountSetKey(group.name(), "db", "alice"))).isZero();
 
             waitReply.set(Response.error("NOPERM WAIT is not authorized"));
             var tenant = new TenantQuota("bi", "trino", 1, 0, 0, true);
@@ -335,7 +347,7 @@ class TestRedisQuotaManager
             assertThat(manager.acquireSlot("denied", group, "alice", grant, "pool", 1, "none").reason()).isEqualTo(RedisQuotaManager.POOL_FULL);
             redis.set(poolSetKey("broken"), "wrong-type");
             assertThat(manager.acquireSlot("failed", group, "alice", grant, "broken", 1, "none").reason()).isEqualTo(TENANT_QUOTA_UNAVAILABLE);
-            assertThat(redis.zrange(rgSetKey(group.name()), 0, -1)).containsExactly("shared");
+            assertThat(redis.zrange(rgSetKey(group.name(), "db"), 0, -1)).containsExactly("shared");
             assertThat(redis.zrange(tenantSetKey("bi", "spark"), 0, -1)).containsExactly("shared");
             assertThat(redis.exists(tenantExtraSetKey("bi", "spark"))).isFalse();
             assertThat(redis.exists(tenantExtraAccountKey("bi", "spark", "alice"))).isFalse();
@@ -374,18 +386,18 @@ class TestRedisQuotaManager
         withRedis(redis -> {
             // A Spark query counts in its group, its tenant's Spark set and its pool
             assertThat(manager.acquireSlot("p1", group(10, 3, null), "alice", BI_SPARK, "pool-a", 5, "spark").admitted()).isTrue();
-            assertThat(redis.zrange(rgSetKey("rg_default"), 0, -1)).containsExactly("p1");
+            assertThat(redis.zrange(rgSetKey("rg_default", "spark"), 0, -1)).containsExactly("p1");
             assertThat(redis.zrange("uqp:conc:tenant_z:{bi}:spark", 0, -1)).containsExactly("p1");
             assertThat(redis.zrange(poolSetKey("pool-a"), 0, -1)).containsExactly("p1");
             assertThat(redis.hgetAll(slotKey("p1", true))).containsExactlyInAnyOrderEntriesOf(Map.of(
-                    "rg", "rg_default", "acct", "alice", "tenant", "bi", "engine", "spark", "pool", "pool-a"));
+                    "rg", "rg_default", "acct", "alice", "rgEngine", "spark", "tenant", "bi", "engine", "spark", "pool", "pool-a"));
 
             manager.bindSlot("p1", "q1");
-            for (String set : List.of(rgSetKey("rg_default"), accountSetKey("rg_default", "alice"), "uqp:conc:tenant_z:{bi}:spark", poolSetKey("pool-a"))) {
+            for (String set : List.of(rgSetKey("rg_default", "spark"), accountSetKey("rg_default", "spark", "alice"), "uqp:conc:tenant_z:{bi}:spark", poolSetKey("pool-a"))) {
                 assertThat(redis.zrange(set, 0, -1)).as(set).containsExactly("q1");
             }
             assertThat(redis.exists(slotKey("p1", true))).isFalse();
-            assertThat(redis.hgetAll(slotKey("q1", false))).containsEntry("tenant", "bi").containsEntry("engine", "spark").containsEntry("pool", "pool-a");
+            assertThat(redis.hgetAll(slotKey("q1", false))).containsEntry("rgEngine", "spark").containsEntry("tenant", "bi").containsEntry("engine", "spark").containsEntry("pool", "pool-a");
             assertThat(redis.ttl(slotKey("q1", false))).isBetween(300L, 360L);
 
             // A renewal moves every set's score forward, the tenant's included
@@ -395,7 +407,7 @@ class TestRedisQuotaManager
 
             assertThat(manager.releaseSlot("q1", false)).isTrue();
             assertThat(manager.releaseSlot("q1", false)).isFalse();
-            for (String set : List.of(rgSetKey("rg_default"), accountSetKey("rg_default", "alice"), "uqp:conc:tenant_z:{bi}:spark", poolSetKey("pool-a"))) {
+            for (String set : List.of(rgSetKey("rg_default", "spark"), accountSetKey("rg_default", "spark", "alice"), "uqp:conc:tenant_z:{bi}:spark", poolSetKey("pool-a"))) {
                 assertThat(redis.zcard(set)).as(set).isZero();
             }
         });
@@ -412,17 +424,17 @@ class TestRedisQuotaManager
                 assertThat(manager.acquireSlot("p_" + query, group(1, 1, null), account, BI_SPARK, "pool-a", 1, "spark"))
                         .isEqualTo(AcquireResult.admittedResult());
                 manager.bindSlot("p_" + query, query);
-                List<String> interruptedKeys = query.equals("lost_mark") ? List.of(record, tombstoneKey(query)) : groupKeys(rg, account);
+                List<String> interruptedKeys = query.equals("lost_mark") ? List.of(record, tombstoneKey(query)) : groupKeys(rg, account, "spark");
                 Jedis interrupted = afterReply(redis, interruptedKeys, () -> { throw new JedisConnectionException("reply lost"); });
                 assertThatThrownBy(() -> RedisQuotaManager.releaseSlot(interrupted, query, false)).isInstanceOf(JedisConnectionException.class);
                 assertThat(redis.hgetAll(record)).containsEntry("releasing", "1").containsEntry("tenant", "bi").containsEntry("pool", "pool-a");
                 assertThat(redis.ttl(record)).isBetween(1L, 360L);
                 assertThat(redis.zscore(poolSetKey("pool-a"), query)).isNotNull();
-                assertThat(redis.zscore(rgSetKey(rg), query) == null).isEqualTo(query.equals("partial_cleanup"));
+                assertThat(redis.zscore(rgSetKey(rg, "spark"), query) == null).isEqualTo(query.equals("partial_cleanup"));
 
                 assertThat(manager.releaseSlot(query, false)).isTrue();
                 assertThat(manager.releaseSlot(query, false)).isFalse();
-                for (String key : List.of(rgSetKey(rg), accountSetKey(rg, account), tenantSetKey("bi", "spark"), poolSetKey("pool-a"))) {
+                for (String key : List.of(rgSetKey(rg, "spark"), accountSetKey(rg, "spark", account), tenantSetKey("bi", "spark"), poolSetKey("pool-a"))) {
                     assertThat(redis.zscore(key, query)).as(key).isNull();
                 }
                 assertThat(redis.exists(record)).isFalse();
@@ -481,6 +493,64 @@ class TestRedisQuotaManager
         });
     }
 
+    @Test
+    void bindSlotWritesQueryRecordBeforeUpdatingSetsSoMidBindFailureIsReleasable()
+    {
+        withRedis(redis -> {
+            var rg = group(3, 3, null);
+            assertThat(manager.acquireSlot("p_mid", rg, "alice", BI_SPARK, "pool-a", 3, "spark").admitted()).isTrue();
+            Jedis interrupted = afterReply(redis, groupKeys("rg_default", "alice", "spark"), () -> {
+                throw new JedisConnectionException("mid-bind disconnect");
+            });
+            assertThatThrownBy(() -> RedisQuotaManager.bindSlot(interrupted, "p_mid", "q_mid"))
+                    .isInstanceOf(JedisConnectionException.class);
+            // uqp:slot:q:{q_mid} was written BEFORE ZSET replacement, so releaseSlot can clean up q_mid cleanly
+            assertThat(redis.exists(slotKey("q_mid", false))).isTrue();
+            assertThat(redis.zscore(rgSetKey("rg_default", "spark"), "q_mid")).isNotNull();
+            assertThat(redis.exists(slotKey("p_mid", true))).isTrue();
+            assertThat(manager.releaseSlot("q_mid", false)).isTrue();
+            assertThat(manager.releaseSlot("p_mid", true)).isTrue();
+            for (String key : List.of(rgSetKey("rg_default", "spark"), accountSetKey("rg_default", "spark", "alice"), tenantSetKey("bi", "spark"), poolSetKey("pool-a"))) {
+                assertThat(redis.zcard(key)).as(key).isZero();
+            }
+        });
+    }
+
+    @Test
+    void concurrentReleaseBetweenBindRecordAndSetReplacementLeavesNoMember()
+    {
+        withRedis(redis -> {
+            var rg = group(3, 3, null);
+            assertThat(manager.acquireSlot("p_race", rg, "alice", BI_SPARK, "pool-a", 3, "spark").admitted()).isTrue();
+            Jedis interleaved = afterReply(redis, List.of(slotKey("q_race", false), tombstoneKey("q_race")), () ->
+                    assertThat(manager.releaseSlot("q_race", false)).isTrue());
+            RedisQuotaManager.bindSlot(interleaved, "p_race", "q_race");
+            for (String key : List.of(rgSetKey("rg_default", "spark"), accountSetKey("rg_default", "spark", "alice"), tenantSetKey("bi", "spark"), poolSetKey("pool-a"))) {
+                assertThat(redis.zcard(key)).as(key).isZero();
+            }
+            assertThat(redis.exists(slotKey("q_race", false))).isFalse();
+            assertThat(redis.exists(slotKey("p_race", true))).isFalse();
+        });
+    }
+
+    @Test
+    void failOpenPartialAcquireFailureCleansUpEarlierDimensions()
+    {
+        withRedis(redis -> {
+            var rg = group(10, 5, null);
+            redis.set(poolSetKey("broken_failopen"), "wrong-type");
+            AcquireResult result = manager.acquireSlot("p_fo", rg, "alice", BI_SPARK, "broken_failopen", 5, "spark");
+            assertThat(result.admitted()).isTrue();
+            assertThat(result.bypassed()).isTrue();
+            assertThat(manager.getSlotBypassed()).isEqualTo(1);
+            // Best-effort cleanup removed earlier dimensions so the bypassed request does not leak slots
+            assertThat(redis.zcard(rgSetKey("rg_default", "spark"))).isZero();
+            assertThat(redis.zcard(accountSetKey("rg_default", "spark", "alice"))).isZero();
+            assertThat(redis.zcard(tenantSetKey("bi", "spark"))).isZero();
+            assertThat(redis.exists(slotKey("p_fo", true))).isFalse();
+        });
+    }
+
     // Run the script on the server first; interrupt only its reply or interleave another caller before returning it.
     private static Jedis afterReply(Jedis redis, List<String> keys, Runnable action)
     {
@@ -501,7 +571,7 @@ class TestRedisQuotaManager
         withRedis(redis -> {
             assertThat(manager.acquireSlot("p", group(1, 1, null), "alice", BI_SPARK, "pool-a", 1, "spark")).isEqualTo(AcquireResult.admittedResult());
             manager.bindSlot("p", "q");
-            List<String> firstSets = groupKeys("rg_default", "alice");
+            List<String> firstSets = groupKeys("rg_default", "alice", "spark");
             List<String> sets = List.of(firstSets.get(0), firstSets.get(1), tenantSetKey("bi", "spark"), poolSetKey("pool-a"));
             long now = Instant.now().getEpochSecond();
             for (String set : sets) {
@@ -566,14 +636,14 @@ class TestRedisQuotaManager
         withRedis(redis -> {
             manager.acquireSlot("p1", group(10, 3, null), "alice", BI_TRINO, null, 0, "cpu");
             assertThat(redis.hgetAll(slotKey("p1", true))).containsExactlyInAnyOrderEntriesOf(Map.of(
-                    "rg", "rg_default", "acct", "alice", "tenant", "bi", "engine", "trino"));
+                    "rg", "rg_default", "acct", "alice", "rgEngine", "trino", "tenant", "bi", "engine", "trino"));
             manager.bindSlot("p1", "q1");
             assertThat(redis.hgetAll(slotKey("q1", false))).containsExactlyInAnyOrderEntriesOf(Map.of(
-                    "rg", "rg_default", "acct", "alice", "tenant", "bi", "engine", "trino"));
+                    "rg", "rg_default", "acct", "alice", "rgEngine", "trino", "tenant", "bi", "engine", "trino"));
 
             // An extension database has no tenant quota and no pool
             manager.acquireSlot("p2", group(10, 3, null), "alice", null, null, 0, "none");
-            assertThat(redis.hgetAll(slotKey("p2", true))).containsExactlyInAnyOrderEntriesOf(Map.of("rg", "rg_default", "acct", "alice"));
+            assertThat(redis.hgetAll(slotKey("p2", true))).containsExactlyInAnyOrderEntriesOf(Map.of("rg", "rg_default", "acct", "alice", "rgEngine", "db"));
             manager.bindSlot("p2", "q2");
             assertThat(manager.releaseSlot("q2", false)).isTrue();
             assertThat(redis.keys("uqp:conc:tenant_z:*")).containsExactly("uqp:conc:tenant_z:{bi}:trino");
@@ -595,8 +665,8 @@ class TestRedisQuotaManager
             assertThat(full.current()).isEqualTo(2);
             assertThat(full.limit()).isEqualTo(2);
             // The refused query left nothing counted: the {rg} step it passed was taken back
-            assertThat(redis.zrange(rgSetKey("rg_default"), 0, -1)).containsExactlyInAnyOrder("p1", "p2");
-            assertThat(redis.zcard(accountSetKey("rg_default", "carol"))).isZero();
+            assertThat(redis.zrange(rgSetKey("rg_default", "trino"), 0, -1)).containsExactlyInAnyOrder("p1", "p2");
+            assertThat(redis.zcard(accountSetKey("rg_default", "trino", "carol"))).isZero();
             assertThat(redis.exists(slotKey("p3", true))).isFalse();
 
             assertThat(manager.acquireSlot("s1", group(10, 5, null), "carol", new TenantQuota("bi", "spark", 1), "pool-a", 0, "spark").admitted()).isTrue();
@@ -620,7 +690,7 @@ class TestRedisQuotaManager
             assertThat(refused.reason()).isEqualTo(TENANT_QUOTA_FULL);
             assertThat(refused.current()).isZero();
             assertThat(refused.limit()).isZero();
-            for (String set : List.of(rgSetKey("rg_default"), accountSetKey("rg_default", "alice"), tenantSetKey("bi", "spark"), poolSetKey("pool-a"))) {
+            for (String set : List.of(rgSetKey("rg_default", "spark"), accountSetKey("rg_default", "spark", "alice"), tenantSetKey("bi", "spark"), poolSetKey("pool-a"))) {
                 assertThat(redis.zcard(set)).as(set).isZero();
             }
             assertThat(redis.exists(slotKey("p1", true))).isFalse();
@@ -633,7 +703,7 @@ class TestRedisQuotaManager
         // LLD 3.2: a member left by a gateway that died is dropped before counting, in every step, so a tenant at its
         // quota is not locked out by queries that no longer run
         withRedis(redis -> {
-            List<String> sets = List.of(rgSetKey("rg_default"), accountSetKey("rg_default", "alice"), tenantSetKey("bi", "spark"), poolSetKey("pool-a"));
+            List<String> sets = List.of(rgSetKey("rg_default", "spark"), accountSetKey("rg_default", "spark", "alice"), tenantSetKey("bi", "spark"), poolSetKey("pool-a"));
             double expired = (double) (Instant.now().getEpochSecond() - 1);
             for (String set : sets) {
                 redis.zadd(set, expired, "lost");
@@ -655,10 +725,10 @@ class TestRedisQuotaManager
             assertThat(manager.acquireSlot("s1", group(10, 5, null), "alice", BI_SPARK, "pool-a", 1, "spark").admitted()).isTrue();
             AcquireResult full = manager.acquireSlot("s2", group(10, 5, null), "bob", BI_SPARK, "pool-a", 1, "spark");
             assertThat(full.reason()).isEqualTo("POOL_FULL");
-            for (String set : List.of(rgSetKey("rg_default"), "uqp:conc:tenant_z:{bi}:spark", poolSetKey("pool-a"))) {
+            for (String set : List.of(rgSetKey("rg_default", "spark"), "uqp:conc:tenant_z:{bi}:spark", poolSetKey("pool-a"))) {
                 assertThat(redis.zrange(set, 0, -1)).as(set).containsExactly("s1");
             }
-            assertThat(redis.zcard(accountSetKey("rg_default", "bob"))).isZero();
+            assertThat(redis.zcard(accountSetKey("rg_default", "spark", "bob"))).isZero();
 
             // A refused {rg} step never reaches the tenant's set
             AcquireResult groupFull = manager.acquireSlot("s3", group(1, 5, null), "carol", BI_SPARK, "pool-b", 5, "spark");
@@ -688,8 +758,8 @@ class TestRedisQuotaManager
             AcquireResult full = manager.acquireSlot("s2", rg, "dave", BI_SPARK, "pool-a", 1, "spark");
             assertThat(full.reason()).isEqualTo("POOL_FULL");
             // A pool refusal leaves no pending member counted in the group
-            assertThat(redis.zrange(accountSetKey("rg_default", "dave"), 0, -1)).isEmpty();
-            assertThat(redis.zrange(rgSetKey("rg_default"), 0, -1)).doesNotContain("s2");
+            assertThat(redis.zrange(accountSetKey("rg_default", "spark", "dave"), 0, -1)).isEmpty();
+            assertThat(redis.zrange(rgSetKey("rg_default", "spark"), 0, -1)).doesNotContain("s2");
         });
     }
 
@@ -717,7 +787,7 @@ class TestRedisQuotaManager
             AcquireResult zero = manager.acquireSlot("p3", groupAccount1d(0L), "alice", BI_TRINO, null, 0, "cpu");
             assertThat(zero.reason()).isEqualTo("ACCOUNT_CPU_1D");
             assertThat(zero.daysUntilFree()).isZero();
-            assertThat(redis.zcard(rgSetKey("rg_default"))).isZero();
+            assertThat(redis.zcard(rgSetKey("rg_default", "trino"))).isZero();
 
             // Extension databases are not metered
             assertThat(manager.acquireSlot("p4", groupAccount1d(0L), "alice", null, null, 0, "none").admitted()).isTrue();
@@ -732,8 +802,8 @@ class TestRedisQuotaManager
             manager.acquireSlot("p1", group(10, 3, null), "alice", BI_TRINO, null, 0, "cpu");
             redis.setex(tombstoneKey("q1"), 60, "1");
             manager.bindSlot("p1", "q1");
-            assertThat(redis.zcard(rgSetKey("rg_default"))).isZero();
-            assertThat(redis.zcard(accountSetKey("rg_default", "alice"))).isZero();
+            assertThat(redis.zcard(rgSetKey("rg_default", "trino"))).isZero();
+            assertThat(redis.zcard(accountSetKey("rg_default", "trino", "alice"))).isZero();
             assertThat(redis.zcard(tenantSetKey("bi", "trino"))).isZero();
             assertThat(redis.exists(slotKey("q1", false))).isFalse();
         });
@@ -746,14 +816,15 @@ class TestRedisQuotaManager
             manager.acquireSlot("p1", group(10, 3, null), "alice", BI_TRINO, null, 0, "cpu");
             manager.bindSlot("p1", "q1");
             // What the meter does on the COMPLETED record: take the slot record, then remove the member from what it names
-            assertThat(redis.hmget(slotKey("q1", false), "rg", "acct", "tenant", "engine")).containsExactly("rg_default", "alice", "bi", "trino");
+            assertThat(redis.hmget(slotKey("q1", false), "rg", "acct", "tenant", "engine", "rgEngine"))
+                    .containsExactly("rg_default", "alice", "bi", "trino", "trino");
             redis.del(slotKey("q1", false));
-            redis.zrem(rgSetKey("rg_default"), "q1");
-            redis.zrem(accountSetKey("rg_default", "alice"), "q1");
+            redis.zrem(rgSetKey("rg_default", "trino"), "q1");
+            redis.zrem(accountSetKey("rg_default", "trino", "alice"), "q1");
             redis.zrem(tenantSetKey("bi", "trino"), "q1");
 
             manager.renewSlotDebounced("q1");
-            assertThat(redis.zcard(rgSetKey("rg_default"))).isZero();
+            assertThat(redis.zcard(rgSetKey("rg_default", "trino"))).isZero();
             assertThat(redis.zcard(tenantSetKey("bi", "trino"))).isZero();
             assertThat(manager.releaseSlot("q1", false)).isFalse();
         });
@@ -922,6 +993,106 @@ class TestRedisQuotaManager
             });
             assertThatThrownBy(() -> RedisQuotaManager.resetUsage(lost, keys, "", 1)).isInstanceOf(RedisQuotaManager.ResetUnconfirmedException.class);
             assertThat(redis.get(keys.getFirst())).isEqualTo("3");
+        });
+    }
+
+    @Test
+    void perEngineResourceGroupConcurrencyIsIsolatedAndReportedInQueryUsage()
+    {
+        withRedis(redis -> {
+            ResourceGroupMeta rg = new ResourceGroupMeta(
+                    "rg_default",
+                    "bi",
+                    true,
+                    10,
+                    4,
+                    null,
+                    null,
+                    null,
+                    null,
+                    null,
+                    null,
+                    null,
+                    null,
+                    null,
+                    null,
+                    null,
+                    null,
+                    null,
+                    "adhoc",
+                    "pool-a",
+                    1,
+                    1,
+                    2,
+                    1,
+                    3,
+                    2);
+
+            // Trino hits its RG concurrency cap of 1
+            assertThat(manager.acquireSlot("pt1", rg, "alice", BI_TRINO, null, 0, "cpu").admitted()).isTrue();
+            AcquireResult trinoFull = manager.acquireSlot("pt2", rg, "bob", BI_TRINO, null, 0, "cpu");
+            assertThat(trinoFull.admitted()).isFalse();
+            assertThat(trinoFull.reason()).isEqualTo("CONCURRENCY_GROUP");
+            assertThat(trinoFull.current()).isEqualTo(1);
+            assertThat(trinoFull.limit()).isEqualTo(1);
+
+            // Spark is NOT blocked by Trino being full, and enforces its own per-account (1) and group (2) caps
+            assertThat(manager.acquireSlot("ps1", rg, "alice", BI_SPARK, "pool-a", 10, "spark").admitted()).isTrue();
+            AcquireResult sparkAcctFull = manager.acquireSlot("ps2", rg, "alice", BI_SPARK, "pool-a", 10, "spark");
+            assertThat(sparkAcctFull.admitted()).isFalse();
+            assertThat(sparkAcctFull.reason()).isEqualTo("CONCURRENCY_ACCOUNT");
+            assertThat(sparkAcctFull.current()).isEqualTo(1);
+            assertThat(sparkAcctFull.limit()).isEqualTo(1);
+            assertThat(manager.acquireSlot("ps3", rg, "bob", BI_SPARK, "pool-a", 10, "spark").admitted()).isTrue();
+            AcquireResult sparkGroupFull = manager.acquireSlot("ps4", rg, "carol", BI_SPARK, "pool-a", 10, "spark");
+            assertThat(sparkGroupFull.admitted()).isFalse();
+            assertThat(sparkGroupFull.reason()).isEqualTo("CONCURRENCY_GROUP");
+            assertThat(sparkGroupFull.current()).isEqualTo(2);
+            assertThat(sparkGroupFull.limit()).isEqualTo(2);
+
+            // DB proxy is NOT blocked by Trino or Spark being full, and enforces its own caps (3 group, 2 per-account)
+            assertThat(manager.acquireSlot("pd1", rg, "alice", null, null, 0, "none").admitted()).isTrue();
+            assertThat(manager.acquireSlot("pd2", rg, "alice", null, null, 0, "none").admitted()).isTrue();
+            AcquireResult dbAcctFull = manager.acquireSlot("pd3", rg, "alice", null, null, 0, "none");
+            assertThat(dbAcctFull.admitted()).isFalse();
+            assertThat(dbAcctFull.reason()).isEqualTo("CONCURRENCY_ACCOUNT");
+            assertThat(dbAcctFull.current()).isEqualTo(2);
+            assertThat(dbAcctFull.limit()).isEqualTo(2);
+
+            // Simulate a rolling-upgrade pre-existing legacy slot and an expired legacy entry
+            long now = Instant.now().getEpochSecond();
+            redis.zadd(rgSetKey("rg_default"), (double) (now + 300), "q_legacy");
+            redis.zadd(rgSetKey("rg_default"), (double) (now - 10), "q_expired");
+            redis.zadd(accountSetKey("rg_default", "alice"), (double) (now + 300), "q_legacy");
+            redis.zadd(accountSetKey("rg_default", "alice"), (double) (now - 10), "q_expired");
+
+            Map<String, Object> usage = manager.queryUsage("rg_default", "alice", null, rg);
+            assertThat(usage)
+                    .containsEntry("trinoGroupConcurrency", 1L)
+                    .containsEntry("sparkGroupConcurrency", 2L)
+                    .containsEntry("dbGroupConcurrency", 2L)
+                    .containsEntry("groupConcurrency", 6L)
+                    .containsEntry("trinoGroupConcurrencyLimit", 1)
+                    .containsEntry("sparkGroupConcurrencyLimit", 2)
+                    .containsEntry("dbGroupConcurrencyLimit", 3)
+                    .containsEntry("groupConcurrencyLimit", 10)
+                    .containsEntry("trinoAccountConcurrency", 1L)
+                    .containsEntry("sparkAccountConcurrency", 1L)
+                    .containsEntry("dbAccountConcurrency", 2L)
+                    .containsEntry("accountConcurrency", 5L)
+                    .containsEntry("trinoAccountConcurrencyLimit", 1)
+                    .containsEntry("sparkAccountConcurrencyLimit", 1)
+                    .containsEntry("dbAccountConcurrencyLimit", 2);
+            @SuppressWarnings("unchecked")
+            List<String> activeIds = (List<String>) usage.get("activeQueryIds");
+            assertThat(activeIds).containsExactlyInAnyOrder("pt1", "ps1", "ps3", "pd1", "pd2", "q_legacy");
+
+            // Bind and release the Trino slot: Trino opens again while Spark and DB stay active
+            manager.bindSlot("pt1", "qt1");
+            assertThat(manager.releaseSlot("qt1", false)).isTrue();
+            assertThat(manager.acquireSlot("pt3", rg, "bob", BI_TRINO, null, 0, "cpu").admitted()).isTrue();
+            assertThat(redis.zcard(rgSetKey("rg_default", "spark"))).isEqualTo(2);
+            assertThat(redis.zcard(rgSetKey("rg_default", "db"))).isEqualTo(2);
         });
     }
 

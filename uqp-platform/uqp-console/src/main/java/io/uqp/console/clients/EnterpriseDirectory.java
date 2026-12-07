@@ -2,13 +2,13 @@ package io.uqp.console.clients;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import io.uqp.console.http.Json;
+import io.uqp.console.http.SafeOutboundHttp;
 
 import java.io.IOException;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
-import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.LinkedHashSet;
@@ -23,6 +23,7 @@ import java.util.Set;
 public final class EnterpriseDirectory
 {
     private static final Duration TIMEOUT = Duration.ofSeconds(3);
+    static final int MAX_RESPONSE_BYTES = 256 * 1024;
 
     private final String hrUrl;
     private final String authzUrl;
@@ -42,6 +43,7 @@ public final class EnterpriseDirectory
         if (authzUrl.isEmpty()) {
             throw new IOException("permission center URL is not configured");
         }
+        checkSafeSegment(account);
         HttpResponse<String> response = get(authzUrl + "/accounts/" + GatewayClient.encode(account) + "/data-roles");
         if (response.statusCode() != 200) {
             throw new IOException("permission center returned HTTP " + response.statusCode());
@@ -61,6 +63,7 @@ public final class EnterpriseDirectory
         if (hrUrl.isEmpty()) {
             throw new IOException("HR URL is not configured");
         }
+        checkSafeSegment(account);
         HttpResponse<String> response = get(hrUrl + "/employees/" + GatewayClient.encode(account));
         if (response.statusCode() == 404) {
             return Optional.empty();
@@ -76,12 +79,24 @@ public final class EnterpriseDirectory
         return Optional.of(path);
     }
 
+    private static void checkSafeSegment(String account)
+            throws IOException
+    {
+        if (account == null || account.isBlank()) {
+            throw new IOException("account is blank");
+        }
+        String trimmed = account.trim();
+        if (".".equals(trimmed) || "..".equals(trimmed) || trimmed.indexOf('/') >= 0 || trimmed.indexOf('\\') >= 0) {
+            throw new IOException("invalid account path segment");
+        }
+    }
+
     private HttpResponse<String> get(String url)
             throws IOException
     {
         HttpRequest request = HttpRequest.newBuilder(URI.create(url)).timeout(TIMEOUT).GET().build();
         try {
-            return http.send(request, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+            return http.send(request, SafeOutboundHttp.boundedString(MAX_RESPONSE_BYTES));
         }
         catch (InterruptedException e) {
             Thread.currentThread().interrupt();

@@ -82,10 +82,11 @@ class AdapterMetricsTest
                 finally {
                     emitRow.countDown();
                 }
-                assertEquals(200, t.call("GET", (String) first.get("nextUri")).statusCode());
                 await(() -> t.adapter.inFlight() == 0, "driver exited and audit record reached the producer");
                 assertTrue(kafka.errorNext(new TimeoutException("delivery failed")));
+                // Unread buffered rows occupy the cache and reject new submits with result_cache 429
                 assertEquals(429, t.submit("another", Map.of("X-Uqp-Data-Source", "unregistered_label")).statusCode());
+                assertEquals(200, t.call("GET", (String) first.get("nextUri")).statusCode());
 
                 t.adapter.drain();
                 var ready = t.call("GET", "/readyz");

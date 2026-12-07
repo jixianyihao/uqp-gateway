@@ -334,6 +334,7 @@ public final class RuleHandler
         JsonNode body = req.json();
         PreviewInput in = Validation.bind(body, PreviewInput.class);
         String account = in.account();
+        Validation.requireSafeAccount("account", account);
         String requestedWorkload = in.workload() == null ? null : in.workload().toUpperCase(Locale.ROOT);
         String dataSource = in.dataSource();
         Instant at = parseAt(body.get("at"), dayOffset, clock);
@@ -394,7 +395,7 @@ public final class RuleHandler
         String tenant = TenantResolver.resolve(facts.tenancy(), account, service, deptPath);
         ConsoleUser user = req.user();
         if (!user.canSee(tenant)) {
-            throw ApiException.forbidden("NOT_YOUR_TENANT", account + " 属于租户 " + tenant + "，你不是它的管理员，不能试算它的查询");
+            throw ApiException.forbidden("NOT_YOUR_TENANT", "你无权试算该账号的查询分组");
         }
         TenantView view = ResourceGroupMatcher.ofTenant(tenant, facts.rules().rules(), facts.groups());
         Match match = ResourceGroupMatcher.match(view.rules(), view.groups(), facts.overrides(),
