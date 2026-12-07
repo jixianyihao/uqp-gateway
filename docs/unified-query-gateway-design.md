@@ -2,7 +2,7 @@
 
 ## 0 总体架构与运行基线
 
-分析网关为 Trino、Spark、MySQL、Doris 和 ClickHouse 提供统一的 Trino 协议入口。网关复用 Trino Gateway 的选路和转发，在独立插件中执行认证、授权、租户配额与路由护栏。在线入口使用相同网关镜像，以 Console 授权快照服务只读请求。[产品与治理边界](concepts.md#product-scope)
+人工查询、调度作业和智能体都通过统一查询网关 `uqp-gateway` 提交标准 Trino 协议请求。网关验证身份和表权限，按租户匹配资源组，再把查询送到相应的引擎或 DB Proxy。[产品与治理边界](concepts.md#product-scope)
 
 <a id="architecture-overview"></a>
 
@@ -10,34 +10,17 @@
 
 ```mermaid
 flowchart LR
-  subgraph L1["L1 · 客户端接入"]
-    U["分析查询客户端<br/>bd-cli / JDBC / BI / 调度 / Agent"]
-    S["在线服务账号"]
-  end
-  subgraph L2["L2 · 统一查询网关"]
-    GW["分析网关<br/>uqp-gateway"]
-    SG["在线网关<br/>uqp-gateway-serving"]
-  end
-  subgraph L3["L3 · Proxy 组（零 Redis）"]
-    SPA["Spark Proxy<br/>uqp-spark-adapter"]
-    DBA["分析 DB Proxy<br/>uqp-db-adapter-analytic"]
-    RO["只读 DB Proxy<br/>uqp-db-adapter-serving"]
-  end
-  subgraph L4["L4 · 现场已有的计算引擎与数据源"]
-    TR["Trino Engine"]
-    SCS["Spark Engine<br/>(Spark Connect)"]
-    DB1[("直连业务库<br/>MySQL / ClickHouse / Doris")]
-  end
-  U --> GW
-  S --> SG
-  SG --> TR
-  SG --> RO --> DB1
-  GW --> TR
-  GW --> SPA --> SCS
-  GW --> DBA --> DB1
+  U["人工查询 / 调度作业 / 智能体"] -->|标准 Trino 协议| GW["统一查询网关<br/>uqp-gateway"]
+  GW -->|Trino 路由组| TR["Trino Engine"]
+  GW -->|资源组指定 Spark Engine| SPA["Spark Proxy"]
+  SPA -->|Spark Connect| SCS["Spark Engine"]
+  GW -->|数据源绑定 DB Proxy| DBA["DB Proxy"]
+  DBA --> DB1[("MySQL / ClickHouse / Doris")]
 ```
 
-`SHOW CATALOGS` 返回 `Catalog`、`Engine` 两列。客户端用 `USE catalog.schema` 切换。在分析入口，资源组决定 Trino 路由组和 Spark Engine，数据源绑定具体 DB Proxy。在线只读入口从授权快照选择 Trino 或直连库，使用独立的服务账号和只读凭据。
+`SHOW CATALOGS` 返回 `Catalog`、`Engine` 两列。客户端用 `USE catalog.schema` 切换当前 catalog 和 schema。
+
+服务端应用需要独立只读入口时，可在控制台的高级选项中开通。[开通步骤](console-user-manual.md#optional-serving-setup) · [在线只读协议与快照](#serving-readonly)
 
 ```mermaid
 flowchart LR
@@ -59,7 +42,7 @@ flowchart LR
   end
   G -->|热加载治理配置| PG
   CON -->|HTTPS 8443 管理接口| G
-  SG["在线网关"] -->|HTTPS 8443 拉取授权快照| CON
+  SG["独立在线只读入口（可选）"] -.->|HTTPS 8443 拉取授权快照| CON
   DBA["DB Proxy"] -->|HTTPS 8443 按数据源和用途取凭据| CON
   TR["Trino Engine"] -->|读取保护上限| RG
 ```
@@ -304,7 +287,11 @@ sequenceDiagram
 | **路由与匹配** | `ResourceGroupMatcher` 按快照引用预索引租户规则（含预解析时间窗）、默认组与临时提额；动态 Trino 路由在 `OFF` 时零拷贝短路；在线入口按快照引用缓存单 Trino 协调器检查。 |
 | **翻页与透传** | 分页路径经单遍扫描校验并提取 `queryId`，使用固定大小的缓冲区转发页，并按查询号对续租节流。 |
 
+<a id="serving-readonly"></a>
+
 ### 2.7 在线模式的只读查询与快照
+
+生产 Helm 默认部署在线网关和在线 DB Proxy，各 2 个副本。业务接入时还需给在线服务账号单独授权数据源。[生产副本配置](../uqp-platform/deploy/k8s-production/chart/values.yaml)
 
 在线网关默认服务标准 Trino 协议。提交时用本地授权快照校验 `SERVING` 账号、吊销状态、来源网段和账号获准的 `cid`。标准协议从 `X-Uqp-Data-Source` 或 `c<cid>` 形式的 catalog 识别数据源。在线请求不占分析配额，也不调用配置库、HR、表权限或外部 SQL 解析服务。
 
