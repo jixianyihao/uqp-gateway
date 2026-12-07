@@ -1,6 +1,6 @@
 # UQP 文档目录
 
-生产安装从 Helm 手册开始。应用由 UQP 发布，公共服务由现场团队提供，租户 Spark Connect 池单独配置。[Helm 安装、升级与回滚](../uqp-platform/deploy/k8s-production/README.md#helm-发布)
+生产侧安装 UQP 应用与 Redis Sentinel。其余公共服务和查询引擎由现场提供，应用团队配置连接与权限。[Helm 安装、升级与回滚](../uqp-platform/deploy/k8s-production/README.md#helm-发布)
 
 ## 入门
 
@@ -15,26 +15,29 @@
 | 概念、全链路查询与治理流程、分层限额、角色权限及已生效 vs 仅声明清单（术语唯一出处） | [概念与流程框架（术语唯一出处）](concepts.md) |
 | 平台业务目标、角色边界、租户隔离与配额、Trino 原生路由复用、审批闭环与控制台信息架构 | [需求与控制台产品说明](requirements.md) |
 | 组件分层、在线查询链路、Proxy 组粘滞寻址与异步计量流向 | [架构与查询链路](architecture/README.md) |
-| 身份与安全边界、零 K8s RBAC 控制面、Trino 路由护栏、故障降级与企业 SPI 设计原则 | [概要设计（HLD）](unified-query-gateway-hld.md) |
-| 接口契约、双模式配置、Redis Lua 脚本、V1–V9 数据表、分页协议与各模块实现规约 | [详细设计（LLD）](unified-query-gateway-lld.md) |
+| 网关设计决策与实现，包括身份边界、请求与分页协议、路由、配额与计量、企业 SPI、数据模型和故障恢复 | [UQP 系统设计](unified-query-gateway-design.md) |
 
 ## 生产部署
 
 | 工作 | 执行入口 |
 | --- | --- |
-| 生产总览、离线内网迁移、全量 Secret/ConfigMap 清单、企业工号对接、Helm 发布、容量监控与上线验收 | [UQP 生产部署与企业接入手册](production-deployment.md) |
-| 离线打包、Helm Chart 渲染细节、Adapter 迁移与历史验证记录 | [Kubernetes 应用发布手册](../uqp-platform/deploy/k8s-production/README.md) |
+| 现场依赖与凭据清单、企业工号对接、容量监控与上线验收 | [生产部署与企业接入手册](production-deployment.md) |
+| 生产 Helm 安装、升级与回滚，离线制作和校验交付包，Adapter 迁移、Redis 切主与业务验收 | [Kubernetes 应用发布手册](../uqp-platform/deploy/k8s-production/README.md) |
 | 无 PVC 1 主 2 从 Redis Sentinel 生产部署、切主与全量重建 | [Redis Sentinel 生产部署与恢复](redis-sentinel-production.md) |
 | 对接企业内网 SSO / HR / 权限中心（统一工号）、SPI 替换与租户接入 | [企业身份、权限中心与工号集成](production-deployment.md#4-企业身份权限中心与工号集成) |
-| 部署租户专属 Spark Engine（Spark Connect 4.3.0）、TLS/Token、Iceberg/S3 与 CPU 采集 | [租户专属 Spark Engine 部署](production-deployment.md#6-租户专属-spark-enginespark-connect-430部署) |
+| 登记已有 Spark Connect 池、核对连接凭据及按租户验证查询 | [接入外部 Spark Connect](production-deployment.md#external-spark) |
 | 按租户部署独占网关与双向门禁验收 | [按租户部署独占网关](production-deployment.md#按租户部署独占网关分析入口--在线入口) |
 
 ## 运维与开发
 
 | 工作 | 执行入口 |
 | --- | --- |
-| 本机搭建 Docker Desktop Kubernetes，构建、部署、运行端到端测试，初始化演示租户 | [本机部署与安全手册](../uqp-platform/deploy/k8s-local/README.md) |
-| 查找模块源码、运行单测、登录 Console、轮换密钥和排查常见故障 | [开发与运维指南](../uqp-platform/README.md) |
+| 本机搭建 Docker Desktop Kubernetes、端到端测试、演示租户、登录、凭据轮换与排障 | [本机运行手册](../uqp-platform/deploy/k8s-local/README.md) |
+| 查找 UQP 模块源码并运行单元测试 | [开发指南](../uqp-platform/README.md) |
 | 获取各引擎输入、输出与 CPU 的字段口径，部署 Kafka → Iceberg 归档，恢复 checkpoint 或补录原生指标 | [历史用量与恢复手册](../uqp-platform/deploy/usage-archive/README.md) |
 | 为目标 Spark 版本构建并加载 Driver listener，检查对应 Kafka 客户端依赖 | [Spark stage CPU listener 构建说明](../uqp-platform/uqp-spark-stage-listener/README.md) |
 | 维护启用了独立收据的环境，检查 HTTPS 接收器权限、S3 保留与容量 | [独立收据接收器](../uqp-platform/deploy/usage-archive/receipts/README.md) |
+
+## 上游 Trino Gateway
+
+英文站点面向独立运行的 Trino Gateway，包含上游网关 Chart、Web UI 和历史会议材料。UQP 的企业 Console、整套平台安装和升级使用本页的产品手册。[上游文档入口](../trino-gateway/docs/index.md) · [上游 Web UI 开发](../trino-gateway/docs/development.md#web-ui) · [会议资料](../trino-gateway/docs/resources.md)

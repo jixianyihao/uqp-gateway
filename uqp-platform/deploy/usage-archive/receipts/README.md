@@ -1,6 +1,6 @@
 # 用量收据接收器
 
-这是可选的内网服务。Trino HTTP listener、Spark Proxy（`uqp-spark-adapter`）和三种数据库的 DB Proxy（`uqp-db-adapter`）可以把完成事件直接发到这里。接收器与归档作业使用同一套规则，保留查询 ID、身份维度、状态、已报告的资源指标、配额用量和结束时间。接入示例见[归档部署说明](../README.md)。
+这是可选的内网服务。Trino HTTP listener、Spark Proxy（`uqp-spark-adapter`）和三种数据库的 DB Proxy（`uqp-db-adapter`）可以把完成事件直接发到这里。接收器与归档作业使用同一套规则，保留查询 ID、身份维度、状态、已报告的资源指标、配额用量和结束时间。接入 Adapter 和 Trino 两类生产者的配置见[启用独立收据](../README.md#启用-kafka-故障时的独立收据)。
 
 ## 部署和权限
 
@@ -9,7 +9,7 @@
 | 配置 | 现场值 |
 |---|---|
 | ConfigMap `uqp-usage-receipts` | 设置桶、前缀、稳定的 `UQP_RECEIPT_SOURCE_ID`、S3 区域和 HTTPS endpoint。归档作业使用同一个 source-id，并读取 `s3a://<bucket>/<prefix>/<source-id>/`。 |
-| Secret `uqp-usage-receipt-tokens` | `trino.token` 和 `adapter.token` 各用一个至少 32 字符的独立随机值。每个发送方只拿自己的值。接收器启动时读取，轮换时协调两端发布并监控 401。 |
+| Secret `uqp-usage-receipt-tokens` | `trino.token` 和 `adapter.token` 各用一个由至少 32 个可打印 ASCII 字符组成的独立随机值。每个发送方只拿自己的值。接收器启动时读取，轮换时协调两端发布并监控 401。 |
 | ConfigMap `uqp-usage-receipt-s3-ca` | 将 S3 私有 CA 链的 PEM 放在 `ca.crt`，由 `AWS_CA_BUNDLE` 指向。使用系统公共 CA 时可同时移除该挂载和变量。 |
 | S3 身份 | 优先给清单中同名 ServiceAccount 绑定站点的工作负载身份，并按供应商要求投射专用令牌。使用 AK/SK 时，提供可选的 `uqp-usage-receipt-s3` Secret，键为 `AWS_ACCESS_KEY_ID`、`AWS_SECRET_ACCESS_KEY`，临时凭据另加 `AWS_SESSION_TOKEN`。 |
 

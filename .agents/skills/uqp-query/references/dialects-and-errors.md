@@ -30,13 +30,13 @@
 | `BD_CLI_CONFIG` | 指定配置文件路径（优先于 `$BD_CLI_HOME/config` 与 `~/.trino_config`） |
 | `BD_CLI_SERVER` | UQP 分析网关 HTTPS 地址 |
 | `BD_CLI_TOKEN` | 访问 Token（个人 SSO Token 或服务账号 Token） |
-| `BD_CLI_CA_FILE` | 额外信任的 PEM CA 文件路径（默认自动加载内置 CA 及 `/etc/uqp/ca/ca.crt`） |
+| `BD_CLI_CA_FILE` | 指向现场 PEM CA 文件，与 JVM 默认信任库合用。省略时会读取已存在的 `/etc/uqp/ca/ca.crt`。生产发布的 JAR 不内置平台 CA，本地构建可以嵌入开发 CA。显式传入 `--truststore-path` 或 `--use-system-truststore` 时使用所选信任库。 |
 | `BD_CLI_MAX_SPILL_BYTES` | `--agent` 结果溢写文件上限（默认 `16 MiB`，超限时自动取消查询并置 `rowCount: null`） |
 
 ### 常用查询选项
 | 选项 | 说明 |
 | --- | --- |
-| `--agent` | Agent 模式：强制只读、JSON 输出、无进度条、默认 200 行 / 单格 500 字 / 64KB、超限溢写 `$BD_CLI_HOME/tmp/<queryId>.jsonl`、末行输出 JSON 摘要 |
+| `--agent` | 发送只读请求头，source 为 `bd-cli-agent`，以 JSONL 输出并在末行附上摘要。默认最多展示 200 行、单文本单元格 500 字符、标准输出 65,536 字节。超过展示上限时将结果溢写至 `$BD_CLI_HOME/tmp/<queryId>.jsonl`（权限 `0600`，保留 24 小时），并受 `BD_CLI_MAX_SPILL_BYTES` 约束。 |
 | `--cid <cid>` | 按数据源编号选 catalog（不可与 `--catalog` 同时用） |
 | `--schema <db>` | 指定默认库/schema |
 | `--read-only` | 强制只读（`--agent` 已自动开启） |
@@ -45,6 +45,12 @@
 | `--max-output-bytes <n>` | 覆盖 stdout 字节上限（`0` 不限，`--agent` 默认 `65536`） |
 | `--output-file <path>` | 将完整结果另存到指定文件（触达 stdout 上限时不取消查询） |
 | `--session-id <id>` | 作为 `X-Trino-Client-Info` 发送并记入本地历史 |
+
+### JSON 结果中的列名和类型
+
+每条结果行写成一个 JSON 对象。遇到重复列名时保留第一次出现的名称，后续列从 `_2` 起选择尚未被原查询占用的后缀。例如 `id, id, id_2` 输出为 `id, id_3, id_2`。
+
+Trino `ARRAY` 和 `ROW` 按位置写成 JSON 数组。`MAP` 的键全是标量时写成 JSON 对象。任一键是数组、行或映射时，整个 `MAP` 写成 `[[键, 值], ...]`。这套规则同样适用于 `outputFile` 指向的完整结果文件。
 
 ### 子命令速查（选项一律写在子命令后）
 - `bd-cli catalogs --output-format JSON`

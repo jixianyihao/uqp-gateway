@@ -409,7 +409,10 @@ public final class ApprovalHandler
                 tenantHandler.update(h, user, tenant, tenantPatch);
                 boolean dedicated = "DEDICATED".equalsIgnoreCase(targetMode);
                 String note = dedicated
-                        ? "已更新隔离策略 " + dim + " → " + targetMode + "，待运维按 Helm / GitOps 交付独占池并在本单标记已交付"
+                        ? "已更新隔离策略 " + dim + " → " + targetMode + "。"
+                                + ("trino".equals(dim) || "spark".equals(dim)
+                                        ? "请联系引擎提供方交付独占资源，在控制台登记并验证接入后确认交付。"
+                                        : "请通过 Helm / GitOps 部署 UQP 独占网关或 Proxy，验证入口后确认交付。")
                         : "已更新隔离策略 " + dim + " → " + targetMode;
                 return new ApplyOutcome(note, dedicated);
             }
@@ -428,9 +431,11 @@ public final class ApprovalHandler
                         protectionHandler.saveSparkPool(h, user, poolBody);
                         return new ApplyOutcome("已更新 Spark Engine " + targetName + " 总并发上限为 " + maxConc, false);
                     }
-                    return new ApplyOutcome("Spark Engine " + targetName + " 尚未登记，扩容申请已批准，待运维按 Helm 流程交付并登记后标记已交付", true);
+                    return new ApplyOutcome("Spark Engine " + targetName + " 尚未登记。扩容申请已批准，请联系引擎提供方交付资源，在控制台登记并验证接入后确认交付。", true);
                 }
-                return new ApplyOutcome("扩容申请已批准，待运维按 Helm values 流程完成交付后在本单标记已交付（Console 保持零 K8s RBAC 边界）", true);
+                return new ApplyOutcome("DB_ADAPTER".equals(engine)
+                        ? "扩容申请已批准。请通过 Helm / GitOps 调整 UQP DB Proxy 容量，验证后确认交付。"
+                        : "扩容申请已批准。请联系引擎提供方调整容量，核对控制台资源登记并验证接入后确认交付。", true);
             }
             default -> throw ApiException.invalid("kind", "不支持的申请类型：" + kind);
         }

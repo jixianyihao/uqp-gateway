@@ -57,7 +57,8 @@ public final class RedisPools
             throw new IllegalArgumentException("Invalid Redis role URI");
         }
         boolean tls = JedisURIHelper.isRedisSSLScheme(uri);
-        SSLSocketFactory socketFactory = tls ? readTrustBundle(env.get("UQP_REDIS_CA_FILE")) : null;
+        String caFile = env.get("UQP_REDIS_CA_FILE");
+        SSLSocketFactory socketFactory = tls ? readTrustBundle(caFile) : null;
         JedisClientConfig data;
         try {
             data = client(timeoutMillis, tls, socketFactory)
@@ -75,10 +76,18 @@ public final class RedisPools
         if (nodes.isEmpty()) {
             return new JedisPool(limits, JedisURIHelper.getHostAndPort(uri), data);
         }
+        if (!tls && caFile != null && !caFile.isBlank()) {
+            throw new IllegalArgumentException("UQP_REDIS_CA_FILE requires a rediss URI");
+        }
+        String sentinelUser = credential(env.get("UQP_REDIS_SENTINEL_USER"));
+        String sentinelPassword = credential(env.get("UQP_REDIS_SENTINEL_PASSWORD"));
+        if (sentinelUser != null && sentinelPassword == null) {
+            throw new IllegalArgumentException("A Sentinel ACL user requires UQP_REDIS_SENTINEL_PASSWORD");
+        }
         String master = env.getOrDefault("UQP_REDIS_SENTINEL_MASTER", "").trim();
         JedisClientConfig sentinel = client(timeoutMillis, tls, socketFactory)
-                .user(credential(env.get("UQP_REDIS_SENTINEL_USER")))
-                .password(credential(env.get("UQP_REDIS_SENTINEL_PASSWORD")))
+                .user(sentinelUser)
+                .password(sentinelPassword)
                 .build();
         return new JedisSentinelPool(master.isEmpty() ? "mymaster" : master, sentinelNodes(nodes), limits, data, sentinel);
     }

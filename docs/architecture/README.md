@@ -1,6 +1,6 @@
 # UQP 架构与查询链路
 
-客户端以标准 Trino 协议访问统一查询网关（`uqp-gateway`）。网关根据 `cid` 或 catalog 选择执行端，统一完成身份认证、表级权限、租户与资源组治理、配额限流与流式转发。下文说明当前发布清单和代码的行为。概念、术语与全链路治理流程以[概念与流程框架（术语唯一出处）](../concepts.md)为准；需求、设计原则和接口规约分别保留在[需求说明](../requirements.md)、[概要设计](../unified-query-gateway-hld.md)和[详细设计](../unified-query-gateway-lld.md)。
+客户端通过标准 Trino 协议访问统一查询网关。网关根据 `cid` 或 catalog 选择执行端，完成身份与表权限检查、租户配额控制和流式转发。本文给出运行组件和调用时序。业务目标见[需求说明](../requirements.md)，治理术语见[概念与流程](../concepts.md)，接口和故障行为见[系统设计](../unified-query-gateway-design.md)。
 
 ## 微服务分层架构（数据面与控制面分离）
 
@@ -18,7 +18,7 @@ flowchart LR
     SPA["Spark Proxy<br/>uqp-spark-adapter"]
     DBA["DB Proxy<br/>uqp-db-adapter"]
   end
-  subgraph L4["L4 · 计算引擎与数据源"]
+  subgraph L4["L4 · 现场已有的计算引擎与数据源"]
     TR["Trino Engine"]
     SCS["Spark Engine<br/>(Spark Connect)"]
     DB1[("直连业务库<br/>MySQL / ClickHouse / Doris")]
@@ -123,11 +123,9 @@ sequenceDiagram
 ```
 
 - **元数据。** 网关直接应答 `SHOW CATALOGS` 和 `USE`。识别为纯元数据的 `SHOW`、`DESCRIBE`、`information_schema` 和 `system.jdbc` 等探测可跳过业务表授权及并发占位。
-- **配额和权限。** 缺少表权限时返回 403，权限服务不可用且无有效授权缓存时返回 503。分析查询先使用租户共享额度，包括账号留空的临时额外并发。共享已满时，有具名授权的账号可以使用自己的专属名额。可用名额耗尽返回 429。启用过此授权的租户和引擎无法确认 Redis 占位时返回 503，其余分析查询沿用配额故障降级策略。[配置和发布顺序](../production-deployment.md#给租户或指定账号临时增加并发)
+- **配额和权限。** 缺少表权限返回 403，权限服务不可用且无有效授权缓存时返回 503。查询先使用租户共享额度，再按账号匹配额外并发，额度用尽返回 429。生产配置下，网关获得至少一个 Redis 副本对占位写入的确认后才放行，需要占位且无法确认的新查询返回 503。[配额与临时提额](../concepts.md#7-提额与审批) · [Redis 故障与恢复](../redis-sentinel-production.md)
 - **转发身份。** 网关清除客户端提供的内部路由头，覆盖平台标签和上限，签发含账号的下游 JWT。Proxy 组验证签名。Trino Engine 需要现场配置转发验签。Spark Engine（Spark Connect）另以池 token、TLS 和网络策略限制可访问的 Spark Proxy。
-- **分页和配额释放。** 网关查看分页 JSON 正文起始至多 4 KiB，判断有无 `nextUri` 并流式转发。每个网关实例会对同一查询的成功续租去重 55 秒，减少连续翻页时的 Redis 请求。未能及时释放的占位还可由完成事件清理。
-- **查询归属。** Spark Proxy 和 DB Proxy 在签发查询号时直接嵌入进程本次启动标识 `bootId` 与组标识 `groupSlug`（`uqpa<bootId><nonce>z<groupSlug>z`），不写 Redis。分析网关和在线网关凭查询号内的 `bootId` 与 `groupSlug`，通过已配置 Proxy 组的 Headless DNS 和实例 `/livez` 定位原进程，取页或取消都回到原实例。对从未见过的新 Pod `bootId`，网关保留 8 秒 DNS 传播宽限期（期间返回可重试的 `503`），避免滚动扩容时误判 `410`。旧版查询号在迁移期间沿原组和副本序号路径取页。
-- **结果与故障。** JDBC 连接和结果集、Spark Connect 的客户端会话和结果迭代器、有界行缓冲以及可重试的最近一页都留在执行进程。原进程丢失后，平台结束该查询的取页，客户端判断 SQL 可安全再执行时才重新提交。网关和 Proxy 组均不自动重跑 SQL。 [会话实现](../../uqp-platform/uqp-adapter/src/main/java/io/uqp/adapter/QuerySession.java) · [生产副本与维护](../../uqp-platform/deploy/k8s-production/README.md#副本与维护)
+- **取页、取消和释放。** 网关把分页和取消请求交回原执行端，流式转发结果并续租占位。遇到终态或取消时释放占位，完成事件可兜底清理。Spark 和 DB Proxy 的游标、会话与可重试页保存在执行进程内。该进程退出时，客户端根据 SQL 判断能否重新提交。[查询归属协议与失败状态](../unified-query-gateway-design.md#proxy-page-ownership) · [生产副本与维护](../../uqp-platform/deploy/k8s-production/README.md#副本与维护)
 
 <a id="在线入口查询链路uqp-gateway-serving"></a>
 <details>
@@ -137,7 +135,7 @@ sequenceDiagram
 
 - 在线网关约每 30 秒向 Console 拉取只读快照并在本地缓存（默认每 Pod 分配 64 MiB `emptyDir`，支持 Helm `servingSnapshotCache` 挂载持久化 PVC）。
 - 仅校验 `SERVING` 服务账号 JWT、独占网关门禁（若启用）、CID 白名单与词法只读硬拦截，应用全局直连库保护规则后签名转发并异步审计；不连配置库与 Redis，跳过租户/资源组配额与占位。
-- 与主查询链路复用相同的 `queryId`（`bootId` + `groupSlug`）及 Headless `/livez` 粘滞路由规则。管理台对应配置均收口在各页面「高级选项」折叠区。[网络与缓存](../../uqp-platform/deploy/k8s-production/README.md#网络与缓存)
+- 取页、取消与分析入口采用相同的查询归属协议。控制台各页面的「高级选项」提供在线入口设置。[网络与缓存](../../uqp-platform/deploy/k8s-production/README.md#网络与缓存)
 
 </details>
 
@@ -155,10 +153,12 @@ sequenceDiagram
 
 ## 基础设施与企业集成契约
 
+生产使用现场提供的 PostgreSQL、Kafka、Trino、Spark Connect 及业务数据源。启用历史归档时，向数据平台申请已有 HMS 和对象存储的访问权限。UQP 团队发布网关、Proxy、应用服务及选用的归档作业，并按现场配置部署自建 Redis Sentinel。
+
 | 依赖 | 生产接入约定 |
 | --- | --- |
 | PostgreSQL 15 | 承载 UQP 配置和 Trino 原生资源组库（存放 Trino Engine 保护上限），按用途授权，配置现场需要的 JDBC TLS 验证。 |
-| 自建 Redis Sentinel | 本命名空间随仓库 Chart（[redis-sentinel](../../uqp-platform/deploy/examples/redis-sentinel)）自建零 PVC 1 主 2 从 + 3 Sentinel（`uqp-redis`），开启 TLS、具名 ACL、`noeviction` 与 `WAIT 1` 副本确认（详见[Redis Sentinel 生产部署与恢复](../redis-sentinel-production.md)）；亦兼容托管主从固定可写地址。仅查询网关（`uqp-gateway`）与实时计量器（`uqp-usage-meter`）连接 Redis，Proxy 组与可选在线网关均不连接 Redis。 |
+| 自建 Redis Sentinel | 同集群默认使用 `redis://`，跨集群使用 `rediss://`。共享及租户专属分析网关、Meter 分别使用数据账号和发现账号。生产配置启用副本确认。自建拓扑、容量、端口与托管 Redis 接入条件见[部署与恢复](../redis-sentinel-production.md)。 |
 | Kafka | 网关、Trino Engine、Proxy 组分别向审计主题发事件。采集 Spark stage CPU 时另用专用主题。生产凭据、TLS/SASL 和主题 ACL 由公共 Kafka 提供。 |
 | HMS 与对象存储 | Spark 与可选归档作业通过 Hive Metastore 访问 Iceberg 元数据，按租户、环境和用途授予 S3 bucket / prefix 权限。 |
 | 企业系统与引擎驱动 | SSO、HR/表权限、数据源目录、审计投递通过四个网关边界 SPI 接入。执行代理通过 `QueryEngineDriver` 对接引擎。 |

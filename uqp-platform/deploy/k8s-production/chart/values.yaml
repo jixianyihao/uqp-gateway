@@ -24,7 +24,8 @@ resources: {}
 # Override JAVA_TOOL_OPTIONS for individual JVM workloads when sizing custom heaps or GC flags.
 jvmOptions: {}
 imagePullSecrets: []
-# Require a Redis replica acknowledgement before admitting a query or committing its metering offset.
+# The redis-sentinel.example.yaml production overlay enables replica acknowledgements and discovery.
+# These base defaults also support existing fixed-URI deployments.
 redisRequireReplicaAck: false
 # Supply masterName and three stable host:port addresses to use Sentinel discovery.
 redisSentinel: {}

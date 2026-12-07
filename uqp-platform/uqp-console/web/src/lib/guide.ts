@@ -259,13 +259,13 @@ export const RAISE_KINDS: readonly RaiseKindRow[] = [
     kind: 'RESOURCE_ISOLATION',
     name: '隔离等级调整',
     autoApply: '仅更新策略标签',
-    afterApprove: '更新 uqp_tenant.isolation_json；目标为 DEDICATED 时进入已批准·待交付（DELIVERY_PENDING），由运维按 Helm / GitOps 交付并标记已交付（独占网关维度同步写入 uqp_tenant_gateway 入口地址并启用双向门禁）；否则直接已生效',
+    afterApprove: '审批后更新 uqp_tenant.isolation_json。独占申请进入待交付（DELIVERY_PENDING）。Trino / Spark 由引擎提供方交付，平台管理员登记并验证接入。UQP 独占网关或 DB Proxy 由运维通过 Helm / GitOps 部署。确认独占网关交付时填写入口地址，启用双向门禁。其他隔离模式直接生效。',
   },
   {
     kind: 'RESOURCE_SCALE',
     name: '资源池扩容',
     autoApply: '仅已登记 Spark Engine 自动改上限',
-    afterApprove: '若 engine=SPARK 且该 Spark Engine 已登记，自动更新并发上限并已生效；其余情况进入已批准·待交付（DELIVERY_PENDING），由运维按 Helm / GitOps 扩缩后确认交付',
+    afterApprove: '对已登记的 Spark Engine 申请调整并发上限时，审批后自动生效。其他扩容进入待交付（DELIVERY_PENDING）。Trino / Spark 由引擎提供方调整容量，平台管理员核对登记并验证接入。UQP DB Proxy 由运维通过 Helm / GitOps 扩容，验证后确认交付。',
   },
 ];
 

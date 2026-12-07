@@ -4,6 +4,7 @@ umask 077
 
 state_dir=/run/cache
 master_group=mymaster
+application_acl=${REDIS_APPLICATION_ACL:-${REDIS_TLS:-false}}
 service_domain="${RELEASE_NAME}-headless.${POD_NAMESPACE}.svc.${CLUSTER_DOMAIN}"
 self="${POD_NAME}.${service_domain}"
 
@@ -61,11 +62,8 @@ acl_user() {
 
 listener_config() {
     role=$1 port=$2 password=$3
-    if [ "${REDIS_TLS:-false}" != true ]; then
-        printf 'port %s\nrequirepass "%s"\n' "$port" "$password"
-        return
-    fi
-    cat <<EOF
+    if [ "${REDIS_TLS:-false}" = true ]; then
+        cat <<EOF
 port 0
 tls-port $port
 tls-cert-file /run/redis-tls/tls.crt
@@ -74,6 +72,14 @@ tls-ca-cert-file /run/redis-tls/ca.crt
 tls-auth-clients no
 tls-replication yes
 EOF
+    else
+        printf 'port %s\n' "$port"
+    fi
+    if [ "$application_acl" != true ]; then
+        # Preserve the original two-password plaintext demo.
+        printf 'requirepass "%s"\n' "$password"
+        return
+    fi
     acl_user default "$password" '~* &* +@all'
     session='+auth +hello +ping +client|setname +client|setinfo'
     if [ "$role" = sentinel ]; then
@@ -182,11 +188,14 @@ case "${1:-}" in
             echo 'Both Secret passwords must be at least 32 hexadecimal characters' >&2
             exit 1
         fi
-        if [ "${REDIS_TLS:-false}" = true ]; then
-            if [ "$1" = redis ]; then
-                check_password "$QUOTA_PASSWORD" || exit 1
-            else
-                check_password "$DISCOVERY_PASSWORD" || exit 1
+        if [ "$application_acl" = true ]; then
+            if [ "$1" = redis ] && ! check_password "${QUOTA_PASSWORD:-}"; then
+                echo 'quota-password must be at least 32 hexadecimal characters' >&2
+                exit 1
+            fi
+            if [ "$1" = sentinel ] && ! check_password "${DISCOVERY_PASSWORD:-}"; then
+                echo 'discovery-password must be at least 32 hexadecimal characters' >&2
+                exit 1
             fi
         fi
         if [ "$1" = redis ]; then

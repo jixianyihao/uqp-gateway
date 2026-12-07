@@ -1,6 +1,8 @@
 package io.uqp.redis;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import redis.clients.jedis.HostAndPort;
 
 import java.util.Map;
@@ -26,23 +28,42 @@ class TestRedisClients
         assertFalse(settings.dataConfig().isSsl());
     }
 
-    @Test
-    void sentinelHasIndependentCredentialsAndBothEndpointsVerifyHostnames()
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void sentinelAndDataUseSeparateCredentialsAndFollowTheUriTransport(boolean tls)
     {
-        var settings = RedisClients.settings("rediss://meter:d%40ta@writer:6379/4", Map.of(
+        String scheme = tls ? "rediss" : "redis";
+        var settings = RedisClients.settings(scheme + "://uqp-quota:d%40ta@writer:6379/4", Map.of(
                 "UQP_REDIS_SENTINEL_NODES", " one:26379, [::1]:26380,one:26379",
-                "UQP_REDIS_SENTINEL_USER", "discovery",
+                "UQP_REDIS_SENTINEL_USER", "uqp-discovery",
                 "UQP_REDIS_SENTINEL_PASSWORD", "sentinel-password"), 2000);
         assertEquals(2, settings.sentinels().size());
         assertEquals("mymaster", settings.master());
-        assertEquals("meter", settings.dataConfig().getUser());
+        assertEquals("uqp-quota", settings.dataConfig().getUser());
         assertEquals("d@ta", settings.dataConfig().getPassword());
         assertEquals(4, settings.dataConfig().getDatabase());
-        assertEquals("discovery", settings.sentinelConfig().getUser());
+        assertEquals("uqp-discovery", settings.sentinelConfig().getUser());
         assertEquals("sentinel-password", settings.sentinelConfig().getPassword());
         assertEquals(0, settings.sentinelConfig().getDatabase());
-        assertEquals("HTTPS", settings.dataConfig().getSslParameters().getEndpointIdentificationAlgorithm());
-        assertEquals("HTTPS", settings.sentinelConfig().getSslParameters().getEndpointIdentificationAlgorithm());
+        assertEquals(tls, settings.dataConfig().isSsl());
+        assertEquals(tls, settings.sentinelConfig().isSsl());
+        if (tls) {
+            assertEquals("HTTPS", settings.dataConfig().getSslParameters().getEndpointIdentificationAlgorithm());
+            assertEquals("HTTPS", settings.sentinelConfig().getSslParameters().getEndpointIdentificationAlgorithm());
+        }
+    }
+
+    @Test
+    void rejectsInconsistentSentinelTransportAndMissingDiscoveryPassword()
+    {
+        String uri = "redis://uqp-quota:data-password@localhost:6379/0";
+        String nodes = "s0:26379,s1:26379,s2:26379";
+        var wrongTransport = assertThrows(IllegalArgumentException.class, () -> RedisClients.settings(uri,
+                Map.of("UQP_REDIS_SENTINEL_NODES", nodes, "UQP_REDIS_CA_FILE", "unused.crt"), 250));
+        assertEquals("UQP_REDIS_CA_FILE requires a rediss URI", wrongTransport.getMessage());
+        var missingPassword = assertThrows(IllegalArgumentException.class, () -> RedisClients.settings(uri,
+                Map.of("UQP_REDIS_SENTINEL_NODES", nodes, "UQP_REDIS_SENTINEL_USER", "uqp-discovery"), 250));
+        assertEquals("A Sentinel ACL user requires UQP_REDIS_SENTINEL_PASSWORD", missingPassword.getMessage());
     }
 
     @Test

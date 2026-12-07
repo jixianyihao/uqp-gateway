@@ -3,8 +3,8 @@
 Requires a built listener JAR, a Spark 4.0.5 archive image with the Kafka and Iceberg
 dependencies, and an offline Maven repository for building the real Adapter test client.
 Uses an internal Docker network and private, temporary container filesystems.
-With --redis-image, compare each Redis owner with its live Adapter and verify the
-CPU and usage tables' date partitions from Iceberg metadata.
+Each query ID is checked against its live Adapter. The legacy --redis-image option
+additionally checks date partitions from Iceberg metadata.
 """
 import argparse
 from collections import defaultdict
@@ -306,7 +306,7 @@ if __name__ == "__main__":
         parser.add_argument("--connect-image", help="Connect Driver image; defaults to the archive dependency image")
         parser.add_argument("--expect-connect-version", help="assert SparkListenerLogStart reports this exact version")
         parser.add_argument("--kafka-image", default="apache/kafka:3.9.0")
-        parser.add_argument("--redis-image", help="Start a private Redis and verify registered query IDs, live owners and Iceberg partitions")
+        parser.add_argument("--redis-image", help="Legacy option: enable Iceberg date-partition checks (the image value is recorded only)")
         parser.add_argument("--producer-max-block-ms", type=int, help="Override Kafka max.block.ms in the listener's producer properties")
         parser.add_argument("--builder-image", default="uqp-maven-builder:25")
         parser.add_argument("--maven-cache", default="uqp-m2-cache")

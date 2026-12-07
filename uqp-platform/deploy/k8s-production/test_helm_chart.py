@@ -145,14 +145,58 @@ class ProductionHelm(unittest.TestCase):
                            before[kind, name]["spec"]["template"] != after[kind, name]["spec"]["template"]}
                 self.assertEqual(changed, {GATEWAY, METER} if "redisRequireReplicaAck" in override else {GATEWAY})
 
-    def test_sentinel_example_and_system_trust_match_the_standalone_renderer(self):
+    def test_sentinel_example_and_private_ca_override_match_the_standalone_renderer(self):
         overlay = yaml.safe_load((HERE / "redis-sentinel.example.yaml").read_text(encoding="utf-8"))
-        for with_ca in (True, False):
+        self.assertNotIn("caConfigMap", overlay["redisSentinel"])
+        self.assertIs(overlay["redisRequireReplicaAck"], True)
+        for with_ca in (False, True):
             with self.subTest(with_ca=with_ca):
                 release = {**self.release, **copy.deepcopy(overlay)}
-                if not with_ca:
-                    del release["redisSentinel"]["caConfigMap"]
+                if with_ca:
+                    release["redisSentinel"]["caConfigMap"] = "uqp-redis-ca"
                 self.assert_base_equal(self.template(release, self.release["namespace"]), indexed(render(release)))
+
+    def test_redis_server_sentinel_credentials_and_tls_mounts(self):
+        chart = HERE.parent / "examples" / "redis-sentinel"
+        production = ("-f", chart / "values-production.yaml")
+        tls_override = ("--set", "tls.enabled=true")
+        for profile, flags, tls, acl in (
+                ("production", production, False, True),
+                ("production-tls", production + tls_override, True, True),
+                ("base", (), False, False),
+                ("base-tls", tls_override, True, True)):
+            with self.subTest(profile=profile):
+                manifests = self.helm("template", "test-redis", chart, *flags)
+                objects = indexed(yaml.safe_load_all(manifests))
+                statefulset = objects["StatefulSet", "test-redis"]["spec"]
+                self.assertEqual(statefulset["replicas"], 3)
+                pod = statefulset["template"]["spec"]
+                containers = {c["name"]: c for c in pod["containers"]}
+                self.assertEqual(set(containers), {"redis", "sentinel"})
+                volumes = {v["name"]: v for v in pod["volumes"]}
+                self.assertEqual("redis-tls" in volumes, tls)
+                if tls:
+                    self.assertEqual(volumes["redis-tls"]["secret"]["secretName"], "redis-sentinel-tls")
+                if acl:
+                    startup = objects["ConfigMap", "test-redis-startup"]["data"]["start.sh"]
+                    self.assertIn('acl_user uqp-quota "$QUOTA_PASSWORD"', startup)
+                    self.assertIn('acl_user uqp-discovery "$DISCOVERY_PASSWORD"', startup)
+                for name, secret_env, secret_key in (("redis", "QUOTA_PASSWORD", "quota-password"),
+                                                      ("sentinel", "DISCOVERY_PASSWORD", "discovery-password")):
+                    container = containers[name]
+                    env = {e["name"]: e for e in container["env"]}
+                    self.assertEqual(env["REDIS_TLS"]["value"], str(tls).lower())
+                    self.assertEqual(env["REDIS_APPLICATION_ACL"]["value"], str(acl).lower())
+                    expected = {"REDIS_PASSWORD": "redis-password", "SENTINEL_PASSWORD": "sentinel-password"}
+                    if acl:
+                        expected[secret_env] = secret_key
+                    refs = {key: e["valueFrom"]["secretKeyRef"] for key, e in env.items()
+                            if "secretKeyRef" in e.get("valueFrom", {})}
+                    self.assertEqual(refs, {key: {"name": "redis-sentinel-auth", "key": value}
+                                            for key, value in expected.items()})
+                    mounts = [m for m in container["volumeMounts"] if m["name"] == "redis-tls"]
+                    self.assertEqual(mounts, [{"name": "redis-tls", "mountPath": "/run/redis-tls", "readOnly": True}]
+                                     if tls else [])
 
     def test_archive_reuses_external_components_and_stage_cpu_is_opt_in(self):
         ns = self.release["namespace"]
@@ -289,6 +333,7 @@ class ProductionHelm(unittest.TestCase):
     def test_dedicated_gateways_render_isolated_workloads_policies_and_monitoring(self):
         ns = self.release["namespace"]
         overlay = yaml.safe_load((HERE / "redis-sentinel.example.yaml").read_text(encoding="utf-8"))
+        overlay["redisSentinel"]["caConfigMap"] = "acme-redis-ca"
         analytic_gw = {
             "name": "acme-bi",
             "tenant": "acme",

@@ -47,3 +47,41 @@
   {{- if contains "1" (substr (atoi $prefix) -1 $bits) -}}{{ fail $error }}{{- end -}}
 {{- end -}}
 {{- end -}}
+
+{{/* Apply shared Redis settings and the workload JVM override to the Pod in place. */}}
+{{- define "uqp.configurePodEnvironment" -}}
+{{- $pod := .pod -}}
+{{- $container := first $pod.containers -}}
+{{- $sentinel := .values.redisSentinel -}}
+{{- $jvmOverride := .jvmOptions -}}
+{{- $env := list -}}
+{{- $redisClient := false -}}
+{{- $jvmWritten := false -}}
+{{- range $item := $container.env -}}
+  {{- if eq $item.name "UQP_REDIS_URI" -}}{{- $redisClient = true -}}{{- end -}}
+  {{- if hasPrefix "UQP_REDIS_SENTINEL_" $item.name -}}
+    {{- if $sentinel -}}
+      {{- if eq $item.name "UQP_REDIS_SENTINEL_NODES" -}}{{- $_ := set $item "value" (join "," $sentinel.nodes) -}}{{- end -}}
+      {{- if eq $item.name "UQP_REDIS_SENTINEL_MASTER" -}}{{- $_ := set $item "value" $sentinel.masterName -}}{{- end -}}
+      {{- $env = append $env $item -}}
+    {{- end -}}
+  {{- else if and $jvmOverride (eq $item.name "JAVA_TOOL_OPTIONS") -}}
+    {{- $_ := set $item "value" $jvmOverride -}}
+    {{- $jvmWritten = true -}}
+    {{- $env = append $env $item -}}
+  {{- else if or (ne $item.name "UQP_REDIS_REQUIRE_REPLICA_ACK") $.values.redisRequireReplicaAck -}}
+    {{- $env = append $env $item -}}
+  {{- end -}}
+{{- end -}}
+{{- if and $jvmOverride (not $jvmWritten) -}}
+  {{- $env = append $env (dict "name" "JAVA_TOOL_OPTIONS" "value" $jvmOverride) -}}
+{{- end -}}
+{{- if and $redisClient $sentinel.caConfigMap -}}
+  {{- $ca := deepCopy $.redisCa -}}
+  {{- $_ := set $ca.volume.configMap "name" $sentinel.caConfigMap -}}
+  {{- $_ := set $pod "volumes" (append $pod.volumes $ca.volume) -}}
+  {{- $_ := set $container "volumeMounts" (append $container.volumeMounts $ca.mount) -}}
+  {{- $env = append $env $ca.env -}}
+{{- end -}}
+{{- if $env -}}{{- $_ := set $container "env" $env -}}{{- end -}}
+{{- end -}}

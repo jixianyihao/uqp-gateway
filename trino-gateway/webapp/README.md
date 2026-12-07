@@ -1,5 +1,4 @@
-
-# Framework document
+# Trino Gateway web UI
 
 1. Semi UI: https://semi.design/en-US
    - If you want to customize the theme, you can view https://semi.design/dsm/landing
@@ -8,33 +7,13 @@
 4. TypeScript: https://www.typescriptlang.org/
 5. Echarts: https://echarts.apache.org/
 
-# Development
+## Development and testing
 
-```
-pnpm install
-pnpm run dev
-pnpm run check
-pnpm run build
-```
+The [Web UI development guide](../docs/development.md#web-ui) covers the Maven and pnpm builds, the development server, and the Playwright commands.
 
-The `check` script runs the type check and lint. The Maven build runs it as
-well, so a failure there fails the build.
+Browser tests mock backend calls in `e2e/fixtures.ts` and fail on uncaught exceptions and browser console errors. Run the suite before and after dependency updates.
 
-# Test
-
-Functional tests run with [Playwright](https://playwright.dev/) against the
-production bundle. Every backend call is mocked in `e2e/fixtures.ts`, so no
-running Trino Gateway is needed.
-
-```
-pnpm exec playwright install chromium
-pnpm run test
-```
-
-Each test also fails on any uncaught exception or console error in the browser.
-Run the tests before and after a dependency update.
-
-# Dependencies
+## Dependencies
 
 Dependencies are pinned to exact versions. The versions of the packages shared
 with the [Trino web UI](https://github.com/trinodb/trino/tree/master/core/trino-web-ui)
@@ -49,32 +28,7 @@ pnpm run sync:check
 Drift is advisory. Major version updates of the shared packages land here
 only after the Trino web UI adopted them.
 
-# Package
-
-The folder is also the `webapp` Maven module. The Maven build installs Node.js
-and pnpm into `target/node`, builds the production bundle into
-`target/classes/static`, and packages it as a JAR that the `gateway-ha` module
-depends on.
-
-```
-# Build everything, from the root of the repository
-./mvnw clean install
-
-# Build and check only the web UI, from the root of the repository
-./mvnw install -pl webapp
-```
-
-To use the Node.js and pnpm versions that Maven installed with the commands in
-this file, add them to the path:
-
-```
-export PATH="$PWD/target/node:$PATH"
-```
-
-The [development documentation](../docs/development.md#web-ui) has more
-details.
-
-# Guidelines
+## Guidelines
 
 The UI follows the [Material Design guidelines](https://m3.material.io/). The following items are specific call outs:
 

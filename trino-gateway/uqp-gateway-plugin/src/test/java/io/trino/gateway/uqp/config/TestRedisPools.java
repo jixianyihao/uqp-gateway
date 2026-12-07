@@ -78,9 +78,32 @@ class TestRedisPools
     }
 
     @Test
+    void internalSentinelUsesIndependentAclCredentialsOverPlaintext()
+    {
+        Map<String, String> env = Map.of(
+                "UQP_REDIS_SENTINEL_NODES", "s0:26379,s1:26379,s2:26379",
+                "UQP_REDIS_SENTINEL_USER", "uqp-discovery",
+                "UQP_REDIS_SENTINEL_PASSWORD", "discovery-password");
+        AtomicReference<List<?>> args = new AtomicReference<>();
+        try (var ignored = mockConstruction(JedisSentinelPool.class, (pool, call) -> args.set(call.arguments()));
+                var pool = RedisPools.create("redis://uqp-quota:data-password@s0:6379/0", new JedisPoolConfig(), 250, env)) {
+            assertThat(pool).isInstanceOf(JedisSentinelPool.class);
+            JedisClientConfig data = (JedisClientConfig) args.get().get(3);
+            JedisClientConfig sentinel = (JedisClientConfig) args.get().get(4);
+            assertThat(data.isSsl()).isFalse();
+            assertThat(data.getUser()).isEqualTo("uqp-quota");
+            assertThat(data.getPassword()).isEqualTo("data-password");
+            assertThat(sentinel.isSsl()).isFalse();
+            assertThat(sentinel.getUser()).isEqualTo("uqp-discovery");
+            assertThat(sentinel.getPassword()).isEqualTo("discovery-password");
+        }
+    }
+
+    @Test
     void supportsDirectConnectionsAndOptionalSentinelAuthentication()
     {
-        try (var pool = RedisPools.create("redis://localhost:6379/2", new JedisPoolConfig(), 250, Map.of())) {
+        // A fixed URI has no Sentinel settings; keep its historical handling of a shared CA environment.
+        try (var pool = RedisPools.create("redis://localhost:6379/2", new JedisPoolConfig(), 250, Map.of("UQP_REDIS_CA_FILE", "unused.crt"))) {
             assertThat(pool).isInstanceOf(JedisPool.class);
         }
         AtomicReference<List<?>> args = new AtomicReference<>();
@@ -95,6 +118,19 @@ class TestRedisPools
             assertThat(sentinel.getPassword()).isNull();
             assertThat(sentinel.isSsl()).isFalse();
         }
+    }
+
+    @Test
+    void rejectsInconsistentSentinelTransportAndMissingDiscoveryPassword()
+    {
+        String uri = "redis://uqp-quota:data-password@localhost:6379/0";
+        String nodes = "s0:26379,s1:26379,s2:26379";
+        assertThatThrownBy(() -> RedisPools.create(uri, new JedisPoolConfig(), 250,
+                Map.of("UQP_REDIS_SENTINEL_NODES", nodes, "UQP_REDIS_CA_FILE", "unused.crt")))
+                .isInstanceOf(IllegalArgumentException.class).hasMessage("UQP_REDIS_CA_FILE requires a rediss URI");
+        assertThatThrownBy(() -> RedisPools.create(uri, new JedisPoolConfig(), 250,
+                Map.of("UQP_REDIS_SENTINEL_NODES", nodes, "UQP_REDIS_SENTINEL_USER", "uqp-discovery")))
+                .isInstanceOf(IllegalArgumentException.class).hasMessage("A Sentinel ACL user requires UQP_REDIS_SENTINEL_PASSWORD");
     }
 
     @Test

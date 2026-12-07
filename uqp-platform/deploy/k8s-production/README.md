@@ -1,53 +1,132 @@
 # UQP 生产应用清单
 
-首次上线按[生产部署与企业接入手册](../../../docs/production-deployment.md)准备公共 PostgreSQL 与 Kafka、部署同命名空间自建零 PVC Redis Sentinel（[redis-sentinel](../examples/redis-sentinel)）、对接企业权限与租户，并完成灰度验收。本目录提供应用清单、拓扑初始化和运维脚本。
+首次安装和日常升级都从本页的 [Helm 发布](#helm-发布)执行。公共 PostgreSQL、Kafka 和企业身份接口的准备工作见[生产部署与企业接入手册](../../../docs/production-deployment.md)。
 
-从 `k8s-local/apps` 读取工作负载和 Service，渲染网关、Console、DB Proxy（`uqp-db-adapter`）、Spark Proxy（`uqp-spark-adapter`）、解析器、计量器以及相应的入站 NetworkPolicy。PostgreSQL、Kafka、Trino、Spark Connect、企业身份服务和生产命名空间由外部环境提供；Redis 默认通过本仓库 [redis-sentinel](../examples/redis-sentinel) Chart 在同命名空间自建（1 主 2 从 + 3 Sentinel，零 PVC，亦兼容外部托管固定地址 Redis）。
+生产安装包括两个 release。UQP Chart 发布网关、Console、DB Proxy、Spark Proxy、解析器和 Meter；Redis Chart 在三个节点部署 1 主 2 副本和 3 个 Sentinel。PostgreSQL、Kafka、Trino、Spark Connect、业务库和企业身份服务均使用现场提供的地址和凭据。启用历史归档时接入已有 HMS 和 S3，启用监控时对接现有 Prometheus。[外部资源交接](../../../docs/production-deployment.md#1-申请资源与分工) · [Redis Chart](../examples/redis-sentinel)
 
 ## Helm 发布
 
 从本目录使用 [UQP Chart](chart) 将 8 个 Deployment 装进已有命名空间。默认每个工作负载 2 个副本。三个 Proxy 组（`uqp-db-adapter-analytic`、`uqp-db-adapter-serving`、`uqp-spark-adapter`）各有一个 Headless Service，供网关发现各组实例。每个命名空间部署一份 UQP release。发布前由运维团队准备好[配置、证书和凭据](#配置输入)，将私库拉取权限交给工作负载，并为实际入口和监控设置[允许访问的命名空间标签](#网络与缓存)。
 
-复制 `release.example.json` 为 `release.json`，填入目标命名空间和五个镜像在生产 registry 中的真实 digest。该 JSON 可直接作为 Helm values 使用。以下示例将完整配置保存在这一个文件中。如果将环境覆盖项放在第二份文件，每次 lint、template、安装和升级都传入同一套有序参数，例如 `-f release.json -f site.yaml`。漏传第二份文件会使其中的归档开关等设置回到默认值。命令中的 `CTX` 是目标 Kubernetes context，`NS` 与发布文件的 `namespace` 一致。首次安装期间保持业务入口关闭。
+### 准备 Redis 和现场配置
 
-```bash
-: "${CTX:?目标集群 context}" "${NS:?目标命名空间}"
-helm lint ./chart -n "$NS" -f release.json
-helm template uqp ./chart -n "$NS" -f release.json |
-  kubectl --context "$CTX" -n "$NS" apply --dry-run=server -f -
-helm upgrade --install uqp ./chart --kube-context "$CTX" -n "$NS" -f release.json
-kubectl --context "$CTX" -n "$NS" rollout status deployment/uqp-console --timeout=10m
+Redis 服务端和 UQP 是两个独立的 Helm release。首次部署先按 [Redis Sentinel 运行手册](../../../docs/redis-sentinel-production.md#安装-redis-与建立首个主库)安装 Redis。使用服务端的生产 values，将 `image` 设为节点能拉取的内网 Redis 镜像。新建空库时，确认三个 Sentinel 都指向 0 号 Pod 后再授权首次建主，随后运行 `check.py`，应得到 `full_redundancy=true`。从固定地址 Redis 迁移时，按[迁移与对账流程](../../../docs/redis-sentinel-production.md#全新上线和从现有-redis-切换)冻结、排空和对账；执行其中的 UQP 发布步骤时，使用本页已经包含 Sentinel 配置的完整 values。
+
+对 UQP，在发布目录维护一份完整的现场文件 `release.yaml`。下面以命名空间 `uqp-prod`、Redis 发布名 `uqp-redis` 为例，使用同集群明文 Redis。按现场填写三条 Sentinel 域名和五个已发布镜像的实际 digest。使用私库凭据时，`imagePullSecrets` 填 Secret 名称字符串。已有环境应在原有完整 values 上合入这些字段，保留副本、资源、路由、监控等现场设置。
+
+```yaml
+namespace: uqp-prod
+imagePullSecrets: [corp-registry-cred]
+images:
+  uqp-gateway: registry.corp.internal/uqp/uqp-gateway@sha256:<digest>
+  uqp-console: registry.corp.internal/uqp/uqp-console@sha256:<digest>
+  uqp-adapter: registry.corp.internal/uqp/uqp-adapter@sha256:<digest>
+  uqp-sql-parser: registry.corp.internal/uqp/uqp-sql-parser@sha256:<digest>
+  uqp-usage-meter: registry.corp.internal/uqp/uqp-usage-meter@sha256:<digest>
+redisRequireReplicaAck: true
+redisSentinel:
+  masterName: mymaster
+  nodes:
+    - uqp-redis-0.uqp-redis-headless.uqp-prod.svc.cluster.local:26379
+    - uqp-redis-1.uqp-redis-headless.uqp-prod.svc.cluster.local:26379
+    - uqp-redis-2.uqp-redis-headless.uqp-prod.svc.cluster.local:26379
 ```
 
-Console 完成迁移后，执行[首次拓扑初始化](#首次接入的元数据)，登记租户、凭据和数据源。逐个确认 Deployment 的 rollout，再运行[五引擎探针](#五种引擎的端到端验收)。首次发布命令返回只表示 Kubernetes 接受了此次 release。
+应用 Secret 中的 `uri` 默认使用 `redis://` 和数据账号 `uqp-quota`。分析网关和 Meter 用独立的 `uqp-discovery` 账号向 Sentinel 发现当前主库。启用 `redisRequireReplicaAck` 后，网关放行需要占位的查询前、Meter 提交已计量事件的 Kafka 位点前，写入均须取得至少一个 Redis 副本确认。[配置输入](#配置输入)
+
+跨集群或现场启用 Redis TLS 时，服务端设置 `tls.enabled: true` 并提供证书，应用 Secret 的 `uri` 使用 `rediss://`，同一份 `release.yaml` 设置 `redisSentinel.caConfigMap: uqp-redis-ca`。两客户端须能解析三个 Pod 的通告域名并连接每个 Pod 的 6379 和 26379，证书须覆盖这些域名。ACL 和副本确认配置沿用上例。[凭据与 TLS 约定](../../../docs/redis-sentinel-production.md#准备资源和凭据)
+
+### 同一份 values 验证、安装和升级
+
+源码发布在本手册所在目录执行，离线发布在已核验的交付包根目录执行。将现场 `UQP_VALUES` 设为完整配置的绝对路径（默认当前目录的 `release.yaml`）。首次安装期间保持对外业务入口关闭。升级前保留上一版现场配置和 Helm revision，确认应用兼容当前 PG 迁移，排空将被替换的 Adapter。每次发布都对本次完整文件依次执行下列命令；`CTX` 是目标集群 context，`NS` 与文件中的 `namespace` 一致。
+
+```bash
+set -euo pipefail
+: "${CTX:?目标集群 context}" "${NS:?目标命名空间}"
+UQP_VALUES="${UQP_VALUES:-$PWD/release.yaml}"
+if [[ -d ./chart ]]; then APP_CHART=./chart; else APP_CHART=./uqp-0.3.0.tgz; fi
+helm lint "$APP_CHART" --strict -n "$NS" -f "$UQP_VALUES"
+helm template uqp "$APP_CHART" -n "$NS" -f "$UQP_VALUES" |
+  kubectl --context "$CTX" -n "$NS" apply --dry-run=server -f -
+helm upgrade --install uqp "$APP_CHART" --kube-context "$CTX" -n "$NS" \
+  -f "$UQP_VALUES" --wait --timeout 40m
+```
+
+发布后核对分析网关和 Meter 的 Deployment。若启用了租户专属分析网关，把对应的 `uqp-gateway-<name>` 也加入下方命令。每一行都应显示现场的 `masterName` 和三条 Sentinel 地址。仅轮换了外部 Secret 等环境变量来源时，已有进程仍持有旧值，应在维护窗口滚动重启这些 Deployment，等新 Pod 就绪后验收。
+
+```bash
+kubectl --context "$CTX" -n "$NS" get deployment uqp-gateway uqp-usage-meter \
+  -o 'custom-columns=APP:.metadata.name,MASTER:.spec.template.spec.containers[0].env[?(@.name=="UQP_REDIS_SENTINEL_MASTER")].value,NODES:.spec.template.spec.containers[0].env[?(@.name=="UQP_REDIS_SENTINEL_NODES")].value'
+```
+
+首次安装待 Console 完成迁移后，执行[拓扑初始化](#首次接入的元数据)，登记测试租户、凭据和数据源。开放业务流量前，先允许测试账号访问分析网关，运行[五引擎探针](#五种引擎的端到端验收)并完成[切主验收](#redis-切主后的业务验收)。
 
 | 现场配置 | Helm values |
 |---|---|
 | 副本、容器资源与 JVM | `replicas.<工作负载名>`、`resources.<工作负载名>.requests` / `limits` 与 `jvmOptions.<JVM 工作负载名>`。副本数至少为 1；2 个及以上副本生成 PDB。生产默认按固定堆比例（`InitialRAMPercentage=MaxRAMPercentage`，Guaranteed 内存）配置。 |
 | 私有仓库和上游代理 | `imagePullSecrets` 填同命名空间的 Secret 名称列表。`trustedProxyCidrs.analytic` 和 `.serving` 各自只填实际可信代理网段。 |
+| 在线快照 PVC | 在共享 RWX 存储上可设置 `servingSnapshotCache.enabled: true`、`storageClassName`、`accessModes: [ReadWriteMany]` 和 `size: 64Mi`。已有 PVC 用 `existingClaim`。 |
+| Prometheus | 集群具备 Prometheus Operator CRD 后可启用 `monitoring.podMonitor.enabled` 和 `monitoring.prometheusRule.enabled`。私有 CA 使用 `monitoring.podMonitor.consoleTls.caConfigMap` 与 `caConfigMapKey`，采集标签和周期分别由 `monitoring.labels` 和 `interval` 指定。[告警及处置](../../../docs/production-deployment.md#72-内置-prometheus-告警规则速查) |
+| 租户专属网关 | 向同一份 values 添加 `dedicatedGateways`，并在 Console 登记交付。[资源、网段和配置示例](../../../docs/production-deployment.md#按租户部署独占网关分析入口--在线入口) |
 | 历史用量 | 默认关闭。设置 `archive.enabled: true` 和 `archive.image` 的完整 digest，启用 UQP 归档 CronJob。默认每五分钟消费公共 Kafka，批量提交 Iceberg；归档使用独立的持久 checkpoint。 |
 | 可选的 Spark executor CPU | 在已启用的归档作业上设置 `archive.stageCPU.enabled: true`。租户 Driver 启用 listener，归档设置中提供 `UQP_STAGE_CPU_TABLE` 及独立的 `UQP_STAGE_CPU_CHECKPOINT`。[Driver 和归档接入](../usage-archive/README.md#spark-connect-在线-stage-cpu) |
 
-Chart 0.3.0 支持原生 Redis Sentinel。使用这版 Gateway、Adapter 和 Meter 镜像，将 [Sentinel 客户端配置](redis-sentinel.example.yaml) 作为最后一份 values 同时传给 lint、template 和 upgrade。把三个 Pod 域名改为现场域名，保留 `redisRequireReplicaAck: true`。服务端安装、从现有 Redis 迁移及全量重建流程见[无 PVC Sentinel 运行手册](../../../docs/redis-sentinel-production.md)。
+例如，已有 RWX 存储与 Prometheus Operator 的环境，可把下列选项合入同一份现场 `release.yaml`，存储类名、CA 与监控标签按环境填写。
+
+```yaml
+servingSnapshotCache:
+  enabled: true
+  storageClassName: corp-rwx-storage
+  accessModes: [ReadWriteMany]
+  size: 64Mi
+monitoring:
+  podMonitor:
+    enabled: true
+    consoleTls:
+      caConfigMap: uqp-ca-bundle
+      caConfigMapKey: ca.crt
+  prometheusRule:
+    enabled: true
+  interval: 30s
+  labels:
+    release: kube-prometheus-stack
+```
 
 归档默认引用已有的 ConfigMap `uqp-usage-archive-settings` 和 Secret `uqp-usage-archive-config`、`uqp-usage-archive-s3`。ConfigMap 提供 `ARCHIVE_SOURCE_ID`、`ARCHIVE_TABLE`、`ARCHIVE_BROKERS`、`ARCHIVE_CHECKPOINT`。两个 Secret 分别提供 Spark/Kafka 客户端配置和 S3 凭据。归档表和 checkpoint 使用环境自己的 HMS 与 S3。[归档镜像、权限与存储设置](../usage-archive/README.md)
 
 从曾同时消费 Kafka 和 S3 收据的旧 CronJob 切换时，先停止新增收据，让旧作业处理完积压，暂停调度并等活动 Job 退出。保留旧 checkpoint，在原 `ARCHIVE_SOURCE_ID` 和历史表上为 Kafka 单源任务分配新的 `ARCHIVE_CHECKPOINT`。新作业从 Kafka 仍保留的记录重放，Iceberg 按查询键去重；切换前核对主题保留期覆盖尚未归档的记录。沿用旧双源 checkpoint 会触发来源校验并使作业退出。使用引擎原生指标补录的部署可继续在归档 ConfigMap 指定 `UQP_ARCHIVE_PROFILE_PLAN`。
 
-升级前保留上一版的完整 values，按生产手册排空将被替换的 Adapter，确认旧版二进制兼容已执行的 PG 迁移。以下命令使用同一 release 和命名空间。超时按现场排空和拉镜像的时间调整。回滚前通过 history 选取已验收的 revision；外部 Secret、PG 数据和 Kafka/Iceberg checkpoint 由各自的发布或恢复流程管理。
+回滚前通过 history 选取已验收的 revision，确认它使用当前 Redis 接入方式。外部 Secret、Redis 数据、PG 迁移与 Kafka 位点由相应恢复流程管理。
 
 ```bash
-helm upgrade uqp ./chart --kube-context "$CTX" -n "$NS" -f release.json --wait --timeout 40m
 helm history uqp --kube-context "$CTX" -n "$NS"
 # 需要回退时，将 REV 设为已验收的 revision
 helm rollback uqp "${REV:?已验收的 revision}" --kube-context "$CTX" -n "$NS" --wait --timeout 40m
 ```
 
-离线交付可在发布机执行 `helm package ./chart`，将生成的 `.tgz` 与实际镜像摘要一起移交。安装和升级命令中的 `./chart` 可直接换成该归档路径。
-
-Chart 包中已包含基础对象，安装现场只需 Helm 和集群访问权限。维护方修改原有生产清单后，在本目录执行 `python chart/generate_core.py` 更新随包对象。CI 会重新生成并比对清单，同时检查 Helm 打包后的渲染结果。
+维护方修改源码中的基础对象后，在本手册所在目录执行 `python chart/generate_core.py` 更新随包对象。
 
 已通过 kubectl 或 GitOps 管理同名资源的环境，应先确定由哪个工具负责发布。迁移演练可在独立命名空间部署，使用隔离的配置库、Redis、Kafka 主题和归档 checkpoint 验证。生产切换前排空旧查询，保留可回退的入口和路由。采用 Argo CD 渲染 Chart 的环境，通过 Git 回退 values 和 Chart 版本、由 Argo CD 同步。现有清单发布流程见[离线渲染](#离线渲染)。
+
+### Redis 切主后的业务验收
+
+在预发或安排好的维护窗口，用同一分析入口、测试账号和已启用并发配额的资源组贯穿演练。普通 Sentinel 切主沿用原 Meter 消费组。准备好 CLI 的令牌、CA 和分析入口 `BD_CLI_SERVER`，将 `TRINO_CATALOG` 和 `PROBE_SQL` 设为该账号有权访问的 Trino 目录和业务表只读查询。管理终端使用 [Redis 手册](../../../docs/redis-sentinel-production.md#安装-redis-与建立首个主库)中的 `REDIS_CTX`、`REDIS_NS`、`REDIS_RELEASE` 和 `scli`、`rcli`。同集群按 UQP 的 context 和命名空间初始化；跨集群演练时指向实际 Redis 集群。
+
+1. **记录基线。** 使用 Redis 手册已初始化的 `CHECK` 路径，运行 `python3 "$CHECK" --context "$REDIS_CTX" --namespace "$REDIS_NS" --release "$REDIS_RELEASE"`（自定义集群域时加 `--cluster-domain`），确认 `full_redundancy=true`，记下 `role=master` 的 Pod。先在当前主库上按步骤 3、4 跑通同一条查询，确认结果符合预期、CPU 用量至少 1 毫秒，且能查到该次计量。记录分析网关和 Meter 的 Pod UID 和重启次数，演练期间让客户端自行重连。`SELECT 1` 和元数据查询通常会跳过占位。
+2. **发起一次计划切主。** 由 Redis 运维在一个健康 Sentinel 上执行一次 `scli "$REDIS_RELEASE-0" SENTINEL FAILOVER mymaster`，记下发起时间。用 `for i in 0 1 2; do scli "$REDIS_RELEASE-$i" SENTINEL GET-MASTER-ADDR-BY-NAME mymaster; done` 查看三个 Sentinel 的结果。待它们返回同一新主且与基线不同，记下新主的 Pod 名 `NEW_PRIMARY`。从发起切换时起按固定间隔串行提交探针，副本确认不足时可能短暂返回 503。
+3. **确认网关恢复准入。** 通过分析网关执行 `bd-cli --server "$BD_CLI_SERVER" --agent --catalog "$TRINO_CATALOG" --execute "$PROBE_SQL"`。记录新主选出后提交的、第一笔返回预期结果且摘要无错误的查询，保留成功时间和真实后端 `queryId`。若独立测试组并发上限为 1，可另开终端在首条查询运行时提交第二条，应返回 429；等首条结束并释放占位后再提交，应成功。
+4. **确认 Meter 写入并提交。** 在 Kafka 运维端以该 `queryId` 查找 Trino 完成事件。匹配 `metadata.queryId`（若有 `eventPayload` 包装则取其内层），从 `context.clientTags` 取网关追加的最后一个 `uqp.rg=…` 作为 `RG`，并确认 `statistics.cpuTime` 至少为 1 毫秒。记下该记录的主题、分区、offset `N`。用下面的命令在**新主**读取计量标记，再从 Kafka 运维机检查**原 Meter 消费组**。Broker 地址和组名取自该环境的 `uqp-production-settings`。
+
+```bash
+# NEW_PRIMARY 为新主 Pod 名；RG 和 QUERY_ID 来自本次探针，REDIS_DB 与应用 uri 一致
+rcli "${NEW_PRIMARY:?}" -n "${REDIS_DB:-0}" GET "uqp:metered:{${RG:?}}:${QUERY_ID:?}"
+kafka-consumer-groups.sh --bootstrap-server "${UQP_KAFKA_BOOTSTRAP_SERVERS:?}" \
+  --command-config "${KAFKA_ADMIN_CLIENT_CONFIG:?}" --group "${UQP_KAFKA_GROUP_ID:?}" --describe
+```
+
+通过条件是新主返回 `1`，且该主题、该分区的 `CURRENT-OFFSET` 至少为 `N+1`。对照 Pod UID 和重启次数，确认原网关和 Meter 进程完成了自动重连。分别记录从发起切主到首笔成功准入、到首次同时满足两项计量条件的耗时。最后复跑 `check.py`，确认 `full_redundancy=true`，两个副本均已连上新主并结束全量同步。若查询已成功但计量标记或位点未到，检查 Meter 的 Redis 重试、完成事件和该分区积压，待两条业务链路均通过再放量。
+
+2026-12-07 隔离环境实测了明文链路。暂停 Redis 主进程后，三个 Sentinel 按默认选举参数自动选出新主。切换前后分别通过同一分析网关查询 Trino 的 `tpch.tiny.lineitem`，两次查询均返回预期结果。新主上两笔查询的计量标记均为 `1`，原 Meter 消费组的提交位点从 1 推进到 2，网关和 Meter 进程均未重启。另一次演练中，两个副本都无法确认写入时，网关拒绝新准入，Meter 保留原位点。副本恢复后，Meter 继续消费，重复投递同一事件时用量只累计一次。
 
 ## Adapter 迁移
 
@@ -66,8 +145,9 @@ for app in "${adapters[@]}"; do
   kubectl --context "$CTX" -n "$NS" scale "statefulset/$app" --replicas=0
   kubectl --context "$CTX" -n "$NS" wait --for=delete pod -l "app=$app" --timeout=40m
 done
-helm upgrade uqp ./chart --kube-context "$CTX" -n "$NS" -f release.json --wait --timeout 40m
 ```
+
+旧 Pod 全部退出后，执行[同一份 values 验证、安装和升级](#同一份-values-验证安装和升级)中的发布命令。
 
 Helm 连集群发布时需要在此命名空间读取 StatefulSet；发现旧控制器时还需列举 Pod，确认其已退出。离线 `helm template` 和 GitOps 渲染阶段看不到现场状态，由发布流程执行同样的排空检查。
 
@@ -96,31 +176,67 @@ mvn -B -f uqp-platform/pom.xml -pl bd-cli -am clean package
 
 ## 构建并移交发行包
 
-发布入口要求 Python 3.12+、Git、Bash 和支持 `linux/amd64` 平台选择及 OCI 归档的 Docker Engine。本地验证使用 Docker Engine 29.9.3、Corretto 25 和 Maven 3.9.9。首次从空缓存构建时需要能够下载项目锁定的基础镜像、Maven 和 Python 依赖。发布测试使用隔离的夹具。生产 PostgreSQL、Redis 和 Kafka 凭据只在部署和验收时提供；尤其不要将使用 `flushDB()` 的配额测试连接到业务 Redis。
+从源码制作发行包需要 Python 3.12+、Git、Bash 和支持 `linux/amd64` 平台选择的 Docker Engine。本地验证使用 Docker Engine 29.9.3、Corretto 25 和 Maven 3.9.9。首次从空缓存构建时需要能够下载项目锁定的基础镜像、Maven 和 Python 依赖。发布测试使用隔离的夹具。生产 PostgreSQL、Redis 和 Kafka 凭据只在部署和验收时提供；尤其不要将使用 `flushDB()` 的配额测试连接到业务 Redis。
 
-先检出发行提交。在空的 Docker 标签和输出目录上，从仓库根目录运行以下命令。`--rev` 指定的提交树是实际构建输入；工作区未提交文件、`target/` 和 `.generated/` 不参与构建。有本机 Maven 缓存时可加 `--seed-cache uqp-m2-cache` 复用第三方依赖。
+以下步骤供发布团队使用。离线交付目录以一个已经核验的 `artifacts/` 存放 UQP 镜像包、CLI 和原始发布清单。两份 Chart、Redis 服务端 values、巡检、拓扑 SQL、验收工具及 Redis 镜像包放在它的上一级。构建机使用 Bash、Git、Helm、Python 3.12+、Docker 以及 GNU `sha256sum`。选择未使用的本地镜像标签，在仓库根目录指定发布提交 `REV`、标签 `RELEASE_TAG` 与尚不存在的绝对目录 `DELIVERY`。
 
-```sh
-python uqp-platform/deploy/k8s-production/release.py build \
-  --repo . --rev release/uqp-20261203.2 --tag uqp-20261203.2 \
-  --output /var/tmp/uqp-release/artifacts --save-images
-python uqp-platform/deploy/k8s-production/release.py verify /var/tmp/uqp-release/artifacts
+```bash
+set -euo pipefail
+: "${REV:?发布提交或标签}" "${RELEASE_TAG:?镜像标签}" "${DELIVERY:?新的交付目录绝对路径}"
+[[ "$DELIVERY" = /* ]]
+mkdir "$DELIVERY"
+commit=$(git rev-parse --verify "$REV^{commit}")
+sources=$(mktemp -d)
+trap 'rm -rf -- "$sources"' EXIT
+git archive "$commit:uqp-platform/deploy" | tar -xf - -C "$sources"
+prod="$sources/k8s-production"
+redis="$sources/examples/redis-sentinel"
+python3 "$prod/release.py" build --repo "$PWD" --rev "$commit" --tag "$RELEASE_TAG" \
+  --output "$DELIVERY/artifacts" --save-images
+python3 "$prod/release.py" verify "$DELIVERY/artifacts"
 ```
 
-`artifacts/` 内含五个服务的发布清单、无内置开发 CA 的可运行 `bd-cli.jar`、`SHA256SUMS`，以及选择 `--save-images` 时生成的单个 `images.tar`。发布清单分别记录提交、tree、本地镜像标识、平台 manifest、应用载荷及 CLI 散列。镜像归档和 JAR 以本次收据为准，不同构建时刻可能产生不同的摘要。
+在同一个 Bash 会话继续。Redis 使用服务端 values 锁定的镜像，单独留存 linux/amd64 副本。五个 UQP 服务的 `images.tar` 由上一步生成。启用归档或其他可选组件时，现场还需预先镜像相应工作负载。
 
-从完整发行目录接收离线包时，先通过可信渠道核对该目录校验清单的摘要，再核验整包。以下命令在具有 Git、Python 及 Docker 的接收端执行，`checkout` 是新的源码目录。
-
-```sh
-sha256sum -c SHA256SUMS
-git clone -b release/uqp-20261203.2 source.bundle checkout
-git -C checkout rev-parse HEAD 'HEAD^{tree}'
-python checkout/uqp-platform/deploy/k8s-production/release.py verify artifacts
-docker image load --input artifacts/images.tar
-java -jar artifacts/bd-cli.jar --version
+```bash
+git archive --format=tar.gz --prefix=source/ --output="$DELIVERY/source.tar.gz" "$commit"
+helm package "$prod/chart" -d "$DELIVERY"
+helm package "$redis" -d "$DELIVERY"
+cp "$redis/values-production.yaml" "$redis/check.py" "$prod/bootstrap-topology.sql" \
+   "$prod/release.py" "$prod/verify_engines.py" "$prod/engine-probes.example.json" "$DELIVERY/"
+redis_source=$(awk '$1 == "image:" {print $2}' "$redis/values-production.yaml")
+[[ "$redis_source" == *@sha256:* ]]
+docker pull --platform linux/amd64 "$redis_source"
+docker tag "$redis_source" "uqp-redis-transfer:$RELEASE_TAG"
+docker image save --platform linux/amd64 -o "$DELIVERY/redis-image.tar" "uqp-redis-transfer:$RELEASE_TAG"
+(
+  cd "$DELIVERY"
+  sha256sum artifacts/SHA256SUMS source.tar.gz ./*.tgz values-production.yaml check.py bootstrap-topology.sql \
+    release.py verify_engines.py engine-probes.example.json redis-image.tar > DELIVERY-SHA256SUMS
+  sha256sum DELIVERY-SHA256SUMS
+)
 ```
 
-核对 Git 输出与 `artifacts/release-manifest.json` 的 `source.commit`、`source.tree`。将镜像加载到干净的 Docker 镜像存储中可独立验证恢复结果；生产发布使用目标 registry 返回的摘要。各项已执行的环境验收见发行目录中的 `VERIFICATION.md`。
+随包的 `source.tar.gz` 保存本次发布提交的源码和全部运行手册。通过独立可信渠道发送最后一行的 SHA-256 摘要。内网接收方在交付包根目录执行下列命令，现场通过环境变量提供可信摘要、镜像标签和目标仓库。先核验外层部署物与内层清单，再用交付的 `release.py` 验证原始 UQP 发行包。用现场有权限的账户登录内网镜像仓库后导入并推送。
+
+```bash
+set -euo pipefail
+: "${DELIVERY_SHA256:?交付摘要}" "${RELEASE_TAG:?镜像标签}" "${REGISTRY:?内网仓库含项目路径}"
+printf '%s  DELIVERY-SHA256SUMS\n' "$DELIVERY_SHA256" | sha256sum -c -
+sha256sum -c DELIVERY-SHA256SUMS
+python3 ./release.py verify ./artifacts
+tar -xzf source.tar.gz
+docker image load -i ./artifacts/images.tar
+docker image load -i ./redis-image.tar
+for image in uqp-gateway uqp-console uqp-adapter uqp-sql-parser uqp-usage-meter; do
+  docker tag "$image:$RELEASE_TAG" "$REGISTRY/$image:$RELEASE_TAG"
+  docker push "$REGISTRY/$image:$RELEASE_TAG"
+done
+docker tag "uqp-redis-transfer:$RELEASE_TAG" "$REGISTRY/redis:$RELEASE_TAG"
+docker push "$REGISTRY/redis:$RELEASE_TAG"
+```
+
+把各次推送返回的仓库 digest 填入对应配置。五个 UQP 镜像填入现场 `release.yaml`。将 `values-production.yaml` 复制到交付目录外的现场文件，在其中把 `image` 改成内网 Redis 的 `仓库/redis@sha256:…`，令 `SERVER_VALUES` 指向此文件的绝对路径。确认集群节点能以现场凭据拉取这些镜像。保留已核验的交付原件。离线阅读本手册使用 `source/uqp-platform/deploy/k8s-production/README.md`，Redis 专册在 `source/docs/redis-sentinel-production.md`。保持 Shell 工作目录为交付包根目录，依次执行 [Redis 建主](../../../docs/redis-sentinel-production.md#安装-redis-与建立首个主库)、[UQP 发布](#同一份-values-验证安装和升级)和[拓扑初始化](#首次接入的元数据)。五引擎探针使用同目录的 `verify_engines.py`、现场 `engine-probes.json` 和 `--cli ./artifacts/bd-cli.jar`。
 
 ### 已部署环境的只读检查
 
@@ -151,7 +267,7 @@ python verify_engines.py engine-probes.json --cli /opt/uqp/bd-cli.jar
 | Doris 4.1.3 | 两台 Gateway 交替取页，9 个数据页返回 0 到 999999 共 100 万个整数。逐行连续，总和为 499999500000。Redis 7 中该查询的一条归属记录占 208 字节。另用 320 行、每行 16 KiB 的结果验证了末页重试。 |
 | MySQL 8.4 | Redis 停机后，新启动的 Gateway 取完原查询的 7 页。新查询被拒绝，数据库执行次数为 0。原 Adapter 被替换后，旧查询返回 410。[故障验收与复现](#adapter-迁移) |
 | ClickHouse 26.8.52.10 | 两台 Gateway 交替取回 320 行、约 5 MiB 的结果，共 6 页。逐页校验内容哈希，并重复取回末页。 |
-| Spark Connect 4.3.0 | 扫描和 shuffle 查询的 Redis 归属均与执行 Adapter 的 `/livez` 一致。Connect 在线时，Kafka 和 Iceberg 中的 executor CPU 分别为 552 ms 和 750 ms，与原生任务事件汇总按毫秒取整后相符。[测试条件与采集延迟](../usage-archive/README.md) |
+| Spark Connect 4.3.0 | 扫描与 shuffle 查询均完成，Driver 在线时 Kafka 与 Iceberg 的 executor CPU 总值与原生任务事件相符。当前复现脚本通过查询 ID 与 Adapter `/livez` 核对查询归属。[实测读数与复现步骤](../usage-archive/README.md#spark-connect-在线-stage-cpu) |
 | Trino 484 | 在线入口的原生 Trino 查询返回 1536 行。关闭 Redis 后，冷启动的 Gateway 取完剩余 1409 行；随后新提交的 `SELECT 73` 也跨 Gateway 取回了 73。使用原生查询 ID，归属 Redis 的读取次数为 0。 |
 
 ## 离线渲染
@@ -202,18 +318,19 @@ kafka-consumer-groups.sh --bootstrap-server "$UQP_KAFKA_BOOTSTRAP_SERVERS" --com
 
 | 同一命名空间内的已有对象 | 键或文件 |
 | --- | --- |
-| Secret `uqp-postgres-secret`、`uqp-redis-secret` 与 ConfigMap `uqp-redis-ca` | PG 使用 `password`。自建 Redis Sentinel 模式下，`uqp-redis-secret` 提供 `uri`（`uqp-quota` 账号）、`sentinel-user`（`uqp-discovery`）与 `sentinel-password`（取 `redis-sentinel-auth/discovery-password`），`uqp-redis-ca` 提供 `ca.crt`；仅主查询网关（`uqp-gateway`）与 Meter 连接 Redis，Proxy 组与可选在线网关不连接 Redis。 |
+| Secret `uqp-postgres-secret`、`uqp-redis-secret` | PG 使用 `password`。Redis 应用凭据供共享及专属分析网关和 Meter 使用，按 [Redis 凭据表](../../../docs/redis-sentinel-production.md#准备资源和凭据)填写。 |
+| ConfigMap `uqp-redis-ca`（启用 Redis TLS 时） | `ca.crt` 供分析网关与 Meter 校验 Redis 数据和 Sentinel 端点证书。 |
 | Secret `uqp-console-trino-rg` | `url`、`user`、`password`，连接已建表的 Trino 原生资源组库（承载 Trino Engine 保护上限）。目标 Trino Engine 需使用该原生资源组库。 |
 | Secret `uqp-gateway-tls`、`uqp-console-tls` | 网关使用合并 PEM `server.pem`；Console 使用 `tls.crt`、`tls.key`。证书 SAN 应覆盖实际客户端名称及内部调用所用的 `uqp-gateway.<namespace>.svc`、`uqp-console.<namespace>.svc`。 |
 | ConfigMap `uqp-ca-bundle` | `ca.crt` 为内部 HTTPS 调用的信任 CA。 |
 | Secret `uqp-forward-sign-private`、`uqp-forward-sign-public`、`uqp-console-sign-private`、`uqp-console-sign-public` | 活跃私钥 `<kid>.key`、对应公钥 `<kid>.pem`，轮换期保留仍在使用的验证公钥。外部 Trino 同样需要网关转发验签公钥。 |
-| Secret `uqp-console-master-key` | `active-version` 及所需版本的 `v<N>.key`，每个密钥文件为 Base64 编码的 32 字节 AES 密钥。 |
+| Secret `uqp-console-master-key` | `active-version` 填正整数（如 `2`），及所需版本的 `v<N>.key`，每个密钥文件为 Base64 编码的 32 字节 AES 密钥。 |
 | Secret `uqp-serving-hmac`、`uqp-scs-token`、`uqp-internal-tokens` | 分别提供 `key`、`token`、`serving` 与 `adapter`。在线网关（`uqp-gateway-serving`）与 DB Proxy（`uqp-db-adapter`）分别只挂载自己的内部 token。 |
 | Secret `uqp-kafka-gateway`、`uqp-kafka-adapter`、`uqp-kafka-meter` | 各自的 `client.properties` 与采用的 truststore/keystore 文件，整个 Secret 挂载到 `/etc/uqp/kafka`。按角色配置 Kafka TLS/SASL 和主题权限。网关通过 `uqp.kafka.client-config-file` 读取，Adapter 与计量器通过 `UQP_KAFKA_CLIENT_CONFIG_FILE` 读取。 |
 
 ## 首次接入的元数据
 
-Console 完成 Flyway 迁移后，由数据库发布流程在该环境的配置库执行本目录的 `bootstrap-topology.sql`。脚本登记一个 Spark Engine 及三个 Proxy 组。先在发布环境导出下列变量，六个组名称和 slug 直接使用 `uqp-production-settings` 的同名值。`UQP_NAMESPACE` 取发布清单的命名空间，`UQP_CLUSTER_DOMAIN` 取集群 DNS 域（通常为 `cluster.local`），`UQP_SPARK_POOL_NAME` 取真实 Spark Engine 名称，`UQP_SPARK_POOL_INITIAL_CONCURRENCY` 是该 Spark Engine 初始总并发上限，0 表示不限。
+Console 完成 Flyway 迁移后，由数据库发布流程在该环境的配置库执行 `bootstrap-topology.sql`。以下命令从源码的本手册目录或离线交付包根目录执行。脚本登记一个 Spark Engine 及三个 Proxy 组。先在发布环境导出下列变量，六个组名称和 slug 直接使用 `uqp-production-settings` 的同名值。`UQP_NAMESPACE` 取发布清单的命名空间，`UQP_CLUSTER_DOMAIN` 取集群 DNS 域（通常为 `cluster.local`），`UQP_SPARK_POOL_NAME` 取真实 Spark Engine 名称，`UQP_SPARK_POOL_INITIAL_CONCURRENCY` 是该 Spark Engine 初始总并发上限，0 表示不限。
 
 在能访问配置库的发布机上，使用 Bash 和 PostgreSQL 的 psql 客户端。设置 `PGSERVICE` 指向本站的 libpq 服务配置，选择与 Console 相同的数据库及 schema，并通过服务配置和受限的密码文件提供 TLS 与认证。数据库发布角色需能读取、插入、锁定下面两张表，并能创建临时表。
 

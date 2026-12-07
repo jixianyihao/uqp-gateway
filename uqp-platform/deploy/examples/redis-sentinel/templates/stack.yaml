@@ -17,6 +17,8 @@ app.kubernetes.io/instance: {{ .Release.Name | quote }}
   value: {{ .Values.clusterDomain | quote }}
 - name: REDIS_TLS
   value: {{ .Values.tls.enabled | quote }}
+- name: REDIS_APPLICATION_ACL
+  value: {{ or .Values.applicationAcl .Values.tls.enabled | quote }}
 - name: REDIS_PASSWORD
   valueFrom:
     secretKeyRef:
@@ -126,7 +128,7 @@ spec:
               containerPort: 6379
           env:
             {{- include "redis-sentinel-cache.env" . | nindent 12 }}
-            {{- if .Values.tls.enabled }}
+            {{- if or .Values.applicationAcl .Values.tls.enabled }}
             - name: QUOTA_PASSWORD
               valueFrom:
                 secretKeyRef:
@@ -164,7 +166,7 @@ spec:
               containerPort: 26379
           env:
             {{- include "redis-sentinel-cache.env" . | nindent 12 }}
-            {{- if .Values.tls.enabled }}
+            {{- if or .Values.applicationAcl .Values.tls.enabled }}
             - name: DISCOVERY_PASSWORD
               valueFrom:
                 secretKeyRef:

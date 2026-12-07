@@ -2,6 +2,8 @@
 
 ## 构建与部署
 
+从仓库根目录启动。开发机需有 Docker Desktop Kubernetes、`docker-desktop` context、Bash、Python 3 和 OpenSSL（可用 `OPENSSL_BIN` 指定）。首次构建需要访问镜像和依赖仓库，Maven 依赖会缓存在 `uqp-m2-cache`。本机运行 Trino 484（`tpch`、`memory`）、Spark Connect 4.0.5、测试 MySQL、PostgreSQL、Kafka、Redis 和模拟企业服务。
+
 ```bash
 cd uqp-platform/deploy/k8s-local/scripts
 ./build.sh      # 构建全部 jar 和镜像，镜像标签是构建时刻（如 20261201-193000），旧镜像不会被覆盖
@@ -9,6 +11,7 @@ cd uqp-platform/deploy/k8s-local/scripts
 ```
 
 - 只构建一部分：`./build.sh --only gateway,adapter`；跳过单元测试：`--skip-tests`。
+- `build.sh` 将六个本机镜像的标签记录在 `.generated/image-tags.json`。可选组件为 `gateway,adapter,console,meter,client,parser`。
 - 部署指定标签：`./deploy.sh --tag 20261201-193000`。
 - 部署顺序：Secret 和网络隔离规则 → PostgreSQL 15、Redis、Kafka、Spark Connect、模拟服务 → 建 Kafka 审计主题（任务 `uqp-kafka-topics`）→ 建库建用户（任务 `uqp-postgres-setup`）与 Trino → 平台服务。
 - 平台服务的镜像标签由 `deploy.sh` 通过 kustomize 写入；`apps/` 下新增清单时同时加进 `apps/kustomization.yaml`。
@@ -16,7 +19,7 @@ cd uqp-platform/deploy/k8s-local/scripts
 
 ## 端到端测试
 
-在能用 kubectl 的机器上运行。脚本先把自己拷进 uqp-client Pod，在那里发网络请求；看日志、Kafka、Redis、指标和扩缩容的检查在本机用 kubectl 做：
+从仓库的 `uqp-platform/deploy/k8s-local/` 目录运行。脚本先把自己拷进 uqp-client Pod，在那里发网络请求；看日志、Kafka、Redis、指标和扩缩容的检查在本机用 kubectl 做：
 
 ```bash
 python3 scripts/verify-all-e2e.py            # 全部
@@ -51,7 +54,7 @@ python3 scripts/verify-all-e2e.py spark e2   # 只跑这几部分
 | `postgres-superuser-password` | 重新生成，旧值留在 `values/postgres-superuser-password.previous`；部署时 `uqp-postgres-setup` 用旧值登录一次，把 PostgreSQL 超级用户改成新值。部署完成前不要再轮换这一项 |
 | `biz-mysql-root-password` | 重新生成；业务模拟库重启时按新密码重建（它的数据本来就在启动时重建） |
 
-内部 CA 不在这里轮换，按 LLD §8.4 的双根过渡处理。
+内部 CA 采用双根过渡，见[系统设计的密钥轮换表](../../../docs/unified-query-gateway-design.md#key-rotation)。
 
 ### 一次换掉几项（例如泄露过的值）
 
@@ -67,12 +70,18 @@ kubectl --context docker-desktop -n uqp rollout restart <上一步脚本打印�
 
 ## Redis
 
+本机清单部署一台 Redis，使用 `uqp-redis:6379` 和 PVC。分析网关或 Meter 连接异常时，先在本机集群检查服务端是否响应，再核对应用引用的 `uqp-redis-secret`。生产 Sentinel 的查主和切换使用[生产运行手册](../../../docs/redis-sentinel-production.md)。
+
+```bash
+kubectl --context docker-desktop -n uqp exec statefulset/uqp-redis -- redis-cli PING
+```
+
 - 要密码（Secret `uqp-redis-secret`）。网关在 `uqp.redis.uri` 里用 `${ENV:UQP_REDIS_PASSWORD}` 取它，usage meter 在 `UQP_REDIS_URI` 里用 `$(UQP_REDIS_PASSWORD)` 取它。进 Redis 容器执行 `redis-cli` 会自动带上密码。
-- 内存上限 256MB，满了直接报错而不是淘汰键（淘汰会丢掉并发占位和用量）。每个计费查询的去重标记约 110 字节、留 9 天，按每天 100 万个计费查询约 1GB 估算正式环境的内存。
+- 内存上限 256MB，满了直接报错而不是淘汰键（淘汰会丢掉并发占位和用量）。每个计费查询的去重标记约 110 字节、留 9 天。生产容量应按实际事件量和保留窗口估算，见[生产容量基线](../../../docs/redis-sentinel-production.md#准备资源和凭据)。
 
 ## Kafka 审计主题
 
-`uqp-audit-gateway`、`uqp-audit-adapter`、`uqp-audit-trino` 由任务 `uqp-kafka-topics` 建好：3 个分区，单条消息上限 5MiB，保留 7 天（usage meter 在 Redis 数据丢失后可从 7 天前重算用量）。Kafka 不再自动建主题，写错主题名会直接报错。正式环境把脚本里的副本数改成 3。
+`uqp-audit-gateway`、`uqp-audit-adapter`、`uqp-audit-trino` 由任务 `uqp-kafka-topics` 建好：3 个分区，单条消息上限 5MiB，保留 7 天（usage meter 在 Redis 数据丢失后可从 7 天前重算用量）。Kafka 不再自动建主题，写错主题名会直接报错。生产主题由现场 Kafka 团队按[主题与 ACL 约定](../../../docs/production-deployment.md#36-公共-kafka-主题与-acl-矩阵)创建。
 
 ## 网络隔离（NetworkPolicy）
 
@@ -124,9 +133,26 @@ kubectl --context docker-desktop -n uqp rollout restart <上一步脚本打印�
 - 在线网关（`uqp-gateway-serving`）走标准 Trino 协议；自定义的同步/异步 HTTP 接口（`/uqp/v1/query/**`）默认关闭，返回 403。
 - 它不连配置库、Redis 和解析服务，每 30 秒通过 HTTPS 从 console 拉一次配置快照，存到 PVC `uqp-gateway-serving-cache`。console、PostgreSQL、Redis 都停了也照常服务；重启后先用 PVC 上的快照，PVC 也没有时才用 `apps/02-gateway-serving.yaml` 里的种子快照。
 
+## 本机登录与排障
+
+模拟登录账号见 [模拟企业服务配置](infra/05-mock-enterprise.yaml)。首次进入 Console 可用 `person-vip` 登录。预置数据源编号为 10（Trino）、30（Spark）和 48（测试 MySQL）。从测试客户端检查分析入口：
+
+```bash
+kubectl --context docker-desktop -n uqp exec deploy/uqp-client -- bd-cli --access-token person-vip --cid 10 --execute 'SELECT 1'
+```
+
+| 现象 | 检查方法 |
+|---|---|
+| 构建标签缺失或部署时找不到镜像 | 首次运行完整的 `build.sh`。单组件回退时恢复 `.generated/image-tags.json` 中该组件的旧标签后重跑 `deploy.sh`。 |
+| 初始化时报告证书或主密钥与集群不符 | 恢复最新的 `.generated/` 备份，凭据轮换见上节。 |
+| 初始化任务失败或 Proxy 滚动较慢 | 检查 Job 日志及旧实例的在途查询。Spark Proxy 最长排空 30 分钟，部署脚本最多等待 40 分钟。 |
+| 只修改 ConfigMap 后进程仍使用旧配置 | 核实所属工作负载，按需执行 `kubectl --context docker-desktop -n uqp rollout restart deployment/<名称>`。 |
+| 查询返回 429 或配置尚未生效 | 在 Console「用量审计」核对配额和并发。分析网关约 10 秒重读配置，在线网关约 30 秒刷新快照。 |
+| 表名无法解析或返回 `AMBIGUOUS_PERMISSION_NAME` | 设置正确的 catalog、schema，并统一同一 CID 各别名的权限名称。 |
+
 ## 演示业务线租户初始化
 
-新环境默认只有 `public`（公共租户）。开启 `port-forward svc/uqp-console 8443` 后，可幂等导入 7 个演示业务线租户（平板PC测试、IOT、Nova、穿戴测试、旗舰测试、2012海思、软工）及其资源组、分组规则与服务账号：
+新环境默认只有 `public`（公共租户）。从 `uqp-platform/deploy/k8s-local/` 运行命令，并先按上文转发 Console 端口，可幂等导入 7 个演示业务线租户（平板PC测试、IOT、Nova、穿戴测试、旗舰测试、2012海思、软工）及其资源组、分组规则与服务账号：
 
 ```bash
 python3 scripts/seed-realistic-tenants.py

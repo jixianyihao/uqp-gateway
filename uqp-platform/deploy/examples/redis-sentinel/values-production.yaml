@@ -1,7 +1,8 @@
-# Supply the TLS and role credentials described in README.md before installation.
+# Supply the four management and application passwords described in README.md.
 image: redis:8.8.4-alpine@sha256:1273af45b299d2b8b60d0e400d90aa6c2c5b1794f01d6a7ca60ff3ba6e65efb5
+applicationAcl: true
 tls:
-  enabled: true
+  enabled: false
 
 # Starting point for 4M metered completions/day and the nine-day deduplication window.
 # Reserve room in each Redis container for a second dataset during full synchronization.
