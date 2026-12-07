@@ -6,11 +6,11 @@
 
 ## 代码目录
 
-平台 Java 模块使用 [UQP 父 POM](../../pom.xml) 和 JDK 25，`bd-cli` 编译为 Java 11 字节码。网关使用独立的 [Trino Gateway 父 POM](../../../trino-gateway/pom.xml)。
+`uqp-platform/` 下有两个独立的 Maven 构建入口，均使用 JDK 25。平台服务、Redis 客户端和 `bd-cli` 由 [UQP 父 POM](../../pom.xml) 聚合，`bd-cli` 编译为 Java 11 字节码。网关源码在 `uqp-platform/trino-gateway/`，由[网关父 POM](../../trino-gateway/pom.xml) 聚合上游 Web UI、`gateway-ha` 和 `uqp-gateway-plugin`。CI 分别在两个目录运行 Maven。[CI 构建命令](../../../.github/workflows/uqp.yml)
 
 | 模块 | 用途 |
 |---|---|
-| [gateway-ha](../../../trino-gateway/gateway-ha) 和 [uqp-gateway-plugin](../../../trino-gateway/uqp-gateway-plugin) | 前者提供带契约测试的[网关扩展点](../../../docs/unified-query-gateway-design.md#gateway-extension-points)。后者从 `UqpGatewayModule` 接入身份、权限、并发占位和路由，由 `uqp.mode` 选择分析或在线入口。 |
+| [gateway-ha](../../trino-gateway/gateway-ha) 和 [uqp-gateway-plugin](../../trino-gateway/uqp-gateway-plugin) | 前者提供带契约测试的[网关扩展点](../../../docs/unified-query-gateway-design.md#gateway-extension-points)。后者从 `UqpGatewayModule` 接入身份、权限、并发占位和路由，由 `uqp.mode` 选择分析或在线入口。 |
 | [uqp-console](../../uqp-console) | 管理接口与 UQP 网页。React 19、TypeScript、Vite 7 源码在 `web/`，构建结果随模块的 `src/main/resources/ui/` 发布。 |
 | [uqp-adapter](../../uqp-adapter) | DB Proxy 和 Spark Proxy 共用镜像，分别连接业务数据库和 Spark Connect。 |
 | [uqp-usage-meter](../../uqp-usage-meter) | 消费 Kafka 完成事件，释放并发占位，将用量记入 Redis。 |
@@ -45,7 +45,7 @@ cd uqp-platform/deploy/k8s-local/scripts
 cd "$(git rev-parse --show-toplevel)/uqp-platform"
 
 # Java 模块。在 -pl 后选择 uqp-console、uqp-adapter、uqp-usage-meter 或 bd-cli
-docker run --rm -v uqp-m2-cache:/root/.m2 -v "$PWD:/src:ro" uqp-maven-builder:25 sh -c 'set -e; mkdir -p /b; tar -C /src --exclude=target --exclude=.generated -cf - . | tar -C /b -xf -; cd /b; mvn -B -T 1 -pl uqp-console -am test'
+docker run --rm -v uqp-m2-cache:/root/.m2 -v "$PWD:/src:ro" uqp-maven-builder:25 sh -c 'set -e; mkdir -p /b; tar -C /src --exclude=./trino-gateway --exclude=target --exclude=.generated -cf - . | tar -C /b -xf -; cd /b; mvn -B -T 1 -pl uqp-console -am test'
 
 # SQL 解析服务
 docker run --rm -v "$PWD/uqp-sql-parser:/src:ro" python:3.12-slim-bookworm sh -c 'cp -r /src /t && cd /t && pip install -q --require-hashes -r requirements-test.txt && python -m pytest -q'

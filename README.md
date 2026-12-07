@@ -37,4 +37,4 @@ UQP 让个人、调度作业和智能体通过 `bd-cli`、JDBC 或其他 Trino �
 
 从[本机部署手册](uqp-platform/deploy/k8s-local/README.md)搭建环境、初始化演示租户并跑端到端测试。[模块目录](uqp-platform/deploy/k8s-local/README.md#modules) · [单元测试](uqp-platform/deploy/k8s-local/README.md#unit-tests)
 
-独立运行上游 Trino Gateway 的用户可查阅[上游站点](trino-gateway/docs/index.md)和 [Web UI 开发说明](trino-gateway/docs/development.md#web-ui)。
+独立运行上游 Trino Gateway 的用户可查阅[上游站点](uqp-platform/trino-gateway/docs/index.md)和 [Web UI 开发说明](uqp-platform/trino-gateway/docs/development.md#web-ui)。

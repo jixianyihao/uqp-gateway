@@ -152,9 +152,8 @@ class ShellScriptsTest(unittest.TestCase):
         infra_dir = k8s / "infra"
         apps_dir = k8s / "apps"
         parser_dir = platform / "uqp-sql-parser"
-        gateway_dir = repo / "trino-gateway"
 
-        for d in (scripts, docker_dir, infra_dir, apps_dir, parser_dir, gateway_dir):
+        for d in (scripts, docker_dir, infra_dir, apps_dir, parser_dir):
             d.mkdir(parents=True, exist_ok=True)
 
         shutil.copy2(BUILD_SH, scripts / "build.sh")
@@ -226,6 +225,10 @@ class ShellScriptsTest(unittest.TestCase):
     def test_build_selected_components_merges_tags_and_copies_jmx_config(self):
         repo, scripts, env = self.make_workspace()
         docker_log = Path(env["MOCK_DOCKER_LOG"])
+        platform = repo / "uqp-platform"
+        gateway = platform / "trino-gateway"
+        gateway.mkdir()
+        (gateway / "pom.xml").write_text("<project/>", encoding="utf-8")
 
         res = subprocess.run(
             [str(scripts / "build.sh"), "--only", "gateway,adapter,parser", "--skip-tests",
@@ -246,8 +249,12 @@ class ShellScriptsTest(unittest.TestCase):
         self.assertIn("b:1", cmds[0])
         run_cmds = [c for c in cmds if c[0] == "run"]
         self.assertEqual(len(run_cmds), 2)
+        self.assertIn(f"{platform}:/src:ro", run_cmds[0])
+        self.assertIn("--exclude=./trino-gateway", run_cmds[0])
         self.assertIn("uqp-adapter", " ".join(run_cmds[0]))
         self.assertIn("-DskipTests", " ".join(run_cmds[0]))
+        self.assertIn(f"{gateway}:/src:ro", run_cmds[1])
+        self.assertNotIn("--exclude=./trino-gateway", run_cmds[1])
         self.assertIn("uqp-gateway-plugin", " ".join(run_cmds[1]))
         self.assertIn("-DskipTests", " ".join(run_cmds[1]))
 
@@ -263,6 +270,20 @@ class ShellScriptsTest(unittest.TestCase):
             "uqp-sql-parser": "t1",
             "uqp-console": "t2",
         })
+
+    def test_only_gateway_requires_the_gateway_source_tree(self):
+        repo, scripts, env = self.make_workspace()
+        gateway = repo / "uqp-platform" / "trino-gateway"
+        res = subprocess.run([str(scripts / "build.sh"), "--only", "gateway"],
+                             capture_output=True, text=True, env=env)
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn(str(gateway / "pom.xml"), res.stderr)
+        self.assertFalse(Path(env["MOCK_DOCKER_LOG"]).exists())
+
+        res = subprocess.run([str(scripts / "build.sh"), "--only", "adapter,parser"],
+                             capture_output=True, text=True, env=env)
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertFalse(gateway.exists())
 
     def test_build_client_generates_ca_when_missing_and_passes_ca_property(self):
         repo, scripts, env = self.make_workspace()

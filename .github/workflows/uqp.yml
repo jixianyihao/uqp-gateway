@@ -58,7 +58,7 @@ jobs:
             UQP_TEST_PG_DATABASE=gateway_test bash deploy/k8s-production/test_bootstrap_topology.sh
           mvn -B -ntp package
       - name: Build gateway and test plugin and extension contracts
-        working-directory: trino-gateway
+        working-directory: uqp-platform/trino-gateway
         env:
           UQP_TEST_PG_URL: jdbc:postgresql://127.0.0.1:5432/gateway_test?user=postgres&password=uqp_ci
           UQP_TEST_REDIS: 127.0.0.1:6379

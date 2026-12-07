@@ -426,8 +426,8 @@ UQP 全链路（企业 SSO `sub` → HR 员工路径 → 权限中心数据角�
 当企业内网接口要求额外签名头、OAuth Client Credentials、专用 mTLS 或字段名不同时：
 1. **轻量适配代理（推荐，零改 UQP 源码）**：在企业侧起一层薄适配服务，对外实现上表 4 个标准 HTTP 契约，对内转换企业自有认证与字段。
 2. **替换 Java SPI 实现（内网二次开发）**：
-   - 网关认证 SPI：[TokenAuthenticator](../../../trino-gateway/uqp-gateway-plugin/src/main/java/io/trino/gateway/uqp/spi/UqpSpis.java)（默认：[DefaultSsoTokenAuthenticator.java](../../../trino-gateway/uqp-gateway-plugin/src/main/java/io/trino/gateway/uqp/spi/DefaultSsoTokenAuthenticator.java)）
-   - 网关 HR 与表权限 SPI：[AccessAuthorizer](../../../trino-gateway/uqp-gateway-plugin/src/main/java/io/trino/gateway/uqp/spi/UqpSpis.java)（默认：[DefaultAccessAuthorizer.java](../../../trino-gateway/uqp-gateway-plugin/src/main/java/io/trino/gateway/uqp/spi/DefaultAccessAuthorizer.java)）
+   - 网关认证 SPI：[TokenAuthenticator](../../trino-gateway/uqp-gateway-plugin/src/main/java/io/trino/gateway/uqp/spi/UqpSpis.java)（默认：[DefaultSsoTokenAuthenticator.java](../../trino-gateway/uqp-gateway-plugin/src/main/java/io/trino/gateway/uqp/spi/DefaultSsoTokenAuthenticator.java)）
+   - 网关 HR 与表权限 SPI：[AccessAuthorizer](../../trino-gateway/uqp-gateway-plugin/src/main/java/io/trino/gateway/uqp/spi/UqpSpis.java)（默认：[DefaultAccessAuthorizer.java](../../trino-gateway/uqp-gateway-plugin/src/main/java/io/trino/gateway/uqp/spi/DefaultAccessAuthorizer.java)）
    - 控制台企业目录与 SSO 客户端：[EnterpriseDirectory.java](../../uqp-console/src/main/java/io/uqp/console/clients/EnterpriseDirectory.java)、[SsoClient.java](../../uqp-console/src/main/java/io/uqp/console/clients/SsoClient.java)
 
 > [!IMPORTANT]
@@ -652,6 +652,8 @@ mvn -B -f uqp-platform/pom.xml -pl bd-cli -am clean package
 从源码制作发行包需要 Python 3.12+、Git、Bash 和支持 `linux/amd64` 平台选择的 Docker Engine。首次从空缓存构建时需要能够下载项目锁定的基础镜像、Maven 和 Python 依赖。发布测试使用隔离的夹具。生产 PostgreSQL、Redis 和 Kafka 凭据只在部署和验收时提供；尤其不要将使用 `flushDB()` 的配额测试连接到业务 Redis。
 
 以下步骤供发布团队使用。离线交付目录以一个已经核验的 `artifacts/` 存放 UQP 镜像包、CLI 和原始发布清单。两份 Chart、Redis 服务端 values、巡检、拓扑 SQL、验收工具及 Redis 镜像包放在它的上一级。构建机使用 Bash、Git、Helm、Python 3.12+、Docker 以及 GNU `sha256sum`。选择未使用的本地镜像标签，在仓库根目录指定发布提交 `REV`、标签 `RELEASE_TAG` 与尚不存在的绝对目录 `DELIVERY`。
+
+重建历史发行包时，将 `REV` 指向原提交或标签。以下命令从该提交取出发布工具和源码，保留该版本的网关目录布局，并执行该版本的构建脚本。
 
 ```bash
 set -euo pipefail

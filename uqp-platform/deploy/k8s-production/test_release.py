@@ -54,30 +54,59 @@ class ReleaseTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,"presence"):
             release.verify(self.root)
 
-    def test_git_archive_uses_commit_even_in_dirty_checkout(self):
+    def test_source_export_uses_the_requested_revisions_gateway_layout(self):
         repo = self.root / "repo"
         repo.mkdir()
+
         def git(*args):
             return subprocess.check_output(["git", "-C", str(repo), *args], text=True).strip()
+
         git("init", "-q")
-        for module in ["trino-gateway", "uqp-platform"]:
-            (repo / module).mkdir()
-            (repo / module / "source").write_text("committed", encoding="utf-8")
+        git("config", "user.name", "UQP")
+        git("config", "user.email", "uqp@example.invalid")
+        script = repo / release.STOCK_BUILD_SCRIPT
+        script.parent.mkdir(parents=True)
+        script.write_bytes(b"legacy build script")
+        git("add", "uqp-platform")
+        git("commit", "-qm", "Platform without gateway")
+        git("tag", "missing-gateway")
+
+        (repo / "trino-gateway").mkdir()
+        (repo / "trino-gateway/pom.xml").write_bytes(b"legacy gateway")
         git("add", "--", "trino-gateway", "uqp-platform")
-        git("-c", "user.name=UQP", "-c", "user.email=uqp@example.invalid","commit", "-qm", "fixture")
-        (repo / "trino-gateway/source").write_text("unstaged", encoding="utf-8")
+        git("commit", "-qm", "Legacy layout")
+        git("tag", "legacy")
+
+        git("mv", "trino-gateway", "uqp-platform/trino-gateway")
+        script.write_bytes(b"nested build script")
+        gateway_pom = repo / "uqp-platform/trino-gateway/pom.xml"
+        gateway_pom.write_bytes(b"nested gateway")
+        git("commit", "-qam", "Nested layout")
+        script.write_bytes(b"unstaged build script")
+        gateway_pom.write_bytes(b"unstaged gateway")
         (repo / "uqp-platform/.generated").mkdir()
         (repo / "uqp-platform/.generated/token").write_bytes(b"test")
         (repo / "uqp-platform/target").mkdir()
         (repo / "uqp-platform/target/out").write_bytes(b"test")
-        out = self.root / "stage"
-        out.mkdir()
-        src, commit, tree = release.source_export(repo, "HEAD", out)
-        self.assertEqual(commit, git("rev-parse", "HEAD"))
-        self.assertEqual(tree, git("rev-parse", "HEAD^{tree}"))
-        self.assertEqual((src / "trino-gateway/source").read_bytes(), b"committed")
-        self.assertFalse((src / "uqp-platform/.generated").exists())
-        self.assertFalse((src / "uqp-platform/target").exists())
+
+        for rev, path, other_path, expected in [
+            ("legacy", "trino-gateway", "uqp-platform/trino-gateway", b"legacy"),
+            ("HEAD", "uqp-platform/trino-gateway", "trino-gateway", b"nested"),
+        ]:
+            with self.subTest(rev=rev):
+                out = self.root / rev
+                out.mkdir()
+                src, commit, tree = release.source_export(repo, rev, out)
+                self.assertEqual(commit, git("rev-parse", rev + "^{commit}"))
+                self.assertEqual(tree, git("rev-parse", rev + "^{tree}"))
+                self.assertEqual((src / path / "pom.xml").read_bytes(), expected + b" gateway")
+                self.assertEqual((src / release.STOCK_BUILD_SCRIPT).read_bytes(), expected + b" build script")
+                self.assertFalse((src / other_path).exists())
+                self.assertFalse((src / "uqp-platform/.generated").exists())
+                self.assertFalse((src / "uqp-platform/target").exists())
+
+        with self.assertRaisesRegex(ValueError, "gateway"):
+            release.source_export(repo, "missing-gateway", self.root)
 
     def test_refuses_cleanup_outside_scratch_root(self):
         with self.assertRaises(ValueError):

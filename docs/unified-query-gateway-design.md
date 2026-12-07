@@ -84,7 +84,7 @@ flowchart LR
 - 后端引擎与代理：Trino 484（仅改配置）；`uqp-spark-adapter`（Spark Proxy）、`uqp-db-adapter`（DB Proxy）、`uqp-usage-meter`、`uqp-console`（服务端 Maven 模块以 Java 25 为编译与运行基线，控制台前端位于 `uqp-console/web/`，基于 React 19 + TypeScript + Vite 7 构建）；`uqp-sql-parser`（Python 3.12 + 锁定版本 `sqlglot`，仅分析入口非 Trino）；`bd-cli`（基于官方 `trino-cli` 484 源码二次开发，JDK 25 编译、字节码目标 Java 11）。[平台构建配置](../uqp-platform/pom.xml) · [CLI 构建配置](../uqp-platform/bd-cli/pom.xml)
 
 
-网关内核和平台插件在 [trino-gateway](../trino-gateway)，Console、Adapter、Meter、解析器和 CLI 在 [uqp-platform](../uqp-platform)。[生产 Helm](../uqp-platform/deploy/k8s-production) 和[本机环境](../uqp-platform/deploy/k8s-local) 分别提供发布和联调入口。
+平台源码位于 [uqp-platform](../uqp-platform)。其中 [trino-gateway](../uqp-platform/trino-gateway) 以独立的 Maven 工程构建网关内核和平台插件。Console、Adapter、Meter、解析器和 CLI 也位于平台目录下。[生产 Helm](../uqp-platform/deploy/k8s-production) 和[本机环境](../uqp-platform/deploy/k8s-local) 分别提供发布和联调入口。
 
 ---
 
@@ -98,14 +98,14 @@ flowchart LR
 
 | 上游文件与位置 | 扩展点与作用 |
 |---|---|
-| [HaGatewayLauncher](../trino-gateway/gateway-ha/src/main/java/io/trino/gateway/ha/HaGatewayLauncher.java) | 配置了 `dataStore` 才调用 Flyway，在线网关可在没有配置库的情况下启动。 |
-| [BaseApp](../trino-gateway/gateway-ha/src/main/java/io/trino/gateway/baseapp/BaseApp.java) | 省略 `dataStore` 时注入默认配置对象，关闭查询历史和数据库迁移。 |
-| [HaGatewayProviderModule](../trino-gateway/gateway-ha/src/main/java/io/trino/gateway/ha/module/HaGatewayProviderModule.java) | 有配置库时绑定 JDBC 后端管理、查询历史和 OAuth 路由存储。无库时这三项使用空实现，仍绑定 `ActiveClusterMonitor`；生产在线模式的后端列表为空。仅显式配置客户端证书认证时才请求客户端证书。 |
-| [ProxyServerModule](../trino-gateway/gateway-ha/src/main/java/io/trino/gateway/proxyserver/ProxyServerModule.java) | 以 Guice `OptionalBinder` 提供默认的 `ProxyRequestAuthenticator`，平台模块可绑定转发 JWT 签名器。 |
-| [RoutingTargetHandler](../trino-gateway/gateway-ha/src/main/java/io/trino/gateway/ha/handler/RoutingTargetHandler.java) | `resolveRouting` 先调 `beforeRoute`，再应用头部覆盖与目标后端或路由组。UQP 分页找不到原后端时返回 404。 |
-| `ProxyRequestHandler.java` | 流式转发后端响应，在提交、取页、心跳和取消阶段通知平台拦截器。历史记录按路由目标及网关模式处理。上游入口和平台实现分别维护其契约。[转发处理器](../trino-gateway/gateway-ha/src/main/java/io/trino/gateway/proxyserver/ProxyRequestHandler.java) |
+| [HaGatewayLauncher](../uqp-platform/trino-gateway/gateway-ha/src/main/java/io/trino/gateway/ha/HaGatewayLauncher.java) | 配置了 `dataStore` 才调用 Flyway，在线网关可在没有配置库的情况下启动。 |
+| [BaseApp](../uqp-platform/trino-gateway/gateway-ha/src/main/java/io/trino/gateway/baseapp/BaseApp.java) | 省略 `dataStore` 时注入默认配置对象，关闭查询历史和数据库迁移。 |
+| [HaGatewayProviderModule](../uqp-platform/trino-gateway/gateway-ha/src/main/java/io/trino/gateway/ha/module/HaGatewayProviderModule.java) | 有配置库时绑定 JDBC 后端管理、查询历史和 OAuth 路由存储。无库时这三项使用空实现，仍绑定 `ActiveClusterMonitor`；生产在线模式的后端列表为空。仅显式配置客户端证书认证时才请求客户端证书。 |
+| [ProxyServerModule](../uqp-platform/trino-gateway/gateway-ha/src/main/java/io/trino/gateway/proxyserver/ProxyServerModule.java) | 以 Guice `OptionalBinder` 提供默认的 `ProxyRequestAuthenticator`，平台模块可绑定转发 JWT 签名器。 |
+| [RoutingTargetHandler](../uqp-platform/trino-gateway/gateway-ha/src/main/java/io/trino/gateway/ha/handler/RoutingTargetHandler.java) | `resolveRouting` 先调 `beforeRoute`，再应用头部覆盖与目标后端或路由组。UQP 分页找不到原后端时返回 404。 |
+| `ProxyRequestHandler.java` | 流式转发后端响应，在提交、取页、心跳和取消阶段通知平台拦截器。历史记录按路由目标及网关模式处理。上游入口和平台实现分别维护其契约。[转发处理器](../uqp-platform/trino-gateway/gateway-ha/src/main/java/io/trino/gateway/proxyserver/ProxyRequestHandler.java) |
 
-网关内核通过 `ProxyRequestInterceptor` 调用平台插件。[接口定义](../trino-gateway/gateway-ha/src/main/java/io/trino/gateway/proxyserver/extension/ProxyRequestInterceptor.java) · [UQP 实现](../trino-gateway/uqp-gateway-plugin/src/main/java/io/trino/gateway/uqp/api/UqpProxyInterceptor.java)
+网关内核通过 `ProxyRequestInterceptor` 调用平台插件。[接口定义](../uqp-platform/trino-gateway/gateway-ha/src/main/java/io/trino/gateway/proxyserver/extension/ProxyRequestInterceptor.java) · [UQP 实现](../uqp-platform/trino-gateway/uqp-gateway-plugin/src/main/java/io/trino/gateway/uqp/api/UqpProxyInterceptor.java)
 
 | 时机 | 契约 |
 | --- | --- |
@@ -240,7 +240,7 @@ sequenceDiagram
 1. **提取凭据**：仅接受 `Authorization: Bearer <token>`；无头、非 Bearer 或 Basic Auth 一律回 `401 MISSING_TOKEN` 并带 `WWW-Authenticate: Bearer`。
 2. **验签与身份识别**：
    - **服务账号 JWT**（三段式且 `iss=uqp-console`）：在本地 `/etc/uqp/console-keys/<kid>.pem` 校验 RS256 签名与 `exp`、`aud=uqp-gateway`；查本地快照确认账号 `status=ACTIVE` 且 `jti` 未吊销；分析模式要求 `workload ∈ {ETL, AGENT}`，在线模式要求 `workload == SERVING`，`console` 自己的 `svc_uqp_console`（`CONSOLE`）只能调管理接口（不符回 `403 WRONG_ENTRY`）。
-   - **个人 token**（分析模式）：先查 Caffeine 缓存（上限 100,000，TTL 5 分钟），再按 token 的 SHA-256 查 PostgreSQL 的 `uqp_token_map`。首次验证调用企业 SSO 的 RFC 7662 Introspection（默认超时 3 秒），以数据库 UTC 时间写入 `first_verified_at`。有效期取平台 TTL（默认 12 小时）和 SSO 返回的到期时间中较早者。并发首次验证使用 `ON CONFLICT (token_hash) DO NOTHING`，随后读回同一条记录。若 `first_verified_at <= revoked_before`，返回 `401 REVOKED`。[个人 Token 验证](../trino-gateway/uqp-gateway-plugin/src/main/java/io/trino/gateway/uqp/auth/UqpAuthService.java)
+   - **个人 token**（分析模式）：先查 Caffeine 缓存（上限 100,000，TTL 5 分钟），再按 token 的 SHA-256 查 PostgreSQL 的 `uqp_token_map`。首次验证调用企业 SSO 的 RFC 7662 Introspection（默认超时 3 秒），以数据库 UTC 时间写入 `first_verified_at`。有效期取平台 TTL（默认 12 小时）和 SSO 返回的到期时间中较早者。并发首次验证使用 `ON CONFLICT (token_hash) DO NOTHING`，随后读回同一条记录。若 `first_verified_at <= revoked_before`，返回 `401 REVOKED`。[个人 Token 验证](../uqp-platform/trino-gateway/uqp-gateway-plugin/src/main/java/io/trino/gateway/uqp/auth/UqpAuthService.java)
 3. **来源 IP 检查**：因已关闭 `http-server.process-forwarded`，`getRemoteAddr()` 恒为真实 TCP 对端 IP。
    - 若 `getRemoteAddr()` 落在 `uqp.access.trusted-proxy-cidrs`（本集群跨集群 mTLS 中转 Pod 网段，§8.1）内，读取中转层写入的 `X-Real-IP`；其余同集群直连一律忽略请求自带的 `X-Real-IP`，直接取 `getRemoteAddr()`。
    - 验证等级为 `standard` 时校验客户端 IP 须命中当前入口允许网段（否则 `403 SOURCE_NOT_ALLOWED` 并附真实 IP）；`trusted` 跳过网段检查并立刻发一条 `TRUSTED_ACCESS` 审计记录。
@@ -276,9 +276,9 @@ sequenceDiagram
 
 1. **定租户与资源组**：先定租户（§11.2），再只按本租户的分组规则定资源组（§3.1）。
 2. **按数据源引擎选目标与组内调度策略**：
-   - Trino：先取资源组的静态 `trino_group`（Trino 路由组，每个资源组都有，Trino 系统表探测也发往它），再经 `TrinoRoutingPolicyAdapter` 复用上游 `trino-gateway` 原生 `RoutingGroupSelector`（`FILE` MVEL 规则或 `EXTERNAL` 外部路由服务）；配置由配置库 `uqp_trino_routing_policy`（`mode` ∈ `{OFF, SHADOW, CANARY, ACTIVE}`、`canary_percent`、`external_url`、`timeout_ms`）热重载；调用前剥离客户端敏感头并注入验真上下文（`X-Uqp-Tenant`、`X-Uqp-Resource-Group`、`X-Uqp-Workload`、`X-Uqp-Vip-Tier`、`X-Uqp-Allowed-Routing-Groups`、`X-Uqp-Data-Source`），返回后强校验目标路由组必须位于租户允许清单、`X-Trino-Session` 仅允许收紧单查询上限、禁止注入 `uqp.*` 保留标签，超时或越界回退静态 Trino 路由组。OFF 沿用静态结果，SHADOW 异步记录策略与基线的差异，CANARY 对每次请求按配置百分比随机抽样，ACTIVE 对全部请求使用策略。配置库约每 10 秒刷新；静态模式已启用动态路由时，当前实现不会用数据库中的 OFF 覆盖它。[路由策略实现](../trino-gateway/uqp-gateway-plugin/src/main/java/io/trino/gateway/uqp/routing/TrinoRoutingPolicyAdapter.java)
+   - Trino：先取资源组的静态 `trino_group`（Trino 路由组，每个资源组都有，Trino 系统表探测也发往它），再经 `TrinoRoutingPolicyAdapter` 复用上游 `trino-gateway` 原生 `RoutingGroupSelector`（`FILE` MVEL 规则或 `EXTERNAL` 外部路由服务）；配置由配置库 `uqp_trino_routing_policy`（`mode` ∈ `{OFF, SHADOW, CANARY, ACTIVE}`、`canary_percent`、`external_url`、`timeout_ms`）热重载；调用前剥离客户端敏感头并注入验真上下文（`X-Uqp-Tenant`、`X-Uqp-Resource-Group`、`X-Uqp-Workload`、`X-Uqp-Vip-Tier`、`X-Uqp-Allowed-Routing-Groups`、`X-Uqp-Data-Source`），返回后强校验目标路由组必须位于租户允许清单、`X-Trino-Session` 仅允许收紧单查询上限、禁止注入 `uqp.*` 保留标签，超时或越界回退静态 Trino 路由组。OFF 沿用静态结果，SHADOW 异步记录策略与基线的差异，CANARY 对每次请求按配置百分比随机抽样，ACTIVE 对全部请求使用策略。配置库约每 10 秒刷新；静态模式已启用动态路由时，当前实现不会用数据库中的 OFF 覆盖它。[路由策略实现](../uqp-platform/trino-gateway/uqp-gateway-plugin/src/main/java/io/trino/gateway/uqp/routing/TrinoRoutingPolicyAdapter.java)
    - Spark：取资源组的 `spark_pool`（Spark Engine）对应的 Spark Proxy（`uqp_adapter_group`）；分析入口直连 DB（MySQL / Doris / ClickHouse）：取数据源绑定的 `uqp_datasource.adapter_group_analytic`（分析入口 DB Proxy）。
-   - **Trino 组内选后端**：生产启用 `QueryCountBasedRouterProvider`。配套的 `INFO_API` 只探测引擎健康，探测结果中的运行数和排队数均为零。两轮探测之间，每个网关 Pod 在组内选出后端后，将该后端的本地运行数加一。下轮探测会重置这些估算值，因此生产配置无法据此识别引擎的实际积压。[健康探测](../trino-gateway/gateway-ha/src/main/java/io/trino/gateway/ha/clustermonitor/ClusterStatsInfoApiMonitor.java) · [组内选择](../trino-gateway/gateway-ha/src/main/java/io/trino/gateway/ha/router/QueryCountBasedRouter.java)
+   - **Trino 组内选后端**：生产启用 `QueryCountBasedRouterProvider`。配套的 `INFO_API` 只探测引擎健康，探测结果中的运行数和排队数均为零。两轮探测之间，每个网关 Pod 在组内选出后端后，将该后端的本地运行数加一。下轮探测会重置这些估算值，因此生产配置无法据此识别引擎的实际积压。[健康探测](../uqp-platform/trino-gateway/gateway-ha/src/main/java/io/trino/gateway/ha/clustermonitor/ClusterStatsInfoApiMonitor.java) · [组内选择](../uqp-platform/trino-gateway/gateway-ha/src/main/java/io/trino/gateway/ha/router/QueryCountBasedRouter.java)
    - **Proxy 组选实例**：`uqp_adapter_group.strategy` 支持 `ROUND_ROBIN`（默认）和 `RANDOM`。Console 保存策略后，网关在刷新配置和实例发现后使用新策略。
    - **Headless Adapter 实例发现（零 `console` 编排）**：`HeadlessAdapterDiscovery` 每 5 秒对已登记 `uqp_adapter_group` 的 `headless_service` 执行 DNS 解析（Headless Service 设置 `publishNotReadyAddresses: true`）。`/readyz` 决定可接新查询的实例，`/livez` 标识仍能取页的进程。按组的 `strategy` 选出目标 `http://<Pod IP>:<port>`；无健康实例直接回 `503`。
 3. **并发占位与用量检查**：业务表查询和需要计算的无表查询（如函数调用或递归 CTE）均按 §3.3 占位。元数据操作免占位。简单字面量查询如 `SELECT 1` 通常免占位，Trino 或 Spark 租户的有效配额为零时仍检查占位。需要占位时，检查资源组按引擎并发与单账号并发、租户配额、Spark Engine 并发上限及 1 天/7 天用量。超限回 `429`（并发或配额满带 `Retry-After: 5`，用量超限写明恢复时刻）。启用过租户临时额外并发的租户和引擎无法确认占位时回 `503 TENANT_QUOTA_UNAVAILABLE`。其余租户启用生产副本确认时回 `503 QUOTA_UNAVAILABLE`，关闭确认时可降级放行。
@@ -290,8 +290,8 @@ sequenceDiagram
 
 - **提交响应**。网关解析初始 POST 响应取得查询号。分析网关收到 HTTP 200 和查询号时，已知终态就释放临时占位，否则将占位绑定到查询号，并发送提交审计。后端拒绝、缺少查询号或提交失败时，网关释放临时占位并记录拒绝。
 - **分页寻址**。网关从分页 URI 提取查询号。Adapter 取页和取消回到创建查询的进程，见[查询归属](#proxy-page-ownership)。分析入口先从本地缓存找 Trino 的原后端，再查配置库 `query_history`。查询号无记录返回 404，查库失败返回 `503 QUERY_LOOKUP_FAILED`。生产在线入口使用快照中的唯一 Trino 协调器地址跨网关副本取页。
-- **转发响应**。取页 GET 在虚拟线程上读取后端响应。网关读取最多 4 KiB 的前缀，只对 HTTP 200 页扫描顶层 JSON 字段。小页可直接返回；大页先发出已读前缀，后续以 32 KiB 块拷贝。生产 `proxyResponseConfiguration.responseSize` 为 16 MB，已知长度超限时在响应前返回 502；传输中才发现超限时中断响应。[分页转发](../trino-gateway/gateway-ha/src/main/java/io/trino/gateway/proxyserver/ProxyRequestHandler.java)
-- **终态与续租**。按 Trino 协议页的字段顺序，非空 `nextUri` 表示仍有下一页，分析网关按 55 秒节流续租。空 `nextUri`、JSON 对象结束，或先到达 `columns`、`data`、`stats`、`error` 时判定终态并释放占位。前缀不足以判定，或后端返回 404/410 时，此次取页既不释放也不续租。后续终态、完成事件或占位过期可收回占位。[前缀判定](../trino-gateway/gateway-ha/src/main/java/io/trino/gateway/proxyserver/extension/TrinoPaginationHeadPeeker.java)
+- **转发响应**。取页 GET 在虚拟线程上读取后端响应。网关读取最多 4 KiB 的前缀，只对 HTTP 200 页扫描顶层 JSON 字段。小页可直接返回；大页先发出已读前缀，后续以 32 KiB 块拷贝。生产 `proxyResponseConfiguration.responseSize` 为 16 MB，已知长度超限时在响应前返回 502；传输中才发现超限时中断响应。[分页转发](../uqp-platform/trino-gateway/gateway-ha/src/main/java/io/trino/gateway/proxyserver/ProxyRequestHandler.java)
+- **终态与续租**。按 Trino 协议页的字段顺序，非空 `nextUri` 表示仍有下一页，分析网关按 55 秒节流续租。空 `nextUri`、JSON 对象结束，或先到达 `columns`、`data`、`stats`、`error` 时判定终态并释放占位。前缀不足以判定，或后端返回 404/410 时，此次取页既不释放也不续租。后续终态、完成事件或占位过期可收回占位。[前缀判定](../uqp-platform/trino-gateway/gateway-ha/src/main/java/io/trino/gateway/proxyserver/extension/TrinoPaginationHeadPeeker.java)
 - **心跳与取消**。后端对 HEAD 心跳返回 200 时，分析网关按相同策略续租。整条查询的取消获得后端 2xx 确认时释放占位。
 
 #### 转发热路径的缓存
@@ -308,11 +308,11 @@ sequenceDiagram
 
 在线网关默认服务标准 Trino 协议。提交时用本地授权快照校验 `SERVING` 账号、吊销状态、来源网段和账号获准的 `cid`。标准协议从 `X-Uqp-Data-Source` 或 `c<cid>` 形式的 catalog 识别数据源。在线请求不占分析配额，也不调用配置库、HR、表权限或外部 SQL 解析服务。
 
-所有引擎先通过词法只读检查。Trino 还使用内置解析器验证整条 SQL 只读，并校验非 `system` catalog 属于获准数据源。生产要求对在线标准协议开放的 Trino 数据源指向同一协调器地址；配置多个不同地址时，Trino 提交会被拒绝。直连库使用在线 DB Proxy 和在线只读凭据。运行时长、结果行数、字节数及实例并发限制按引擎和护栏配置下发。[在线准入](../trino-gateway/uqp-gateway-plugin/src/main/java/io/trino/gateway/uqp/serving/ServingAdmission.java) · [标准协议入口](../trino-gateway/uqp-gateway-plugin/src/main/java/io/trino/gateway/uqp/api/UqpProxyInterceptor.java)
+所有引擎先通过词法只读检查。Trino 还使用内置解析器验证整条 SQL 只读，并校验非 `system` catalog 属于获准数据源。生产要求对在线标准协议开放的 Trino 数据源指向同一协调器地址；配置多个不同地址时，Trino 提交会被拒绝。直连库使用在线 DB Proxy 和在线只读凭据。运行时长、结果行数、字节数及实例并发限制按引擎和护栏配置下发。[在线准入](../uqp-platform/trino-gateway/uqp-gateway-plugin/src/main/java/io/trino/gateway/uqp/serving/ServingAdmission.java) · [标准协议入口](../uqp-platform/trino-gateway/uqp-gateway-plugin/src/main/java/io/trino/gateway/uqp/api/UqpProxyInterceptor.java)
 
 #### 可选 JSON 接口
 
-`uqp.serving.http-api.enabled` 默认关闭，访问返回 `403 PATH_DENIED`。启用后，同步与异步提交均根据快照的 `cid` 选择指定的 Trino 后端或健康的在线 Adapter，生产基础 Chart 的在线 Proxy 是 DB Proxy。请求可设置 `timeoutSec` 来收紧护栏超时。DB Proxy 支持 `params` 绑定，例如 `{"cid":"48","sql":"SELECT shop_id FROM daily_sales WHERE dt = ?","params":["2026-11-30"],"timeoutSec":5}`。对 Trino 后端，网关原样提交 SQL，并将 `params` 放在平台专用请求头中，当前实现不会将占位符改写为 Trino 的参数化语句。[JSON 提交实现](../trino-gateway/uqp-gateway-plugin/src/main/java/io/trino/gateway/uqp/serving/UqpServingQueryResource.java)
+`uqp.serving.http-api.enabled` 默认关闭，访问返回 `403 PATH_DENIED`。启用后，同步与异步提交均根据快照的 `cid` 选择指定的 Trino 后端或健康的在线 Adapter，生产基础 Chart 的在线 Proxy 是 DB Proxy。请求可设置 `timeoutSec` 来收紧护栏超时。DB Proxy 支持 `params` 绑定，例如 `{"cid":"48","sql":"SELECT shop_id FROM daily_sales WHERE dt = ?","params":["2026-11-30"],"timeoutSec":5}`。对 Trino 后端，网关原样提交 SQL，并将 `params` 放在平台专用请求头中，当前实现不会将占位符改写为 Trino 的参数化语句。[JSON 提交实现](../uqp-platform/trino-gateway/uqp-gateway-plugin/src/main/java/io/trino/gateway/uqp/serving/UqpServingQueryResource.java)
 
 | 调用 | 客户端行为与返回值 |
 | --- | --- |
@@ -327,13 +327,13 @@ sequenceDiagram
 
 生产 Chart 将快照地址渲染为 `https://uqp-console.<命名空间>.svc:8443/internal/v1/serving/snapshot`。在线网关携自身的内部令牌每 30 秒拉取，使用 ETag 处理 304。Console 不可达时，运行中的网关继续使用已加载的授权，这期间 Console 上新发生的吊销和授权变更要等刷新成功才生效。
 
-启动时先读 `/var/cache/uqp/serving-snapshot.json`，读不到有效缓存才尝试已配置的种子文件。生产默认每 Pod 使用 64 MiB `emptyDir`，同一个 Pod 内容器重启可以复用缓存；新建 Pod 默认要等 Console 返回有效快照。现场可用 `servingSnapshotCache` 配置已有或新建 PVC，在卷内已有有效缓存时支持跨 Pod 重建恢复。`uqp.serving.snapshot-source=file` 从配置的种子文件周期性重载。[生产缓存配置](../uqp-platform/deploy/k8s-production/chart/values.yaml) · [快照加载与刷新](../trino-gateway/uqp-gateway-plugin/src/main/java/io/trino/gateway/uqp/config/UqpServingSnapshotStore.java)
+启动时先读 `/var/cache/uqp/serving-snapshot.json`，读不到有效缓存才尝试已配置的种子文件。生产默认每 Pod 使用 64 MiB `emptyDir`，同一个 Pod 内容器重启可以复用缓存；新建 Pod 默认要等 Console 返回有效快照。现场可用 `servingSnapshotCache` 配置已有或新建 PVC，在卷内已有有效缓存时支持跨 Pod 重建恢复。`uqp.serving.snapshot-source=file` 从配置的种子文件周期性重载。[生产缓存配置](../uqp-platform/deploy/k8s-production/chart/values.yaml) · [快照加载与刷新](../uqp-platform/trino-gateway/uqp-gateway-plugin/src/main/java/io/trino/gateway/uqp/config/UqpServingSnapshotStore.java)
 
 ### 2.8 管理接口、就绪检查与 `uqp.*` 配置项
 
 - **就绪检查 `GET /uqp/readyz`**：
   - 两种模式都要求网关已加载 Console 验签公钥，且转发 JWT 签名器就绪。分析入口还要求已成功加载配置，在线入口要求已接受有效快照。三项条件满足时返回 200，否则返回 503。
-  - 探针读取进程内状态。配置库中断后，持有上一版配置的分析网关仍可就绪。在线响应给出快照版本、来源和年龄。Redis 写入和 Adapter 分页需用真实请求验收。[就绪判断](../trino-gateway/uqp-gateway-plugin/src/main/java/io/trino/gateway/uqp/api/UqpHealthResource.java#L63)
+  - 探针读取进程内状态。配置库中断后，持有上一版配置的分析网关仍可就绪。在线响应给出快照版本、来源和年龄。Redis 写入和 Adapter 分页需用真实请求验收。[就绪判断](../uqp-platform/trino-gateway/uqp-gateway-plugin/src/main/java/io/trino/gateway/uqp/api/UqpHealthResource.java#L63)
 - **分析模式平台与用量运维接口**：
   - `POST /uqp/v1/token`：预登记人 token（验统一登录并 upsert `uqp_token_map`，返回 `{account, validUntil}`）；
   - `GET /uqp/v1/usage?resourceGroup=...&account=...&sparkPool=...`：仅 `svc_uqp_console`，返回指定资源组（按引擎拆分）、账号及 Spark Engine 的实时并发、1 天/7 天已用量、限额、剩余可用量及当前活跃 `queryId` 列表；
@@ -362,7 +362,7 @@ sequenceDiagram
 
 ### 2.9 4 个对外企业 SPI 与内部模块契约
 
-网关公开四个可替换的企业接口。分组规则、并发控制、来源网段匹配和 Proxy 实例发现由平台模块实现。[企业 SPI 声明](../trino-gateway/uqp-gateway-plugin/src/main/java/io/trino/gateway/uqp/spi/UqpSpis.java)
+网关公开四个可替换的企业接口。分组规则、并发控制、来源网段匹配和 Proxy 实例发现由平台模块实现。[企业 SPI 声明](../uqp-platform/trino-gateway/uqp-gateway-plugin/src/main/java/io/trino/gateway/uqp/spi/UqpSpis.java)
 
 | 接口 | 职责 |
 | --- | --- |
@@ -423,13 +423,13 @@ HR 系统   GET <uqp.identity.hr.url>/employees/{account}
 
 每段 Lua 只操作一个槽位。占位、绑定和释放分别按以下顺序处理跨槽位写入。
 
-1. **占位（分析查询提交前）**。业务表查询和无表计算（如 `SELECT * FROM UNNEST(ARRAY[1,2])`、函数调用、递归 CTE）都要占位。网关识别的元数据操作和表结构探测免占位。简单字面量查询（如 `SELECT 1`）通常免占位，但 Trino、Spark 租户基础配额为 0 时仍须检查并会被拒绝。完成事件的用量计量另按 §3.4 处理。[网关占位判定](../trino-gateway/uqp-gateway-plugin/src/main/java/io/trino/gateway/uqp/api/UqpProxyInterceptor.java#L904)
+1. **占位（分析查询提交前）**。业务表查询和无表计算（如 `SELECT * FROM UNNEST(ARRAY[1,2])`、函数调用、递归 CTE）都要占位。网关识别的元数据操作和表结构探测免占位。简单字面量查询（如 `SELECT 1`）通常免占位，但 Trino、Spark 租户基础配额为 0 时仍须检查并会被拒绝。完成事件的用量计量另按 §3.4 处理。[网关占位判定](../uqp-platform/trino-gateway/uqp-gateway-plugin/src/main/java/io/trino/gateway/uqp/api/UqpProxyInterceptor.java#L904)
    - `{rg}` 脚本清理过期成员，按当前引擎（`trino` / `spark` / `db`）检查资源组并发、账号并发以及 1 天/7 天组级与账号级用量（读 7 个日键），都通过就把 `pendingId` 加进当前引擎对应的两个 ZSET（`uqp:conc:rg_z:{rg}:<engine>` 与 `uqp:conc:acct_z:{rg}:<engine>:<acct>`）；
    - Trino、Spark 查询在 `{tenant}` 脚本中优先占共享名额，基础容量取 `uqp_tenant.trino_quota` 或 `spark_quota`。基础容量大于零且全租户共享临时额外并发有效时，共享上限为基础容量加临时增加数。到期立即恢复基础上限，既有查询继续按原租期执行。共享已满时，只有匹配租户、引擎、账号且尚未过期的专属授权可以使用额外名额。租户基础配额为 0 时拒绝。占位记录保存类别，Gateway 和 Meter 据此操作原有名额，授权到期后仍可续租或释放已有占位。
    - Spark 查询最后跑 `{pool}` 脚本，检查 Spark Engine 总并发并登记；
-   - 都通过后写 `uqp:slot:p:{pendingId}`（含 `rgEngine`）。启用生产副本确认时，网关在同一条 Redis 连接上执行 `WAIT`，至少一个副本确认写入才放行；未确认则尝试清理本次占位，返回 HTTP `503`。[占位与副本确认](../trino-gateway/uqp-gateway-plugin/src/main/java/io/trino/gateway/uqp/quota/RedisQuotaManager.java#L584)
+   - 都通过后写 `uqp:slot:p:{pendingId}`（含 `rgEngine`）。启用生产副本确认时，网关在同一条 Redis 连接上执行 `WAIT`，至少一个副本确认写入才放行；未确认则尝试清理本次占位，返回 HTTP `503`。[占位与副本确认](../uqp-platform/trino-gateway/uqp-gateway-plugin/src/main/java/io/trino/gateway/uqp/quota/RedisQuotaManager.java#L584)
    - 超限返回 `CONCURRENCY_GROUP`、`CONCURRENCY_ACCOUNT`、`TENANT_QUOTA_FULL`、`POOL_FULL`，或 `CPU_1D`、`CPU_7D`、`ACCOUNT_CPU_1D`、`ACCOUNT_CPU_7D`、`SPARK_1D`、`SPARK_7D`、`ACCOUNT_SPARK_1D`、`ACCOUNT_SPARK_7D`；网关回 `429`，原因用中文写明哪一项满了、当前数和上限，`TENANT_QUOTA_FULL` 还写明租户和引擎。
-2. **绑定（`onQuerySubmitted`）**。若首个响应已是终态，网关直接释放 `pendingId`。需要绑定时，先在 `{queryId}` 槽检查已结束或正在释放的标记。有标记就清理待绑定占位。否则先写 `uqp:slot:q:{queryId}`，再把各 ZSET 里的 `pendingId` 换成 `queryId`（分值为当前 Unix 秒加 360）。最后复查是否已被并发释放，必要时清掉刚写入的成员，然后删除待绑定记录。这样中途失败时仍留有可供清理的记录。[提交回调](../trino-gateway/uqp-gateway-plugin/src/main/java/io/trino/gateway/uqp/api/UqpProxyInterceptor.java#L269) · [绑定脚本调用顺序](../trino-gateway/uqp-gateway-plugin/src/main/java/io/trino/gateway/uqp/quota/RedisQuotaManager.java#L661)
+2. **绑定（`onQuerySubmitted`）**。若首个响应已是终态，网关直接释放 `pendingId`。需要绑定时，先在 `{queryId}` 槽检查已结束或正在释放的标记。有标记就清理待绑定占位。否则先写 `uqp:slot:q:{queryId}`，再把各 ZSET 里的 `pendingId` 换成 `queryId`（分值为当前 Unix 秒加 360）。最后复查是否已被并发释放，必要时清掉刚写入的成员，然后删除待绑定记录。这样中途失败时仍留有可供清理的记录。[提交回调](../uqp-platform/trino-gateway/uqp-gateway-plugin/src/main/java/io/trino/gateway/uqp/api/UqpProxyInterceptor.java#L269) · [绑定脚本调用顺序](../uqp-platform/trino-gateway/uqp-gateway-plugin/src/main/java/io/trino/gateway/uqp/quota/RedisQuotaManager.java#L661)
 3. **续占位（翻页非终态）**：每个查询最多每 55 秒一次，刷新占位记录的过期时间和各 ZSET 的分值，不碰用量。
 4. **释放（终态、取消、转发失败、平台管理员手动释放）**：读占位记录，从记录指向的各 ZSET 删除成员并删记录，幂等。手动释放只清计数，不停查询。
 5. **记用量（`uqp-usage-meter`）**：
@@ -444,7 +444,7 @@ HR 系统   GET <uqp.identity.hr.url>/employees/{account}
 
 - **形态**：无状态 Java 服务（部署见 §8.2），消费者组 `uqp-usage-meter` 同时订阅 `uqp-audit-trino` 与 `uqp-audit-adapter`。
 - **提取规则**：
-  - Trino 事件：解析 `eventPayload.metadata.queryId`、`context.user`、`context.clientTags`（`uqp.rg=`、`uqp.wl=` 各取最后一个，网关的标签追加在客户端标签之后），用量取 `statistics.cpuTime`（转毫秒），`meter = "cpu"`。资源组标签为空或工作负载为 `SERVING` 的事件跳过。分析入口转发的探测查询同样带资源组标签，满足计量条件时按实际 CPU 用量入账。[网关标签](../trino-gateway/uqp-gateway-plugin/src/main/java/io/trino/gateway/uqp/api/UqpProxyInterceptor.java#L852) · [计量事件筛选](../uqp-platform/uqp-usage-meter/src/main/java/io/uqp/meter/MeterEvent.java#L85)
+  - Trino 事件：解析 `eventPayload.metadata.queryId`、`context.user`、`context.clientTags`（`uqp.rg=`、`uqp.wl=` 各取最后一个，网关的标签追加在客户端标签之后），用量取 `statistics.cpuTime`（转毫秒），`meter = "cpu"`。资源组标签为空或工作负载为 `SERVING` 的事件跳过。分析入口转发的探测查询同样带资源组标签，满足计量条件时按实际 CPU 用量入账。[网关标签](../uqp-platform/trino-gateway/uqp-gateway-plugin/src/main/java/io/trino/gateway/uqp/api/UqpProxyInterceptor.java#L852) · [计量事件筛选](../uqp-platform/uqp-usage-meter/src/main/java/io/uqp/meter/MeterEvent.java#L85)
   - Adapter 事件：解析 `queryId`、`account`、`resourceGroup`、`sparkPool`、`engine`、`usage`、`usageMs`；`resourceGroup` 为空或 `usage=serving` 的跳过；`engine == SPARK` 时 `meter = "spark"`，其余 `db-adapter` 记录只兜底释放占位、不计用量。
 - **可靠性**。Meter 按分区顺序处理记录，批末一次提交各分区已连续处理到的下一位点。启用生产副本确认时，每条需写 Redis 的记录（含重复投递）都在写入的同一连接上执行 `WAIT 1 1000`。副本未确认或 Redis 短暂不可用，当前记录及本批尚未处理的记录回退重试，已处理的前缀仍可提交。非分析、超出窗口、解析失败（`parse_error`）和不可重试的 Redis 数据错误（`redis_error`）均跳过并推进位点。位点提交失败可能重投，正用量按资源组和查询号去重。[Kafka 批次、回退和提交](../uqp-platform/uqp-usage-meter/src/main/java/io/uqp/meter/MeterLoop.java#L178) · [逐条副本确认](../uqp-platform/uqp-usage-meter/src/main/java/io/uqp/meter/UsageStore.java#L172)
 - **存活检查**：`/livez` 在消费循环已停或 120 秒没拉取时回 503；消费循环出错时进程退出，由 K8s 重启。
@@ -455,8 +455,8 @@ HR 系统   GET <uqp.identity.hr.url>/employees/{account}
 
 ### 4.1 统一错误码
 
-- **分析模式（Trino 协议）**。认证、来源或管理鉴权失败回 HTTP `401` 或 `403`。资源组、账号、租户或 Spark Engine 并发满，以及 Adapter 数据源并发或结果缓存已满（`ADAPTER_FULL`），回 `429` 并带 `Retry-After: 5`。累计用量超限也回 `429`，省略该响应头（见 §3.3）。依赖不可用回 `503`，取页查不到回 `404`，页已过期或 Adapter 进程已更换可回 `410`。表权限、只读策略或 SQL 解析等业务拒绝使用 HTTP `200` 的 Trino `QueryError`，明细码包括 `TABLE_DENIED`、`READ_ONLY_MODE` 和 `PARSE_INCOMPLETE`。[网关限额响应](../trino-gateway/uqp-gateway-plugin/src/main/java/io/trino/gateway/uqp/api/UqpProxyInterceptor.java#L1015) · [Adapter 满载响应](../uqp-platform/uqp-adapter/src/main/java/io/uqp/adapter/AdapterServer.java#L542)
-- **在线模式**。走 Trino 协议时同样透传 Adapter 的 HTTP 状态和 `Retry-After`。在线 Adapter 满载回 `429 ADAPTER_FULL`，重试间隔为 1 秒。默认关闭的 JSON 接口（§2.7）使用以下状态码，响应体含 `code`、`message`，查询号已知时可带 `queryId`。[网关转发响应](../trino-gateway/gateway-ha/src/main/java/io/trino/gateway/proxyserver/ProxyRequestHandler.java#L733)
+- **分析模式（Trino 协议）**。认证、来源或管理鉴权失败回 HTTP `401` 或 `403`。资源组、账号、租户或 Spark Engine 并发满，以及 Adapter 数据源并发或结果缓存已满（`ADAPTER_FULL`），回 `429` 并带 `Retry-After: 5`。累计用量超限也回 `429`，省略该响应头（见 §3.3）。依赖不可用回 `503`，取页查不到回 `404`，页已过期或 Adapter 进程已更换可回 `410`。表权限、只读策略或 SQL 解析等业务拒绝使用 HTTP `200` 的 Trino `QueryError`，明细码包括 `TABLE_DENIED`、`READ_ONLY_MODE` 和 `PARSE_INCOMPLETE`。[网关限额响应](../uqp-platform/trino-gateway/uqp-gateway-plugin/src/main/java/io/trino/gateway/uqp/api/UqpProxyInterceptor.java#L1015) · [Adapter 满载响应](../uqp-platform/uqp-adapter/src/main/java/io/uqp/adapter/AdapterServer.java#L542)
+- **在线模式**。走 Trino 协议时同样透传 Adapter 的 HTTP 状态和 `Retry-After`。在线 Adapter 满载回 `429 ADAPTER_FULL`，重试间隔为 1 秒。默认关闭的 JSON 接口（§2.7）使用以下状态码，响应体含 `code`、`message`，查询号已知时可带 `queryId`。[网关转发响应](../uqp-platform/trino-gateway/gateway-ha/src/main/java/io/trino/gateway/proxyserver/ProxyRequestHandler.java#L733)
   - `401`（`MISSING_TOKEN` / `BAD_TOKEN` / `TOKEN_EXPIRED` / `REVOKED`）
   - `403`（`WRONG_ENTRY` / `SOURCE_NOT_ALLOWED` / `DATASOURCE_DENIED` / `PATH_DENIED`）
   - `400`（`READ_ONLY_MODE` / `INVALID_CID` / `INVALID_QUERY_ID` / `SQL_SYNTAX_ERROR`）
@@ -468,8 +468,8 @@ HR 系统   GET <uqp.identity.hr.url>/employees/{account}
 
 每条记录为 UTF-8 JSON。提交记录的 Kafka key 是 `queryId`，拒绝和受信访问记录使用空 key。
 
-- **公共字段**含 `recordType`（`SUBMITTED`、`REJECTED`、`TRUSTED_ACCESS`）、`recordId`（UUID）、`recordTime`（Unix 毫秒）、`entry`、`gatewayInstance`、`method` 和 `path`。身份、租户及请求上下文随入口和处理阶段填充。认证失败时可只有客户端 IP、拒绝阶段、原因和 HTTP 状态等信息。[认证失败记录](../trino-gateway/uqp-gateway-plugin/src/main/java/io/trino/gateway/uqp/auth/UqpAuthService.java#L336) · [受信访问记录](../trino-gateway/uqp-gateway-plugin/src/main/java/io/trino/gateway/uqp/auth/UqpAuthService.java#L743)
-- **`SUBMITTED`** 含 `queryId`、`cid`、`engine`、`forwardGroup`、`backend`、`limits`、提交的 `sql` 及其 SHA-256 `sqlHash`。分析入口还记录 `catalog`、`schema`、`statementType`、`resourceGroup`、`ruleId`、`sparkPool` 和表授权明细 `tables`（含 `name`、`access`、`grantedBy`）。在线入口的 `tables` 为空数组。[分析入口字段](../trino-gateway/uqp-gateway-plugin/src/main/java/io/trino/gateway/uqp/api/UqpProxyInterceptor.java#L953) · [在线 JSON 入口字段](../trino-gateway/uqp-gateway-plugin/src/main/java/io/trino/gateway/uqp/serving/UqpServingQueryResource.java#L620)
+- **公共字段**含 `recordType`（`SUBMITTED`、`REJECTED`、`TRUSTED_ACCESS`）、`recordId`（UUID）、`recordTime`（Unix 毫秒）、`entry`、`gatewayInstance`、`method` 和 `path`。身份、租户及请求上下文随入口和处理阶段填充。认证失败时可只有客户端 IP、拒绝阶段、原因和 HTTP 状态等信息。[认证失败记录](../uqp-platform/trino-gateway/uqp-gateway-plugin/src/main/java/io/trino/gateway/uqp/auth/UqpAuthService.java#L336) · [受信访问记录](../uqp-platform/trino-gateway/uqp-gateway-plugin/src/main/java/io/trino/gateway/uqp/auth/UqpAuthService.java#L743)
+- **`SUBMITTED`** 含 `queryId`、`cid`、`engine`、`forwardGroup`、`backend`、`limits`、提交的 `sql` 及其 SHA-256 `sqlHash`。分析入口还记录 `catalog`、`schema`、`statementType`、`resourceGroup`、`ruleId`、`sparkPool` 和表授权明细 `tables`（含 `name`、`access`、`grantedBy`）。在线入口的 `tables` 为空数组。[分析入口字段](../uqp-platform/trino-gateway/uqp-gateway-plugin/src/main/java/io/trino/gateway/uqp/api/UqpProxyInterceptor.java#L953) · [在线 JSON 入口字段](../uqp-platform/trino-gateway/uqp-gateway-plugin/src/main/java/io/trino/gateway/uqp/serving/UqpServingQueryResource.java#L620)
 - **`REJECTED` 附加字段**：`stage`（`AUTH` \| `SOURCE` \| `PARSE` \| `PERMISSION` \| `LIMIT` \| `FORWARD`）、`reason`、`httpStatus`、`errorName`、`usage`（限额拒绝时带 `{dimension, current, limit}`，`dimension` 即 §3.3 的超限码，如 `TENANT_QUOTA_FULL`）、已知的 `cid`/`catalog`/`resourceGroup`/`sql`。
 
 ### 4.3 完成记录（`uqp-audit-adapter` 与 `uqp-audit-trino`）
@@ -511,7 +511,7 @@ Adapter 对网关实现 Trino 协议，通过 `QueryEngineDriver` 接入具体�
 - Adapter 签发查询号时直接将当前进程启动标识 `bootId`（128 位随机 hex）与 `groupSlug` 编入 `queryId`，不依赖 Redis。分析网关与在线网关凭 `queryId` 内的 `bootId` 与 `groupSlug`，从当前入口已登记 Proxy 组的 Headless DNS 和实例 `/livez` 确认 `bootId`、组、用途与引擎类型，无需任何外部状态存储。`/readyz` 用于选接新查询的进程，排空中的实例仍可供原查询取页。每次取页仍由对应 Adapter 校验随机令牌，取消也发往原进程。
 - 如果实例目录暂时不可用，或该 `bootId` 从未被本网关观测到且仍处于 8 秒 DNS 传播宽限期内（覆盖 JVM 3 秒 DNS 缓存与 CoreDNS 同步窗口，避免 `maxSurge` 新 Pod 误判），返回 `503 ADAPTER_OWNER_UNAVAILABLE`，客户端可重试相同取页请求。超过宽限期或已观测过的 `bootId` 在完整扫描后确认消失，返回 `410 ADAPTER_OWNER_GONE`。同一进程上的会话已过期或取页令牌有误可返回 `404 QUERY_NOT_FOUND`。JDBC 连接和结果集、Spark Connect 结果迭代器、已缓冲的行及末页都不能跨 Adapter 进程恢复。平台不自动重跑 SQL，调用方决定何时安全地重新提交。
 - **历史 ID 和迁移。** 旧版 StatefulSet 使用 `yyyyMMdd_HHmmss_nnnnn_<groupSlug>x<ordinal>`；新版 Adapter 一律签发上述 `uqpa<boot32hex><nonce32hex>z<groupSlug>z` 格式，不再需要 `UQP_REDIS_URI`。新版网关仍兼容按登记的组和 StatefulSet 序号取旧查询页。切换控制器前先暂停新提交并排空旧执行进程，新版分析/在线网关及三个 Proxy 组（Adapter）就绪后再开流量。回退至旧版前，同样先排空新版 Adapter 查询。[迁移与回退](../uqp-platform/deploy/k8s-production/README.md#adapter-迁移)
-- Adapter 使用 Trino 的 `QueryResults` 序列化结果页。有后续页时，`nextUri` 排在 `columns` 和 `data` 前。分析网关只读 HTTP 200 翻页响应的前 4 KiB 来判断终态。找到有效的 `nextUri` 就续租，确认终态才释放。前缀不足以判定或状态码非 200 时保留现有占位，后续可由终态回调、Meter 完成事件或租期届满回收。[结果页序列化测试](../uqp-platform/uqp-adapter/src/test/java/io/uqp/adapter/AdapterServerTest.java#L207) · [流头判断](../trino-gateway/gateway-ha/src/main/java/io/trino/gateway/proxyserver/extension/TrinoPaginationHeadPeeker.java#L40) · [占位回调](../trino-gateway/uqp-gateway-plugin/src/main/java/io/trino/gateway/uqp/api/UqpProxyInterceptor.java#L300)
+- Adapter 使用 Trino 的 `QueryResults` 序列化结果页。有后续页时，`nextUri` 排在 `columns` 和 `data` 前。分析网关只读 HTTP 200 翻页响应的前 4 KiB 来判断终态。找到有效的 `nextUri` 就续租，确认终态才释放。前缀不足以判定或状态码非 200 时保留现有占位，后续可由终态回调、Meter 完成事件或租期届满回收。[结果页序列化测试](../uqp-platform/uqp-adapter/src/test/java/io/uqp/adapter/AdapterServerTest.java#L207) · [流头判断](../uqp-platform/trino-gateway/gateway-ha/src/main/java/io/trino/gateway/proxyserver/extension/TrinoPaginationHeadPeeker.java#L40) · [占位回调](../uqp-platform/trino-gateway/uqp-gateway-plugin/src/main/java/io/trino/gateway/uqp/api/UqpProxyInterceptor.java#L300)
 
 ### 5.3 转发 JWT 验签、护库限制、小结果直返与排空
 
@@ -589,7 +589,7 @@ Adapter 对网关实现 Trino 协议，通过 `QueryEngineDriver` 接入具体�
        "dedicatedGateways": {}
      }
      ```
-     示例中，租户 `public` 的在线账号 `svc_web_portal` 可经 `db-serving-g1` 访问 MySQL 数据源 `48`，使用 `*` 的兜底护库规则。Console 按内容生成 `version`。网关允许省略 `dedicatedGateways`，其余顶层字段均必需，即使内容为空也须保留对应数组或对象。组的 `groupSlug` 须为唯一的小写字母或数字串。在线数据源引用无效组或组类型与引擎不匹配时，网关跳过该数据源。[Console 快照组装](../uqp-platform/uqp-console/src/main/java/io/uqp/console/api/ServingSnapshot.java) · [在线网关校验](../trino-gateway/uqp-gateway-plugin/src/main/java/io/trino/gateway/uqp/config/ServingSnapshotParser.java)
+     示例中，租户 `public` 的在线账号 `svc_web_portal` 可经 `db-serving-g1` 访问 MySQL 数据源 `48`，使用 `*` 的兜底护库规则。Console 按内容生成 `version`。网关允许省略 `dedicatedGateways`，其余顶层字段均必需，即使内容为空也须保留对应数组或对象。组的 `groupSlug` 须为唯一的小写字母或数字串。在线数据源引用无效组或组类型与引擎不匹配时，网关跳过该数据源。[Console 快照组装](../uqp-platform/uqp-console/src/main/java/io/uqp/console/api/ServingSnapshot.java) · [在线网关校验](../uqp-platform/trino-gateway/uqp-gateway-plugin/src/main/java/io/trino/gateway/uqp/config/ServingSnapshotParser.java)
   2. **给 `db-adapter`**：`GET /internal/v1/datasources/{cid}/connection?usage=analytic|serving`（认 `adapter` 共享令牌或 `adapter-<poolName>` 池级独立令牌；`db-adapter` 请求同时携带 `X-Uqp-Adapter-Pool: <adapterGroup>`）：当目标池配置了 `uqp_adapter_group.owner_tenant` 且 `uqp_datasource_tenant_grant` 存在该 `cid` 的租户授权记录时，仅当 `owner_tenant` 在授权列表内才放行，否则返回 `403 POOL_DATASOURCE_DENIED`；通过校验后返回解密后的连接凭据 `{jdbcUrl, username, password}` 加 `cid`、`usage`、`engine`、`version`（即 `secret_version`），带 `ETag`，`If-None-Match` 命中回 `304`（不解密），`Cache-Control: no-store`；数据源停用或没有该 `usage` 的凭据回 `404`。
 
 ### 6.3 服务账号、Token 签发/吊销与在线入口 `cid` 白名单
@@ -610,7 +610,7 @@ Adapter 对网关实现 Trino 协议，通过 `QueryEngineDriver` 接入具体�
 
 ### 6.5 配置库核心 DDL（仅分析侧与 `console` 使用）
 
-生产配置库为 PostgreSQL。Console 启动时按 Flyway 版本顺序迁移，使用 `uqp_schema_history` 记录版本。同库的网关内核有独立的迁移历史。[Console 迁移入口](../uqp-platform/uqp-console/src/main/java/io/uqp/console/SchemaMigration.java) · [全部生产迁移](../uqp-platform/uqp-console/src/main/resources/db/migration) · [网关内核迁移](../trino-gateway/gateway-ha/src/main/resources/postgresql)
+生产配置库为 PostgreSQL。Console 启动时按 Flyway 版本顺序迁移，使用 `uqp_schema_history` 记录版本。同库的网关内核有独立的迁移历史。[Console 迁移入口](../uqp-platform/uqp-console/src/main/java/io/uqp/console/SchemaMigration.java) · [全部生产迁移](../uqp-platform/uqp-console/src/main/resources/db/migration) · [网关内核迁移](../uqp-platform/trino-gateway/gateway-ha/src/main/resources/postgresql)
 
 | 设计对象 | 真实表结构与变更 |
 | --- | --- |
@@ -676,7 +676,7 @@ Meter 在 `8081` 提供探针和指标。Parser 在 `8090` 接收 `POST /v1/anal
 
 网关从 `uqp-gateway-tls` 读取服务端 PEM，Console 从 `uqp-console-tls` 读取证书与私钥。生产 Chart 引用现场准备的 Secret。上游 JWT 签名密钥、Console 凭据加密主密钥和服务端 TLS 证书分别轮换。部署步骤及保留旧版本的窗口见[生产手册](../uqp-platform/deploy/k8s-production/README.md#密钥轮换扩缩容与回滚)；客户端的私有 CA 见 [CLI 信任配置](#cli-trust)。
 
-启用在线 JSON 异步接口时，各在线网关实例需要相同的查询句柄 HMAC 密钥。服务启动时从文件读取一把密钥，签发和校验都使用该值。换钥前先排空在途异步句柄；混用新旧密钥的副本会拒绝彼此签发的句柄。标准 Trino 协议分页使用自己的查询协议。[异步句柄实现](../trino-gateway/uqp-gateway-plugin/src/main/java/io/trino/gateway/uqp/serving/UqpServingQueryResource.java)
+启用在线 JSON 异步接口时，各在线网关实例需要相同的查询句柄 HMAC 密钥。服务启动时从文件读取一把密钥，签发和校验都使用该值。换钥前先排空在途异步句柄；混用新旧密钥的副本会拒绝彼此签发的句柄。标准 Trino 协议分页使用自己的查询协议。[异步句柄实现](../uqp-platform/trino-gateway/uqp-gateway-plugin/src/main/java/io/trino/gateway/uqp/serving/UqpServingQueryResource.java)
 
 ---
 
@@ -709,7 +709,7 @@ Meter 在 `8081` 提供探针和指标。Parser 在 `8090` 接收 `POST /v1/anal
 |---|---|---|
 | E1 分析全链路 | 人 token（`POST /uqp/v1/token` + 12h 有效）与服务账号经 `bd-cli`/JDBC 查 Trino/Spark/MySQL（同集群 + 跨集群 mTLS） | 认证、表权限、资源组、流式翻页、跨集群 `nextUri` 全部通过；审计提交与完成记录按 `queryId` 关联 |
 | E2 分析占位与异步用量 | 暂停 Meter，分别取可识别的终态页、前缀不足的页和错误页，再恢复消费者并重放同一条可计量完成事件 | 网关仅对确认的终态释放占位。后两种响应可能保留占位并继续占用并发额度。恢复后核对占位清理和实际用量，重放正用量事件只应计费一次。 |
-| E3 Redis 中断时区分两个入口 | 在隔离环境保持有效快照、原 Proxy 和数据源可用，令 Redis 不可用。用另一在线网关取原查询页，并分别从在线、分析入口提交新查询 | 原查询继续由原 Proxy 返回分页。已授权的在线只读查询可以新建；需要 Redis 占位的分析查询应返回 503。分别检查网关 HTTP 状态和查询结果。[在线路径回归用例](../trino-gateway/uqp-gateway-plugin/src/test/java/io/trino/gateway/uqp/api/TestUqpProxyInterceptorServing.java) |
+| E3 Redis 中断时区分两个入口 | 在隔离环境保持有效快照、原 Proxy 和数据源可用，令 Redis 不可用。用另一在线网关取原查询页，并分别从在线、分析入口提交新查询 | 原查询继续由原 Proxy 返回分页。已授权的在线只读查询可以新建；需要 Redis 占位的分析查询应返回 503。分别检查网关 HTTP 状态和查询结果。[在线路径回归用例](../uqp-platform/trino-gateway/uqp-gateway-plugin/src/test/java/io/trino/gateway/uqp/api/TestUqpProxyInterceptorServing.java) |
 | E4 数据源 `cid` 与凭据刷新 | 在 Console 登记 `cid=501` 的两套账号，给在线账号授权，再分别轮换数据库密码和 Console 中对应的凭据 | 等待分析配置、在线快照和相应 Proxy 的凭据刷新，分别以分析和在线身份新建查询，用数据库连接记录核对实际账号。 |
 | E5 Proxy 排空 | 滚动 Spark Proxy，同时维持一条短于排空期限的分页查询 | 就绪探针先返回 503，预排空宽限期结束后拒绝新提交。原查询在归属实例上继续翻页。另用长查询确认排空超时会被取消。 |
 | E6 Agent 输出与历史 | 提交写语句；对只读查询分别触发预览行数上限、落盘字节上限，再检查本地历史 | 写语句被拒。超过预览行数后检查落盘结果；超过落盘上限后检查取消、保留的完整行以及空的 `rowCount`，见 §10.1。 |
@@ -857,7 +857,7 @@ CREATE TABLE IF NOT EXISTS saved_query (
 ### 11.2 定租户（分析网关）
 
 - 网关用配置快照里的 `uqp_tenant_member` 和服务账号的 `tenant` 列定租户（§2.1）；允许清单在 `console` 保存资源组时强校验，并在分析网关启用 Trino 路由策略时作为动态路由护栏校验候选路由组（§2.5）。
-- 服务账号取账号所属租户。分析网关处理个人查询时先解析企业身份；身份缓存未命中且配置了 HR 地址时，即便有显式 `PERSON` 归属也会请求 HR。HR 返回 404 时部门路径为空；暂时失败时可沿用上一次成功的身份。随后按 `PERSON`、从最近一级向上查到的首个 `DEPT`、`public` 的顺序确定租户。显式个人归属在部门未知时仍然生效。[查询入口](../trino-gateway/uqp-gateway-plugin/src/main/java/io/trino/gateway/uqp/api/UqpProxyInterceptor.java#L675) · [企业身份与缓存](../trino-gateway/uqp-gateway-plugin/src/main/java/io/trino/gateway/uqp/spi/DefaultAccessAuthorizer.java#L116) · [租户匹配](../trino-gateway/uqp-gateway-plugin/src/main/java/io/trino/gateway/uqp/tenant/TenantResolver.java#L46)
+- 服务账号取账号所属租户。分析网关处理个人查询时先解析企业身份；身份缓存未命中且配置了 HR 地址时，即便有显式 `PERSON` 归属也会请求 HR。HR 返回 404 时部门路径为空；暂时失败时可沿用上一次成功的身份。随后按 `PERSON`、从最近一级向上查到的首个 `DEPT`、`public` 的顺序确定租户。显式个人归属在部门未知时仍然生效。[查询入口](../uqp-platform/trino-gateway/uqp-gateway-plugin/src/main/java/io/trino/gateway/uqp/api/UqpProxyInterceptor.java#L675) · [企业身份与缓存](../uqp-platform/trino-gateway/uqp-gateway-plugin/src/main/java/io/trino/gateway/uqp/spi/DefaultAccessAuthorizer.java#L116) · [租户匹配](../uqp-platform/trino-gateway/uqp-gateway-plugin/src/main/java/io/trino/gateway/uqp/tenant/TenantResolver.java#L46)
 
 ### 11.3 `console`
 

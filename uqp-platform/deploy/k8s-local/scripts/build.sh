@@ -10,7 +10,7 @@ usage() {
 说明:
   - Maven 在 uqp-maven-builder:25 容器里构建：源码用 tar 拷进容器自己的文件系统（跳过 target、.generated），
     依赖缓存放在 Docker 卷 uqp-m2-cache，只把最终 jar 拷出到 uqp-platform/target/image-context。
-  - 网关（trino-gateway 仓库的 gateway-ha + uqp-gateway-plugin）不构建上游自带的网页界面（设计上已停用）；
+  - 网关从 uqp-platform/trino-gateway 独立构建 gateway-ha 和 uqp-gateway-plugin，跳过上游网页界面；
     网关镜像带 Prometheus JMX 代理（9404 端口，配置见 docker/gateway-jmx-exporter.yaml）。
   - 默认跑单元测试；网关只跑平台自己的测试（uqp-gateway-plugin 和扩展点契约测试）。
   - bd-cli 把平台内部 CA（.generated/ca.crt，公开的证书）打进 jar 作为内置信任；缺少时先生成。
@@ -217,24 +217,15 @@ PYTHON_CMD="$(detect_python)"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 K8S="$(cd "$SCRIPT_DIR/.." && pwd)"
 PLATFORM="$(cd "$K8S/../.." && pwd)"
-GATEWAY_REPO="$(cd "$PLATFORM/../trino-gateway" && pwd)"
+GATEWAY_DIR="$PLATFORM/trino-gateway"
 DOCKER_DIR="$K8S/docker"
 IMAGE_CONTEXT="$PLATFORM/target/image-context"
 TAG_FILE="$K8S/.generated/image-tags.json"
 CA_FILE="$K8S/.generated/ca.crt"
 HOST_UID="$(id -u)"
 HOST_GID="$(id -g)"
-SOURCE_COPY='set -e; mkdir -p /b; tar -C /src --exclude=target --exclude=.generated --exclude=node_modules --exclude=__pycache__ -cf - . | tar -C /b -xf -; cd /b'
-
-write_step "镜像标签：$TAG；构建：$(join_by ', ' "${ONLY[@]}")"
-write_step "准备构建镜像 $BUILDER"
-docker build -q -t "$BUILDER" -f "$DOCKER_DIR/Dockerfile.builder" "$DOCKER_DIR"
-
-if [[ -e "$IMAGE_CONTEXT" ]] && ! rm -rf "$IMAGE_CONTEXT" 2>/dev/null; then
-  docker run --rm -v "${IMAGE_CONTEXT}:/out" "$BUILDER" sh -c 'rm -rf /out/* /out/.[!.]* /out/..?*'
-  rm -rf "$IMAGE_CONTEXT"
-fi
-mkdir -p "$IMAGE_CONTEXT"
+# Extra tar exclusions are passed as positional arguments to the builder shell.
+SOURCE_COPY='set -e; mkdir -p /b; tar -C /src --exclude=target --exclude=.generated --exclude=node_modules --exclude=__pycache__ "$@" -cf - . | tar -C /b -xf -; cd /b'
 
 MODULES=()
 HAS_BD_CLI=0
@@ -242,6 +233,7 @@ HAS_CONSOLE=0
 HAS_GATEWAY=0
 for name in "${ONLY[@]}"; do
   if [[ "$name" == "gateway" ]]; then
+    [[ -f "$GATEWAY_DIR/pom.xml" ]] || die "找不到网关 Maven 工程：$GATEWAY_DIR/pom.xml"
     HAS_GATEWAY=1
   fi
   mod="$(component_module "$name")"
@@ -254,6 +246,16 @@ for name in "${ONLY[@]}"; do
     fi
   fi
 done
+
+write_step "镜像标签：$TAG；构建：$(join_by ', ' "${ONLY[@]}")"
+write_step "准备构建镜像 $BUILDER"
+docker build -q -t "$BUILDER" -f "$DOCKER_DIR/Dockerfile.builder" "$DOCKER_DIR"
+
+if [[ -e "$IMAGE_CONTEXT" ]] && ! rm -rf "$IMAGE_CONTEXT" 2>/dev/null; then
+  docker run --rm -v "${IMAGE_CONTEXT}:/out" "$BUILDER" sh -c 'rm -rf /out/* /out/.[!.]* /out/..?*'
+  rm -rf "$IMAGE_CONTEXT"
+fi
+mkdir -p "$IMAGE_CONTEXT"
 
 if ((HAS_CONSOLE)) && [[ -f "$PLATFORM/uqp-console/web/package.json" ]]; then
   write_step "构建控制台前端（React + TSX + Vite）"
@@ -295,7 +297,7 @@ if ((${#MODULES[@]} > 0)); then
   modules_csv="$(join_by ',' "${MODULES[@]}")"
   copy_cmd="$(join_by ' && ' "${copy_cmds[@]}")"
   mvn_script="${SOURCE_COPY}; mvn -B -T 1 -pl ${modules_csv} -am package ${tests_flag} ${ca_property}; ${copy_cmd}; chown -R ${HOST_UID}:${HOST_GID} /out"
-  docker run --rm "${mounts[@]}" "$BUILDER" sh -c "$mvn_script"
+  docker run --rm "${mounts[@]}" "$BUILDER" sh -c "$mvn_script" sh --exclude=./trino-gateway
 fi
 
 if ((HAS_GATEWAY)); then
@@ -315,7 +317,7 @@ if ((HAS_GATEWAY)); then
   airbase='-Dair.check.skip-all=true -Dair.check.skip-dependency=false -Dair.check.fail-dependency=false'
   # The source export has no .git directory after the move to the monorepo.
   gw_script="${SOURCE_COPY}; mvn -B -T 1 -pl uqp-gateway-plugin -am package -Dmaven.gitcommitid.skip=true -Dskip.installnodepnpm -Dskip.pnpm ${airbase} ${gw_tests}; ${gw_copy}; chown -R ${HOST_UID}:${HOST_GID} /out"
-  docker run --rm -v "${M2_VOLUME}:/root/.m2" -v "${GATEWAY_REPO}:/src:ro" -v "${IMAGE_CONTEXT}:/out" "$BUILDER" sh -c "$gw_script"
+  docker run --rm -v "${M2_VOLUME}:/root/.m2" -v "${GATEWAY_DIR}:/src:ro" -v "${IMAGE_CONTEXT}:/out" "$BUILDER" sh -c "$gw_script"
   cp "$DOCKER_DIR/gateway-jmx-exporter.yaml" "$IMAGE_CONTEXT/"
 fi
 

@@ -21,8 +21,7 @@ import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
- * Pins the console's matcher to the gateway's
- * trino-gateway/uqp-gateway-plugin/src/main/java/io/trino/gateway/uqp/policy/ResourceGroupMatcher.java.
+ * Pins the console's matcher to {@code io.trino.gateway.uqp.policy.ResourceGroupMatcher} in uqp-gateway-plugin.
  */
 class ResourceGroupMatcherTest
 {

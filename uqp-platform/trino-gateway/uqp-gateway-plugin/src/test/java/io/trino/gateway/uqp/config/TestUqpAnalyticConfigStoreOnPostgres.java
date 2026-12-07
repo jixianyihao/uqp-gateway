@@ -54,7 +54,7 @@ class TestUqpAnalyticConfigStoreOnPostgres
         if (configured != null && !configured.isBlank()) {
             return Path.of(configured).toAbsolutePath().normalize();
         }
-        Path sibling = Path.of("..", "..", "uqp-platform", "uqp-console", "src", "main", "resources", "db", "migration")
+        Path sibling = Path.of("..", "..", "uqp-console", "src", "main", "resources", "db", "migration")
                 .toAbsolutePath()
                 .normalize();
         assertThat(Files.isDirectory(sibling))

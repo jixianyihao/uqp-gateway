@@ -28,7 +28,7 @@ IMAGES = {
 PLATFORM = "linux/amd64"
 CLI_BUILD = """set -e
 mkdir -p /b
-tar -C /src --exclude=target --exclude=.generated -cf - . | tar -C /b -xf -
+tar -C /src --exclude=./trino-gateway --exclude=target --exclude=.generated -cf - . | tar -C /b -xf -
 cd /b
 mvn -B -ntp -T 1 -pl bd-cli -am package
 test ! -e bd-cli/target/classes/uqp-ca.crt
@@ -110,10 +110,18 @@ def toolchain(builder):
 def source_export(repo, rev, work):
     commit = run(["git", "-C", repo, "rev-parse", "--verify", "--end-of-options", rev + "^{commit}"], capture=True)
     tree = run(["git", "-C", repo, "rev-parse", commit + "^{tree}"], capture=True)
+    # Export the layout that this commit's build.sh expects, including historical releases.
+    gateway_poms = run(["git", "-C", repo, "ls-tree", "--name-only", tree, "--",
+                        "trino-gateway/pom.xml", "uqp-platform/trino-gateway/pom.xml"], capture=True).splitlines()
+    if not gateway_poms:
+        raise ValueError(f"No gateway Maven project in commit {commit}")
+    roots = ["uqp-platform"]
+    if "trino-gateway/pom.xml" in gateway_poms:
+        roots.append("trino-gateway")
     src = work / "source"
     src.mkdir()
     tar_path = work / "source.tar"
-    run(["git", "-C", repo, "archive", "--format=tar", "-o", tar_path, commit, "trino-gateway", "uqp-platform"])
+    run(["git", "-C", repo, "archive", "--format=tar", "-o", tar_path, commit, "--", *roots])
     with tarfile.open(tar_path) as tar:
         for member in tar:
             if any(segment in {".git", ".generated", "target", "node_modules"} for segment in Path(member.name).parts):
