@@ -47,6 +47,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.locks.LockSupport;
 import java.util.function.Consumer;
 
 import static io.trino.gateway.uqp.quota.RedisQuotaManager.QUOTA_UNAVAILABLE;
@@ -511,6 +512,59 @@ class TestRedisQuotaManager
             assertThat(manager.releaseSlot("q_mid", false)).isTrue();
             assertThat(manager.releaseSlot("p_mid", true)).isTrue();
             for (String key : List.of(rgSetKey("rg_default", "spark"), accountSetKey("rg_default", "spark", "alice"), tenantSetKey("bi", "spark"), poolSetKey("pool-a"))) {
+                assertThat(redis.zcard(key)).as(key).isZero();
+            }
+        });
+    }
+
+    @Test
+    void interruptedBindCompletesAfterRedisRecoversWithoutAnotherCaller()
+    {
+        withRedis(redis -> {
+            var rg = group(1, 1, null);
+            String tenant = tenantSetKey("bi", "spark");
+            String pool = poolSetKey("pool-a");
+            assertThat(manager.acquireSlot("p", rg, "alice", BI_SPARK, "pool-a", 1, "spark")).isEqualTo(AcquireResult.admittedResult());
+            long afterPendingLease = redis.zscore(tenant, "p").longValue() + 1;
+            assertThat(redis.zcount(tenant, Long.toString(Instant.now().getEpochSecond()), "+inf")).as("active tenant slots at admission").isEqualTo(1);
+            // Keep the tenant's original ZSET so the repaired ledger has exactly the state before the failed write.
+            redis.rename(tenant, tenant + ":saved");
+            redis.set(tenant, "wrong type");
+            manager.bindSlot("p", "q");
+            assertThat(redis.zrange(rgSetKey(rg.name(), "spark"), 0, -1)).containsExactly("q");
+            assertThat(redis.zrange(pool, 0, -1)).containsExactly("p");
+            redis.rename(tenant + ":saved", tenant);
+
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(8);
+            while (redis.exists(slotKey("p", true)) && System.nanoTime() < deadline) {
+                LockSupport.parkNanos(TimeUnit.MILLISECONDS.toNanos(50));
+            }
+            List<String> sets = List.of(rgSetKey(rg.name(), "spark"), accountSetKey(rg.name(), "spark", "alice"), tenant, pool);
+            for (String key : sets) {
+                assertThat(redis.zcount(key, Long.toString(afterPendingLease), "+inf"))
+                        .as("%s active slots one second after the pending lease expires", key).isEqualTo(1);
+                assertThat(redis.zrange(key, 0, -1)).as(key).containsExactly("q");
+            }
+            assertThat(redis.exists(slotKey("p", true))).as("pending record after Redis recovery").isFalse();
+            assertThat(manager.releaseSlot("q", false)).isTrue();
+            for (String key : sets) {
+                assertThat(redis.zcard(key)).as(key).isZero();
+            }
+        });
+    }
+
+    @Test
+    void queryReleasedBeforeBindNeverTakesPendingSlots()
+    {
+        withRedis(redis -> {
+            var rg = group(1, 1, null);
+            assertThat(manager.acquireSlot("p", rg, "alice", BI_SPARK, "pool-a", 1, "spark")).isEqualTo(AcquireResult.admittedResult());
+            assertThat(manager.releaseSlot("q", false)).isFalse();
+            manager.bindSlot("p", "q");
+
+            assertThat(redis.exists(slotKey("p", true))).isFalse();
+            assertThat(redis.exists(slotKey("q", false))).isFalse();
+            for (String key : List.of(rgSetKey(rg.name(), "spark"), accountSetKey(rg.name(), "spark", "alice"), tenantSetKey("bi", "spark"), poolSetKey("pool-a"))) {
                 assertThat(redis.zcard(key)).as(key).isZero();
             }
         });

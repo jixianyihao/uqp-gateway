@@ -47,10 +47,14 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Supplier;
 
+import static io.airlift.concurrent.Threads.daemonThreadsNamed;
 import static java.util.Objects.requireNonNull;
+import static java.util.concurrent.Executors.newSingleThreadScheduledExecutor;
+import static java.util.concurrent.TimeUnit.SECONDS;
 
 /**
  * Redis ZSET concurrency slot manager and O(1) usage reader/resetter for analytic mode.
@@ -244,10 +248,11 @@ public class RedisQuotaManager
             return v
             """);
 
-    // HSET preserves the original lease TTL. A retry can read every dimension until cleanup completes.
-    private static final Script BEGIN_RELEASE = new Script(READ_FIELDS + """
-            redis.call('HSET', KEYS[1], 'releasing', '1')
+    // Fence a late bind even when the query record does not exist yet. HSET preserves the original lease TTL.
+    private static final Script BEGIN_RELEASE = new Script("""
             if KEYS[2] then redis.call('SET', KEYS[2], '1', 'EX', ARGV[1]) end
+            """ + READ_FIELDS + """
+            redis.call('HSET', KEYS[1], 'releasing', '1')
             return v
             """);
 
@@ -433,6 +438,8 @@ public class RedisQuotaManager
     private final int redisTimeoutMillis;
     private volatile Pool<Jedis> jedisPool;
     private final Cache<String, Boolean> recentRenewals;
+    private final Cache<String, String> failedBinds;
+    private final ScheduledExecutorService bindRetrier = newSingleThreadScheduledExecutor(daemonThreadsNamed("uqp-bind-retry-%s"));
     private final Set<String> renewalsInFlight = ConcurrentHashMap.newKeySet();
     private final AtomicLong bypassedCounter = new AtomicLong();
     private final AtomicLong lastWarnMs = new AtomicLong();
@@ -447,6 +454,11 @@ public class RedisQuotaManager
     {
         this.config = requireNonNull(config, "config is null");
         redisTimeoutMillis = (int) Math.clamp(config.redisTimeout().toMillis(), 100L, Integer.MAX_VALUE);
+        failedBinds = Caffeine.newBuilder()
+                .maximumSize(100_000)
+                .expireAfterWrite(Duration.ofSeconds(PENDING_TTL_SECONDS))
+                .ticker(ticker)
+                .build();
         recentRenewals = Caffeine.newBuilder()
                 .maximumSize(100_000)
                 .expireAfterWrite(Duration.ofSeconds(55))
@@ -468,6 +480,8 @@ public class RedisQuotaManager
         poolCfg.setBlockWhenExhausted(true);
         poolCfg.setMaxWait(config.redisTimeout());
         jedisPool = RedisPools.create(config.redisUri(), poolCfg, redisTimeoutMillis);
+        bindRetrier.scheduleWithFixedDelay(() -> failedBinds.asMap().entrySet().removeIf(
+                entry -> tryBindSlot(entry.getKey(), entry.getValue())), 1, 1, SECONDS);
         try {
             // LLD 9.1: uqp_slot_bypassed_total, scraped through JMX
             mbeanExport = MBeanExporter.withPlatformMBeanServer().exportWithGeneratedName(this);
@@ -480,6 +494,7 @@ public class RedisQuotaManager
     @PreDestroy
     public void stop()
     {
+        bindRetrier.shutdownNow();
         MBeanExport export = mbeanExport;
         if (export != null) {
             export.unexport();
@@ -642,19 +657,24 @@ public class RedisQuotaManager
     }
 
     /**
-     * Turns the pending slot into the query's slot. If the meter already saw the query finish, the slot is released.
+     * A failed bind can be replayed while its pending lease exists, independently of which gateway serves later pages.
      */
     public void bindSlot(String pendingId, String queryId)
     {
-        Pool<Jedis> pool = jedisPool;
-        if (pool == null) {
-            return;
+        if (jedisPool != null && !tryBindSlot(pendingId, queryId)) {
+            failedBinds.put(pendingId, queryId);
         }
-        try (Jedis jedis = pool.getResource()) {
+    }
+
+    private boolean tryBindSlot(String pendingId, String queryId)
+    {
+        try (Jedis jedis = jedisPool.getResource()) {
             bindSlot(jedis, pendingId, queryId);
+            return true;
         }
         catch (RuntimeException e) {
             warnRateLimited("Redis bind_slot failed for " + queryId + ": " + e.getMessage());
+            return false;
         }
     }
 
@@ -672,6 +692,7 @@ public class RedisQuotaManager
         Object bound = eval(jedis, BIND_RECORD, queryKeys, recordArgs(slot, QUERY_TTL_SECONDS));
         if ("ALREADY_DONE".equals(String.valueOf(bound))) {
             removeMembers(jedis, slot, pendingId);
+            removeMembers(jedis, slot, queryId);
             eval(jedis, DELETE_PENDING, List.of(pendingKey), List.of());
             return;
         }
