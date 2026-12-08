@@ -9,7 +9,7 @@
 | 全新环境第一次上线 | [准备配置和密码](#准备资源和凭据) → [安装 Redis](#安装-redis-与建立首个主库) → [巡检](#redis-check) → [接入 UQP](#fresh-uqp) |
 | 已有集群，日常检查或演练切主 | [巡检](#redis-check) → [验证网关和 Meter 是否恢复](#verify-failover) |
 | 把正在使用的 Redis 换成新集群 | 先独立建好目标库，再按[迁移步骤](#migrate-redis)保留并核对旧账 |
-| 三个 Redis 实例都丢了数据 | 按[从空库恢复](#全冷恢复与保证范围)操作，保持新查询关闭 |
+| 三个 Redis 实例都丢了数据 | [按原配置重建，配额用量从零开始](#全冷恢复与保证范围) |
 
 ## 准备资源和凭据
 
@@ -274,13 +274,33 @@ rcli "$PRIMARY" -n "$REDIS_DB" HGET "uqp:usage:acct:{${RG}}:cpu:${DAY}" "${ACCOU
 **迁移回退**取决于新库是否已接业务。尚未接业务时，保持入口关闭，恢复旧 Secret、配置、兼容镜像和旧消费组，确认旧组追平再放量。已经接业务时，重新冻结、排空和对账，把旧库追平后再切回。`helm rollback` 只回退发布配置，Redis 内存、Kafka 消费位点和外部 Secret 都要分别处理。
 
 <a id="全冷恢复与保证范围"></a>
+<a id="三个-redis-都丢了数据怎样从空库恢复"></a>
 
-## 三个 Redis 都丢了数据，怎样从空库恢复
+## 三份数据全丢后，按原配置重建，用量从零开始
 
-本部署没有 PVC，也不写 RDB 或 AOF。三个实例都丢失内存数据时，先按[设置操作终端](#设置操作终端)选定故障集群，再按以下顺序恢复。
+**仅在确认三个 Redis 实例的数据都已丢失时执行。** 近 7 天已用配额和并发占位直接清零，租户配置的配额上限继续生效。单台 Pod 故障按[普通切主](#verify-failover)处理。
 
-1. **暂停写入，确认数据是否真的丢了。** 暂停所有新查询、管理写和自动发布，保留分页和取消。若找到存活主库或有数据可恢复的副本，在这里停下，优先保全数据。确认三份数据都已丢失后，核实引擎里的查询已结束或取消，记下尚未投递的完成事件。
-2. **先停 Meter，再建空主。** 确认接受从空库重建，按[停旧 Meter](#switch-meter)执行到旧 Pod 全部退出，保留恢复用的副本数。原 StatefulSet 仍在时从[读取 UID 和集群域](#bootstrap-checks)继续；已丢失才重新安装。三个 Sentinel 须一致指向 0 号 Pod，若有分歧先查原因。建主后完成巡检。
-3. **用新消费组重建账目。** Redis 丢库后，Kafka 仍记得旧组上次读到哪里。在同一 Bash 会话从[更换消费组并发布](#meter-replay)继续，回放并核对近 7 天用量。若完成事件或清零记录缺失、差额无法解释，保持入口关闭。Proxy 进程丢失的分页结果无法从 Kafka 重建，由调用方核对后决定是否重提。
+1. **停新查询和 Meter。** 在[操作终端](#设置操作终端)选定现场集群。暂停分析入口的新提交、管理写、自动发布和历史补录，让在跑的查询结束或取消。等这些查询的完成事件发到 Kafka，再按[停 Meter](#switch-meter)记下副本数并等旧 Pod 全部退出。
+2. **按原配置重建 Redis。** 核对 Redis 的命名空间和发布名。原 Helm 发布仍在时，用下方命令卸载该 Redis 发布，等旧 Pod 全部退出。用原发布名、原 `SERVER_VALUES` 和原 Secret 按[首次安装](#安装-redis-与建立首个主库)建主并[巡检](#redis-check)。三个新 Sentinel 都会先指向 0 号 Pod。原发布和资源均已消失时，直接安装。若只剩同名资源，先核实归属并清理该 Redis 发布的残留。
 
-副本确认能降低单节点故障的丢写风险。三份内存数据全丢时，恢复上限取决于保留的完成事件、日账和管理审计。占位有效期、计量窗口和去重键的保留时间可查[网关租约](../uqp-platform/trino-gateway/uqp-gateway-plugin/src/main/java/io/trino/gateway/uqp/quota/RedisQuotaManager.java)和[Meter 计量窗口](../uqp-platform/uqp-usage-meter/src/main/java/io/uqp/meter/UsageStore.java)。
+   ```bash
+   helm --kube-context "$REDIS_CTX" -n "$REDIS_NS" uninstall "$REDIS_RELEASE" \
+     --cascade foreground --wait --timeout 10m
+   ```
+
+3. **跳过 Kafka 里积压的旧账。** 在 Kafka 运维机使用现场 `uqp-production-settings` 中的原 Meter 消费组，确认该组已无运行成员。将 `TOPIC` 依次设为 `UQP_KAFKA_TOPICS` 中的每个主题，各执行一次下段。默认是 `uqp-audit-trino` 和 `uqp-audit-adapter`，现场启用的补录主题也要包括。
+
+   ```bash
+   kafka-consumer-groups.sh --bootstrap-server "${UQP_KAFKA_BOOTSTRAP_SERVERS:?}" \
+     --command-config "${KAFKA_ADMIN_CLIENT_CONFIG:?}" --group "${UQP_KAFKA_GROUP_ID:?}" \
+     --reset-offsets --topic "${TOPIC:?填写一个 Meter 输入主题}" --to-latest --execute
+   ```
+
+   记下每个分区返回的 `NEW-OFFSET`，用原组的 `--describe` 核对 `CURRENT-OFFSET` 与它一致。这条命令只移动 Meter 的消费进度。清零后才投递的旧事件仍可能入账，今后补录时跳过清零前的历史。[Kafka 消费组操作](https://kafka.apache.org/41/operations/basic-kafka-operations/)
+
+4. **恢复服务。** 回到记录副本数的终端，执行下段启动 Meter。用测试账号从分析网关运行一笔有 CPU 用量的业务查询。确认结果正确、新主上有这笔查询的计量标记、原消费组位点已越过该事件，再开放新查询，恢复管理写和自动发布。[业务验收命令](../uqp-platform/deploy/k8s-production/README.md#redis-切主后的业务验收)
+
+   ```bash
+   kubectl --context "$CTX" -n "$NS" scale deployment/uqp-usage-meter --replicas="${METER_REPLICAS:?}"
+   kubectl --context "$CTX" -n "$NS" rollout status deployment/uqp-usage-meter --timeout=10m
+   ```
