@@ -1173,8 +1173,6 @@ const TenantWorkbenchView: React.FC<{ id: string }> = ({ id }) => {
               <span className="page-crumb">计算与资源</span>
               <span className="page-crumb-sep" aria-hidden="true">›</span>
               <a className="page-crumb page-crumb-link" href="#/tenants">租户管理</a>
-              <span className="page-crumb-sep" aria-hidden="true">›</span>
-              <span className="page-crumb">{id}</span>
             </div>
             <div className="page-title-row workbench-title-row">
               <Btn kind="secondary" className="btn-sm" onClick={() => go('tenants')}>
@@ -1202,8 +1200,6 @@ const TenantWorkbenchView: React.FC<{ id: string }> = ({ id }) => {
               <span className="page-crumb">计算与资源</span>
               <span className="page-crumb-sep" aria-hidden="true">›</span>
               <a className="page-crumb page-crumb-link" href="#/tenants">租户管理</a>
-              <span className="page-crumb-sep" aria-hidden="true">›</span>
-              <span className="page-crumb">{id}</span>
             </div>
             <div className="page-title-row workbench-title-row">
               <Btn kind="secondary" className="btn-sm" onClick={() => go('tenants')}>
@@ -1308,8 +1304,6 @@ const TenantWorkbenchView: React.FC<{ id: string }> = ({ id }) => {
             <a className="page-crumb page-crumb-link" href="#/tenants">
               租户管理
             </a>
-            <span className="page-crumb-sep" aria-hidden="true">›</span>
-            <span className="page-crumb">{t.name || t.id}</span>
           </div>
           <div className="page-title-row workbench-title-row">
             <Btn kind="secondary" className="btn-sm" onClick={() => go('tenants')}>

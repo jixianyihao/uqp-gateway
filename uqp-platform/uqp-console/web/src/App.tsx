@@ -197,33 +197,31 @@ export const App: React.FC = () => {
                 <span className="brand-main">统一查询平台</span>
                 <span className="brand-sub">控制台</span>
               </a>
-              <div id="tenant-switch" className="tenant-switch" hidden={!showTenantSwitcher}>
-                {showTenantSwitcher ? (
-                  tenants.length === 1 ? (
-                    <span className="tenant-one">{tenants[0].name}</span>
-                  ) : (
-                    <>
-                      <label htmlFor="tenant-select">租户</label>
-                      <select
-                        id="tenant-select"
-                        aria-label="筛选租户"
-                        value={tenant}
-                        onChange={(e) => setTenant(e.target.value)}
-                      >
-                        <option value="">全部租户</option>
-                        {tenants.map((t) => (
-                          <option key={t.id} value={t.id}>
-                            {t.name}
-                          </option>
-                        ))}
-                      </select>
-                    </>
-                  )
-                ) : null}
-              </div>
+              {showTenantSwitcher ? (
+                tenants.length === 1 ? (
+                  <span className="tenant-one">{tenants[0].name}</span>
+                ) : (
+                  <div id="tenant-switch" className="tenant-switch">
+                    <label htmlFor="tenant-select">租户</label>
+                    <select
+                      id="tenant-select"
+                      aria-label="筛选租户"
+                      value={tenant}
+                      onChange={(e) => setTenant(e.target.value)}
+                    >
+                      <option value="">全部租户</option>
+                      {tenants.map((t) => (
+                        <option key={t.id} value={t.id}>
+                          {t.name}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                )
+              ) : null}
               <div className="who">
                 <span className="who-name" title={expiresAt ? `登录有效到 ${fmtClock(expiresAt)}` : undefined}>
-                  {account}
+                  <span className="who-account">{account}</span>
                   <span className={platformAdmin ? 'who-role-pill is-platform' : 'who-role-pill'}>
                     {platformAdmin ? '平台管理员' : '租户管理员'}
                   </span>
@@ -235,6 +233,9 @@ export const App: React.FC = () => {
             </header>
 
             <div className={collapsed ? 'shell is-collapsed' : 'shell'}>
+              {mobileOpen ? (
+                <div className="sidenav-scrim" aria-hidden="true" onClick={() => setMobileOpen(false)} />
+              ) : null}
               <nav
                 id="sidenav"
                 className={mobileOpen ? 'sidenav open' : 'sidenav'}
@@ -243,14 +244,6 @@ export const App: React.FC = () => {
                   if ((e.target as HTMLElement).closest('a')) setMobileOpen(false);
                 }}
               >
-                <div className="nav-workspace">
-                  <span className="nav-workspace-mark" aria-hidden="true">
-                    <Icon name="layers" size={18} />
-                  </span>
-                  <div className="nav-workspace-text">
-                    <div className="nav-workspace-name">UQP 控制台</div>
-                  </div>
-                </div>
                 <div className="nav-body">
                   {navGroups.map((g, gi) => {
                     const gid = `nav-${g.items[0].key}`;

@@ -12,7 +12,7 @@ export const Board: React.FC<{
   caption?: string;
   children?: React.ReactNode;
 }> = ({ firstLabel, columns, caption, children }) => (
-  <div className="board" role="group" aria-label={caption}>
+  <div className="board" role="group" aria-label={caption} style={{ '--board-cols': columns.length } as React.CSSProperties}>
     <div className="board-row board-head" aria-hidden="true">
       <div>{firstLabel || ''}</div>
       {columns.map((c, i) => (

@@ -344,17 +344,20 @@ export interface KpiItem {
   sub?: React.ReactNode;
   accent?: string;
   onClick?: () => void;
+  /** 值是标识符而不是数字时用小字号，避免撑破指标卡的节奏。 */
+  compact?: boolean;
 }
 
 export const KpiRow: React.FC<{ items: ReadonlyArray<KpiItem | null | undefined | false> }> = ({ items }) => (
   <div className="kpi-grid">
     {items.filter((x): x is KpiItem => Boolean(x)).map((it, i) => {
       const style = it.accent ? ({ '--kpi-accent': it.accent } as React.CSSProperties) : undefined;
+      const valueClass = it.compact ? 'kpi-value is-compact' : 'kpi-value';
       if (it.onClick) {
         return (
           <button key={i} type="button" className="kpi-card is-clickable" style={style} onClick={it.onClick}>
             <span className="kpi-label">{it.label}</span>
-            <span className="kpi-value">{it.value}</span>
+            <span className={valueClass}>{it.value}</span>
             {it.sub ? <span className="kpi-sub">{it.sub}</span> : null}
           </button>
         );
@@ -362,7 +365,7 @@ export const KpiRow: React.FC<{ items: ReadonlyArray<KpiItem | null | undefined 
       return (
         <div key={i} className="kpi-card" style={style}>
           <span className="kpi-label">{it.label}</span>
-          <span className="kpi-value">{it.value}</span>
+          <span className={valueClass}>{it.value}</span>
           {it.sub ? <span className="kpi-sub">{it.sub}</span> : null}
         </div>
       );
@@ -406,7 +409,7 @@ export const MiniBar: React.FC<{
     <div className="mini-bar-wrap">
       <div className="mini-bar-meta">
         <span>{label || ''}</span>
-        <span className="mono">{valueText}</span>
+        <span className="mini-bar-value">{valueText}</span>
       </div>
       <div className="mini-bar">
         <div
@@ -452,36 +455,40 @@ export interface PageLayoutProps {
   children?: React.ReactNode;
 }
 
-export const PageLayout: React.FC<PageLayoutProps> = ({ title, desc, tipKey, crumbs, actions, children }) => (
-  <div className="page">
-    <div className="page-head">
-      <div className="page-head-text">
-        {crumbs && crumbs.length ? (
-          <div className="page-crumbs">
-            {crumbs.map((c, i) => (
-              <React.Fragment key={i}>
-                {i > 0 ? (
-                  <span className="page-crumb-sep" aria-hidden="true">
-                    ›
-                  </span>
-                ) : null}
-                <span className="page-crumb">{c}</span>
-              </React.Fragment>
-            ))}
+export const PageLayout: React.FC<PageLayoutProps> = ({ title, desc, tipKey, crumbs, actions, children }) => {
+  // 面包屑末项常与标题同名，标题已经写了一遍，这里不再重复。
+  const trail = (crumbs || []).filter((c) => c !== title);
+  return (
+    <div className="page">
+      <div className="page-head">
+        <div className="page-head-text">
+          {trail.length ? (
+            <div className="page-crumbs">
+              {trail.map((c, i) => (
+                <React.Fragment key={i}>
+                  {i > 0 ? (
+                    <span className="page-crumb-sep" aria-hidden="true">
+                      ›
+                    </span>
+                  ) : null}
+                  <span className="page-crumb">{c}</span>
+                </React.Fragment>
+              ))}
+            </div>
+          ) : null}
+          <div className="page-title-row">
+            <h1 className="page-title" tabIndex={-1}>
+              {title}
+            </h1>
+            {tipKey ? <Tip helpKey={tipKey} label={`${title}说明`} /> : null}
           </div>
-        ) : null}
-        <div className="page-title-row">
-          <h1 className="page-title" tabIndex={-1}>
-            {title}
-          </h1>
-          {tipKey ? <Tip helpKey={tipKey} label={`${title}说明`} /> : null}
+          {desc ? <p className="page-desc">{desc}</p> : null}
         </div>
-        {desc ? <p className="page-desc">{desc}</p> : null}
+        <div className="page-actions" hidden={!actions}>
+          {actions}
+        </div>
       </div>
-      <div className="page-actions" hidden={!actions}>
-        {actions}
-      </div>
+      <div className="page-body">{children}</div>
     </div>
-    <div className="page-body">{children}</div>
-  </div>
-);
+  );
+};

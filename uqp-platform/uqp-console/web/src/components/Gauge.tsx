@@ -60,6 +60,7 @@ export const Gauge: React.FC<GaugeProps> = ({
           <span className="sr-only">
             {hasUsed ? '' : '，暂无数据'}
             {unlimited ? '，不限' : `，${mark} ${zero ? zeroText : fmt(Number(limit))}`}
+            {note ? `，${note}` : ''}
           </span>
         </span>
       </div>
@@ -73,15 +74,10 @@ export const Gauge: React.FC<GaugeProps> = ({
         ) : null}
       </div>
       <div className="gauge-marks" aria-hidden="true">
-        {unlimited ? (
-          <span className="gauge-mark-label at-start">不限</span>
-        ) : zero ? (
-          <span className="gauge-mark-label at-start">{`${mark} ${zeroText}`}</span>
-        ) : (
-          <span className={lp < 35 ? 'gauge-mark-label at-start' : 'gauge-mark-label'} style={{ left: `${lp}%` }}>
-            {`${mark} ${fmt(Number(limit))}`}
-          </span>
-        )}
+        <span className="gauge-mark-label">
+          {unlimited ? '不限' : zero ? `${mark} ${zeroText}` : `${mark} ${fmt(Number(limit))}`}
+        </span>
+        {note ? <span className="gauge-note">{note}</span> : null}
       </div>
       {raise ? (
         <p className="gauge-note is-raise">
@@ -90,7 +86,6 @@ export const Gauge: React.FC<GaugeProps> = ({
           }）`}
         </p>
       ) : null}
-      {note ? <p className="gauge-note">{note}</p> : null}
     </div>
   );
 };

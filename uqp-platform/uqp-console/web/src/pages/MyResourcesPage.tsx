@@ -846,6 +846,7 @@ export default function MyResourcesPage(): React.ReactElement {
               {
                 label: '默认资源组',
                 value: multiTenant ? `${defRgCount} / ${data.tenants.length} 个` : kpiDefRg ? kpiDefRg.name : '缺失',
+                compact: !multiTenant,
                 sub: multiTenant
                   ? `共 ${data.rgList.length} 个资源组`
                   : kpiDefRg

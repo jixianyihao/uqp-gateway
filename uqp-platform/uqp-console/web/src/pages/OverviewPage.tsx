@@ -914,30 +914,19 @@ const OverviewPage: React.FC = () => {
               </Btn>
             }
           >
-            <Board
-              caption="Spark Engine"
-              firstLabel="Spark Engine"
-              columns={[{ label: '实时并发' }, { label: '' }, { label: '' }]}
-            >
+            <div className="pool-grid">
               {pools.map((p) => (
-                <BoardRow
-                  key={p.name}
-                  title={p.name}
-                  labels={['并发']}
-                  cells={[
-                    <Gauge
-                      key="pool"
-                      title="全池"
-                      used={p.concurrency}
-                      limit={concLimit(p.maxConcurrency)}
-                      fmt={fmtCount}
-                    />,
-                    null,
-                    null,
-                  ]}
-                />
+                <div key={p.name} className="pool-grid-item">
+                  <div className="pool-grid-name">{p.name}</div>
+                  <Gauge
+                    title="全池"
+                    used={p.concurrency}
+                    limit={concLimit(p.maxConcurrency)}
+                    fmt={fmtCount}
+                  />
+                </div>
               ))}
-            </Board>
+            </div>
           </Card>
         ) : null}
         {recentChanges.length ? (

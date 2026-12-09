@@ -46,7 +46,39 @@ export const Tip: React.FC<TipProps> = ({ helpKey, text: rawText, label = '说�
   const id = useId();
   const btnRef = useRef<HTMLButtonElement>(null);
   const popRef = useRef<HTMLDivElement>(null);
+  const hoverTimer = useRef<number | null>(null);
   const [expanded, setExpanded] = useState(false);
+
+  // 光标是 help，悬停却没反应会让人以为它是坏的：鼠标悬停即开，移开稍等再关。
+  const canHover = () => window.matchMedia('(hover: hover)').matches;
+  const show = () => {
+    const pop = popRef.current;
+    if (!pop || isOpen(pop)) return;
+    try {
+      pop.showPopover();
+    } catch {
+      // ignore
+    }
+  };
+  const hide = () => {
+    const pop = popRef.current;
+    if (!pop || !isOpen(pop)) return;
+    try {
+      pop.hidePopover();
+    } catch {
+      // ignore
+    }
+  };
+  const onEnter = () => {
+    if (!canHover()) return;
+    if (hoverTimer.current !== null) window.clearTimeout(hoverTimer.current);
+    hoverTimer.current = window.setTimeout(show, 120);
+  };
+  const onLeave = () => {
+    if (!canHover()) return;
+    if (hoverTimer.current !== null) window.clearTimeout(hoverTimer.current);
+    hoverTimer.current = window.setTimeout(hide, 160);
+  };
 
   useEffect(() => {
     const pop = popRef.current;
@@ -54,6 +86,16 @@ export const Tip: React.FC<TipProps> = ({ helpKey, text: rawText, label = '说�
     if (!POPOVER_SUPPORTED || !pop || !btn) return;
     const close = () => {
       if (isOpen(pop)) pop.hidePopover();
+    };
+    // 滚动时跟着锚点走；锚点滚出视口才关闭，避免气泡孤零零地留在原地。
+    const follow = () => {
+      if (!isOpen(pop)) return;
+      const r = btn.getBoundingClientRect();
+      if (r.bottom < 0 || r.top > window.innerHeight) {
+        pop.hidePopover();
+        return;
+      }
+      place(pop, btn, 'start');
     };
     const onBeforeToggle = (e: Event) => {
       const te = e as ToggleEvent;
@@ -65,10 +107,10 @@ export const Tip: React.FC<TipProps> = ({ helpKey, text: rawText, label = '说�
       setExpanded(open);
       if (open) {
         place(pop, btn, 'start');
-        window.addEventListener('scroll', close, { capture: true, passive: true });
+        window.addEventListener('scroll', follow, { capture: true, passive: true });
         window.addEventListener('resize', close, { passive: true });
       } else {
-        window.removeEventListener('scroll', close, { capture: true });
+        window.removeEventListener('scroll', follow, { capture: true });
         window.removeEventListener('resize', close);
       }
     };
@@ -77,10 +119,17 @@ export const Tip: React.FC<TipProps> = ({ helpKey, text: rawText, label = '说�
     return () => {
       pop.removeEventListener('beforetoggle', onBeforeToggle);
       pop.removeEventListener('toggle', onToggle);
-      window.removeEventListener('scroll', close, { capture: true });
+      window.removeEventListener('scroll', follow, { capture: true });
       window.removeEventListener('resize', close);
     };
   }, [text]);
+
+  useEffect(
+    () => () => {
+      if (hoverTimer.current !== null) window.clearTimeout(hoverTimer.current);
+    },
+    [],
+  );
 
   if (!text) return null;
   if (!POPOVER_SUPPORTED) {
@@ -92,7 +141,7 @@ export const Tip: React.FC<TipProps> = ({ helpKey, text: rawText, label = '说�
   }
 
   return (
-    <span className="tip-wrap">
+    <span className="tip-wrap" onPointerEnter={onEnter} onPointerLeave={onLeave}>
       <button
         ref={btnRef}
         type="button"
@@ -136,6 +185,8 @@ export const Tip: React.FC<TipProps> = ({ helpKey, text: rawText, label = '说�
         role={guideSection ? 'dialog' : 'tooltip'}
         aria-label={guideSection ? label : undefined}
         tabIndex={guideSection ? -1 : undefined}
+        onPointerEnter={onEnter}
+        onPointerLeave={onLeave}
       >
         {text}
         {guideSection ? (

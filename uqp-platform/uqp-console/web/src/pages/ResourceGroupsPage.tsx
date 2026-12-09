@@ -85,6 +85,12 @@ const TRINO_ADV_FIELDS = [
 const NAME_RE = /^[a-z0-9_]{2,64}$/;
 const isNil = (v: unknown): v is null | undefined => v === null || v === undefined;
 
+/** 字节输入框旁给出人读的换算，避免出现 4882812500 KiB 这种原始值。 */
+function byteHint(st: ByteState): string | undefined {
+  const v = readByteValue(st);
+  return v === null || !Number.isFinite(v) ? undefined : `约 ${fmtBytes(v)}`;
+}
+
 function isHandledError(err: unknown): boolean {
   return Boolean(err && typeof err === 'object' && 'handled' in err && (err as { handled?: boolean }).handled);
 }
@@ -973,6 +979,7 @@ const ResourceGroupForm: React.FC<{
                     label="扫描量"
                     htmlFor={trinoScanId}
                     error={errors.trinoMaxScanBytes}
+                    hint={byteHint(trinoScanBytes)}
                   >
                     <ByteInput
                       id={trinoScanId}
@@ -989,6 +996,7 @@ const ResourceGroupForm: React.FC<{
                     label="内存"
                     htmlFor={trinoMemId}
                     error={errors.trinoMaxMemoryBytes}
+                    hint={byteHint(trinoMemBytes)}
                   >
                     <ByteInput
                       id={trinoMemId}
