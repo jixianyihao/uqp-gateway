@@ -43,12 +43,14 @@ const PAGES: Record<string, React.LazyExoticComponent<React.ComponentType>> = {
 };
 
 const COLLAPSE_KEY = 'uqp-console-nav-collapsed';
+/** 窄屏断点：与 app.css 里抽屉式导航的断点一致。 */
+const NARROW_QUERY = '(max-width: 780px)';
 
 function readCollapsed(): boolean {
   try {
     return (
       sessionStorage.getItem(COLLAPSE_KEY) === '1' &&
-      !window.matchMedia('(max-width: 780px)').matches
+      !window.matchMedia(NARROW_QUERY).matches
     );
   } catch {
     return false;
@@ -74,6 +76,7 @@ export const App: React.FC = () => {
 
   const [collapsed, setCollapsed] = useState<boolean>(readCollapsed);
   const [mobileOpen, setMobileOpen] = useState(false);
+  const [isNarrow, setIsNarrow] = useState(() => window.matchMedia(NARROW_QUERY).matches);
   const [expandedSubs, setExpandedSubs] = useState<Record<string, boolean>>({});
 
   useEffect(() => {
@@ -140,8 +143,19 @@ export const App: React.FC = () => {
     return () => document.removeEventListener('keydown', onKey);
   }, [mobileOpen]);
 
+  // 抽屉只属于窄屏：视口回到宽屏就收掉，否则遮罩会一直盖在正文上。
+  useEffect(() => {
+    const mq = window.matchMedia(NARROW_QUERY);
+    const onChange = () => {
+      setIsNarrow(mq.matches);
+      setMobileOpen(false);
+    };
+    mq.addEventListener('change', onChange);
+    return () => mq.removeEventListener('change', onChange);
+  }, []);
+
   const handleToggleMenu = () => {
-    if (window.matchMedia('(max-width: 780px)').matches) {
+    if (isNarrow) {
       setMobileOpen((v) => !v);
     } else {
       setCollapsed((v) => {
@@ -184,7 +198,7 @@ export const App: React.FC = () => {
                 className="btn btn-ghost btn-icon menu-toggle"
                 aria-label="展开或收起菜单"
                 aria-controls="sidenav"
-                aria-expanded={window.matchMedia('(max-width: 780px)').matches ? mobileOpen : !collapsed}
+                aria-expanded={isNarrow ? mobileOpen : !collapsed}
                 onClick={handleToggleMenu}
               >
                 <Icon name="menu" />
