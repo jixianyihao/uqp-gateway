@@ -1,0 +1,198 @@
+/* Agents（/ml/agents）专属样式。
+   只引用 tokens.css 的 --db-* 变量，类名统一 db-agents- 前缀，不改写任何共享组件类。 */
+
+/* ---------- Beta 徽标 ---------- */
+
+.db-agents-badge {
+  display: inline-flex;
+  align-items: center;
+  height: 18px;
+  padding: 0 6px;
+  border-radius: var(--db-radius-sm);
+  background: var(--db-tag-neutral-surface);
+  color: var(--db-text-subtle);
+  font-size: var(--db-font-size-xs);
+  font-weight: var(--db-font-weight-semibold);
+  line-height: 1;
+  letter-spacing: 0.4px;
+  text-transform: uppercase;
+}
+
+/* ---------- 头部动作 ---------- */
+
+.db-agents-legacy {
+  display: inline-flex;
+  align-items: center;
+  height: var(--db-btn-height);
+  padding: 0 8px;
+  border: 0;
+  border-radius: var(--db-btn-radius);
+  background: transparent;
+  color: var(--db-accent-text);
+  font-size: var(--db-btn-font-size);
+  line-height: var(--db-btn-line-height);
+  white-space: nowrap;
+}
+.db-agents-legacy:hover { background: var(--db-btn-surface-hover); text-decoration: underline; }
+.db-agents-legacy[aria-pressed="true"] {
+  background: var(--db-accent-surface-subtle);
+  color: var(--db-accent-text);
+}
+
+/* ---------- 引导区 ---------- */
+
+.db-agents-guide {
+  flex: none;
+  margin-top: 16px;
+  padding: 16px;
+  border: 1px solid var(--db-border-base);
+  border-radius: var(--db-radius-lg);
+  background: var(--db-surface-base);
+}
+
+.db-agents-guide__head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 16px;
+}
+
+.db-agents-guide__heading { min-width: 0; }
+
+.db-agents-guide__title {
+  margin: 0;
+  font-size: var(--db-font-size-lg);
+  font-weight: var(--db-font-weight-semibold);
+  line-height: var(--db-line-height-lg);
+  color: var(--db-text-strong);
+}
+
+.db-agents-guide__sub {
+  margin: 4px 0 0;
+  max-width: 720px;
+  font-size: var(--db-font-size-base);
+  line-height: var(--db-line-height-base);
+  color: var(--db-text-subtle);
+}
+
+.db-agents-guide__actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: none;
+}
+
+.db-agents-guide__tabs {
+  display: flex;
+  align-items: flex-start;
+  gap: 16px;
+  margin-top: 16px;
+  border-bottom: 1px solid var(--db-tabs-border);
+}
+
+.db-agents-guide__tab {
+  display: inline-flex;
+  align-items: center;
+  padding: 4px 0 7px;
+  margin-bottom: -1px;
+  border: 0;
+  border-bottom: 2px solid transparent;
+  background: transparent;
+  color: var(--db-tabs-text);
+  font-size: var(--db-tabs-font-size);
+  font-weight: var(--db-tabs-font-weight);
+  line-height: var(--db-tabs-line-height);
+  white-space: nowrap;
+}
+.db-agents-guide__tab:hover { color: var(--db-tabs-text-active); }
+.db-agents-guide__tab--active {
+  color: var(--db-tabs-text-active);
+  border-bottom-color: var(--db-tabs-indicator);
+}
+
+.db-agents-guide__body { padding-top: 12px; }
+
+/* ---------- 提示词 ---------- */
+
+.db-agents-prompt {
+  max-width: 860px;
+  padding: 12px;
+  border-radius: var(--db-radius-md);
+  background: var(--db-surface-subtle);
+}
+
+.db-agents-prompt__text {
+  margin: 0;
+  font-size: var(--db-font-size-base);
+  line-height: var(--db-line-height-base);
+  color: var(--db-text-base);
+}
+
+.db-agents-prompt__steps {
+  margin: 8px 0 0;
+  padding-left: 20px;
+  font-size: var(--db-font-size-base);
+  line-height: var(--db-line-height-base);
+  color: var(--db-text-base);
+}
+.db-agents-prompt__steps li { margin-bottom: 4px; }
+
+.db-agents-prompt__more {
+  margin-top: 4px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--db-accent-text);
+  font-size: var(--db-font-size-base);
+  line-height: var(--db-line-height-base);
+}
+.db-agents-prompt__more:hover { text-decoration: underline; }
+
+.db-agents-prompt__code {
+  margin: 0;
+  padding: 12px;
+  border-radius: var(--db-radius-md);
+  background: var(--db-surface-subtle);
+  font-family: var(--db-mono);
+  font-size: var(--db-font-size-sm);
+  line-height: 18px;
+  color: var(--db-text-base);
+  overflow: auto;
+  white-space: pre;
+}
+
+/* ---------- 筛选行 ---------- */
+
+.db-agents-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: none;
+  flex-wrap: wrap;
+  margin-top: 16px;
+}
+
+.db-agents-toolbar__search {
+  width: 280px;
+  margin-left: auto;
+}
+
+/* ---------- 详情弹窗 ---------- */
+
+.db-agents-detail {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.db-agents-detail__desc {
+  font-size: var(--db-font-size-base);
+  line-height: var(--db-line-height-base);
+  color: var(--db-text-base);
+}
+
+/* ---------- 窄屏 ---------- */
+
+@media (max-width: 900px) {
+  .db-agents-toolbar__search { width: 100%; margin-left: 0; }
+}

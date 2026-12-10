@@ -1,0 +1,165 @@
+/* Queries / Query History / SQL Warehouses 页面样式。只引用 tokens.css 与 components.css 的变量与类。 */
+
+/* ---------- 表格容器（窄屏横向滚动而不是撑破页面） ---------- */
+
+.db-table-scroll { width: 100%; overflow-x: auto; }
+.db-table-scroll > .db-table { min-width: 880px; }
+.db-table-scroll--wide > .db-table { min-width: 1040px; }
+
+.db-table th.db-rowactions,
+.db-table td.db-rowactions { width: 44px; text-align: right; padding-left: 0; padding-right: 4px; }
+
+/* 行操作列固定在右侧，横向滚动时仍然可点。 */
+.db-table-scroll .db-table th.db-rowactions,
+.db-table-scroll .db-table td.db-rowactions {
+  position: sticky;
+  right: 0;
+  z-index: 1;
+  background: var(--db-surface-base);
+  box-shadow: -1px 0 0 var(--db-border-subtle);
+}
+.db-table-scroll .db-table tbody tr:hover td.db-rowactions { background: var(--db-table-row-surface-hover); }
+
+/* ---------- 名称单元格 ---------- */
+
+.db-namecell { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.db-namecell__text { display: flex; flex-direction: column; gap: 1px; min-width: 0; }
+.db-namecell__link {
+  max-width: 320px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--db-accent-text);
+  font-weight: var(--db-font-weight-semibold);
+  text-align: left;
+}
+.db-namecell__link:hover { text-decoration: underline; }
+.db-star { flex: none; }
+.db-star--on { color: var(--db-caution-surface-strong); }
+
+.db-tags { display: flex; flex-wrap: nowrap; gap: 4px; overflow: hidden; }
+.db-tags .db-tag { flex: none; }
+
+.db-sqlpreview {
+  max-width: 520px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: var(--db-mono);
+  font-size: 11px;
+  line-height: 16px;
+  color: var(--db-text-subtle);
+}
+
+.db-muted { color: var(--db-text-subtle); }
+.db-nowrap { white-space: nowrap; }
+
+/* ---------- 运行结果弹窗 ---------- */
+
+.db-runmeta { display: flex; align-items: center; gap: 16px; color: var(--db-text-subtle); font-size: 12px; }
+.db-rungrid {
+  height: 380px;
+  border: 1px solid var(--db-border-base);
+  border-radius: var(--db-radius-sm);
+  overflow: hidden;
+}
+.db-runerror {
+  margin: 0;
+  padding: 12px;
+  border: 1px solid var(--db-danger-border);
+  border-radius: var(--db-radius-sm);
+  background: var(--db-danger-surface);
+  color: var(--db-danger-text);
+  font-family: var(--db-mono);
+  font-size: 12px;
+  line-height: 18px;
+  white-space: pre-wrap;
+  overflow: auto;
+}
+.db-statements { display: flex; flex-wrap: wrap; gap: 4px; margin-bottom: 8px; }
+.db-statement {
+  padding: 2px 8px;
+  border-radius: var(--db-radius-sm);
+  color: var(--db-text-subtle);
+  font-size: 12px;
+}
+.db-statement--active {
+  background: var(--db-accent-surface-subtle);
+  color: var(--db-accent-text);
+  font-weight: var(--db-font-weight-semibold);
+}
+
+/* ---------- SQL 代码块 ---------- */
+
+.db-sqlblock {
+  margin: 0;
+  padding: 12px;
+  max-height: 320px;
+  overflow: auto;
+  border: 1px solid var(--db-border-base);
+  border-radius: var(--db-radius-sm);
+  background: var(--db-surface-subtle);
+  font-family: var(--db-mono);
+  font-size: 12px;
+  line-height: 18px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+/* ---------- SQL Warehouses ---------- */
+
+.db-wh-name { display: flex; flex-direction: column; gap: 1px; min-width: 0; }
+.db-wh-name__title { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.db-wh-name__label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: var(--db-font-weight-semibold);
+}
+.db-wh-name__desc {
+  max-width: 360px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--db-text-subtle);
+  font-size: 12px;
+}
+
+.db-sizegrid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+.db-sizeopt {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  padding: 8px 10px;
+  border: 1px solid var(--db-border-base);
+  border-radius: var(--db-radius-sm);
+  background: var(--db-surface-base);
+  text-align: left;
+}
+.db-sizeopt:hover { border-color: var(--db-accent-border); }
+.db-sizeopt--selected { border-color: var(--db-accent-border); background: var(--db-accent-surface-subtle); }
+.db-sizeopt__name { font-weight: var(--db-font-weight-semibold); }
+.db-sizeopt__desc { color: var(--db-text-subtle); font-size: 12px; line-height: 16px; }
+
+.db-clusterrow { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+
+.db-drawersection + .db-drawersection { margin-top: 20px; }
+.db-drawersection__title { margin-bottom: 8px; font-size: 13px; font-weight: var(--db-font-weight-semibold); }
+
+.db-connrow { display: flex; align-items: flex-start; gap: 8px; padding: 8px 0; border-bottom: 1px solid var(--db-border-subtle); }
+.db-connrow:last-child { border-bottom: 0; }
+.db-connrow__label { flex: none; width: 56px; color: var(--db-text-subtle); font-size: 12px; }
+.db-connrow__value {
+  flex: 1 1 auto;
+  min-width: 0;
+  font-family: var(--db-mono);
+  font-size: 11px;
+  line-height: 16px;
+  overflow-wrap: anywhere;
+}
+
+.db-tabempty { padding: 48px 24px; }
+
+/* 标签页放在 .db-tabsline 里时，去掉 .db-tabs 自带的下边框和左右内边距，避免出现双线。 */
+.db-tabsline > .db-tabs { height: 40px; padding: 0; border-bottom: 0; }

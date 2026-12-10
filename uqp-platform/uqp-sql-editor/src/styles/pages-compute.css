@@ -1,0 +1,26 @@
+/* Compute 页（/compute/serverless）专属样式。
+   只引用 tokens.css 的 --db-* 变量；共享骨架（db-lp*）不重新定义，只在需要时用更具体的选择器微调。 */
+
+.db-compute__panel {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  min-height: 0;
+  overflow: auto;
+  padding-right: 16px;
+}
+
+.db-compute__panel .db-lp__cards {
+  margin-top: 16px;
+}
+
+/* 创建弹窗里的表单 */
+.db-compute__form {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+@media (max-width: 900px) {
+  .db-compute__panel { padding-right: 0; }
+}

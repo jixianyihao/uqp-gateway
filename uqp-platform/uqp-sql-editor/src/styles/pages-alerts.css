@@ -1,0 +1,16 @@
+/* Alerts 页（`/sql/alerts-v2`）的专属样式。
+   页面专属类名统一用 db-alerts- 前缀；共享骨架（db-lp*）的类不重新定义。 */
+
+/* 详情弹窗里的查询片段。 */
+.db-alerts-code {
+  display: block;
+  padding: var(--db-space-2) var(--db-space-3);
+  border: 1px solid var(--db-border-base);
+  border-radius: var(--db-radius-sm);
+  background: var(--db-surface-subtle);
+  font-family: var(--db-mono);
+  font-size: var(--db-font-size-sm);
+  line-height: var(--db-line-height-sm);
+  color: var(--db-text-base);
+  word-break: break-word;
+}

@@ -1,0 +1,150 @@
+/* Features（`/feature-store`）页的专属样式。
+   页面专属类名统一用 db-feat- 前缀；共享骨架（db-lp*）的类不重新定义，
+   这里只用本页前缀类 + 更具体的选择器做微调。 */
+
+/* H2 标题右侧紧跟的 `Send feedback` 链接。 */
+.db-feat__feedback {
+  display: inline-flex;
+  align-items: center;
+}
+
+.db-feat__feedback .db-lp__linkbtn {
+  font-size: var(--db-font-size-base);
+  font-weight: var(--db-font-weight-normal);
+}
+
+/* 头部提示条。 */
+.db-feat__alert {
+  align-items: center;
+}
+
+/* 工具行。 */
+.db-feat .db-lp__chips {
+  flex-wrap: nowrap;
+}
+
+.db-feat .db-lp__chips > * {
+  margin-top: 0;
+}
+
+.db-feat__group {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--db-space-4);
+  margin-right: var(--db-space-4);
+}
+
+.db-feat__toolbar-spacer {
+  flex: 1 1 auto;
+}
+
+.db-feat__search {
+  width: 320px;
+  max-width: 40%;
+}
+
+.db-feat__searchbtn {
+  width: 32px;
+  height: 32px;
+  border: 1px solid var(--db-btn-border);
+  border-radius: var(--db-btn-radius);
+}
+
+.db-feat__sort {
+  max-width: 220px;
+}
+
+/* 列表框（Catalogs / Tag）。 */
+.db-feat__listbox {
+  display: flex;
+  flex-direction: column;
+  min-width: 200px;
+  max-height: 320px;
+  overflow-y: auto;
+  padding: var(--db-space-1) 0;
+}
+
+.db-feat__option {
+  display: flex;
+  align-items: center;
+  gap: var(--db-space-2);
+  height: 28px;
+  padding: 0 var(--db-space-3);
+  font-size: var(--db-font-size-base);
+  color: var(--db-text-base);
+  cursor: pointer;
+}
+
+.db-feat__option:hover {
+  background: var(--db-menu-item-surface-hover);
+}
+
+.db-feat__option-check {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  color: var(--db-accent-text);
+}
+
+.db-feat__option-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* 详情抽屉 / 权限弹窗 / 备注弹窗。 */
+.db-feat__detail {
+  display: flex;
+  flex-direction: column;
+  gap: var(--db-space-4);
+  font-size: var(--db-font-size-base);
+  line-height: var(--db-line-height-base);
+  color: var(--db-text-base);
+}
+
+.db-feat__permissions {
+  display: flex;
+  flex-direction: column;
+  gap: var(--db-space-2);
+}
+
+.db-feat__permission-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--db-space-3);
+  padding: var(--db-space-1) 0;
+}
+
+.db-feat__permission-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: var(--db-font-size-base);
+  color: var(--db-text-base);
+}
+
+.db-feat__form {
+  display: flex;
+  flex-direction: column;
+  gap: var(--db-space-2);
+}
+
+.db-feat__confirm {
+  font-size: var(--db-font-size-base);
+  line-height: var(--db-line-height-base);
+  color: var(--db-text-base);
+}
+
+@media (max-width: 900px) {
+  .db-feat .db-lp__chips {
+    flex-wrap: wrap;
+  }
+
+  .db-feat__search {
+    width: auto;
+    max-width: none;
+    flex: 1 1 200px;
+  }
+}

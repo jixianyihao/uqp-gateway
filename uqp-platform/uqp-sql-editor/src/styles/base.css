@@ -1,0 +1,98 @@
+/* 基础重置与排版。只依赖 tokens.css。 */
+
+*, *::before, *::after { box-sizing: border-box; }
+
+html, body, #root { height: 100%; }
+
+html {
+  -webkit-text-size-adjust: 100%;
+  text-size-adjust: 100%;
+}
+
+body {
+  margin: 0;
+  background: var(--db-surface-base);
+  color: var(--db-text-base);
+  font-family: var(--db-font-family);
+  font-size: var(--db-font-size-base);
+  line-height: var(--db-line-height-base);
+  font-weight: var(--db-font-weight-normal);
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  overflow: hidden;
+}
+
+h1, h2, h3, h4, h5, h6 { margin: 0; font-weight: var(--db-font-weight-semibold); line-height: 1.3; }
+h1 { font-size: var(--db-font-size-xl); }
+h2 { font-size: var(--db-font-size-lg); }
+h3 { font-size: 15px; }
+h4 { font-size: var(--db-font-size-base); }
+p { margin: 0; }
+ul, ol { margin: 0; padding: 0; list-style: none; }
+button { font: inherit; color: inherit; background: none; border: 0; padding: 0; cursor: pointer; }
+button:disabled { cursor: not-allowed; }
+a { color: var(--db-accent-text); text-decoration: none; }
+a:hover { text-decoration: underline; }
+input, select, textarea { font: inherit; color: inherit; }
+code, pre, kbd, .mono { font-family: var(--db-mono); }
+pre { margin: 0; }
+hr { border: 0; border-top: 1px solid var(--db-border-base); margin: 0; }
+img, svg { display: block; }
+
+::selection { background: var(--db-selected-text-background); color: var(--db-selected-text); }
+
+:focus-visible {
+  outline: var(--db-focus-ring-width) solid var(--db-focus-ring-color);
+  outline-offset: var(--db-focus-ring-offset);
+}
+
+[hidden] { display: none !important; }
+
+.sr-only {
+  position: absolute !important;
+  width: 1px; height: 1px;
+  padding: 0; margin: -1px;
+  overflow: hidden; clip: rect(0 0 0 0);
+  white-space: nowrap; border: 0;
+}
+
+.noscript { padding: 24px; color: var(--db-text-subtle); }
+
+/* ---------- 滚动条 ---------- */
+
+* { scrollbar-width: thin; scrollbar-color: #c4c4c4 transparent; }
+
+::-webkit-scrollbar { width: 10px; height: 10px; }
+::-webkit-scrollbar-track { background: transparent; }
+::-webkit-scrollbar-thumb {
+  background: #c4c4c4;
+  border: 2px solid transparent;
+  border-radius: 6px;
+  background-clip: content-box;
+}
+::-webkit-scrollbar-thumb:hover { background: #a3a3a3; border: 2px solid transparent; background-clip: content-box; }
+::-webkit-scrollbar-corner { background: transparent; }
+
+/* ---------- 通用工具类 ---------- */
+
+.truncate { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+.muted { color: var(--db-text-subtle); }
+.strong { font-weight: var(--db-font-weight-semibold); color: var(--db-text-strong); }
+.nowrap { white-space: nowrap; }
+.row { display: flex; align-items: center; }
+.col { display: flex; flex-direction: column; }
+.spacer { flex: 1 1 auto; min-width: 0; }
+.gap-1 { gap: var(--db-space-1); }
+.gap-2 { gap: var(--db-space-2); }
+.gap-3 { gap: var(--db-space-3); }
+.gap-4 { gap: var(--db-space-4); }
+.link { color: var(--db-accent-text); }
+.link:hover { color: var(--db-accent-surface-hover); text-decoration: underline; }
+.kbd {
+  display: inline-flex; align-items: center; justify-content: center;
+  min-width: 18px; height: 18px; padding: 0 4px;
+  border: 1px solid var(--db-border-base); border-radius: 3px;
+  background: var(--db-surface-subtle);
+  color: var(--db-text-subtle);
+  font-family: var(--db-font-family); font-size: 11px; line-height: 1;
+}

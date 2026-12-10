@@ -1,0 +1,477 @@
+/* 列表页共用骨架（Jobs / Runs / Compute / Discover / Marketplace / Dashboards / Genie Agents /
+   Alerts / Visual data prep / Data ingestion / Playground / Agents / AI Gateway / Experiments /
+   Features / Models / Serving）。
+
+   尺寸与字号来自对 Databricks 原版页面的实测（见 .refs/*.md 与本文件注释里的数值），
+   只引用 tokens.css 的 --db-* 变量。类名统一用 db-lp 前缀，不与 components.css / app.css 冲突。 */
+
+/* ---------- 页面容器 ---------- */
+
+.db-lp {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  min-height: 0;
+  padding: 0 32px; /* 实测：内容左缘 233px，侧栏 200px + 1px 边框 */
+  background: var(--db-surface-base);
+}
+
+.db-lp--flush { padding: 0; }
+
+/* ---------- 标题区 ---------- */
+
+.db-lp__header { flex: none; padding-top: 24px; }
+
+.db-lp__titlerow {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 2px 0;
+}
+
+.db-lp__heading { display: flex; flex-direction: column; min-width: 0; }
+
+.db-lp__title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 22px;
+  font-weight: 600;
+  line-height: 28px;
+  color: var(--db-text-strong);
+}
+
+.db-lp__subtitle {
+  margin-top: 4px;
+  font-size: 12px;
+  line-height: 16px;
+  color: var(--db-text-subtle);
+}
+.db-lp__subtitle a { color: var(--db-accent-text); }
+
+.db-lp__actions { display: flex; align-items: center; gap: 8px; flex: none; }
+
+/* ---------- 标签页（实测：高 31px，13px/600，间距 16px） ---------- */
+
+.db-lp__tabs {
+  display: flex;
+  align-items: flex-start;
+  gap: 16px;
+  flex: none;
+  margin-top: 16px;
+  border-bottom: 1px solid var(--db-tabs-border);
+}
+
+.db-lp__tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 0 7px;
+  margin-bottom: -1px;
+  border-bottom: 2px solid transparent;
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 20px;
+  color: var(--db-text-subtle);
+  white-space: nowrap;
+}
+.db-lp__tab:hover { color: var(--db-text-strong); }
+.db-lp__tab--active { color: var(--db-text-strong); border-bottom-color: var(--db-tabs-indicator); }
+.db-lp__tab:disabled { color: var(--db-text-disabled); }
+
+/* ---------- 搜索框（实测：48px 高、圆角 16px、1px #cbcbcb、阴影 0 3px 6px rgba(0,0,0,.05)） ---------- */
+
+.db-lp__search {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: none;
+  height: 48px;
+  margin-top: 16px;
+  padding: 5px 12px;
+  border: 1px solid var(--db-input-border);
+  border-radius: 16px;
+  background: var(--db-surface-base);
+  box-shadow: 0 3px 6px 0 rgba(0, 0, 0, 0.05);
+  color: var(--db-text-subtle);
+}
+.db-lp__search:focus-within { border-color: var(--db-input-border-focus); }
+
+.db-lp__search input {
+  flex: 1 1 auto;
+  min-width: 0;
+  border: 0;
+  outline: 0;
+  background: transparent;
+  font-size: 13px;
+  line-height: 20px;
+  color: var(--db-input-text);
+}
+.db-lp__search input::placeholder { color: var(--db-input-text-placeholder); }
+
+/* 紧凑搜索框：Serving / Runs 这类工具行里的普通输入框。 */
+.db-lp__search--compact {
+  height: 32px;
+  padding: 0 8px 0 12px;
+  border-radius: var(--db-input-radius);
+  box-shadow: none;
+}
+
+/* ---------- 过滤片（实测：高 32px、胶囊、1px #cbcbcb、13px/400） ---------- */
+
+.db-lp__chips {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: none;
+  flex-wrap: wrap;
+  margin-top: 14px;
+}
+
+.db-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 32px;
+  padding: 5px 8px;
+  border: 1px solid var(--db-btn-border);
+  border-radius: 999px;
+  background: transparent;
+  color: var(--db-text-base);
+  font-size: 13px;
+  font-weight: 400;
+  line-height: 18px;
+  white-space: nowrap;
+}
+.db-chip:hover { border-color: var(--db-btn-border-hover); background: var(--db-surface-hover); }
+.db-chip--active {
+  border-color: var(--db-accent-border);
+  background: var(--db-accent-surface-subtle);
+  color: var(--db-accent-text);
+}
+.db-chip--menu { padding: 6px 8px 6px 12px; }
+.db-chip--icon { padding: 4px 12px; }
+.db-chip:disabled { border-color: var(--db-btn-border-disabled); color: var(--db-text-disabled); }
+
+.db-lp__chipcount { color: var(--db-text-subtle); font-size: 12px; }
+
+/* ---------- 工具行右侧控件（实测：32px 高、无边框、4px 圆角、13px/400 #11171c） ---------- */
+
+.db-lp__ghost {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 32px;
+  padding: 4px 12px;
+  border-radius: 4px;
+  color: #11171c;
+  font-size: 13px;
+  font-weight: 400;
+  line-height: 20px;
+  white-space: nowrap;
+}
+.db-lp__ghost:hover { background: var(--db-surface-hover); }
+.db-lp__ghost[aria-expanded="true"] { background: var(--db-surface-active); }
+
+.db-lp__linkbtn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 32px;
+  padding: 0;
+  border-radius: 4px;
+  color: var(--db-accent-text);
+  font-size: 13px;
+  line-height: 20px;
+  white-space: nowrap;
+}
+.db-lp__linkbtn:hover { text-decoration: underline; }
+
+/* ---------- 主体：左侧筛选面板 + 右侧内容 ---------- */
+
+.db-lp__body {
+  display: flex;
+  align-items: flex-start;
+  gap: 24px;
+  flex: 1 1 auto;
+  min-height: 0;
+  margin-top: 16px;
+}
+
+.db-lp__filters {
+  display: flex;
+  flex: none;
+  flex-direction: column;
+  gap: 16px;
+  width: 260px;
+  max-height: 100%;
+  overflow: auto;
+  padding-right: 8px;
+}
+
+.db-lp__filtersection { display: flex; flex-direction: column; gap: 8px; }
+
+.db-lp__filtersection-title {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  height: 24px;
+  color: var(--db-text-strong);
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 20px;
+  text-align: left;
+}
+.db-lp__filtersection-title .db-icon { margin-left: auto; color: var(--db-text-subtle); }
+
+.db-lp__filtersection-body { display: flex; flex-direction: column; gap: 6px; }
+
+.db-lp__filterlist { display: flex; flex-direction: column; gap: 6px; }
+
+.db-lp__main {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  min-width: 0;
+  max-height: 100%;
+  overflow: auto;
+  padding-right: 16px; /* 实测：表格滚动容器右侧留 16px */
+}
+
+.db-lp__main--flush { padding-right: 0; }
+
+/* ---------- 分区标题行（实测：H3 15px/500/24px，下方 8px 到表格） ---------- */
+
+.db-lp__sectionrow {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  flex: none;
+  padding: 4px 0;
+}
+
+.db-lp__sectiontitle {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 15px;
+  font-weight: 500;
+  line-height: 24px;
+  color: var(--db-text-strong);
+}
+
+.db-lp__sectioncount { color: var(--db-text-subtle); font-size: 13px; font-weight: 400; }
+
+.db-lp__controls { display: flex; align-items: center; gap: 8px; flex: none; }
+
+.db-lp__section { margin-top: 24px; }
+.db-lp__section-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  margin-bottom: 8px;
+}
+
+.db-lp__viewall { color: var(--db-accent-text); font-size: 13px; line-height: 20px; }
+.db-lp__viewall:hover { text-decoration: underline; }
+
+/* ---------- 表格（实测：表头 13px/700 sticky、行高 37px、单元格下边框 1px #ebebeb、hover rgba(82,82,82,.04)） ---------- */
+
+.db-lp__table { display: flex; flex-direction: column; min-width: 0; margin-top: 8px; }
+
+.db-lp__row { display: flex; align-items: stretch; min-height: 37px; }
+.db-lp__row:hover { background: var(--db-table-row-surface-hover); }
+.db-lp__row--clickable { cursor: pointer; }
+.db-lp__row--header {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  background: var(--db-surface-base);
+}
+.db-lp__row--header:hover { background: var(--db-surface-base); }
+
+.db-lp__cell {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  padding: 6px 8px;
+  border-bottom: 1px solid var(--db-table-border);
+  font-size: 13px;
+  line-height: 18px;
+  color: var(--db-text-base);
+  overflow: hidden;
+}
+.db-lp__cell--header {
+  padding: 8px;
+  font-weight: 700;
+  color: var(--db-table-header-text);
+}
+.db-lp__cell--num { justify-content: flex-end; font-variant-numeric: tabular-nums; }
+.db-lp__cell--actions {
+  flex: none;
+  width: 56px;
+  padding: 4px;
+  justify-content: flex-end;
+  gap: 0;
+  overflow: visible;
+}
+
+.db-lp__celltext { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+
+.db-lp__rowlink {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+  color: var(--db-text-base); /* 实测：名称链接默认是正文色，不是蓝色 */
+}
+.db-lp__rowlink:hover { color: var(--db-accent-text); text-decoration: underline; }
+
+.db-lp__sortbtn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  font-weight: 700;
+  color: inherit;
+}
+.db-lp__sortbtn:hover { color: var(--db-accent-text); }
+
+.db-lp__meta { font-size: 12px; line-height: 16px; color: var(--db-text-subtle); }
+
+.db-lp__tags { display: flex; align-items: center; gap: 4px; min-width: 0; overflow: hidden; }
+.db-lp__tags .db-tag { flex: 0 1 auto; min-width: 0; }
+.db-lp__tagtext { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+
+.db-lp__tagmore {
+  flex: none;
+  height: 20px;
+  padding: 0;
+  border-radius: 4px;
+  color: var(--db-accent-text);
+  font-size: 13px;
+  line-height: 20px;
+}
+.db-lp__tagmore:hover { text-decoration: underline; }
+
+.db-lp__iconbtn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  width: 24px;
+  height: 24px;
+  border-radius: 4px;
+  color: var(--db-action-text-icon);
+}
+.db-lp__iconbtn:hover { background: var(--db-action-surface-hover); color: var(--db-text-strong); }
+.db-lp__iconbtn[aria-pressed="true"] { color: var(--db-caution-surface-strong); }
+
+.db-lp__table-empty { padding: 8px 0 32px; }
+
+/* ---------- 空态（实测：H3 18px/600 #6f6f6f） ---------- */
+
+.db-lp__empty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 64px 24px;
+  text-align: center;
+}
+.db-lp__empty-icon { color: var(--db-empty-image-color); }
+.db-lp__empty-title { font-size: 18px; font-weight: 600; line-height: 24px; color: var(--db-text-subtle); }
+.db-lp__empty-desc { font-size: 13px; line-height: 20px; color: var(--db-text-subtle); }
+.db-lp__empty-desc a { color: var(--db-accent-text); }
+.db-lp__empty-actions { display: flex; align-items: center; gap: 8px; margin-top: 8px; }
+
+/* ---------- 横幅 ---------- */
+
+.db-lp__banner {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  flex: none;
+  margin-top: 16px;
+  padding: 12px 16px;
+  border: 1px solid var(--db-border-base);
+  border-radius: 4px;
+  background: var(--db-surface-subtle);
+  font-size: 13px;
+  line-height: 20px;
+  color: var(--db-text-base);
+}
+.db-lp__banner--warning { background: var(--db-alert-surface-warning); border-color: var(--db-warning-border); }
+.db-lp__banner-body { flex: 1 1 auto; min-width: 0; }
+.db-lp__banner-body a { color: var(--db-accent-text); }
+.db-lp__banner-body p + p { margin-top: 4px; }
+.db-lp__banner-actions { display: flex; align-items: center; gap: 8px; flex: none; }
+.db-lp__banner-close { flex: none; margin-left: auto; }
+
+/* ---------- 卡片网格 ---------- */
+
+.db-lp__cards {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(248px, 1fr));
+  gap: 12px;
+}
+
+.db-lp__card {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+  padding: 12px;
+  border: 1px solid var(--db-border-base);
+  border-radius: 8px;
+  background: var(--db-surface-base);
+  text-align: left;
+}
+button.db-lp__card { cursor: pointer; }
+.db-lp__card:hover { border-color: var(--db-border-hover); box-shadow: var(--db-shadow-card-hover); }
+.db-lp__card-head { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.db-lp__card-title { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.db-lp__card-desc { font-size: 12px; line-height: 16px; color: var(--db-text-subtle); }
+.db-lp__card-meta { display: flex; align-items: center; gap: 6px; font-size: 12px; line-height: 16px; color: var(--db-text-subtle); }
+
+/* ---------- 分页（Compute 实测：Previous / Next + `20 / page`） ---------- */
+
+.db-lp__pager {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 12px;
+  flex: none;
+  padding: 12px 0;
+  color: var(--db-pagination-text);
+  font-size: 13px;
+}
+.db-lp__pager-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 32px;
+  padding: 0 12px;
+  border: 1px solid var(--db-btn-border);
+  border-radius: 4px;
+  color: #11171c;
+  font-size: 13px;
+}
+.db-lp__pager-btn:hover:not(:disabled) { border-color: var(--db-btn-border-hover); background: var(--db-btn-surface-hover); }
+.db-lp__pager-btn:disabled { border-color: var(--db-btn-border-disabled); color: var(--db-text-disabled); }
+.db-lp__pager-info { color: var(--db-text-subtle); }
+
+/* ---------- 窄屏 ---------- */
+
+@media (max-width: 900px) {
+  .db-lp { padding: 0 16px; }
+  .db-lp__body { flex-direction: column; align-items: stretch; }
+  .db-lp__filters { width: auto; max-height: 320px; padding-right: 0; }
+  .db-lp__main { padding-right: 0; }
+  .db-lp__titlerow { flex-wrap: wrap; }
+}

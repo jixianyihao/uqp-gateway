@@ -1,0 +1,87 @@
+/* AI Gateway（`/ml/ai-gateway`，标题「Unity Gateway」）页的专属样式。
+   页面专属类名统一用 db-aigw- 前缀；共享骨架（db-lp*）的类不重新定义，
+   这里只用本页前缀类 + 更具体的选择器做微调。 */
+
+/* H2 标题右侧紧跟的 `Send feedback` 链接。 */
+.db-aigw__feedback {
+  display: inline-flex;
+  align-items: center;
+}
+
+.db-aigw__feedback .db-lp__linkbtn {
+  font-size: var(--db-font-size-base);
+  font-weight: var(--db-font-weight-normal);
+}
+
+/* 工具行：过滤片在左，搜索框与 `Select columns` 在右，整行不换行。 */
+.db-aigw .db-lp__chips {
+  flex-wrap: nowrap;
+}
+
+.db-aigw .db-lp__chips > * {
+  margin-top: 0;
+}
+
+.db-aigw__toolbar-spacer {
+  flex: 1 1 auto;
+}
+
+.db-aigw__search {
+  width: 280px;
+  max-width: 40%;
+}
+
+/* `What's new` 弹窗内容。 */
+.db-aigw__whatsnew {
+  display: flex;
+  flex-direction: column;
+  gap: var(--db-space-2);
+  font-size: var(--db-font-size-base);
+  line-height: var(--db-line-height-base);
+  color: var(--db-text-base);
+}
+
+.db-aigw__whatsnew p {
+  margin: 0;
+}
+
+/* `Add custom model` 表单。 */
+.db-aigw__form {
+  display: flex;
+  flex-direction: column;
+  gap: var(--db-space-3);
+}
+
+.db-aigw__field {
+  display: flex;
+  flex-direction: column;
+  gap: var(--db-space-1);
+  font-size: var(--db-font-size-base);
+  color: var(--db-text-base);
+}
+
+.db-aigw__field > span {
+  font-weight: var(--db-font-weight-medium);
+}
+
+/* 详情弹窗。 */
+.db-aigw__detail {
+  display: flex;
+  flex-direction: column;
+  gap: var(--db-space-4);
+  font-size: var(--db-font-size-base);
+  line-height: var(--db-line-height-base);
+  color: var(--db-text-base);
+}
+
+@media (max-width: 900px) {
+  .db-aigw .db-lp__chips {
+    flex-wrap: wrap;
+  }
+
+  .db-aigw__search {
+    width: auto;
+    max-width: none;
+    flex: 1 1 200px;
+  }
+}

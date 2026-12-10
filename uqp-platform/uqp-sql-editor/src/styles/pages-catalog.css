@@ -1,0 +1,124 @@
+/* Catalog Explorer / Workspace / Recents 页面样式。只引用 tokens.css 与 components.css 的变量与类。 */
+
+/* ---------- Catalog Explorer ---------- */
+
+.db-explorer__tree-search {
+  flex: none;
+  padding: 8px;
+  border-bottom: 1px solid var(--db-border-base);
+}
+
+.db-explorer__tree-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow: auto;
+  padding: 4px 0 12px;
+}
+
+.db-explorer__heading {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.db-explorer__titlerow {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.db-explorer__tabs {
+  flex: none;
+  padding: 0 16px;
+}
+
+.db-explorer__section {
+  margin-top: 24px;
+}
+
+.db-explorer__group {
+  min-width: 0;
+}
+
+.db-explorer__cardlist {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.db-explorer__cardlist .db-explorer-card {
+  width: 100%;
+  text-align: left;
+}
+
+.db-explorer__hint {
+  color: var(--db-text-subtle);
+  font-size: 12px;
+  line-height: 16px;
+}
+
+.db-explorer__columns-toolbar {
+  max-width: 320px;
+  margin-bottom: 8px;
+}
+
+.db-explorer__footer {
+  padding-top: 8px;
+  color: var(--db-text-subtle);
+  font-size: 12px;
+}
+
+.db-explorer__hit {
+  width: 100%;
+  text-align: left;
+}
+
+.db-explorer__hit .db-list__item-title {
+  min-width: 0;
+}
+
+.db-explorer__hit .db-list__item-desc {
+  margin-left: auto;
+  padding-left: 8px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* ---------- Workspace ---------- */
+
+.db-workspace__path {
+  margin-top: 2px;
+}
+
+.db-folderpicker {
+  max-height: 280px;
+  overflow: auto;
+  padding: 4px;
+  border: 1px solid var(--db-border-base);
+  border-radius: var(--db-radius-sm);
+}
+
+.db-folderpicker__item {
+  padding: 4px 8px;
+  border-radius: var(--db-radius-sm);
+}
+
+.db-folderpicker__item:hover {
+  background: var(--db-surface-hover);
+}
+
+/* ---------- 窄屏 ---------- */
+
+@media (max-width: 640px) {
+  .db-explorer__tabs {
+    padding: 0 8px;
+  }
+
+  .db-explorer__header {
+    flex-direction: column;
+    align-items: flex-start;
+  }
+}

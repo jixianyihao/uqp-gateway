@@ -1,0 +1,218 @@
+/* Jobs & Pipelines（/jobs）与 Runs（/jobs/runs）两个标签页的专属样式。
+   只引用 tokens.css 里的 --db-* 变量；类名统一用 db-jobs- 前缀。
+   共享骨架（标题区 / 标签页 / 搜索框 / 过滤片 / 表格 / 空态）复用 pages-shared.css。 */
+
+/* ---------- 外壳留白 ----------
+   原版 Jobs / Runs 的留白比共享骨架（左右 32px、标题上 24px）更紧：
+   实测 main 起点 x=201（侧栏 200 + 1px），标题 H2 位于 (217, 67)，
+   即左右内边距 16px、标题区上内边距 16px。 */
+.db-lp.db-jobs-page { padding: 0 16px; }
+.db-jobs-page .db-lp__header { padding-top: 16px; }
+
+/* ---------- ZeroOps 促销横幅（可关闭，独占一行、靠右） ----------
+   原版里横幅位于页面右上角、标题与标签页之间：实测标签页 y≈199、
+   「Create new」y≈247、工具行 y≈381，都比把横幅塞进标题行时低约 61px，
+   因此这里让横幅独占一行并留出上间距，使三个纵向检查点与原版对齐。 */
+
+.db-jobs__promorow {
+  display: flex;
+  justify-content: flex-end;
+  flex: none;
+  margin-top: 32px;
+}
+
+.db-jobs__promo {
+  display: inline-flex;
+  align-items: center;
+  gap: 12px;
+  padding: 8px 8px 8px 12px;
+  border: 1px solid var(--db-border-base);
+  border-radius: var(--db-radius-md);
+  background: var(--db-surface-subtle);
+}
+
+.db-jobs__promo-text {
+  display: flex;
+  flex-direction: column;
+  font-size: var(--db-font-size-sm);
+  line-height: var(--db-line-height-sm);
+  color: var(--db-text-subtle);
+}
+
+.db-jobs__promo-text strong {
+  font-size: var(--db-font-size-base);
+  line-height: var(--db-line-height-base);
+  font-weight: var(--db-font-weight-semibold);
+  color: var(--db-text-strong);
+}
+
+/* ---------- 标签行（标签页 + 右侧 Send feedback） ---------- */
+
+.db-jobs__tabrow {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  flex: none;
+  margin-top: 16px;
+  border-bottom: 1px solid var(--db-tabs-border);
+}
+
+/* 标签行自己带下边框，这里把共享标签页的下边框去掉，避免出现双线。 */
+.db-jobs__tabrow .db-lp__tabs {
+  margin-top: 0;
+  border-bottom: 0;
+}
+
+/* ---------- 「Create new」折叠区 ---------- */
+
+.db-jobs__createwrap {
+  flex: none;
+  margin-top: 16px;
+}
+
+.db-jobs__createheader {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 24px;
+  padding: 0;
+  color: var(--db-text-strong);
+  font-size: var(--db-font-size-base);
+  font-weight: var(--db-font-weight-semibold);
+  line-height: var(--db-line-height-base);
+}
+
+.db-jobs__createheader:hover {
+  color: var(--db-accent-text);
+}
+
+.db-jobs__create {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
+  gap: 12px;
+  margin-top: 8px;
+}
+
+.db-jobs__createcard {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 12px;
+  border: 1px solid var(--db-border-base);
+  border-radius: var(--db-radius-lg);
+  background: var(--db-surface-base);
+  text-align: left;
+}
+
+.db-jobs__createcard:hover {
+  border-color: var(--db-border-hover);
+  box-shadow: var(--db-shadow-card-hover);
+}
+
+.db-jobs__createcard-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: var(--db-font-size-base);
+  font-weight: var(--db-font-weight-semibold);
+  line-height: var(--db-line-height-base);
+  color: var(--db-text-strong);
+}
+
+.db-jobs__createcard-desc {
+  font-size: var(--db-font-size-sm);
+  line-height: var(--db-line-height-sm);
+  color: var(--db-text-subtle);
+}
+
+/* ---------- 工具行 ---------- */
+
+.db-jobs__search {
+  width: 260px;
+}
+
+/* 单选组选项较多时允许换行。 */
+.db-jobs__scope {
+  flex-wrap: wrap;
+}
+
+/* 工具行右侧的 `Create` 下拉按钮。 */
+.db-jobs__createbtn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: var(--db-btn-height);
+  padding: 0 var(--db-btn-padding-x);
+  border: 1px solid var(--db-btn-border);
+  border-radius: var(--db-btn-radius);
+  background: var(--db-btn-surface);
+  color: var(--db-btn-text);
+  font-size: var(--db-btn-font-size);
+  line-height: var(--db-btn-line-height);
+  white-space: nowrap;
+}
+
+.db-jobs__createbtn:hover {
+  border-color: var(--db-btn-border-hover);
+  background: var(--db-btn-surface-hover);
+  color: var(--db-btn-text-hover);
+}
+
+/* ---------- Recent runs 状态点 ---------- */
+
+.db-jobs__dots {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.db-jobs__dot {
+  flex: none;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--db-text-disabled);
+}
+
+.db-jobs__dot--succeeded { background: var(--db-success); }
+.db-jobs__dot--failed { background: var(--db-danger); }
+.db-jobs__dot--skipped { background: var(--db-border-strong); }
+.db-jobs__dot--running { background: var(--db-accent-surface); }
+.db-jobs__dot--cancelled { background: var(--db-text-disabled); }
+
+/* ---------- 详情抽屉 ---------- */
+
+.db-jobs__detail {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.db-jobs__detail-type {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: var(--db-font-size-base);
+  line-height: var(--db-line-height-base);
+  color: var(--db-text-subtle);
+}
+
+.db-jobs__kv {
+  display: grid;
+  grid-template-columns: 140px minmax(0, 1fr);
+  gap: 8px 12px;
+  margin: 0;
+  font-size: var(--db-font-size-base);
+  line-height: var(--db-line-height-base);
+}
+
+.db-jobs__kv dt {
+  color: var(--db-text-subtle);
+}
+
+.db-jobs__kv dd {
+  margin: 0;
+  color: var(--db-text-base);
+  overflow-wrap: anywhere;
+}

@@ -1,0 +1,23 @@
+/* Genie Agents 页（`/genie`）的专属样式。
+   页面专属类名统一用 db-genie-agents- 前缀；共享骨架（db-lp*）的类不重新定义，
+   这里只补充本页特有的横幅标题与分区间距。 */
+
+.db-genie-agents-banner__title {
+  margin-bottom: 4px;
+  font-size: var(--db-font-size-lg);
+  font-weight: var(--db-font-weight-semibold);
+  line-height: var(--db-line-height-lg);
+  color: var(--db-text-strong);
+}
+
+.db-genie-agents-banner p {
+  margin: 0;
+  font-size: var(--db-font-size-base);
+  line-height: var(--db-line-height-base);
+  color: var(--db-text-base);
+}
+
+/* 「Suggested」与「All Agents」两个分区之间的留白。 */
+.db-genie-agents-section--all {
+  margin-top: var(--db-space-6);
+}

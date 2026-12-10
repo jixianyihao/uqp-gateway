@@ -1,0 +1,254 @@
+/* Marketplace 页专属样式：Hero 区、供应商标识卡、产品卡片、分区标题字号。
+   只引用 tokens.css 的 --db-* 变量；共享骨架（db-lp* / db-chip*）的样式不在这里重定义。 */
+
+/* 页面级取值：实测 Hero H1 为 32px/600 #1b3139，与通用 --db-text-strong（#161616）不同。 */
+.db-marketplace {
+  --db-marketplace-hero-title: #1b3139;
+}
+
+/* ---------- Hero ---------- */
+
+.db-marketplace-hero {
+  display: flex;
+  flex: none;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: var(--db-space-3);
+  margin-top: var(--db-space-6);
+  padding: var(--db-space-8);
+  border: 1px solid var(--db-border-base);
+  border-radius: var(--db-radius-xl);
+  background: var(--db-surface-subtle);
+}
+
+.db-marketplace-hero__title {
+  margin: 0;
+  font-size: var(--db-font-size-2xl);
+  font-weight: var(--db-font-weight-semibold);
+  line-height: 1.25;
+  color: var(--db-marketplace-hero-title);
+}
+
+.db-marketplace-hero__lede {
+  max-width: 720px;
+  margin: 0;
+  font-size: var(--db-font-size-base);
+  line-height: var(--db-line-height-lg);
+  color: var(--db-text-base);
+}
+
+.db-marketplace-hero__actions {
+  display: flex;
+  align-items: center;
+  gap: var(--db-space-2);
+}
+
+.db-marketplace-hero__foot {
+  display: flex;
+  flex-direction: column;
+  gap: var(--db-space-1);
+  margin-top: var(--db-space-2);
+}
+
+.db-marketplace-hero__foot-title {
+  margin: 0;
+  font-size: var(--db-font-size-base);
+  font-weight: var(--db-font-weight-semibold);
+  line-height: var(--db-line-height-base);
+  color: var(--db-text-strong);
+}
+
+.db-marketplace-hero__foot-desc {
+  margin: 0;
+  font-size: var(--db-font-size-sm);
+  line-height: var(--db-line-height-sm);
+  color: var(--db-text-subtle);
+}
+
+/* ---------- 分区 ---------- */
+
+.db-marketplace-section {
+  display: flex;
+  flex-direction: column;
+  gap: var(--db-space-2);
+  margin-top: var(--db-space-8);
+}
+
+.db-marketplace-section:first-child {
+  margin-top: var(--db-space-2);
+}
+
+/* 实测：Marketplace 的分区标题是 H3 18px/600，比列表页的分区标题大一号。 */
+.db-marketplace .db-lp__sectiontitle {
+  font-size: var(--db-font-size-lg);
+  font-weight: var(--db-font-weight-semibold);
+  line-height: var(--db-font-size-xl);
+}
+
+.db-marketplace-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(248px, 1fr));
+  gap: var(--db-space-3);
+}
+
+/* ---------- 产品卡片 ---------- */
+
+.db-marketplace-card {
+  display: flex;
+  flex-direction: column;
+  gap: var(--db-space-1-5);
+  min-width: 0;
+  padding: var(--db-space-3);
+  border: 1px solid var(--db-border-base);
+  border-radius: var(--db-radius-lg);
+  background: var(--db-surface-base);
+  text-align: left;
+  cursor: pointer;
+}
+
+.db-marketplace-card:hover {
+  border-color: var(--db-border-hover);
+  box-shadow: var(--db-shadow-card-hover);
+}
+
+.db-marketplace-card__head {
+  display: flex;
+  align-items: center;
+  gap: var(--db-space-2);
+  min-width: 0;
+}
+
+.db-marketplace-card__provider {
+  overflow: hidden;
+  color: var(--db-text-subtle);
+  font-size: var(--db-font-size-sm);
+  line-height: var(--db-line-height-sm);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.db-marketplace-card__name {
+  overflow: hidden;
+  color: var(--db-text-strong);
+  font-size: var(--db-font-size-base);
+  font-weight: var(--db-font-weight-semibold);
+  line-height: var(--db-line-height-base);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.db-marketplace-card__desc {
+  display: -webkit-box;
+  overflow: hidden;
+  color: var(--db-text-subtle);
+  font-size: var(--db-font-size-sm);
+  line-height: var(--db-line-height-sm);
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+}
+
+.db-marketplace-card__meta {
+  overflow: hidden;
+  color: var(--db-text-subtle);
+  font-size: var(--db-font-size-xs);
+  line-height: var(--db-line-height-xs);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* ---------- 供应商标识卡 ---------- */
+
+.db-marketplace-provider {
+  display: flex;
+  align-items: center;
+  gap: var(--db-space-3);
+  min-width: 0;
+  padding: var(--db-space-3);
+  border: 1px solid var(--db-border-base);
+  border-radius: var(--db-radius-lg);
+  background: var(--db-surface-base);
+  text-align: left;
+  cursor: pointer;
+}
+
+.db-marketplace-provider:hover {
+  border-color: var(--db-border-hover);
+  box-shadow: var(--db-shadow-card-hover);
+}
+
+.db-marketplace-provider__logo {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  width: 32px;
+  height: 32px;
+  border-radius: var(--db-radius-md);
+  background: var(--db-surface-strong);
+  color: var(--db-text-strong);
+  font-size: var(--db-font-size-sm);
+  font-weight: var(--db-font-weight-bold);
+}
+
+.db-marketplace-provider__body {
+  display: flex;
+  flex-direction: column;
+  gap: var(--db-space-0-5);
+  min-width: 0;
+}
+
+.db-marketplace-provider__name {
+  overflow: hidden;
+  color: var(--db-text-strong);
+  font-size: var(--db-font-size-base);
+  font-weight: var(--db-font-weight-semibold);
+  line-height: var(--db-line-height-base);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.db-marketplace-provider__desc {
+  overflow: hidden;
+  color: var(--db-text-subtle);
+  font-size: var(--db-font-size-sm);
+  line-height: var(--db-line-height-sm);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* ---------- 弹层里的清单 ---------- */
+
+.db-marketplace-providerdetail {
+  display: flex;
+  flex-direction: column;
+  gap: var(--db-space-4);
+}
+
+.db-marketplace-providerdetail__list {
+  display: flex;
+  flex-direction: column;
+}
+
+.db-marketplace-providerdetail__row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--db-space-2);
+  width: 100%;
+  padding: var(--db-space-2) 0;
+  border-bottom: 1px solid var(--db-border-base);
+  color: var(--db-text-base);
+  font-size: var(--db-font-size-base);
+  line-height: var(--db-line-height-base);
+  text-align: left;
+  cursor: pointer;
+}
+
+.db-marketplace-providerdetail__row:hover {
+  color: var(--db-accent-text);
+}
+
+.db-marketplace-providerdetail__row-meta {
+  color: var(--db-text-subtle);
+  font-size: var(--db-font-size-sm);
+}

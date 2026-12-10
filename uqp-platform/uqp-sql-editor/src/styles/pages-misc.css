@@ -1,0 +1,64 @@
+/* 其余导航页（Jobs、Compute、AI/ML 等）的样式。只引用 tokens.css 与 components.css 的变量与类。 */
+
+/* ---------- 页面通用小部件 ---------- */
+
+.db-page__heading {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.db-page__search {
+  width: 320px;
+  max-width: 100%;
+}
+
+.db-page__tablewrap {
+  overflow-x: auto;
+}
+
+.db-plaincell {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.db-rowactions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.db-page__hint {
+  color: var(--db-text-subtle);
+  font-size: 12px;
+  line-height: 16px;
+}
+
+.db-table__row--clickable {
+  cursor: pointer;
+}
+
+.db-table__actions {
+  width: 1%;
+  text-align: right;
+  white-space: nowrap;
+}
+
+.db-table__path {
+  max-width: 320px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--db-text-subtle);
+}
+
+/* ---------- 窄屏 ---------- */
+
+@media (max-width: 640px) {
+  .db-page__header {
+    flex-wrap: wrap;
+  }
+}

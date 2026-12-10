@@ -1,0 +1,401 @@
+/* Discover 页（/search/discover）专属样式。
+   只引用 tokens.css 的 --db-* 变量；共享骨架（db-lp*）不重新定义，只在需要时用更具体的选择器微调。 */
+
+/* ---------- 搜索区 ---------- */
+
+.db-discover__searchrow {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: none;
+  margin-top: 16px;
+}
+
+.db-discover__searchfield {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: 1 1 auto;
+  min-width: 0;
+  max-width: 640px;
+  height: 40px;
+  padding: 0 8px 0 12px;
+  border: 1px solid var(--db-input-border);
+  border-radius: var(--db-radius-lg);
+  background: var(--db-surface-base);
+  color: var(--db-text-subtle);
+}
+
+.db-discover__searchfield:focus-within {
+  border-color: var(--db-input-border-focus);
+}
+
+.db-discover__searchfield input {
+  flex: 1 1 auto;
+  min-width: 0;
+  border: 0;
+  outline: 0;
+  background: transparent;
+  font-size: var(--db-font-size-base);
+  line-height: var(--db-line-height-base);
+  color: var(--db-input-text);
+}
+
+.db-discover__searchfield input::placeholder {
+  color: var(--db-input-text-placeholder);
+}
+
+.db-discover__scopelabel {
+  flex: none;
+  font-size: var(--db-font-size-base);
+  line-height: var(--db-line-height-base);
+  color: var(--db-text-subtle);
+}
+
+/* 列表框按钮做成胶囊形，和类型 chip 排在一起 */
+.db-discover__combo {
+  border-radius: var(--db-radius-pill);
+}
+
+/* ---------- 横幅 ---------- */
+
+.db-discover__banner {
+  display: flex;
+  align-items: flex-start;
+  gap: 16px;
+  flex: none;
+  margin-top: 16px;
+  padding: 12px 16px;
+  border: 1px solid var(--db-border-base);
+  border-radius: var(--db-radius-md);
+  background: var(--db-surface-subtle);
+}
+
+.db-discover__banner-text {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.db-discover__banner-title {
+  font-size: 15px;
+  font-weight: var(--db-font-weight-semibold);
+  line-height: var(--db-line-height-lg);
+  color: var(--db-text-strong);
+}
+
+.db-discover__banner-desc {
+  margin-top: 4px;
+  font-size: var(--db-font-size-base);
+  line-height: var(--db-line-height-base);
+  color: var(--db-text-base);
+}
+
+.db-discover__banner-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-top: 12px;
+}
+
+.db-discover__banner-close {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  align-self: flex-start;
+  width: 24px;
+  height: 24px;
+  border-radius: var(--db-radius-sm);
+  color: var(--db-action-text-icon);
+}
+
+.db-discover__banner-close:hover {
+  background: var(--db-action-surface-hover);
+  color: var(--db-text-strong);
+}
+
+/* ---------- 横幅里的域卡片轮播 ---------- */
+
+.db-discover__carousel {
+  display: flex;
+  flex: none;
+  flex-direction: column;
+  gap: 8px;
+  width: 320px;
+  max-width: 100%;
+}
+
+.db-discover__carousel-track {
+  display: flex;
+  gap: 8px;
+}
+
+.db-discover__carouselcard {
+  display: flex;
+  flex: 1 1 0;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+  padding: 8px 12px;
+  border: 1px solid var(--db-border-base);
+  border-radius: var(--db-radius-lg);
+  background: var(--db-surface-base);
+  text-align: left;
+}
+
+.db-discover__carouselcard:hover {
+  border-color: var(--db-border-hover);
+  box-shadow: var(--db-shadow-card-hover);
+}
+
+.db-discover__carouselcard-name {
+  font-size: var(--db-font-size-base);
+  font-weight: var(--db-font-weight-semibold);
+  color: var(--db-text-strong);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.db-discover__carouselcard-meta {
+  font-size: var(--db-font-size-sm);
+  line-height: var(--db-line-height-sm);
+  color: var(--db-text-subtle);
+}
+
+.db-discover__carousel-nav {
+  display: flex;
+  justify-content: flex-end;
+  gap: 4px;
+}
+
+.db-discover__carousel-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  width: 24px;
+  height: 24px;
+  border-radius: var(--db-radius-sm);
+  color: var(--db-action-text-icon);
+}
+
+.db-discover__carousel-btn:hover:not(:disabled) {
+  background: var(--db-action-surface-hover);
+  color: var(--db-text-strong);
+}
+
+.db-discover__carousel-btn:disabled {
+  color: var(--db-text-disabled);
+}
+
+/* ---------- 分区 ---------- */
+
+.db-discover__section {
+  margin-top: 24px;
+}
+
+.db-discover__sectionhead {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 16px;
+  margin-bottom: 8px;
+}
+
+.db-discover__sectionheading {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.db-discover__sectionsub {
+  font-size: var(--db-font-size-base);
+  line-height: var(--db-line-height-base);
+  color: var(--db-text-subtle);
+}
+
+.db-discover__sectionactions {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex: none;
+}
+
+.db-discover__cards {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(248px, 1fr));
+  gap: 12px;
+}
+
+/* ---------- 域卡片 ---------- */
+
+.db-discover__domaincard {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+  padding: 12px;
+  border: 1px solid var(--db-border-base);
+  border-radius: var(--db-radius-lg);
+  background: var(--db-surface-base);
+}
+
+.db-discover__domaincard-title {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  font-size: var(--db-font-size-base);
+  font-weight: var(--db-font-weight-semibold);
+  line-height: var(--db-line-height-base);
+  color: var(--db-text-strong);
+  text-align: left;
+}
+
+.db-discover__domaincard-title:hover {
+  color: var(--db-accent-text);
+}
+
+.db-discover__domaincard-meta {
+  font-size: var(--db-font-size-sm);
+  line-height: var(--db-line-height-sm);
+  color: var(--db-text-subtle);
+}
+
+.db-discover__domaincard-desc {
+  font-size: var(--db-font-size-sm);
+  line-height: var(--db-line-height-sm);
+  color: var(--db-text-base);
+}
+
+/* ---------- Genie 推荐域卡片 ---------- */
+
+.db-discover__reccard {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+  padding: 12px;
+  border: 1px solid var(--db-border-base);
+  border-radius: var(--db-radius-lg);
+  background: var(--db-surface-base);
+}
+
+.db-discover__reccard-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+
+.db-discover__reccard-name {
+  font-size: var(--db-font-size-base);
+  font-weight: var(--db-font-weight-semibold);
+  color: var(--db-text-strong);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.db-discover__reccard-desc {
+  font-size: var(--db-font-size-sm);
+  line-height: var(--db-line-height-sm);
+  color: var(--db-text-subtle);
+}
+
+.db-discover__reccard-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: auto;
+}
+
+.db-discover__reccard-assets {
+  font-size: var(--db-font-size-sm);
+  line-height: var(--db-line-height-sm);
+  color: var(--db-text-subtle);
+}
+
+/* ---------- 资产卡片 ---------- */
+
+.db-discover__assetcard {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+  padding: 12px;
+  border: 1px solid var(--db-border-base);
+  border-radius: var(--db-radius-lg);
+  background: var(--db-surface-base);
+  text-align: left;
+}
+
+.db-discover__assetcard:hover {
+  border-color: var(--db-border-hover);
+  box-shadow: var(--db-shadow-card-hover);
+}
+
+.db-discover__assetcard-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.db-discover__assetcard-name {
+  font-size: var(--db-font-size-base);
+  font-weight: var(--db-font-weight-semibold);
+  color: var(--db-text-strong);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.db-discover__assetcard-desc {
+  font-size: var(--db-font-size-sm);
+  line-height: var(--db-line-height-sm);
+  color: var(--db-text-subtle);
+}
+
+.db-discover__assetcard-meta {
+  font-size: var(--db-font-size-sm);
+  line-height: var(--db-line-height-sm);
+  color: var(--db-text-subtle);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* ---------- 弹窗 / 抽屉 ---------- */
+
+.db-discover__form {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.db-discover__drawer {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.db-discover__drawer-desc {
+  font-size: var(--db-font-size-base);
+  line-height: var(--db-line-height-base);
+  color: var(--db-text-base);
+}
+
+/* ---------- 窄屏 ---------- */
+
+@media (max-width: 900px) {
+  .db-discover__searchrow { flex-wrap: wrap; }
+  .db-discover__searchfield { max-width: none; width: 100%; }
+  .db-discover__banner { flex-direction: column; }
+  .db-discover__carousel { width: 100%; }
+}

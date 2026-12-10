@@ -1,0 +1,152 @@
+/* Experiments（`/ml/experiments`）页的专属样式。
+   页面专属类名统一用 db-exp- 前缀；共享骨架（db-lp*）的类不重新定义，
+   这里只用本页前缀类 + 更具体的选择器做微调。 */
+
+/* MLflow 横幅。 */
+.db-exp__banner-title {
+  margin: 0 0 var(--db-space-1);
+  font-size: var(--db-font-size-lg);
+  font-weight: var(--db-font-weight-semibold);
+  line-height: var(--db-line-height-lg);
+  color: var(--db-text-strong);
+}
+
+.db-exp__banner p {
+  margin: 0;
+  font-size: var(--db-font-size-base);
+  line-height: var(--db-line-height-base);
+  color: var(--db-text-base);
+}
+
+/* 工具行：整行不换行，`Create experiment` 靠右。 */
+.db-exp .db-lp__chips {
+  flex-wrap: nowrap;
+}
+
+.db-exp .db-lp__chips > * {
+  margin-top: 0;
+}
+
+.db-exp__toolbar-spacer {
+  flex: 1 1 auto;
+}
+
+.db-exp__search {
+  width: 240px;
+  max-width: 32%;
+}
+
+.db-exp__scope {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--db-space-3);
+}
+
+/* 分裂按钮：主按钮与 caret 都是菜单触发器。 */
+.db-exp__split {
+  display: inline-flex;
+  flex: none;
+}
+
+.db-exp__split > .db-dropdown-anchor {
+  display: inline-flex;
+}
+
+.db-exp__split > .db-dropdown-anchor:first-child {
+  margin-left: 0;
+}
+
+.db-exp__split > .db-dropdown-anchor:last-child {
+  margin-left: -1px;
+}
+
+.db-exp__split > .db-dropdown-anchor > .db-btn {
+  border-radius: var(--db-btn-radius) 0 0 var(--db-btn-radius);
+}
+
+.db-exp__split > .db-dropdown-anchor:last-child > .db-btn {
+  width: var(--db-btn-height);
+  padding: 0;
+  border-radius: 0 var(--db-btn-radius) var(--db-btn-radius) 0;
+}
+
+/* `Filters` 弹层内容。 */
+.db-exp__filters {
+  display: flex;
+  flex-direction: column;
+  gap: var(--db-space-3);
+  width: 280px;
+  padding: var(--db-space-3);
+  font-size: var(--db-font-size-base);
+  color: var(--db-text-base);
+}
+
+.db-exp__filters-title {
+  font-size: var(--db-font-size-base);
+  font-weight: var(--db-font-weight-semibold);
+  color: var(--db-text-strong);
+}
+
+.db-exp__filters-field {
+  display: flex;
+  flex-direction: column;
+  gap: var(--db-space-1);
+}
+
+.db-exp__filters-field > span {
+  color: var(--db-text-subtle);
+}
+
+.db-exp__filters-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: var(--db-space-2);
+  padding-top: var(--db-space-1);
+  border-top: 1px solid var(--db-border-base);
+}
+
+/* 详情抽屉 / 表单 / 确认弹窗。 */
+.db-exp__detail {
+  display: flex;
+  flex-direction: column;
+  gap: var(--db-space-4);
+  font-size: var(--db-font-size-base);
+  line-height: var(--db-line-height-base);
+  color: var(--db-text-base);
+}
+
+.db-exp__form {
+  display: flex;
+  flex-direction: column;
+  gap: var(--db-space-3);
+}
+
+.db-exp__field {
+  display: flex;
+  flex-direction: column;
+  gap: var(--db-space-1);
+  font-size: var(--db-font-size-base);
+  color: var(--db-text-base);
+}
+
+.db-exp__field > span {
+  font-weight: var(--db-font-weight-medium);
+}
+
+.db-exp__confirm {
+  font-size: var(--db-font-size-base);
+  line-height: var(--db-line-height-base);
+  color: var(--db-text-base);
+}
+
+@media (max-width: 900px) {
+  .db-exp .db-lp__chips {
+    flex-wrap: wrap;
+  }
+
+  .db-exp__search {
+    width: auto;
+    max-width: none;
+    flex: 1 1 180px;
+  }
+}

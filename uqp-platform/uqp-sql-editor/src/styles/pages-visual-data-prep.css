@@ -1,0 +1,18 @@
+/* Visual data prep 页（`/editor/designer-files`）的专属样式。
+   页面专属类名统一用 db-visual-data-prep- 前缀；共享骨架（db-lp*）的类不重新定义。 */
+
+/* 横幅里的 H2（实测 22px/600）。 */
+.db-visual-data-prep-banner__title {
+  margin: 0 0 var(--db-space-1);
+  font-size: var(--db-font-size-xl);
+  font-weight: var(--db-font-weight-semibold);
+  line-height: var(--db-line-height-xl);
+  color: var(--db-text-strong);
+}
+
+.db-visual-data-prep-banner p {
+  margin: 0;
+  font-size: var(--db-font-size-base);
+  line-height: var(--db-line-height-base);
+  color: var(--db-text-base);
+}

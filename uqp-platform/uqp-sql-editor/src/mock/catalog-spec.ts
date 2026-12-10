@@ -1,0 +1,537 @@
+import type { ColumnMeta } from './types';
+
+export interface TableSpec {
+  catalog: string;
+  schema: string;
+  name: string;
+  kind: 'table' | 'view';
+  comment: string;
+  owner: string;
+  format: 'delta' | 'parquet' | 'csv' | 'view';
+  columns: ColumnMeta[];
+  rowCount: number;
+  tags: Record<string, string>;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface SchemaSpec {
+  catalog: string;
+  name: string;
+  comment?: string;
+  owner: string;
+}
+
+export interface CatalogSpec {
+  name: string;
+  comment?: string;
+  owner: string;
+  schemas: SchemaSpec[];
+}
+
+function col(
+  name: string,
+  type: ColumnMeta['type'],
+  comment: string,
+  nullable = false,
+): ColumnMeta {
+  return { name, type, nullable, comment };
+}
+
+const TPCH_OWNER = 'analytics_engineering';
+const TPCH_TAGS = { domain: 'tpch', source: 'sample', layer: 'bronze' };
+
+export const CATALOG_SPECS: CatalogSpec[] = [
+  {
+    name: 'samples',
+    comment: 'Shared sample datasets available to every workspace',
+    owner: 'platform_team',
+    schemas: [
+      { catalog: 'samples', name: 'tpch', comment: 'TPC-H style benchmark data', owner: TPCH_OWNER },
+      { catalog: 'samples', name: 'nyctaxi', comment: 'New York City taxi trips', owner: 'mobility_team' },
+      { catalog: 'samples', name: 'bakehouse', comment: 'Bakehouse sales and media data', owner: 'retail_analytics' },
+    ],
+  },
+  {
+    name: 'workspace',
+    comment: 'Objects owned by the current workspace',
+    owner: 'you@example.com',
+    schemas: [
+      { catalog: 'workspace', name: 'default', comment: 'Default workspace schema', owner: 'you@example.com' },
+    ],
+  },
+  {
+    name: 'system',
+    comment: 'System maintained metadata',
+    owner: 'system',
+    schemas: [
+      {
+        catalog: 'system',
+        name: 'information_schema',
+        comment: 'Read only metadata views describing every catalog object',
+        owner: 'system',
+      },
+      { catalog: 'system', name: 'default', comment: 'Reserved system schema', owner: 'system' },
+    ],
+  },
+];
+
+export const TABLE_SPECS: TableSpec[] = [
+  // ---------------------------------------------------------------- tpch
+  {
+    catalog: 'samples',
+    schema: 'tpch',
+    name: 'customer',
+    kind: 'table',
+    comment: 'TPC-H customer dimension, 1500 rows',
+    owner: TPCH_OWNER,
+    format: 'parquet',
+    rowCount: 1500,
+    tags: TPCH_TAGS,
+    createdAt: '2023-03-14T09:12:44.000Z',
+    updatedAt: '2024-11-02T18:40:07.000Z',
+    columns: [
+      col('c_custkey', 'bigint', 'Customer surrogate key'),
+      col('c_name', 'string', 'Generated customer name'),
+      col('c_address', 'string', 'Customer street address'),
+      col('c_nationkey', 'bigint', 'Nation foreign key (n_nationkey)'),
+      col('c_phone', 'string', 'Customer phone number'),
+      col('c_acctbal', 'decimal', 'Account balance in local currency'),
+      col('c_mktsegment', 'string', 'Market segment of the customer'),
+      col('c_comment', 'string', 'Free form customer note'),
+    ],
+  },
+  {
+    catalog: 'samples',
+    schema: 'tpch',
+    name: 'orders',
+    kind: 'table',
+    comment: 'TPC-H order fact, 3000 rows',
+    owner: TPCH_OWNER,
+    format: 'parquet',
+    rowCount: 3000,
+    tags: TPCH_TAGS,
+    createdAt: '2023-03-14T09:13:02.000Z',
+    updatedAt: '2024-11-02T18:41:19.000Z',
+    columns: [
+      col('o_orderkey', 'bigint', 'Order surrogate key'),
+      col('o_custkey', 'bigint', 'Customer foreign key (c_custkey)'),
+      col('o_orderstatus', 'string', 'Order status: O, F or P'),
+      col('o_totalprice', 'decimal', 'Total price of the order'),
+      col('o_orderdate', 'date', 'Date the order was placed'),
+      col('o_orderpriority', 'string', 'Business priority of the order'),
+      col('o_clerk', 'string', 'Clerk that processed the order'),
+      col('o_shippriority', 'int', 'Shipping priority, 0 means standard'),
+      col('o_comment', 'string', 'Free form order note'),
+    ],
+  },
+  {
+    catalog: 'samples',
+    schema: 'tpch',
+    name: 'lineitem',
+    kind: 'table',
+    comment: 'TPC-H order line item fact, 6000 rows',
+    owner: TPCH_OWNER,
+    format: 'parquet',
+    rowCount: 6000,
+    tags: TPCH_TAGS,
+    createdAt: '2023-03-14T09:14:31.000Z',
+    updatedAt: '2024-11-02T18:42:55.000Z',
+    columns: [
+      col('l_orderkey', 'bigint', 'Order foreign key (o_orderkey)'),
+      col('l_partkey', 'bigint', 'Part foreign key (p_partkey)'),
+      col('l_suppkey', 'bigint', 'Supplier foreign key (s_suppkey)'),
+      col('l_linenumber', 'int', 'Line number inside the order'),
+      col('l_quantity', 'decimal', 'Number of units sold'),
+      col('l_extendedprice', 'decimal', 'Extended price of the line'),
+      col('l_discount', 'decimal', 'Discount applied to the line'),
+      col('l_tax', 'decimal', 'Tax applied to the line'),
+      col('l_returnflag', 'string', 'Return flag: A, N or R'),
+      col('l_linestatus', 'string', 'Line status: F or O'),
+      col('l_shipdate', 'date', 'Date the line was shipped'),
+      col('l_commitdate', 'date', 'Date the line was committed'),
+      col('l_receiptdate', 'date', 'Date the line was received'),
+      col('l_shipinstruct', 'string', 'Shipping instructions'),
+      col('l_shipmode', 'string', 'Shipping mode'),
+      col('l_comment', 'string', 'Free form line note'),
+    ],
+  },
+  {
+    catalog: 'samples',
+    schema: 'tpch',
+    name: 'nation',
+    kind: 'table',
+    comment: 'TPC-H nation dimension, 25 rows',
+    owner: TPCH_OWNER,
+    format: 'parquet',
+    rowCount: 25,
+    tags: TPCH_TAGS,
+    createdAt: '2023-03-14T09:15:40.000Z',
+    updatedAt: '2024-10-21T07:12:03.000Z',
+    columns: [
+      col('n_nationkey', 'bigint', 'Nation surrogate key'),
+      col('n_name', 'string', 'Nation name'),
+      col('n_regionkey', 'bigint', 'Region foreign key (r_regionkey)'),
+      col('n_comment', 'string', 'Free form nation note'),
+    ],
+  },
+  {
+    catalog: 'samples',
+    schema: 'tpch',
+    name: 'region',
+    kind: 'table',
+    comment: 'TPC-H region dimension, 5 rows',
+    owner: TPCH_OWNER,
+    format: 'parquet',
+    rowCount: 5,
+    tags: TPCH_TAGS,
+    createdAt: '2023-03-14T09:16:12.000Z',
+    updatedAt: '2024-10-21T07:12:41.000Z',
+    columns: [
+      col('r_regionkey', 'bigint', 'Region surrogate key'),
+      col('r_name', 'string', 'Region name'),
+      col('r_comment', 'string', 'Free form region note'),
+    ],
+  },
+  {
+    catalog: 'samples',
+    schema: 'tpch',
+    name: 'part',
+    kind: 'table',
+    comment: 'TPC-H part dimension, 800 rows',
+    owner: TPCH_OWNER,
+    format: 'parquet',
+    rowCount: 800,
+    tags: TPCH_TAGS,
+    createdAt: '2023-03-14T09:17:33.000Z',
+    updatedAt: '2024-10-21T07:13:19.000Z',
+    columns: [
+      col('p_partkey', 'bigint', 'Part surrogate key'),
+      col('p_name', 'string', 'Part name'),
+      col('p_mfgr', 'string', 'Manufacturer of the part'),
+      col('p_brand', 'string', 'Brand of the part'),
+      col('p_type', 'string', 'Type of the part'),
+      col('p_size', 'int', 'Size of the part'),
+      col('p_container', 'string', 'Container used for the part'),
+      col('p_retailprice', 'decimal', 'Retail price of the part'),
+      col('p_comment', 'string', 'Free form part note'),
+    ],
+  },
+  {
+    catalog: 'samples',
+    schema: 'tpch',
+    name: 'supplier',
+    kind: 'table',
+    comment: 'TPC-H supplier dimension, 100 rows',
+    owner: TPCH_OWNER,
+    format: 'parquet',
+    rowCount: 100,
+    tags: TPCH_TAGS,
+    createdAt: '2023-03-14T09:18:07.000Z',
+    updatedAt: '2024-10-21T07:14:02.000Z',
+    columns: [
+      col('s_suppkey', 'bigint', 'Supplier surrogate key'),
+      col('s_name', 'string', 'Supplier name'),
+      col('s_address', 'string', 'Supplier street address'),
+      col('s_nationkey', 'bigint', 'Nation foreign key (n_nationkey)'),
+      col('s_phone', 'string', 'Supplier phone number'),
+      col('s_acctbal', 'decimal', 'Account balance in local currency'),
+      col('s_comment', 'string', 'Free form supplier note'),
+    ],
+  },
+  {
+    catalog: 'samples',
+    schema: 'tpch',
+    name: 'partsupp',
+    kind: 'table',
+    comment: 'TPC-H part/supplier bridge, 2000 rows',
+    owner: TPCH_OWNER,
+    format: 'parquet',
+    rowCount: 2000,
+    tags: TPCH_TAGS,
+    createdAt: '2023-03-14T09:19:25.000Z',
+    updatedAt: '2024-10-21T07:15:10.000Z',
+    columns: [
+      col('ps_partkey', 'bigint', 'Part foreign key (p_partkey)'),
+      col('ps_suppkey', 'bigint', 'Supplier foreign key (s_suppkey)'),
+      col('ps_availqty', 'int', 'Quantity available at the supplier'),
+      col('ps_supplycost', 'decimal', 'Cost charged by the supplier'),
+      col('ps_comment', 'string', 'Free form bridge note'),
+    ],
+  },
+
+  // ------------------------------------------------------------- nyctaxi
+  {
+    catalog: 'samples',
+    schema: 'nyctaxi',
+    name: 'trips',
+    kind: 'table',
+    comment: 'New York City yellow taxi trips, 5000 rows',
+    owner: 'mobility_team',
+    format: 'parquet',
+    rowCount: 5000,
+    tags: { domain: 'mobility', source: 'sample', layer: 'bronze' },
+    createdAt: '2023-06-05T10:00:00.000Z',
+    updatedAt: '2024-12-01T05:30:00.000Z',
+    columns: [
+      col('tpep_pickup_datetime', 'timestamp', 'Pickup timestamp', true),
+      col('tpep_dropoff_datetime', 'timestamp', 'Dropoff timestamp', true),
+      col('trip_distance', 'double', 'Trip distance in miles'),
+      col('fare_amount', 'double', 'Fare amount in USD'),
+      col('tip_amount', 'double', 'Tip amount in USD'),
+      col('total_amount', 'double', 'Total amount in USD'),
+      col('passenger_count', 'int', 'Number of passengers', true),
+      col('pickup_zip', 'int', 'Pickup zip code'),
+      col('dropoff_zip', 'int', 'Dropoff zip code'),
+      col('payment_type', 'string', 'Payment method'),
+    ],
+  },
+
+  // ------------------------------------------------------------ bakehouse
+  {
+    catalog: 'samples',
+    schema: 'bakehouse',
+    name: 'sales_transactions',
+    kind: 'table',
+    comment: 'Bakehouse point of sale transactions, 1000 rows',
+    owner: 'retail_analytics',
+    format: 'delta',
+    rowCount: 1000,
+    tags: { domain: 'retail', source: 'sample', layer: 'silver' },
+    createdAt: '2022-11-11T08:00:00.000Z',
+    updatedAt: '2024-11-28T16:45:00.000Z',
+    columns: [
+      col('transactionID', 'bigint', 'Transaction identifier'),
+      col('customerID', 'bigint', 'Customer identifier'),
+      col('franchiseID', 'bigint', 'Franchise identifier'),
+      col('dateTime', 'timestamp', 'Timestamp of the transaction'),
+      col('product', 'string', 'Product that was sold'),
+      col('quantity', 'int', 'Number of items sold'),
+      col('unitPrice', 'double', 'Price of a single item'),
+      col('totalPrice', 'double', 'Total price of the transaction'),
+      col('paymentMethod', 'string', 'Payment method used'),
+    ],
+  },
+  {
+    catalog: 'samples',
+    schema: 'bakehouse',
+    name: 'sales_customers',
+    kind: 'table',
+    comment: 'Bakehouse customers, 300 rows',
+    owner: 'retail_analytics',
+    format: 'delta',
+    rowCount: 300,
+    tags: { domain: 'retail', source: 'sample', layer: 'silver' },
+    createdAt: '2022-11-11T08:01:00.000Z',
+    updatedAt: '2024-11-28T16:46:00.000Z',
+    columns: [
+      col('customerID', 'bigint', 'Customer identifier'),
+      col('firstName', 'string', 'First name'),
+      col('lastName', 'string', 'Last name'),
+      col('emailAddress', 'string', 'Email address'),
+      col('phoneNumber', 'string', 'Phone number'),
+      col('address', 'string', 'Street address'),
+      col('city', 'string', 'City'),
+      col('state', 'string', 'State or province'),
+      col('country', 'string', 'Country'),
+      col('continent', 'string', 'Continent'),
+      col('gender', 'string', 'Gender'),
+      col('dateOfBirth', 'date', 'Date of birth'),
+    ],
+  },
+  {
+    catalog: 'samples',
+    schema: 'bakehouse',
+    name: 'sales_franchises',
+    kind: 'table',
+    comment: 'Bakehouse franchises, 50 rows',
+    owner: 'retail_analytics',
+    format: 'delta',
+    rowCount: 50,
+    tags: { domain: 'retail', source: 'sample', layer: 'silver' },
+    createdAt: '2022-11-11T08:02:00.000Z',
+    updatedAt: '2024-11-28T16:47:00.000Z',
+    columns: [
+      col('franchiseID', 'bigint', 'Franchise identifier'),
+      col('name', 'string', 'Franchise name'),
+      col('city', 'string', 'City'),
+      col('country', 'string', 'Country'),
+      col('size', 'string', 'Franchise size classification'),
+      col('franchiseFee', 'double', 'Monthly franchise fee'),
+      col('openingDate', 'date', 'Date the franchise opened'),
+      col('supplierID', 'bigint', 'Supplier identifier'),
+    ],
+  },
+  {
+    catalog: 'samples',
+    schema: 'bakehouse',
+    name: 'sales_suppliers',
+    kind: 'table',
+    comment: 'Bakehouse suppliers, 100 rows',
+    owner: 'retail_analytics',
+    format: 'delta',
+    rowCount: 100,
+    tags: { domain: 'retail', source: 'sample', layer: 'silver' },
+    createdAt: '2022-11-11T08:03:00.000Z',
+    updatedAt: '2024-11-28T16:48:00.000Z',
+    columns: [
+      col('supplierID', 'bigint', 'Supplier identifier'),
+      col('name', 'string', 'Supplier name'),
+      col('ingredient', 'string', 'Main ingredient supplied'),
+      col('city', 'string', 'City'),
+      col('country', 'string', 'Country'),
+      col('email', 'string', 'Email address'),
+      col('phone', 'string', 'Phone number'),
+    ],
+  },
+  {
+    catalog: 'samples',
+    schema: 'bakehouse',
+    name: 'media_customer_reviews',
+    kind: 'table',
+    comment: 'Bakehouse product reviews, 500 rows',
+    owner: 'retail_analytics',
+    format: 'delta',
+    rowCount: 500,
+    tags: { domain: 'media', source: 'sample', layer: 'silver' },
+    createdAt: '2022-11-11T08:04:00.000Z',
+    updatedAt: '2024-11-28T16:49:00.000Z',
+    columns: [
+      col('reviewID', 'bigint', 'Review identifier'),
+      col('customerID', 'bigint', 'Customer identifier'),
+      col('productID', 'bigint', 'Product identifier'),
+      col('reviewDate', 'date', 'Date the review was written'),
+      col('rating', 'int', 'Rating from 1 to 5'),
+      col('reviewText', 'string', 'Body of the review'),
+    ],
+  },
+  {
+    catalog: 'samples',
+    schema: 'bakehouse',
+    name: 'media_gold_reviews_chunked',
+    kind: 'table',
+    comment: 'Reviews split into chunks for embedding workflows, 200 rows',
+    owner: 'retail_analytics',
+    format: 'delta',
+    rowCount: 200,
+    tags: { domain: 'media', source: 'sample', layer: 'gold' },
+    createdAt: '2022-11-11T08:05:00.000Z',
+    updatedAt: '2024-11-28T16:50:00.000Z',
+    columns: [
+      col('chunk_id', 'bigint', 'Chunk identifier'),
+      col('reviewID', 'bigint', 'Review identifier'),
+      col('chunk_text', 'string', 'Text of the chunk'),
+      col('chunk_index', 'int', 'Position of the chunk inside the review'),
+    ],
+  },
+
+  // ------------------------------------------------------------ workspace
+  {
+    catalog: 'workspace',
+    schema: 'default',
+    name: 'my_events',
+    kind: 'table',
+    comment: 'Raw product analytics events collected by the workspace app',
+    owner: 'you@example.com',
+    format: 'delta',
+    rowCount: 2000,
+    tags: { domain: 'product', layer: 'bronze', owner: 'you@example.com' },
+    createdAt: '2024-01-08T12:00:00.000Z',
+    updatedAt: '2024-12-20T22:14:00.000Z',
+    columns: [
+      col('event_id', 'bigint', 'Event identifier'),
+      col('user_id', 'bigint', 'User identifier'),
+      col('event_type', 'string', 'Type of the event'),
+      col('event_ts', 'timestamp', 'Timestamp of the event'),
+      col('payload', 'string', 'JSON encoded event payload'),
+      col('country', 'string', 'Country of the user', true),
+    ],
+  },
+  {
+    catalog: 'workspace',
+    schema: 'default',
+    name: 'dim_users',
+    kind: 'table',
+    comment: 'User dimension maintained by the workspace team',
+    owner: 'you@example.com',
+    format: 'delta',
+    rowCount: 500,
+    tags: { domain: 'product', layer: 'silver', owner: 'you@example.com' },
+    createdAt: '2024-01-08T12:05:00.000Z',
+    updatedAt: '2024-12-19T09:31:00.000Z',
+    columns: [
+      col('user_id', 'bigint', 'User identifier'),
+      col('email', 'string', 'Email address of the user'),
+      col('full_name', 'string', 'Full name of the user'),
+      col('signup_date', 'date', 'Date the user signed up'),
+      col('plan', 'string', 'Subscription plan'),
+      col('is_active', 'boolean', 'Whether the user is active'),
+    ],
+  },
+  {
+    catalog: 'workspace',
+    schema: 'default',
+    name: 'feature_daily',
+    kind: 'table',
+    comment: 'Daily feature values used by the experimentation dashboard',
+    owner: 'you@example.com',
+    format: 'delta',
+    rowCount: 1500,
+    tags: { domain: 'product', layer: 'gold', owner: 'you@example.com' },
+    createdAt: '2024-02-02T11:00:00.000Z',
+    updatedAt: '2024-12-18T14:22:00.000Z',
+    columns: [
+      col('dt', 'date', 'Partition date'),
+      col('feature', 'string', 'Feature flag name'),
+      col('value', 'double', 'Measured value of the feature'),
+      col('segment', 'string', 'User segment'),
+    ],
+  },
+];
+
+/** The views exposed by `system.information_schema`. */
+export const INFORMATION_SCHEMA_VIEWS = ['tables', 'columns', 'schemata', 'catalogs', 'views'] as const;
+export type InformationSchemaView = (typeof INFORMATION_SCHEMA_VIEWS)[number];
+
+export const INFORMATION_SCHEMA_COLUMNS: Record<InformationSchemaView, ColumnMeta[]> = {
+  tables: [
+    col('table_catalog', 'string', 'Catalog the table belongs to'),
+    col('table_schema', 'string', 'Schema the table belongs to'),
+    col('table_name', 'string', 'Name of the table'),
+    col('table_type', 'string', 'BASE TABLE or VIEW'),
+    col('table_comment', 'string', 'Comment attached to the table'),
+    col('table_owner', 'string', 'Owner of the table'),
+    col('row_count', 'bigint', 'Number of rows in the table'),
+    col('created_at', 'timestamp', 'Creation timestamp'),
+    col('last_altered', 'timestamp', 'Last modification timestamp'),
+  ],
+  columns: [
+    col('table_catalog', 'string', 'Catalog the table belongs to'),
+    col('table_schema', 'string', 'Schema the table belongs to'),
+    col('table_name', 'string', 'Name of the table'),
+    col('column_name', 'string', 'Name of the column'),
+    col('ordinal_position', 'int', 'Position of the column inside the table'),
+    col('data_type', 'string', 'Data type of the column'),
+    col('is_nullable', 'string', 'YES or NO'),
+    col('comment', 'string', 'Comment attached to the column'),
+  ],
+  schemata: [
+    col('catalog_name', 'string', 'Name of the catalog'),
+    col('schema_name', 'string', 'Name of the schema'),
+    col('schema_owner', 'string', 'Owner of the schema'),
+    col('comment', 'string', 'Comment attached to the schema'),
+  ],
+  catalogs: [
+    col('catalog_name', 'string', 'Name of the catalog'),
+    col('catalog_owner', 'string', 'Owner of the catalog'),
+    col('comment', 'string', 'Comment attached to the catalog'),
+  ],
+  views: [
+    col('table_catalog', 'string', 'Catalog the view belongs to'),
+    col('table_schema', 'string', 'Schema the view belongs to'),
+    col('table_name', 'string', 'Name of the view'),
+    col('view_definition', 'string', 'SQL text that defines the view'),
+    col('is_materialized', 'string', 'YES or NO'),
+    col('comment', 'string', 'Comment attached to the view'),
+  ],
+};

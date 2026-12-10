@@ -1,0 +1,411 @@
+/* Databricks 设计 token（从 SQL Editor 页面导出的 --db-* 变量，按 4px 网格换算成 px）。
+   复刻时所有组件都只引用这里的变量，不再写死颜色和尺寸。 */
+
+:root {
+  /* ---------- 文字 ---------- */
+  --db-text-base: #161616;
+  --db-text-strong: #161616;
+  --db-text-subtle: #6f6f6f;
+  --db-text-suggestion: #6f6f6f;
+  --db-text-disabled: #a2a2a2;
+  --db-text-inverse: #ffffff;
+  --db-text-on-accent-surface: #ffffff;
+  --db-text-on-caution-surface: #141414;
+
+  /* ---------- 表面 ---------- */
+  --db-surface-base: #ffffff;
+  --db-surface-raised: #ffffff;
+  --db-surface-subtle: #f7f7f7;
+  --db-surface-strong: #f5f5f5;
+  --db-surface-inverse: #161616;
+  --db-surface-hover: #5252520a;
+  --db-surface-active: #52525214;
+  --db-surface-selected: #5252521f;
+  --db-surface-tint: #00000008;
+  --db-surface-disabled: #ebebeb;
+  --db-surface-backdrop: #00000042;
+
+  /* ---------- 边框 ---------- */
+  --db-border-base: #ebebeb;
+  --db-border-subtle: #f5f5f5;
+  --db-border-strong: #6f6f6f;
+  --db-border-hover: #737373;
+  --db-border-active: #a3a3a3;
+  --db-border-disabled: #d8d8d8;
+
+  /* ---------- 强调色（Databricks 蓝） ---------- */
+  --db-accent-surface: #2272b4;
+  --db-accent-surface-strong: #2272b4;
+  --db-accent-surface-hover: #0e538b;
+  --db-accent-surface-active: #04355d;
+  --db-accent-surface-selected: #04355d;
+  --db-accent-surface-subtle: #2272b414;
+  --db-accent-text: #2272b4;
+  --db-accent-border: #2272b4;
+  --db-accent-border-hover: #0e538b;
+  --db-accent-border-active: #04355d;
+
+  /* ---------- 语义色 ---------- */
+  --db-danger: #c82d4c;
+  --db-danger-text: #c82d4c;
+  --db-danger-surface: #fff5f7;
+  --db-danger-border: #fbd0d8;
+  --db-danger-surface-hover: #c82d4c14;
+  --db-success: #277c43;
+  --db-success-icon: #34824f;
+  --db-success-surface: #f3fcf6;
+  --db-success-border: #b1ecc5;
+  --db-warning: #be501e;
+  --db-warning-surface: #fff9eb;
+  --db-warning-surface-strong: #fceaca;
+  --db-warning-border: #f8d4a5;
+  --db-info: #694596;
+  --db-info-surface: #f1e6fd;
+  --db-info-surface-strong: #825ab5;
+  --db-info-border: #a57ddb;
+  --db-info-surface-subtle: #f7f4fa;
+  --db-caution-surface-strong: #de7921;
+
+  /* AI / Genie 渐变 */
+  --db-ai-gradient-start: #4299e0;
+  --db-ai-gradient-mid: #ca42e0;
+  --db-ai-gradient-end: #ff5f46;
+
+  /* 文本选中 */
+  --db-selected-text-background: #cde3ff;
+  --db-selected-text: #102f61;
+
+  /* ---------- 字体 ---------- */
+  --db-font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, "Noto Sans",
+    "PingFang SC", "Microsoft YaHei UI", "Noto Sans CJK SC", sans-serif;
+  --db-mono: ui-monospace, "Cascadia Mono", "SF Mono", Menlo, Consolas, "DejaVu Sans Mono", monospace;
+  --db-font-size-xs: 11px;
+  --db-font-size-sm: 12px;
+  --db-font-size-base: 13px;
+  --db-font-size-md: 13px;
+  --db-font-size-lg: 18px;
+  --db-font-size-xl: 22px;
+  --db-font-size-2xl: 32px;
+  --db-line-height-xs: 16px;
+  --db-line-height-sm: 16px;
+  --db-line-height-base: 20px;
+  --db-line-height-md: 20px;
+  --db-line-height-lg: 24px;
+  --db-line-height-xl: 28px;
+  --db-font-weight-normal: 400;
+  --db-font-weight-medium: 500;
+  --db-font-weight-semibold: 600;
+  --db-font-weight-bold: 700;
+
+  /* ---------- 间距（4px 网格） ---------- */
+  --db-space-0-5: 2px;
+  --db-space-1: 4px;
+  --db-space-1-5: 6px;
+  --db-space-2: 8px;
+  --db-space-3: 12px;
+  --db-space-4: 16px;
+  --db-space-5: 20px;
+  --db-space-6: 24px;
+  --db-space-8: 32px;
+  --db-space-10: 40px;
+
+  /* ---------- 圆角 ---------- */
+  --db-radius-sm: 4px;
+  --db-radius-md: 4px;
+  --db-radius-lg: 8px;
+  --db-radius-xl: 12px;
+  --db-radius-pill: 999px;
+
+  /* ---------- 阴影 ---------- */
+  --db-shadow-card: 0px 2px 3px -1px #0000000d, 0px 1px 0px 0px #00000005;
+  --db-shadow-card-hover: 0px 3px 6px 0px #0000000d;
+  --db-shadow-popover: 0px 2px 16px 0px #00000014;
+  --db-shadow-menu: 0px 2px 16px 0px #00000014;
+  --db-shadow-tooltip: 0px 2px 16px 0px #00000014;
+  --db-shadow-notification: 0px 2px 16px 0px #00000014;
+  --db-shadow-modal: 0px 8px 40px 0px #00000021;
+  --db-shadow-drawer: 0px 8px 40px 0px #00000021;
+
+  /* ---------- 焦点 ---------- */
+  --db-focus-ring-color: #2272b4;
+  --db-focus-ring-width: 2px;
+  --db-focus-ring-offset: 2px;
+
+  /* ---------- 按钮 ---------- */
+  --db-btn-height: 32px;
+  --db-btn-height-small: 24px;
+  --db-btn-radius: 4px;
+  --db-btn-border: #cbcbcb;
+  --db-btn-border-hover: #2272b4;
+  --db-btn-border-active: #04355d;
+  --db-btn-border-disabled: #d8d8d8;
+  --db-btn-text: #11171c;
+  --db-btn-text-hover: #0e538b;
+  --db-btn-text-active: #04355d;
+  --db-btn-text-disabled: #a2a2a2;
+  --db-btn-surface: transparent;
+  --db-btn-surface-hover: #2272b414;
+  --db-btn-surface-active: #2272b429;
+  --db-btn-icon-glyph: #6f6f6f;
+  --db-btn-padding-x: 12px;
+  --db-btn-padding-x-small: 8px;
+  --db-btn-gap: 4px;
+  --db-btn-font-size: 13px;
+  --db-btn-line-height: 20px;
+
+  /* 图标按钮（action） */
+  --db-action-size: 32px;
+  --db-action-size-small: 24px;
+  --db-action-radius: 4px;
+  --db-action-border: #ebebeb;
+  --db-action-border-hover: #6f6f6f;
+  --db-action-surface-hover: #5252520a;
+  --db-action-surface-active: #52525214;
+  --db-action-surface-selected: #5252521f;
+  --db-action-text-icon: #6f6f6f;
+
+  /* ---------- 输入框 ---------- */
+  --db-input-height: 32px;
+  --db-input-height-small: 24px;
+  --db-input-radius: 4px;
+  --db-input-border: #cbcbcb;
+  --db-input-border-hover: #0e538b;
+  --db-input-border-focus: #2272b4;
+  --db-input-text: #161616;
+  --db-input-text-placeholder: #6f6f6f;
+  --db-input-surface: #ffffff;
+  --db-input-surface-disabled: #ebebeb;
+  --db-input-font-size: 13px;
+  --db-input-padding-x: 12px;
+
+  /* ---------- 菜单 / 弹层 ---------- */
+  --db-menu-surface: #ffffff;
+  --db-menu-border: #ebebeb;
+  --db-menu-radius: 4px;
+  --db-menu-elevation: 0px 2px 16px 0px #00000014;
+  --db-menu-font-size: 13px;
+  --db-menu-item-padding-x: 12px;
+  --db-menu-item-padding-y: 6px;
+  --db-menu-item-surface-hover: #2272b414;
+  --db-menu-separator: #ebebeb;
+  --db-menu-meta-text: #6f6f6f;
+  --db-popover-surface: #ffffff;
+  --db-popover-border: #ebebeb;
+  --db-popover-radius: 4px;
+  --db-popover-shadow: 0px 2px 16px 0px #00000014;
+  --db-tooltip-surface: #161616;
+  --db-tooltip-text: #ffffff;
+  --db-tooltip-radius: 4px;
+  --db-tooltip-font-size: 13px;
+  --db-tooltip-padding-x: 8px;
+  --db-tooltip-padding-y: 4px;
+
+  /* ---------- 模态框 / 抽屉 / 通知 ---------- */
+  --db-modal-surface: #ffffff;
+  --db-modal-radius: 12px;
+  --db-modal-shadow: 0px 8px 40px 0px #00000021;
+  --db-modal-overlay: #00000042;
+  --db-modal-header-padding-x: 24px;
+  --db-modal-header-padding-y: 16px;
+  --db-modal-body-padding-x: 24px;
+  --db-modal-body-padding-y: 8px;
+  --db-modal-footer-padding-x: 24px;
+  --db-modal-footer-padding-y: 16px;
+  --db-notification-surface: #ffffff;
+  --db-notification-border: #ebebeb;
+  --db-notification-radius: 4px;
+  --db-notification-shadow: 0px 2px 16px 0px #00000014;
+  --db-notification-padding: 12px;
+  --db-notification-width: 440px;
+
+  /* ---------- 标签页 ---------- */
+  --db-tabs-font-size: 13px;
+  --db-tabs-font-weight: 600;
+  --db-tabs-text: #6f6f6f;
+  --db-tabs-text-active: #161616;
+  --db-tabs-indicator: #2272b4;
+  --db-tabs-border: #cbcbcb;
+  --db-tabs-line-height: 20px;
+
+  /* ---------- 树 ---------- */
+  --db-tree-item-height: 28px;
+  --db-tree-item-height-with-description: 48px;
+  --db-tree-indent-width: 16px;
+  --db-tree-item-padding-x: 8px;
+  --db-tree-item-surface-hover: #2272b414;
+  --db-tree-item-surface-active: #52525214;
+  --db-tree-item-surface-focus: #f7f7f7;
+  --db-tree-item-text: #161616;
+  --db-tree-item-text-muted: #6f6f6f;
+  --db-tree-item-text-hover: #161616;
+  --db-tree-status-text: #6f6f6f;
+  --db-tree-error-text: #c82d4c;
+  --db-tree-line-border: #ebebeb;
+  --db-tree-toggle-icon-size: 16px;
+
+  /* ---------- 导航列表 ---------- */
+  --db-nav-list-sidebar-expanded-width: 200px;
+  --db-nav-list-sidebar-collapsed-width: 0px;
+  --db-nav-list-item-font-size: 13px;
+  --db-nav-list-item-padding-x: 12px;
+  --db-nav-list-item-padding-y: 6px;
+  --db-nav-list-item-bg-hover: #2272b414;
+  --db-nav-list-item-bg-press: #2272b414;
+  --db-nav-list-item-bg-selected: #2272b414;
+  --db-nav-list-item-text-selected: #0e538b;
+  --db-nav-list-item-font-weight-selected: 400;
+  --db-nav-list-group-label-font-size: 12px;
+  --db-nav-list-group-label-text: #6f6f6f;
+  --db-nav-list-separator: #ebebeb;
+  --db-nav-list-gap: 2px;
+  --db-nav-list-item-height: 28px;
+  --db-nav-list-icon-size: 16px;
+  /* New 按钮：原版用珊瑚红强调色 */
+  --db-nav-new-surface: #ff494914;
+  --db-nav-new-surface-hover: #ff494929;
+  --db-nav-new-surface-active: #ff49493d;
+  --db-nav-new-border: #ff494914;
+  --db-nav-new-icon: #ff4949;
+  --db-nav-new-text: #11171c;
+  /* 形状（du-bois 的 shape token） */
+  --db-shape-control: 4px;
+  --db-shape-container-medium: 12px;
+  --db-shape-container-small: 8px;
+
+  /* ---------- 侧栏面板 ---------- */
+  --db-sidebar-panel-width: 260px;
+  --db-sidebar-panel-header-height: 40px;
+  --db-sidebar-panel-header-text: #161616;
+  --db-sidebar-panel-header-font-weight: 600;
+  --db-sidebar-panel-body-padding-x: 8px;
+  --db-sidebar-collapse-button-icon: #6f6f6f;
+
+  /* ---------- 数据表格（结果网格） ---------- */
+  --db-table-header-height: 30px;
+  --db-table-row-height: 25px;
+  --db-table-cell-padding-x: 8px;
+  --db-table-cell-padding-y: 4px;
+  --db-table-row-number-width: 52px;
+  --db-table-header-text: #11171c;
+  --db-table-header-font-weight: 600;
+  --db-table-header-font-size: 12px;
+  --db-table-border: #ebebeb;
+  --db-table-row-surface-hover: #5252520a;
+  --db-table-row-surface-selected: #2272b414;
+  --db-table-cell-font-size: 13px;
+  --db-table-null-text: #a2a2a2;
+  --db-table-min-height: 100px;
+  --db-table-resize-handle-width: 5px;
+
+  /* ---------- 列表 ---------- */
+  --db-list-item-padding: 8px;
+  --db-list-item-radius: 4px;
+  --db-list-item-surface-hover: #5252520a;
+  --db-list-item-surface-active: #52525214;
+  --db-list-item-surface-selected: #2272b414;
+  --db-list-item-text-selected: #2272b4;
+  --db-list-header-text: #6f6f6f;
+  --db-list-separator: #f5f5f5;
+
+  /* ---------- 标签 / 徽标 ---------- */
+  --db-tag-radius: 4px;
+  --db-tag-font-size: 13px;
+  --db-tag-size: 20px;
+  --db-tag-neutral-surface: #0000000f;
+  --db-tag-neutral-text: #525252;
+  --db-tag-teal-surface: #1cab781f;
+  --db-tag-teal-text: #006150;
+  --db-tag-indigo-surface: #5a82f81f;
+  --db-tag-indigo-text: #3e5082;
+  --db-tag-purple-surface: #916fe81f;
+  --db-tag-purple-text: #5a477a;
+  --db-tag-coral-surface: #f35d4d1f;
+  --db-tag-coral-text: #7b3e3a;
+  --db-tag-lemon-surface: #a3870d1f;
+  --db-tag-lemon-text: #6e4b10;
+  --db-tag-lime-surface: #57a0321f;
+  --db-tag-lime-text: #3d5d2b;
+  --db-tag-turquoise-surface: #10a4ca1f;
+  --db-tag-turquoise-text: #005d6d;
+  --db-tag-brown-surface: #e26b1f1f;
+  --db-tag-brown-text: #764420;
+  --db-tag-pink-surface: #e45a8f1f;
+  --db-tag-pink-text: #753d59;
+
+  /* ---------- 开关 / 复选框 / 分段控件 ---------- */
+  --db-selection-toggle-size: 16px;
+  --db-selection-toggle-radius: 4px;
+  --db-selection-toggle-border: #6f6f6f;
+  --db-selection-toggle-surface-checked: #2272b4;
+  --db-selection-toggle-mark: #ffffff;
+  --db-switch-track-height: 16px;
+  --db-switch-thumb-size: 16px;
+  --db-segmented-control-size: 32px;
+  --db-segmented-control-slider-surface-selected: #ffffff;
+  --db-segmented-control-border-selected: #cbcbcb;
+  --db-pill-control-border-radius: 999px;
+
+  /* ---------- 分页 ---------- */
+  --db-pagination-text: #6f6f6f;
+  --db-pagination-text-hover: #0e538b;
+  --db-pagination-surface-selected: #2272b429;
+  --db-pagination-control-padding: 6px;
+
+  /* ---------- 空状态 / 骨架 ---------- */
+  --db-empty-image-size: 64px;
+  --db-empty-image-color: #a2a2a2;
+  --db-empty-max-width: 600px;
+  --db-skeleton-surface: #ebebeb;
+  --db-skeleton-surface-highlight: #8181813d;
+
+  /* ---------- 提示条 ---------- */
+  --db-alert-surface-info: #f7f7f7;
+  --db-alert-surface-success: #f3fcf6;
+  --db-alert-surface-error: #fff5f7;
+  --db-alert-surface-warning: #fff9eb;
+  --db-alert-border: #ebebeb;
+  --db-alert-radius: 4px;
+
+  /* ---------- 布局尺寸 ---------- */
+  --db-topnav-height: 48px;
+  --db-rail-width: 48px;
+  --db-right-rail-width: 48px;
+  --db-tabbar-height: 40px;
+  --db-editor-toolbar-height: 44px;
+  --db-statusbar-height: 24px;
+  --db-output-header-height: 36px;
+  --db-right-panel-width: 320px;
+
+  /* ---------- 图表配色 ---------- */
+  --db-viz-category-1: #8555c9;
+  --db-viz-category-2: #ffd54f;
+  --db-viz-category-3: #6cd7d2;
+  --db-viz-category-4: #f06292;
+  --db-viz-category-5: #d4e157;
+  --db-viz-category-6: #a1887f;
+  --db-viz-category-7: #90a0e0;
+  --db-viz-category-8: #ef9b80;
+  --db-viz-category-9: #96beb5;
+  --db-viz-category-10: #ad6dad;
+  --db-viz-sequence-1: #e5f4f9;
+  --db-viz-sequence-2: #ceedf8;
+  --db-viz-sequence-3: #a3e3f7;
+  --db-viz-sequence-4: #65d3f4;
+  --db-viz-sequence-5: #28c1e7;
+  --db-viz-sequence-6: #21a1c2;
+  --db-viz-sequence-7: #1d819b;
+  --db-viz-sequence-8: #186376;
+  --db-viz-sequence-9: #164a5a;
+  --db-viz-sequence-10: #15353f;
+  --db-viz-muted-1: #f0f0f3;
+  --db-viz-muted-2: #e8e8ec;
+  --db-viz-muted-3: #e0e1e6;
+  --db-viz-muted-4: #d9d9e0;
+  --db-viz-muted-5: #cdced6;
+  --db-viz-muted-6: #b9bbc6;
+  --db-viz-muted-7: #8b8d98;
+  --db-viz-muted-8: #60646c;
+  --db-viz-muted-9: #1c2024;
+
+  color-scheme: light;
+}

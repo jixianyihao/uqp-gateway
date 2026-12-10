@@ -1,0 +1,13 @@
+/* Dashboards 页专属样式：卡片 meta 行换行、卡片描述截断。
+   只引用 tokens.css 的 --db-* 变量；共享骨架（db-lp*）的样式不在这里重定义。 */
+
+.db-dashboards .db-lp__card-meta {
+  flex-wrap: wrap;
+}
+
+.db-dashboards .db-lp__card-desc {
+  display: -webkit-box;
+  overflow: hidden;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+}
