@@ -117,7 +117,7 @@
 
 /* ---------- 工作区导航 ---------- */
 
-/* 外层负责宽度与浮层定位，nav 负责内容；与 Databricks 的 UnifiedSideNav 结构一致。 */
+/* 外层负责宽度与浮层定位，nav 负责内容。 */
 .db-sidenav-frame {
   position: relative;
   flex: none;
@@ -623,13 +623,13 @@
   max-height: 96px;
   overflow: hidden;
 }
-.db-genie { display: flex; flex-direction: column; height: 100%; min-height: 0; }
-.db-side-panel--genie .db-side-panel__body { overflow: hidden; padding: 0; }
-.db-genie__intro { padding: 12px 8px; color: var(--db-text-subtle); line-height: 20px; }
-.db-genie__messages { display: flex; flex: 1 1 auto; flex-direction: column; gap: 12px; min-height: 0; padding: 8px 4px; overflow-y: auto; }
-.db-genie__msg { display: flex; flex-direction: column; gap: 4px; }
-.db-genie__msg--user { align-items: flex-end; }
-.db-genie__bubble {
+.db-assistant { display: flex; flex-direction: column; height: 100%; min-height: 0; }
+.db-side-panel--assistant .db-side-panel__body { overflow: hidden; padding: 0; }
+.db-assistant__intro { padding: 12px 8px; color: var(--db-text-subtle); line-height: 20px; }
+.db-assistant__messages { display: flex; flex: 1 1 auto; flex-direction: column; gap: 12px; min-height: 0; padding: 8px 4px; overflow-y: auto; }
+.db-assistant__msg { display: flex; flex-direction: column; gap: 4px; }
+.db-assistant__msg--user { align-items: flex-end; }
+.db-assistant__bubble {
   max-width: 100%;
   padding: 8px 10px;
   border-radius: var(--db-radius-lg);
@@ -637,8 +637,8 @@
   white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
-.db-genie__msg--user .db-genie__bubble { background: var(--db-accent-surface-subtle); color: var(--db-text-base); }
-.db-genie__sql {
+.db-assistant__msg--user .db-assistant__bubble { background: var(--db-accent-surface-subtle); color: var(--db-text-base); }
+.db-assistant__sql {
   margin: 0;
   padding: 8px;
   border-radius: var(--db-radius-sm);
@@ -649,8 +649,8 @@
   white-space: pre-wrap;
   overflow-x: auto;
 }
-.db-genie__composer { flex: none; padding: 8px; border-top: 1px solid var(--db-border-base); }
-.db-genie__suggestion {
+.db-assistant__composer { flex: none; padding: 8px; border-top: 1px solid var(--db-border-base); }
+.db-assistant__suggestion {
   display: flex;
   align-items: flex-start;
   gap: 6px;
@@ -660,7 +660,7 @@
   color: var(--db-text-base);
   text-align: left;
 }
-.db-genie__suggestion:hover { background: var(--db-list-item-surface-hover); }
+.db-assistant__suggestion:hover { background: var(--db-list-item-surface-hover); }
 
 /* ---------- 命令面板 / 全局搜索 ---------- */
 

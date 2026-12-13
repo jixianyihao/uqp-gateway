@@ -161,7 +161,7 @@ class ShellScriptsTest(unittest.TestCase):
         shutil.copy2(SCRIPTS_DIR / "init-certs-and-secrets.py", scripts / "init-certs-and-secrets.py")
         (docker_dir / "Dockerfile.builder").write_text("FROM scratch\n", encoding="utf-8")
         (docker_dir / "gateway-jmx-exporter.yaml").write_text("rules: []\n", encoding="utf-8")
-        for df in ("Dockerfile.gateway", "Dockerfile.adapter", "Dockerfile.console", "Dockerfile.meter", "Dockerfile.client"):
+        for df in ("Dockerfile.gateway", "Dockerfile.adapter", "Dockerfile.console", "Dockerfile.workspace", "Dockerfile.meter", "Dockerfile.client"):
             (docker_dir / df).write_text("FROM scratch\n", encoding="utf-8")
         for yaml_name in (
             "00-namespace.yaml", "01-postgres.yaml", "02-redis.yaml", "03-kafka.yaml",
@@ -231,7 +231,7 @@ class ShellScriptsTest(unittest.TestCase):
         (gateway / "pom.xml").write_text("<project/>", encoding="utf-8")
 
         res = subprocess.run(
-            [str(scripts / "build.sh"), "--only", "gateway,adapter,parser", "--skip-tests",
+            [str(scripts / "build.sh"), "--only", "gateway,workspace", "--skip-tests",
              "--tag", "t1", "--builder", "b:1", "--m2-volume", "m2v"],
             capture_output=True, text=True, env=env,
         )
@@ -240,8 +240,7 @@ class ShellScriptsTest(unittest.TestCase):
         tag_file = repo / "uqp-platform" / "deploy" / "k8s-local" / ".generated" / "image-tags.json"
         self.assertEqual(json.loads(tag_file.read_text(encoding="utf-8")), {
             "uqp-gateway": "t1",
-            "uqp-adapter": "t1",
-            "uqp-sql-parser": "t1",
+            "uqp-workspace": "t1",
         })
         self.assertTrue((repo / "uqp-platform" / "target" / "image-context" / "gateway-jmx-exporter.yaml").is_file())
 
@@ -250,12 +249,14 @@ class ShellScriptsTest(unittest.TestCase):
         run_cmds = [c for c in cmds if c[0] == "run"]
         self.assertEqual(len(run_cmds), 2)
         self.assertIn(f"{platform}:/src:ro", run_cmds[0])
-        self.assertIn("--exclude=./trino-gateway", run_cmds[0])
-        self.assertIn("uqp-adapter", " ".join(run_cmds[0]))
+        self.assertEqual(run_cmds[0][-2:], ["--exclude=./trino-gateway", "."])
+        self.assertIn("-pl uqp-workspace -am package", " ".join(run_cmds[0]))
         self.assertIn("-DskipTests", " ".join(run_cmds[0]))
-        self.assertIn(f"{gateway}:/src:ro", run_cmds[1])
-        self.assertNotIn("--exclude=./trino-gateway", run_cmds[1])
-        self.assertIn("uqp-gateway-plugin", " ".join(run_cmds[1]))
+        self.assertIn(f"{platform}:/src:ro", run_cmds[1])
+        self.assertEqual(run_cmds[1][-3:], ["pom.xml", "uqp-authorization", "trino-gateway"])
+        self.assertIn("cd trino-gateway; mvn", " ".join(run_cmds[1]))
+        self.assertIn("-pl uqp-gateway-plugin -am package", " ".join(run_cmds[1]))
+        self.assertIn("plugin-libs/uqp-authorization-", " ".join(run_cmds[1]))
         self.assertIn("-DskipTests", " ".join(run_cmds[1]))
 
         # Subsequent partial build preserves existing tags and updates only console
@@ -266,8 +267,7 @@ class ShellScriptsTest(unittest.TestCase):
         self.assertEqual(res2.returncode, 0, res2.stdout + res2.stderr)
         self.assertEqual(json.loads(tag_file.read_text(encoding="utf-8")), {
             "uqp-gateway": "t1",
-            "uqp-adapter": "t1",
-            "uqp-sql-parser": "t1",
+            "uqp-workspace": "t1",
             "uqp-console": "t2",
         })
 
@@ -280,7 +280,7 @@ class ShellScriptsTest(unittest.TestCase):
         self.assertIn(str(gateway / "pom.xml"), res.stderr)
         self.assertFalse(Path(env["MOCK_DOCKER_LOG"]).exists())
 
-        res = subprocess.run([str(scripts / "build.sh"), "--only", "adapter,parser"],
+        res = subprocess.run([str(scripts / "build.sh"), "--only", "workspace"],
                              capture_output=True, text=True, env=env)
         self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
         self.assertFalse(gateway.exists())
@@ -356,7 +356,7 @@ class ShellScriptsTest(unittest.TestCase):
 
         kustomization = repo / "uqp-platform" / "deploy" / "k8s-local" / ".generated" / "release" / "kustomization.yaml"
         text = kustomization.read_text(encoding="utf-8")
-        for img in ("uqp-gateway", "uqp-adapter", "uqp-console", "uqp-usage-meter", "uqp-client", "uqp-sql-parser"):
+        for img in ("uqp-gateway", "uqp-adapter", "uqp-console", "uqp-workspace", "uqp-usage-meter", "uqp-client", "uqp-sql-parser"):
             self.assertIn(f"- name: {img}\n    newTag: \"t1\"", text)
 
         k_cmds = [" ".join(c) for c in self.read_log(Path(env["MOCK_KUBECTL_LOG"]))]

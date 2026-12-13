@@ -1,8 +1,6 @@
 /**
- * Mock data layer and in-browser SQL engine for the Databricks SQL Editor replica.
- *
- * There is no backend: every query runs against deterministic in-memory sample
- * tables that are generated lazily on first access.
+ * 本地开发与单元测试用的模拟数据层与浏览器内 SQL 引擎。
+ * 所有查询均运行在确定性内存样例数据上，用于离线验证与单测。
  */
 
 import type {

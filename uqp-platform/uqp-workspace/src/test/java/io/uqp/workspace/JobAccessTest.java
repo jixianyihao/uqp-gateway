@@ -1,0 +1,596 @@
+package io.uqp.workspace;
+
+import com.fasterxml.jackson.databind.JsonNode;
+import com.sun.net.httpserver.HttpExchange;
+import com.sun.net.httpserver.HttpServer;
+import io.javalin.Javalin;
+import io.uqp.redis.RedisClients;
+import org.apache.commons.pool2.impl.GenericObjectPoolConfig;
+import redis.clients.jedis.UnifiedJedis;
+import io.uqp.workspace.auth.WorkspaceAuth;
+import io.uqp.workspace.domain.ai.AiStore;
+import io.uqp.workspace.domain.analytics.AnalyticsStore;
+import io.uqp.workspace.domain.engineering.AirflowClient;
+import io.uqp.workspace.domain.engineering.EngineeringRoutes;
+import io.uqp.workspace.domain.engineering.EngineeringService;
+import io.uqp.workspace.domain.engineering.EngineeringStore;
+import io.uqp.workspace.domain.engineering.SparkEtlClient;
+import io.uqp.workspace.gateway.TrinoStatementBridge;
+import io.uqp.workspace.domain.hub.HubRoutes;
+import io.uqp.workspace.domain.hub.HubService;
+import io.uqp.workspace.domain.hub.HubStore;
+import io.uqp.workspace.domain.ml.MlStore;
+import io.uqp.workspace.store.WorkspaceStore;
+import io.uqp.workspace.support.ResourceAclService;
+import org.flywaydb.core.Flyway;
+import org.jdbi.v3.core.Jdbi;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
+import org.junit.jupiter.api.io.TempDir;
+import org.postgresql.ds.PGSimpleDataSource;
+
+import java.io.IOException;
+import java.net.InetSocketAddress;
+import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.time.Clock;
+import java.time.Instant;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.UUID;
+import java.util.concurrent.CopyOnWriteArrayList;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+@EnabledIfEnvironmentVariable(named = "UQP_WORKSPACE_TEST_PG_URL", matches = "jdbc:postgresql:.+")
+class JobAccessTest
+{
+    private static final String MEMBERS = "/job-projects/retail/members";
+    private static final String RUN = "/runs/run-visible";
+    private static final String LOGS = RUN + "/airflow-logs";
+    private static final String DAG_RUN = "/api/v1/dags/shared/dagRuns/uqp_run-visible";
+    private static final String PRIVATE = "{\"projectId\":null,\"entries\":[]}";
+    private static final String SHARED = """
+            {"projectId":null,"entries":[
+              {"granteeKind":"USER","granteeId":"bob","permission":"VIEWER","actions":[]},
+              {"granteeKind":"USER","granteeId":"writer","permission":"EDITOR","actions":[]},
+              {"granteeKind":"USER","granteeId":"runner","permission":"EDITOR","actions":["RUN"]},
+              {"granteeKind":"USER","granteeId":"reader","permission":"VIEWER","actions":["LOG"]},
+              {"granteeKind":"USER","granteeId":"delegate","permission":"OWNER","actions":[]}
+            ]}
+            """;
+
+    private final String schema = "ws_job_test_" + UUID.randomUUID().toString().replace("-", "");
+    private final HttpClient http = HttpClient.newHttpClient();
+    private final List<String> airflowCalls = new CopyOnWriteArrayList<>();
+    private final List<String> checkedSql = new CopyOnWriteArrayList<>();
+    private final List<String> sparkChecks = new CopyOnWriteArrayList<>();
+    private final List<String> handoff = new CopyOnWriteArrayList<>();
+    private final List<JsonNode> submissions = new CopyOnWriteArrayList<>();
+    private TrinoStatementBridge bridge;
+    private SparkEtlClient spark;
+    private HttpServer upstream;
+    private Javalin app;
+    private WorkspaceAuth auth;
+    private UnifiedJedis redis;
+    private String signedRunner;
+    private Jdbi db;
+    private String job;
+    private String acl;
+
+    @BeforeEach
+    void start(@TempDir Path temp) throws Exception
+    {
+        PGSimpleDataSource data = new PGSimpleDataSource();
+        data.setUrl(System.getenv("UQP_WORKSPACE_TEST_PG_URL"));
+        data.setUser(System.getenv().getOrDefault("UQP_TEST_PG_USER", "postgres"));
+        data.setPassword(System.getenv().getOrDefault("UQP_TEST_PG_PASSWORD", ""));
+        Jdbi.create(data).useHandle(h -> h.execute("CREATE SCHEMA " + schema));
+        db = Jdbi.create(data);
+        data.setCurrentSchema(schema);
+        Flyway.configure().dataSource(data).schemas(schema).target("3").load().migrate();
+        db.useHandle(h -> h.execute("""
+                INSERT INTO ws_acl(id, tenant, resource_kind, resource_id, grantee_kind, grantee_id, permission, granted_by)
+                VALUES ('legacy-edit','sales','job','job-old','USER','writer','EDIT','alice'),
+                       ('legacy-view','sales','job','job-old','USER','reader','VIEWER','alice'),
+                       ('legacy-query','sales','query','q-old','USER','writer','EDIT','alice')
+                """));
+        Flyway.configure().dataSource(data).schemas(schema).load().migrate();
+
+        upstream = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        upstream.createContext("/internal/v1/workspace/identity/", ex -> {
+            String path = ex.getRequestURI().getPath();
+            String user = path.substring(path.lastIndexOf('/') + 1);
+            reply(ex, 200, WorkspaceJson.write(Map.of("account", user, "tenant", user.equals("other") ? "hr" : "sales",
+                    "adminTenants", user.equals("lead") ? List.of("sales") : List.of(), "platformAdmin", user.equals("root"))));
+        });
+        upstream.createContext("/internal/v1/workspace/quota", ex -> reply(ex, 200, "{}"));
+        upstream.createContext("/sso", ex -> reply(ex, 200, "{\"active\":true,\"sub\":\"runner\"}"));
+        upstream.createContext("/uqp/v1/authorize", ex -> {
+            handoff.add("trino");
+            String sql = WorkspaceJson.tryParse(new String(ex.getRequestBody().readAllBytes(), StandardCharsets.UTF_8)).path("sql").asText();
+            checkedSql.add(sql);
+            if (!"Bearer fixture-runner".equals(ex.getRequestHeaders().getFirst("Authorization")) || sql.contains("restricted")) {
+                reply(ex, 403, "{\"code\":\"TABLE_DENIED\"}");
+            }
+            else if (sql.contains("offline")) {
+                reply(ex, 503, "{\"code\":\"AUTHZ_UNAVAILABLE\"}");
+            }
+            else {
+                reply(ex, 200, WorkspaceJson.write(Map.of("allowed", true, "tenant", "sales",
+                        "account", "runner", "fingerprint", "a".repeat(64))));
+            }
+        });
+        upstream.createContext("/authz/accounts/runner/data-roles", ex -> reply(ex, 200, "{\"roles\":[\"reader\"]}"));
+        upstream.createContext("/authz/table-grants", ex -> {
+            handoff.add("spark");
+            String body = new String(ex.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
+            sparkChecks.add(body);
+            if (body.contains("offline")) {
+                reply(ex, 503, "{}");
+                return;
+            }
+            reply(ex, 200, """
+                    {"grants":[{"permissionName":"spark","schema":"default","table":"orders","read":["reader"],"write":[]}]}
+                    """);
+        });
+        upstream.createContext("/api/v1/dags/", ex -> {
+            String path = ex.getRequestURI().getPath();
+            airflowCalls.add(path);
+            if (path.matches("/api/v1/dags/shared/dagRuns/uqp_run-[a-f0-9]{12}")) {
+                handoff.add("status");
+                String id = path.substring(path.lastIndexOf('/') + 1);
+                reply(ex, 200, WorkspaceJson.write(Map.of("dag_id", "shared", "dag_run_id", id, "state", "success")));
+                return;
+            }
+            switch (path) {
+                case "/api/v1/dags/shared" -> reply(ex, 200, "{\"dag_id\":\"shared\",\"is_paused\":false,\"is_active\":true}");
+                case "/api/v1/dags/shared/dagRuns" -> {
+                    JsonNode body = WorkspaceJson.tryParse(new String(ex.getRequestBody().readAllBytes(), StandardCharsets.UTF_8));
+                    handoff.add("submit");
+                    submissions.add(body);
+                    reply(ex, 200, WorkspaceJson.write(Map.of("dag_run_id", body.get("dag_run_id"), "state", "queued")));
+                }
+                case DAG_RUN -> reply(ex, 200, """
+                        {"dag_id":"shared","dag_run_id":"uqp_run-visible","state":"failed"}
+                        """);
+                case DAG_RUN + "/taskInstances" -> reply(ex, 200, """
+                        {"task_instances":[{"task_id":"work","state":"failed","try_number":1}]}
+                        """);
+                case DAG_RUN + "/taskInstances/work/logs/1" -> reply(ex, 200, "live-progress\nAuthorization: Bearer live-secret-token");
+                default -> reply(ex, 404, "{}");
+            }
+        });
+        upstream.start();
+        String url = "http://127.0.0.1:" + upstream.getAddress().getPort();
+        var console = new ConsoleInternalClient(url, Files.writeString(temp.resolve("token"), "fixture"), http);
+        if (System.getenv("UQP_WORKSPACE_TEST_REDIS_URI") != null) {
+            redis = RedisClients.open(System.getenv("UQP_WORKSPACE_TEST_REDIS_URI"), new GenericObjectPoolConfig<>(), 2000);
+        }
+        auth = new WorkspaceAuth(new byte[32], null, redis, console, url + "/sso", "", http, Clock.systemUTC());
+        var airflow = new AirflowClient(new WorkspaceConfig.AirflowConfig(url, "", "", "shared", "https://airflow.invalid"), http);
+        var workspace = new WorkspaceStore(db);
+        var access = new ResourceAclService(db);
+        var store = new EngineeringStore(db);
+        bridge = new TrinoStatementBridge(url, Set.of(), http, db, 50, 90, temp);
+        spark = new SparkEtlClient(WorkspaceConfig.SparkConnectConfig.DISABLED, url + "/authz", redis, http);
+        var service = new EngineeringService(store, workspace, auth, bridge, airflow, spark, null, "");
+        var hubStore = new HubStore(db);
+        var hub = new HubService(hubStore, workspace, new AnalyticsStore(db), store, new AiStore(db), new MlStore(db), auth, null, console);
+        app = WorkspaceApp.createServer(auth, workspace, null, console, null, db, null, "", "",
+                List.of(new EngineeringRoutes(auth, store, service)::register, new HubRoutes(auth, hubStore, hub)::register),
+                null, null, access, null, null, null).start("127.0.0.1", 0);
+
+        String id = createJobAndRun("run-visible", 1);
+        job = "/jobs/" + id;
+        acl = "/acl/job/" + id;
+    }
+
+    @AfterEach
+    void stop()
+    {
+        try {
+            if (app != null) app.stop();
+            if (bridge != null) bridge.shutdown();
+            if (spark != null) spark.close();
+            if (signedRunner != null) auth.logout(signedRunner);
+            if (upstream != null) upstream.stop(0);
+            if (redis != null) redis.close();
+            http.close();
+        }
+        finally {
+            if (db != null) db.useHandle(h -> h.execute("DROP SCHEMA " + schema + " CASCADE"));
+        }
+    }
+
+    @Test
+    void privateByDefaultAndNoImplicitAccessForTenantAdministrators() throws Exception
+    {
+        for (String path : List.of("/jobs", job, "/runs", RUN, LOGS, acl, MEMBERS, "/compute/overview")) {
+            request("", "GET", path, null, 401);
+        }
+        for (String user : List.of("bob", "lead", "other")) {
+            assertHidden(user);
+        }
+        request("bob", "PUT", acl, "{\"owner\":\"bob\",\"projectId\":null,\"entries\":[]}", 404);
+        JsonNode ownerJob = get("alice", job);
+        assertActions(ownerJob, true, true);
+        assertEquals("SELECT 'private-task-sql'", ownerJob.at("/tasks/0/sql").asText());
+        assertPublicRun(get("alice", RUN), true, true);
+        assertTrue(get("alice", acl).get("entries").isEmpty());
+        assertTrue(airflowCalls.isEmpty());
+    }
+
+    @Test
+    void grantsAreIndependentAndVisibilityIsFilteredBeforePagination() throws Exception
+    {
+        createJobAndRun("run-newer-private", 2);
+        request("alice", "PUT", acl, SHARED, 200);
+        JsonNode jobs = get("bob", "/jobs").get("jobs");
+        assertEquals(1, jobs.size());
+        for (JsonNode item : List.of(jobs.get(0), get("bob", job))) {
+            assertEquals(job, "/jobs/" + item.get("id").asText());
+            assertActions(item, false, false);
+            assertEquals(WorkspaceJson.MAPPER.createArrayNode(), item.get("tasks"));
+            assertFalse(item.toString().contains("private-task-sql"));
+        }
+        for (String path : List.of("/runs", "/runs?limit=1", "/runs?jobId=" + jobs.get(0).get("id").asText(), job + "/runs?limit=1", "/compute/overview")) {
+            JsonNode runs = get("bob", path).get(path.equals("/compute/overview") ? "recentJobRuns" : "runs");
+            assertEquals(1, runs.size(), path);
+            assertPublicRun(runs.get(0), false, false);
+        }
+        assertPublicRun(get("bob", RUN), false, false);
+        request("bob", "GET", "/runs/run-newer-private", null, 404);
+        request("bob", "GET", acl, null, 403);
+        request("bob", "PUT", acl, "{\"owner\":\"bob\",\"projectId\":null,\"entries\":[]}", 403);
+        assertEquals(5, get("alice", acl).get("entries").size());
+        request("bob", "PUT", job, "{\"name\":\"changed\"}", 403);
+        request("bob", "POST", job + "/run", "{}", 403);
+        request("writer", "POST", job + "/run", "{}", 403);
+        assertActions(get("writer", job), false, false);
+        assertActions(get("runner", job), true, false);
+        assertActions(get("delegate", job), true, true);
+        for (String user : List.of("bob", "writer", "runner")) {
+            request(user, "GET", LOGS, null, 403);
+        }
+        assertTrue(airflowCalls.isEmpty());
+        assertActions(get("reader", job), false, true);
+        assertPublicRun(get("reader", RUN), false, true);
+        assertRedactedLogs("reader");
+        request("alice", "PUT", acl, PRIVATE, 200);
+        assertHidden("reader");
+        assertHidden("runner");
+    }
+
+    @Test
+    void bindingRequiresMembershipAndRemovalAlsoAppliesToTheCreator() throws Exception
+    {
+        String share = """
+                {"projectId":"retail","entries":[
+                  {"granteeKind":"USER","granteeId":"bob","permission":"VIEWER","actions":["LOG"]},
+                  {"granteeKind":"TENANT","granteeId":"sales","permission":"VIEWER","actions":[]}
+                ]}
+                """;
+        String members = "{\"members\":[\"alice\",\"bob\",\"carol\"]}";
+        request("alice", "PUT", MEMBERS, members, 403);
+        request("lead", "PUT", MEMBERS, "{\"members\":[\"bob\"]}", 200);
+        request("alice", "GET", MEMBERS, null, 403);
+        request("alice", "PUT", acl, share, 403);
+        request("root", "PUT", MEMBERS, members, 200);
+        assertEquals(3, get("lead", MEMBERS).get("members").size());
+        request("alice", "PUT", acl, "{\"projectId\":\"retail\",\"entries\":[]}", 200);
+        assertHidden("carol");
+        request("alice", "PUT", acl, share, 200);
+        assertEquals("retail", get("alice", acl).get("projectId").asText());
+        assertActions(get("carol", job), false, false);
+        assertActions(get("bob", job), false, true);
+        assertRedactedLogs("bob");
+        assertHidden("lead");
+        assertHidden("other");
+        request("lead", "PUT", MEMBERS, "{\"members\":[\"alice\",\"carol\"]}", 200);
+        assertHidden("bob");
+        request("lead", "PUT", MEMBERS, "{\"members\":[\"carol\"]}", 200);
+        assertHidden("alice");
+    }
+
+    @Test
+    void legacyEditorKeepsRunButNoGrantGainsLogsOrCrossResourceAccess() throws Exception
+    {
+        db.useHandle(h -> h.execute("INSERT INTO ws_job(id,tenant,name,owner) VALUES ('job-old','sales','pre-upgrade job','alice')"));
+        assertActions(get("writer", "/jobs/job-old"), true, false);
+        assertActions(get("reader", "/jobs/job-old"), false, false);
+        request("lead", "GET", "/jobs/job-old", null, 404);
+        var migrated = db.withHandle(h -> h.createQuery("SELECT id FROM ws_acl WHERE job_run OR job_log").mapTo(String.class).list());
+        assertEquals(List.of("legacy-edit"), migrated);
+    }
+
+    @Test
+    void outdatedEditorsCannotRestoreRevokedGrants() throws Exception
+    {
+        String initial = get("lead", MEMBERS).get("revision").asText();
+        assertEquals("0", initial);
+        String members = "{\"revision\":\"0\",\"members\":[\"alice\",\"bob\"]}";
+        JsonNode project = request("lead", "PUT", MEMBERS, members, 200);
+        String grants = """
+                {"projectId":"retail","entries":[{"granteeId":"bob","permission":"VIEWER","actions":["LOG"]}]}
+                """;
+        var original = request("alice", "PUT", acl, grants, 200);
+        request("lead", "PUT", MEMBERS, WorkspaceJson.write(Map.of("members", List.of("alice"),
+                "revision", project.get("revision").asText())), 200);
+        request("root", "PUT", MEMBERS, members, 409);
+        request("alice", "PUT", acl, original.toString(), 409);
+        assertTrue(get("alice", acl).get("entries").isEmpty());
+        assertHidden("bob");
+        request("lead", "PUT", MEMBERS, "{\"members\":[\"alice\",\"bob\"]}", 200);
+        assertHidden("bob");
+        String current = get("alice", acl).toString();
+        request("alice", "PUT", acl, grants, 200);
+        request("alice", "PUT", acl, current, 409);
+        assertActions(get("bob", job), false, true);
+    }
+
+    @Test
+    void editingAndDeletingUseRealOwnershipAndAclChangesAreAtomic() throws Exception
+    {
+        request("alice", "PUT", acl, SHARED, 200);
+        for (String invalid : List.of("{}", "{\"entries\":false}",
+                "{\"entries\":[{\"granteeId\":\"bob\",\"permission\":\"VIEWER\",\"actions\":[\"RUN\"]}]}",
+                "{\"entries\":[{\"granteeId\":\"\",\"permission\":\"EDITOR\"}]}",
+                "{\"entries\":[{\"granteeKind\":\"TENANT\",\"granteeId\":\"sales\",\"permission\":\"OWNER\"}]}")) {
+            request("alice", "PUT", acl, invalid, 400);
+        }
+        request("alice", "PUT", acl, """
+                {"entries":[{"granteeKind":"TENANT","granteeId":"hr","permission":"VIEWER"}]}
+                """, 403);
+        assertEquals(5, get("alice", acl).get("entries").size());
+        JsonNode edited = request("writer", "PUT", job, "{\"name\":\"new name\",\"owner\":\"writer\"}", 200);
+        assertEquals("alice", edited.path("owner").asText());
+        assertEquals("new name", edited.path("name").asText());
+        request("writer", "DELETE", job, null, 403);
+        request("bob", "DELETE", job, null, 403);
+        request("delegate", "DELETE", job, null, 204);
+        request("alice", "GET", LOGS, null, 404);
+        assertEquals(0, db.withHandle(h -> h.createQuery("SELECT count(*) FROM ws_acl WHERE resource_kind='job' AND resource_id<>'job-old'")
+                .mapTo(int.class).one()).intValue());
+    }
+
+    @Test
+    void queryRevocationAlsoCoversEmbeddedSqlAndGenericAcl() throws Exception
+    {
+        var workspace = new WorkspaceStore(db);
+        String id = (String) workspace.createQuery("sales", "alice", "private", "", "SELECT 61",
+                null, "10", "tpch", "tiny", "TRINO", List.of()).get("id");
+        String body = """
+                {"tasks":[{"name":"linked","queryId":"%s","sql":"SELECT 61"}]}
+                """.formatted(id);
+        request("alice", "PUT", job, body, 200);
+        request("alice", "PUT", acl, SHARED, 200);
+        String queryAcl = "/acl/query/" + id;
+        String grant = "{\"owner\":\"runner\",\"entries\":[{\"granteeId\":\"runner\",\"permission\":\"VIEWER\"}]}";
+        request("runner", "PUT", queryAcl, grant, 403);
+        request("runner", "GET", queryAcl, null, 403);
+        request("alice", "PUT", queryAcl, grant, 200);
+        assertEquals("SELECT 61", get("runner", job).at("/tasks/0/sql").asText());
+        request("alice", "PUT", queryAcl, "{\"entries\":[]}", 200);
+        JsonNode hidden = get("runner", job);
+        assertActions(hidden, false, false);
+        assertFalse(hidden.path("canEdit").asBoolean());
+        assertTrue(hidden.path("tasks").isEmpty());
+        assertFalse(get("runner", "/jobs").toString().contains("SELECT 61"));
+        request("runner", "POST", job + "/run", "{}", 403);
+        request("runner", "PUT", job, body, 403);
+        request("alice", "DELETE", "/queries/" + id, null, 204);
+        assertTrue(get("alice", job).path("tasks").isEmpty());
+        request("alice", "PUT", job, """
+                {"tasks":[{"name":"repaired","sql":"SELECT 62"}]}
+                """, 200);
+        assertEquals("SELECT 62", get("alice", job).at("/tasks/0/sql").asText());
+        assertEquals(1, get("alice", "/runs").get("runs").size());
+        assertTrue(airflowCalls.isEmpty());
+    }
+
+    @Test
+    void mismatchedAirflowBindingsNeverReturnCachedLogsOrContactUpstream() throws Exception
+    {
+        for (String invalid : List.of(
+                "{\"airflowRunId\":\"uqp_run-visible\",\"airflowDagId\":\"foreign\"}",
+                "{\"airflowRunId\":\"uqp_run-someone-else\",\"airflowDagId\":\"shared\"}",
+                "{\"airflowLog\":\"cached-progress\"}")) {
+            db.useHandle(h -> h.execute("UPDATE ws_job_run SET task_results_json=? WHERE id='run-visible'", "[" + invalid + "]"));
+            request("alice", "GET", LOGS, null, 404);
+        }
+        assertTrue(airflowCalls.isEmpty());
+    }
+
+    @Test
+    @EnabledIfEnvironmentVariable(named = "UQP_WORKSPACE_TEST_REDIS_URI", matches = "redis.+")
+    void explicitRunCanSubmitButCannotFetchOrCacheTaskLogs() throws Exception
+    {
+        request("alice", "PUT", acl, SHARED, 200);
+        signedRunner = auth.encodeCookie(auth.loginWithSsoToken("fixture-runner").cookie());
+        JsonNode run = request("runner", "POST", job + "/run", "{}", 200);
+        assertEquals("SUCCEEDED", run.path("status").asText(), run::toString);
+        assertEquals(List.of("SELECT 'private-task-sql'"), checkedSql);
+        assertActions(run, true, false);
+        assertEquals(3, airflowCalls.size(), airflowCalls.toString());
+        assertTrue(airflowCalls.get(2).endsWith("/dagRuns/uqp_" + run.get("id").asText()));
+        assertFalse(run.toString().contains("airflowRunId"));
+        request("runner", "GET", "/runs/" + run.get("id").asText() + "/airflow-logs", null, 403);
+        assertEquals(3, airflowCalls.size());
+        request("alice", "PUT", acl, PRIVATE, 200);
+        request("runner", "GET", "/runs/" + run.get("id").asText(), null, 404);
+    }
+
+    @Test
+    @EnabledIfEnvironmentVariable(named = "UQP_WORKSPACE_TEST_REDIS_URI", matches = "redis.+")
+    void schedulerGetsOnlyPrecheckedTasksAndRunMetadataWithoutUserCredentials() throws Exception
+    {
+        request("alice", "PUT", acl, SHARED, 200);
+        signedRunner = auth.encodeCookie(auth.loginWithSsoToken("fixture-runner").cookie());
+        request("alice", "PUT", job, """
+                {"tasks":[{"name":"load","engine":"SPARK","sql":"SELECT * FROM default.orders"},
+                          {"name":"check","engine":"TRINO","sql":"SELECT * FROM sales.daily.orders"}]}
+                """, 200);
+        JsonNode run = request("runner", "POST", job + "/run", """
+                {"account":"alice","tenant":"hr","runId":"other","workspaceUrl":"https://other.invalid",
+                 "tasks":[{"sql":"SELECT * FROM sales.daily.restricted"}]}
+                """, 200);
+        assertEquals("SUCCEEDED", run.path("status").asText(), run::toString);
+        assertEquals(List.of("spark", "trino", "submit", "status"), handoff);
+        JsonNode submitted = submissions.getFirst();
+        JsonNode conf = submitted.path("conf");
+        assertEquals("uqp_" + run.path("id").asText(), submitted.path("dag_run_id").asText());
+        assertEquals(run.path("id"), conf.path("runId"));
+        assertEquals(job.substring("/jobs/".length()), conf.path("jobId").asText());
+        assertEquals("sales", conf.path("tenant").asText());
+        assertEquals("runner", conf.path("account").asText());
+        assertEquals(2, conf.path("tasks").size());
+        assertEquals("SELECT * FROM default.orders", conf.at("/tasks/0/sql").asText());
+        assertEquals(checkedSql.getFirst(), conf.at("/tasks/1/sql").asText());
+        for (String field : List.of("sessionCookie", "bearerToken", "workspaceUrl", "runAs", "skipAuth")) {
+            assertFalse(conf.has(field), field);
+        }
+        assertFalse(submitted.toString().contains("fixture-runner"));
+        assertFalse(submitted.toString().contains(signedRunner));
+    }
+
+    @Test
+    @EnabledIfEnvironmentVariable(named = "UQP_WORKSPACE_TEST_REDIS_URI", matches = "redis.+")
+    void allNodesMustPassTableChecksBeforeAnyRunOrAirflowCall() throws Exception
+    {
+        request("alice", "PUT", acl, SHARED, 200);
+        signedRunner = auth.encodeCookie(auth.loginWithSsoToken("fixture-runner").cookie());
+        String first = "SELECT * FROM sales.daily.orders";
+        for (String table : List.of("restricted", "offline")) {
+            String second = "SELECT * FROM sales.daily." + table;
+            checkedSql.clear();
+            request("alice", "PUT", job, """
+                    {"tasks":[{"name":"first","engine":"TRINO","sql":"%s"},
+                              {"name":"second","engine":"TRINO","sql":"%s"}]}
+                    """.formatted(first, second), 200);
+            request("runner", "POST", job + "/run", "{}", table.equals("offline") ? 503 : 403);
+            assertEquals(List.of(first, second), checkedSql);
+            assertNoNewRun();
+        }
+        request("alice", "PUT", job, """
+                {"tasks":[{"name":"write","engine":"SPARK","schema":"default",
+                           "readOnly":false,"sql":"INSERT INTO default.orders SELECT 1"}]}
+                """, 200);
+        request("runner", "POST", job + "/run", "{}", 403);
+        assertEquals(1, sparkChecks.size());
+        assertEquals("orders", WorkspaceJson.tryParse(sparkChecks.getFirst()).at("/tables/0/table").asText());
+        assertNoNewRun();
+        request("alice", "PUT", job, """
+                {"tasks":[{"name":"read","engine":"SPARK","sql":"SELECT * FROM default.offline"}]}
+                """, 200);
+        request("runner", "POST", job + "/run", "{}", 503);
+        assertEquals(2, sparkChecks.size());
+        assertNoNewRun();
+    }
+
+    private void assertNoNewRun()
+    {
+        assertTrue(airflowCalls.isEmpty(), airflowCalls::toString);
+        assertEquals(List.of("run-visible"), db.withHandle(h -> h.createQuery("SELECT id FROM ws_job_run")
+                .mapTo(String.class).list()));
+    }
+
+    private String createJobAndRun(String runId, int day) throws Exception
+    {
+        JsonNode created = request("alice", "POST", "/jobs", """
+                {"name":"Job %d","tasks":[{"name":"work","sql":"SELECT 'private-task-sql'","engine":"TRINO"}]}
+                """.formatted(day), 201);
+        String id = created.get("id").asText();
+        String results = WorkspaceJson.write(List.of(Map.of(
+                "taskName", "work", "status", "FAILED", "scheduler", "AIRFLOW", "airflowDagId", "shared",
+                "airflowRunId", "uqp_" + runId, "airflowUiUrl", "https://airflow.invalid/private",
+                "airflowLog", "cached-progress\nAuthorization: Bearer cache-secret-token",
+                "error", "SELECT 'private-task-error'", "sql", "SELECT 'private-task-sql'")));
+        db.useHandle(h -> h.execute("""
+                INSERT INTO ws_job_run (id, job_id, job_name, tenant, triggered_by, status, started_at, task_results_json, error_message)
+                VALUES (?, ?, ?, 'sales', 'alice', 'FAILED', TIMESTAMPTZ '2026-01-01 00:00:00+00' + ? * INTERVAL '1 day', ?, ?)
+                """, runId, id, created.get("name").asText(), day, results, "SELECT 'private-run-error'"));
+        return id;
+    }
+
+    private void assertHidden(String user) throws Exception
+    {
+        assertTrue(get(user, "/jobs").get("jobs").isEmpty());
+        assertTrue(get(user, "/runs").get("runs").isEmpty());
+        assertTrue(get(user, "/compute/overview").get("recentJobRuns").isEmpty());
+        for (String path : List.of(job, job + "/runs", RUN, LOGS, acl)) {
+            request(user, "GET", path, null, 404);
+        }
+        assertTrue(airflowCalls.isEmpty(), airflowCalls.toString());
+    }
+
+    private static void assertActions(JsonNode item, boolean run, boolean logs)
+    {
+        assertEquals(WorkspaceJson.MAPPER.valueToTree(run), item.get("canRun"));
+        assertEquals(WorkspaceJson.MAPPER.valueToTree(logs), item.get("canViewLogs"));
+    }
+
+    private static void assertPublicRun(JsonNode item, boolean run, boolean logs)
+    {
+        assertEquals("run-visible", item.get("id").asText());
+        assertEquals("FAILED", item.get("status").asText());
+        assertActions(item, run, logs);
+        for (String hidden : List.of("private-task-sql", "private-task-error", "private-run-error", "airflow.invalid", "cached-progress", "live-progress")) {
+            assertFalse(item.toString().contains(hidden), hidden);
+        }
+    }
+
+    private void assertRedactedLogs(String user) throws Exception
+    {
+        JsonNode result = get(user, LOGS);
+        assertTrue(result.path("cachedLog").asText().contains("cached-progress"));
+        assertTrue(result.at("/taskInstances/0/log").asText().contains("live-progress"));
+        assertTrue(airflowCalls.contains(DAG_RUN + "/taskInstances/work/logs/1"));
+        airflowCalls.clear();
+    }
+
+    private JsonNode get(String user, String path) throws Exception
+    {
+        return request(user, "GET", path, null, 200);
+    }
+
+    private JsonNode request(String user, String method, String path, String body, int expected) throws Exception
+    {
+        var request = HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + app.port() + "/ws/api/v1" + path))
+                .header("Content-Type", "application/json")
+                .method(method, body == null ? HttpRequest.BodyPublishers.noBody() : HttpRequest.BodyPublishers.ofString(body));
+        if (!user.isEmpty()) {
+            Instant now = Instant.now();
+            String cookie = auth.encodeCookie(new WorkspaceAuth.SessionCookie(user, null, now, now.plusSeconds(120)));
+            if (user.equals("runner") && signedRunner != null) cookie = signedRunner;
+            request.header("Cookie", WorkspaceAuth.COOKIE_NAME + "=" + cookie);
+        }
+        var response = http.send(request.build(), HttpResponse.BodyHandlers.ofString());
+        String context = user + " " + method + " " + path;
+        assertFalse(response.body().contains("secret-token"), context);
+        if (expected >= 400) {
+            assertFalse(response.body().contains("cached-progress") || response.body().contains("live-progress"), context);
+        }
+        assertEquals(expected, response.statusCode(), () -> context + " " + response.body());
+        return WorkspaceJson.tryParse(response.body());
+    }
+
+    private static void reply(HttpExchange exchange, int status, String text) throws IOException
+    {
+        byte[] bytes = text.getBytes(StandardCharsets.UTF_8);
+        exchange.sendResponseHeaders(status, bytes.length);
+        try (var out = exchange.getResponseBody()) {
+            out.write(bytes);
+        }
+    }
+}

@@ -1,4 +1,7 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
+import { getWorkspaceBackend, useCatalogs } from '../api/backend';
+import { ENGINE_DIALECT_GUIDES } from '../api/dialects';
+import { httpWorkspaceBackend } from '../api/httpBackend';
 import {
   Button,
   Combobox,
@@ -17,7 +20,6 @@ import {
 import { Icon } from '../icons/Icon';
 import { formatRelativeTime } from '../lib/format';
 import { useElementWidth } from '../lib/useElementWidth';
-import { getCatalogs } from '../mock';
 import { useAppStore } from '../store/appStore';
 import type { EditorTab, WarehouseStatus } from '../store/types';
 import type { EditorAction } from './MonacoEditor';
@@ -43,14 +45,14 @@ export interface EditorToolbarProps {
 }
 
 const STATUS_LABEL: Record<WarehouseStatus, string> = {
-  running: 'Running',
-  starting: 'Starting',
-  stopping: 'Stopping',
-  stopped: 'Stopped',
+  running: '运行中',
+  starting: '启动中',
+  stopping: '停止中',
+  stopped: '已停止',
 };
 
 /** 工具栏窄于该值时，命名空间选择器与 Generate / Schedule / Save 收进 ⋮ 菜单。 */
-const COMPACT_TOOLBAR_WIDTH = 540;
+const COMPACT_TOOLBAR_WIDTH = 760;
 /** 再窄一档：仓库状态与 Share 也收进 ⋮ 菜单，只留 Run 与 ⋮。 */
 const MINIMAL_TOOLBAR_WIDTH = 330;
 
@@ -69,7 +71,13 @@ export const EditorToolbar: React.FC<EditorToolbarProps> = ({
   onEditorAction,
   onExportSql,
 }) => {
+  const tenantId = useAppStore((s) => s.tenantId);
   const warehouses = useAppStore((s) => s.warehouses);
+  const capabilities = useAppStore((s) => s.capabilities);
+  const loadQueryComments = useAppStore((s) => s.loadQueryComments);
+  const { catalogs } = useCatalogs(tenantId);
+  const isMock = getWorkspaceBackend().mode === 'mock';
+  const [liveSchemas, setLiveSchemas] = useState<string[]>([]);
   const updateTab = useAppStore((s) => s.updateTab);
   const navigate = useAppStore((s) => s.navigate);
   const setModal = useAppStore((s) => s.setModal);
@@ -107,21 +115,51 @@ export const EditorToolbar: React.FC<EditorToolbarProps> = ({
   const tabComments = comments[commentKey] ?? [];
   const openComments = tabComments.filter((comment) => !comment.resolved).length;
 
-  const namespaceOptions = useMemo(
-    () =>
-      getCatalogs().flatMap((catalog) =>
-        catalog.schemas.map((schema) => ({
-          value: `${catalog.name}.${schema.name}`,
-          label: schema.name,
-          group: catalog.name,
-          description: schema.comment,
-        })),
-      ),
-    [],
-  );
+  useEffect(() => {
+    if (isMock || !warehouse) return;
+    const cat = tab.catalog || warehouse.tags?.catalog || '';
+    let cancelled = false;
+    void httpWorkspaceBackend
+      .listSchemas(warehouse.cid, warehouse.engine, cat)
+      .then((list) => {
+        if (!cancelled) setLiveSchemas(list);
+      })
+      .catch(() => {
+        if (!cancelled) setLiveSchemas([]);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [isMock, warehouse, tab.catalog]);
+
+  useEffect(() => {
+    if (!isMock && tab.queryId) {
+      void loadQueryComments(tab.queryId);
+    }
+  }, [isMock, tab.queryId, loadQueryComments]);
+
+  const namespaceOptions = useMemo(() => {
+    if (!isMock && warehouse) {
+      const cat = tab.catalog || warehouse.tags?.catalog || `c${warehouse.cid}`;
+      return liveSchemas.map((schema) => ({
+        value: `${cat}.${schema}`,
+        label: schema,
+        group: `${warehouse.name} (${cat})`,
+      }));
+    }
+    return catalogs.flatMap((catalog) =>
+      catalog.schemas.map((schema) => ({
+        value: `${catalog.name}.${schema.name}`,
+        label: schema.name,
+        group: catalog.name,
+        description: schema.comment,
+      })),
+    );
+  }, [isMock, warehouse, tab.catalog, liveSchemas, catalogs]);
+  const dialectGuide = ENGINE_DIALECT_GUIDES[warehouse?.engine ?? 'TRINO'];
 
   return (
-    <div className="db-editor-toolbar" role="toolbar" aria-label="Query toolbar" ref={toolbarRef}>
+    <div className="db-editor-toolbar" role="toolbar" aria-label="查询工具栏" ref={toolbarRef}>
       <div className="db-editor-toolbar__group">
         <div className="db-split-btn">
           <Button
@@ -129,7 +167,7 @@ export const EditorToolbar: React.FC<EditorToolbarProps> = ({
             icon={running ? 'stop-filled' : 'play'}
             onClick={running ? onCancel : runAll ? onRunAll : onRun}
           >
-            {running ? 'Cancel' : runAll ? 'Run all' : 'Run'}
+            {running ? '取消执行' : runAll ? '全部运行' : '运行选中'}
             {!running && limitEnabled ? <span className="db-run-btn__limit">{tab.limit}</span> : null}
           </Button>
           <Dropdown
@@ -139,7 +177,7 @@ export const EditorToolbar: React.FC<EditorToolbarProps> = ({
               <Button
                 variant={running ? 'danger' : 'primary'}
                 className="db-btn--icon-only"
-                aria-label="Run options"
+                aria-label="运行选项"
                 aria-expanded={expanded}
                 aria-haspopup={haspopup}
               >
@@ -151,18 +189,24 @@ export const EditorToolbar: React.FC<EditorToolbarProps> = ({
               <MenuItem
                 checkable
                 checked={runAll}
-                label="Run all statements"
+                label="运行全部语句"
                 onSelect={() => onRunAllChange(!runAll)}
               />
               <MenuItem
                 checkable
                 checked={limitEnabled}
-                label={`LIMIT ${tab.limit}`}
+                label={`自动限制前 ${tab.limit} 行`}
                 trailingIcon="info"
                 onSelect={() => onLimitEnabledChange(!limitEnabled)}
               />
-              <SubMenu label="Run and download all rows" icon="download">
-                <MenuItem label="CSV" onSelect={() => onRunAndDownload('csv')} />
+              <MenuItem
+                checkable
+                checked={tab.readOnly}
+                label="只读保护模式（禁写）"
+                onSelect={() => updateTab(tab.id, { readOnly: !tab.readOnly })}
+              />
+              <SubMenu label="运行并导出结果" icon="download">
+                <MenuItem label="CSV（Excel 兼容）" onSelect={() => onRunAndDownload('csv')} />
                 <MenuItem label="JSON" onSelect={() => onRunAndDownload('json')} />
                 <MenuItem label="TSV" onSelect={() => onRunAndDownload('tsv')} />
               </SubMenu>
@@ -173,12 +217,12 @@ export const EditorToolbar: React.FC<EditorToolbarProps> = ({
         {compact ? null : (
           <Combobox
             size="small"
-            ariaLabel="Catalog and schema"
+            ariaLabel="数据目录与默认库"
             className="db-namespace-select"
             value={`${tab.catalog}.${tab.schema}`}
             options={namespaceOptions}
-            placeholder="Select catalog"
-            searchPlaceholder="Search catalogs and schemas"
+            placeholder="选择目录与库"
+            searchPlaceholder="搜索目录或库名…"
             onChange={(value) => {
               const [catalog, schema] = value.split('.');
               if (catalog && schema) updateTab(tab.id, { catalog, schema });
@@ -193,15 +237,15 @@ export const EditorToolbar: React.FC<EditorToolbarProps> = ({
         <Dropdown
           align="end"
           trigger={({ 'aria-expanded': expanded, 'aria-haspopup': haspopup }) => (
-            <IconButton icon="more-vertical" label="More actions" aria-expanded={expanded} aria-haspopup={haspopup} />
+            <IconButton icon="more-vertical" label="更多操作" aria-expanded={expanded} aria-haspopup={haspopup} />
           )}
         >
           <Menu>
             {compact ? (
               <>
-                <MenuSection>Toolbar actions</MenuSection>
-                <SubMenu label={`Catalog and schema · ${tab.schema}`} icon="catalog">
-                  {getCatalogs().map((catalog) => (
+                <MenuSection>工具栏操作</MenuSection>
+                <SubMenu label={`默认库 · ${tab.schema}`} icon="catalog">
+                  {catalogs.map((catalog) => (
                     <React.Fragment key={catalog.name}>
                       <MenuSection>{catalog.name}</MenuSection>
                       {catalog.schemas.map((schema) => (
@@ -216,16 +260,16 @@ export const EditorToolbar: React.FC<EditorToolbarProps> = ({
                     </React.Fragment>
                   ))}
                 </SubMenu>
-                <MenuItem icon="sparkles" label="Generate" onSelect={onGenerate} />
+                <MenuItem icon="sparkles" label="SQL 助手" onSelect={onGenerate} />
                 <MenuItem
                   icon="calendar"
-                  label="Schedule"
+                  label="定时调度"
                   disabled={!tab.queryId}
                   onSelect={() => setModal({ type: 'schedule', tabId: tab.id })}
                 />
                 <MenuItem
                   icon="save"
-                  label="Save"
+                  label="保存"
                   shortcut="Ctrl+S"
                   disabled={Boolean(tab.queryId) && !dirty}
                   onSelect={() => saveTab(tab.id)}
@@ -235,95 +279,123 @@ export const EditorToolbar: React.FC<EditorToolbarProps> = ({
             ) : null}
             {minimal ? (
               <>
-                <SubMenu label={warehouse ? `Warehouse · ${warehouse.name}` : 'Connect a warehouse'} icon="server">
+                <SubMenu label={warehouse ? `数据源 · ${warehouse.name}` : '选择数据源引擎'} icon="server">
                   {warehouses.map((item) => (
                     <MenuItem
                       key={item.id}
                       checkable
                       checked={item.id === tab.warehouseId}
-                      label={item.name}
+                      label={`[${item.engine}] ${item.name}`}
                       meta={STATUS_LABEL[item.status]}
                       onSelect={() => updateTab(tab.id, { warehouseId: item.id })}
                     />
                   ))}
                   <MenuSeparator />
-                  <MenuItem icon="settings" label="Manage SQL warehouses" onSelect={() => navigate('sql-warehouses')} />
+                  <MenuItem icon="settings" label="查看数据源与引擎" onSelect={() => navigate('sql-warehouses')} />
                 </SubMenu>
-                <MenuItem icon="share" label="Share" onSelect={() => setModal({ type: 'share', tabId: tab.id })} />
+                <MenuItem icon="share" label="分享" onSelect={() => setModal({ type: 'share', tabId: tab.id })} />
                 <MenuSeparator />
               </>
             ) : null}
             <MenuItem
               icon="search"
-              label="Search actions"
+              label="搜索命令"
               shortcut="Ctrl+Shift+P"
               onSelect={() => setCommandPaletteOpen(true)}
             />
             <MenuSeparator />
-            <SubMenu label="File" icon="file">
-              <MenuItem icon="plus" label="New query" onSelect={() => newTab()} />
-              <MenuItem icon="history" label="Open recent tab" shortcut="Ctrl+E" onSelect={openRecentTab} />
+            <SubMenu label="文件" icon="file">
+              <MenuItem icon="plus" label="新建查询" onSelect={() => newTab()} />
+              <MenuItem icon="history" label="切换最近标签页" shortcut="Ctrl+E" onSelect={openRecentTab} />
               <MenuSeparator />
-              <MenuItem icon="save" label="Save" shortcut="Ctrl+S" onSelect={() => saveTab(tab.id)} />
-              <MenuItem icon="file-plus" label="Save as…" onSelect={() => setModal({ type: 'save-as', tabId: tab.id })} />
-              <MenuItem icon="copy" label="Duplicate query" onSelect={() => duplicateTab(tab.id)} />
-              <MenuItem icon="download" label="Export as .sql" onSelect={onExportSql} />
+              <MenuItem icon="save" label="保存" shortcut="Ctrl+S" onSelect={() => saveTab(tab.id)} />
+              <MenuItem icon="file-plus" label="另存为…" onSelect={() => setModal({ type: 'save-as', tabId: tab.id })} />
+              <MenuItem icon="copy" label="复制当前查询" onSelect={() => duplicateTab(tab.id)} />
+              <MenuItem icon="download" label="导出为 .sql 文件" onSelect={onExportSql} />
               <MenuSeparator />
-              <MenuItem icon="close" label="Close tab" shortcut="Ctrl+Alt+W" onSelect={() => closeTab(tab.id)} />
-              <MenuItem icon="x-circle" label="Close all tabs" onSelect={closeAllTabs} />
+              <MenuItem icon="close" label="关闭当前标签" shortcut="Ctrl+Alt+W" onSelect={() => closeTab(tab.id)} />
+              <MenuItem icon="x-circle" label="关闭全部标签" onSelect={closeAllTabs} />
             </SubMenu>
-            <SubMenu label="Edit" icon="edit">
-              <MenuItem icon="undo" label="Undo" shortcut="Ctrl+Z" onSelect={() => onEditorAction('undo')} />
-              <MenuItem icon="redo" label="Redo" shortcut="Ctrl+Shift+Z" onSelect={() => onEditorAction('redo')} />
-              <MenuItem icon="text-search" label="Find" shortcut="Ctrl+F" onSelect={() => onEditorAction('find')} />
+            <SubMenu label="编辑" icon="edit">
+              <MenuItem icon="undo" label="撤销" shortcut="Ctrl+Z" onSelect={() => onEditorAction('undo')} />
+              <MenuItem icon="redo" label="重做" shortcut="Ctrl+Shift+Z" onSelect={() => onEditorAction('redo')} />
+              <MenuItem icon="text-search" label="查找" shortcut="Ctrl+F" onSelect={() => onEditorAction('find')} />
               <MenuSeparator />
-              <MenuItem icon="align-left" label="Format query" onSelect={onFormat} />
-              <MenuItem icon="slash" label="Toggle comment" shortcut="Ctrl+/" onSelect={() => onEditorAction('comment')} />
-              <MenuItem icon="list-bullet" label="Select all" shortcut="Ctrl+A" onSelect={() => onEditorAction('selectAll')} />
+              <MenuItem icon="align-left" label="格式化 SQL" onSelect={onFormat} />
+              <MenuItem icon="slash" label="注释 / 取消注释" shortcut="Ctrl+/" onSelect={() => onEditorAction('comment')} />
+              <MenuItem icon="list-bullet" label="全选" shortcut="Ctrl+A" onSelect={() => onEditorAction('selectAll')} />
             </SubMenu>
-            <SubMenu label="View" icon="eye">
-              <MenuItem icon="catalog" label="Catalog panel" shortcut="Ctrl+Alt+C" onSelect={() => toggleLeftPanel('catalog')} />
-              <MenuItem icon="folder" label="Workspace panel" shortcut="Ctrl+Alt+E" onSelect={() => toggleLeftPanel('workspace')} />
-              <MenuItem icon="sliders" label="Parameters" shortcut="Ctrl+Alt+R" onSelect={() => toggleLeftPanel('parameters')} />
+            <SubMenu label="视图" icon="eye">
+              <MenuItem icon="catalog" label="数据目录面板" shortcut="Ctrl+Alt+C" onSelect={() => toggleLeftPanel('catalog')} />
+              <MenuItem icon="folder" label="工作区文件面板" shortcut="Ctrl+Alt+E" onSelect={() => toggleLeftPanel('workspace')} />
+              <MenuItem icon="sliders" label="查询参数面板" shortcut="Ctrl+Alt+R" onSelect={() => toggleLeftPanel('parameters')} />
               <MenuSeparator />
-              <MenuItem icon="history" label="Version history" onSelect={() => toggleRightPanel('version-history')} />
-              <MenuItem icon="info" label="Query details" onSelect={() => toggleRightPanel('info')} />
-              <MenuItem icon="sparkles" label="Genie Code" onSelect={() => setRightPanel('genie')} />
+              <MenuItem icon="history" label="版本历史" onSelect={() => toggleRightPanel('version-history')} />
+              <MenuItem icon="info" label="查询详情" onSelect={() => toggleRightPanel('info')} />
+              <MenuItem icon="sparkles" label="SQL 助手" onSelect={() => setRightPanel('assistant')} />
               <MenuSeparator />
               <MenuItem
                 icon="panel-bottom"
-                label={outputOpen ? 'Hide output' : 'Show output'}
+                label={outputOpen ? '隐藏输出面板' : '显示输出面板'}
                 onSelect={() => setOutputOpen(!outputOpen)}
               />
               <MenuItem
                 icon={splitTabId ? 'close' : 'split-vertical'}
-                label={splitTabId ? 'Close split view' : 'Add split view'}
+                label={splitTabId ? '关闭分屏视图' : '开启分屏视图'}
                 shortcut={splitTabId ? undefined : 'Ctrl+Alt+\\'}
                 onSelect={() => {
                   if (splitTabId) setSplitTab(null);
                   else setSplitTab(tab.id);
                 }}
               />
-              <MenuItem icon="panel-top" label="Hide top navigation bar" onSelect={toggleTopNav} />
+              <MenuItem icon="panel-top" label="隐藏 / 显示顶部导航栏" onSelect={toggleTopNav} />
             </SubMenu>
-            <SubMenu label="Help" icon="help">
-              <MenuItem icon="keyboard" label="Keyboard shortcuts" onSelect={() => setModal({ type: 'keyboard-shortcuts' })} />
-              <MenuItem
-                icon="docs"
-                label="Documentation"
-                onSelect={() => toast.info('Documentation', 'This replica ships without docs.')}
-              />
-              <MenuItem icon="feedback" label="Send feedback" onSelect={() => setModal({ type: 'feedback' })} />
+            <SubMenu label="帮助" icon="help">
+              <MenuItem icon="keyboard" label="快捷键说明" onSelect={() => setModal({ type: 'keyboard-shortcuts' })} />
+              <MenuItem icon="info" label="平台模型说明" onSelect={() => navigate('gov-guide')} />
+              <MenuItem icon="feedback" label="问题反馈" onSelect={() => setModal({ type: 'feedback' })} />
             </SubMenu>
-            <MenuSeparator />
-            <MenuItem icon="feedback" label="Send feedback" onSelect={() => setModal({ type: 'feedback' })} />
           </Menu>
         </Dropdown>
 
         {compact ? null : (
           <Button variant="ghost" icon="sparkles" onClick={onGenerate}>
-            <span className="db-editor-toolbar__label">Generate</span>
+            <span className="db-editor-toolbar__label">SQL 助手</span>
           </Button>
+        )}
+
+        {compact ? null : (
+          <Dropdown
+            align="end"
+            trigger={({ 'aria-expanded': expanded, 'aria-haspopup': haspopup }) => (
+              <Button variant="ghost" icon="info" aria-label="方言提示" aria-expanded={expanded} aria-haspopup={haspopup}>
+                <span className="db-editor-toolbar__label">方言提示</span>
+              </Button>
+            )}
+          >
+            <Menu style={{ width: 380, padding: '10px 12px' }}>
+              <div style={{ fontWeight: 600, marginBottom: 4 }}>
+                {dialectGuide.label}（方言：{dialectGuide.dialect}）
+              </div>
+              <div className="muted" style={{ fontSize: 12, marginBottom: 8 }}>
+                {dialectGuide.tableQualification}
+              </div>
+              <div style={{ fontSize: 12, fontWeight: 600, marginBottom: 4 }}>免占并发槽的元数据探测：</div>
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 2, marginBottom: 8 }}>
+                {dialectGuide.metadataProbes.map((probe) => (
+                  <code key={probe} style={{ fontSize: 11, color: 'var(--db-text-secondary)' }}>
+                    {probe}
+                  </code>
+                ))}
+              </div>
+              <div style={{ fontSize: 12, fontWeight: 600, marginBottom: 4 }}>网关安全与语法限制：</div>
+              <ul style={{ margin: 0, paddingLeft: 16, fontSize: 12, color: 'var(--db-text-secondary)', lineHeight: 1.55 }}>
+                {dialectGuide.restrictions.map((rule) => (
+                  <li key={rule}>{rule}</li>
+                ))}
+              </ul>
+            </Menu>
+          </Dropdown>
         )}
 
         <Dropdown
@@ -331,96 +403,108 @@ export const EditorToolbar: React.FC<EditorToolbarProps> = ({
           trigger={({ 'aria-expanded': expanded, 'aria-haspopup': haspopup }) => (
             <button
               type="button"
-              aria-label={warehouse ? `Warehouse: ${warehouse.name} (${STATUS_LABEL[warehouse.status]})` : 'Connect a warehouse'}
+              aria-label={warehouse ? `数据源引擎：${warehouse.name}（${STATUS_LABEL[warehouse.status]}）` : '选择数据源引擎'}
               aria-expanded={expanded}
               aria-haspopup={haspopup}
               className={cx('db-btn', 'db-status-btn', `db-status-btn--${warehouse?.status ?? 'stopped'}`)}
               style={minimal ? { display: 'none' } : undefined}
             >
               <span className="db-status-btn__dot" />
-              <span className="truncate db-status-btn__name">{warehouse ? warehouse.name : 'Connect'}</span>
+              <span className="truncate db-status-btn__name">
+                {warehouse ? warehouse.name : '选择引擎'}
+              </span>
               <Icon name="chevron-down" />
             </button>
           )}
         >
-          <Menu style={{ minWidth: 320 }}>
+          <Menu style={{ minWidth: 340 }}>
             <div className="db-menu__header">
               {warehouse ? (
                 <>
                   <StatusIndicator status={warehouse.status} label={warehouse.name} />
                   <div className="muted" style={{ fontSize: 12, marginTop: 2 }}>
-                    {warehouse.kind === 'serverless'
-                      ? 'Serverless'
-                      : `${warehouse.kind === 'pro' ? 'Pro' : 'Classic'} · ${warehouse.size}`}{' '}
-                    · {warehouse.activeClusters}/{warehouse.maxClusters} clusters
+                    数据源编号 {warehouse.cid} · 引擎 {warehouse.engine} · 方言 {warehouse.size}
                   </div>
                 </>
               ) : (
-                <div className="muted">No warehouse selected for this query.</div>
+                <div className="muted">当前查询未绑定数据源引擎。</div>
               )}
             </div>
-            <MenuSection>Select warehouse</MenuSection>
+            <MenuSection>选择目标数据源与引擎</MenuSection>
             {warehouses.map((item) => (
               <MenuItem
                 key={item.id}
                 checkable
                 checked={item.id === tab.warehouseId}
                 label={item.name}
-                meta={STATUS_LABEL[item.status]}
-                onSelect={() => updateTab(tab.id, { warehouseId: item.id })}
+                meta={`${item.engine} · 编号 ${item.cid}`}
+                onSelect={() => {
+                  const nextCat = item.tags?.catalog || tab.catalog;
+                  updateTab(tab.id, { warehouseId: item.id, catalog: nextCat, schema: '' });
+                }}
               />
             ))}
+            {isMock ? (
+              <>
+                <MenuSeparator />
+                <SubMenu label="在线计算资源" icon="bolt">
+                  {warehouses.filter((item) => item.status === 'running' || item.status === 'starting').length === 0 ? (
+                    <MenuItem label="暂无在线引擎" disabled />
+                  ) : (
+                    warehouses
+                      .filter((item) => item.status === 'running' || item.status === 'starting')
+                      .map((item) => (
+                        <MenuItem
+                          key={item.id}
+                          icon="server"
+                          label={`[${item.engine}] ${item.name}`}
+                          meta={`${item.activeClusters}/${item.maxClusters}`}
+                          onSelect={() => updateTab(tab.id, { warehouseId: item.id })}
+                        />
+                      ))
+                  )}
+                </SubMenu>
+                <SubMenu label="更多引擎操作" icon="more-horizontal">
+                  <MenuItem
+                    icon="play"
+                    label="启动引擎"
+                    disabled={!warehouse || warehouse.status === 'running' || warehouse.status === 'starting'}
+                    onSelect={() => warehouse && void startWarehouse(warehouse.id)}
+                  />
+                  <MenuItem
+                    icon="stop"
+                    label="停止引擎"
+                    disabled={!warehouse || warehouse.status === 'stopped' || warehouse.status === 'stopping'}
+                    onSelect={() => warehouse && void stopWarehouse(warehouse.id)}
+                  />
+                  <MenuItem icon="server" label="查看数据源与引擎列表" onSelect={() => navigate('sql-warehouses')} />
+                </SubMenu>
+              </>
+            ) : null}
             <MenuSeparator />
-            <SubMenu label="Active resources" icon="bolt">
-              {warehouses.filter((item) => item.status === 'running' || item.status === 'starting').length === 0 ? (
-                <MenuItem label="No active resources" disabled />
-              ) : (
-                warehouses
-                  .filter((item) => item.status === 'running' || item.status === 'starting')
-                  .map((item) => (
-                    <MenuItem
-                      key={item.id}
-                      icon="server"
-                      label={item.name}
-                      meta={`${item.activeClusters}/${item.maxClusters}`}
-                      onSelect={() => updateTab(tab.id, { warehouseId: item.id })}
-                    />
-                  ))
-              )}
-            </SubMenu>
-            <SubMenu label="More…" icon="more-horizontal">
-              <MenuItem
-                icon="play"
-                label="Start warehouse"
-                disabled={!warehouse || warehouse.status === 'running' || warehouse.status === 'starting'}
-                onSelect={() => warehouse && void startWarehouse(warehouse.id)}
-              />
-              <MenuItem
-                icon="stop"
-                label="Stop warehouse"
-                disabled={!warehouse || warehouse.status === 'stopped' || warehouse.status === 'stopping'}
-                onSelect={() => warehouse && void stopWarehouse(warehouse.id)}
-              />
-              <MenuItem icon="server" label="Manage SQL warehouses" onSelect={() => navigate('sql-warehouses')} />
-            </SubMenu>
-            <MenuSeparator />
-            <MenuItem icon="settings" label="Customize your default warehouse…" onSelect={() => navigate('sql-warehouses')} />
+            <MenuItem icon="settings" label="查看本租户数据源与配额…" onSelect={() => navigate('sql-warehouses')} />
           </Menu>
         </Dropdown>
 
-        {compact ? null : (
-          <Tooltip content={tab.queryId ? 'Schedule this query' : 'Save the query to schedule it'}>
+        {compact || !capabilities.jobs ? null : (
+          <Tooltip content={tab.queryId ? '配置定时调度' : '请先保存查询再配置定时调度'}>
             <span style={{ display: 'inline-flex' }}>
               <Button variant="ghost" icon="calendar" disabled={!tab.queryId} onClick={() => setModal({ type: 'schedule', tabId: tab.id })}>
-                <span className="db-editor-toolbar__label">Schedule</span>
+                <span className="db-editor-toolbar__label">调度</span>
               </Button>
             </span>
           </Tooltip>
         )}
 
         {compact ? null : (
-          <Button variant="ghost" icon="save" disabled={Boolean(tab.queryId) && !dirty} onClick={() => saveTab(tab.id)}>
-            <span className="db-editor-toolbar__label">Save</span>
+          <Button
+            variant="ghost"
+            icon="save"
+            aria-label="保存查询"
+            disabled={Boolean(tab.queryId) && !dirty}
+            onClick={() => saveTab(tab.id)}
+          >
+            <span className="db-editor-toolbar__label">保存</span>
           </Button>
         )}
 
@@ -430,7 +514,7 @@ export const EditorToolbar: React.FC<EditorToolbarProps> = ({
           trigger={({ 'aria-expanded': expanded, 'aria-haspopup': haspopup }) => (
             <IconButton
               icon="comment"
-              label={openComments > 0 ? `Comments (${openComments} open)` : 'Comments'}
+              label={openComments > 0 ? `批注（${openComments} 条未解决）` : '批注'}
               aria-expanded={expanded}
               aria-haspopup={haspopup}
             />
@@ -438,15 +522,15 @@ export const EditorToolbar: React.FC<EditorToolbarProps> = ({
         >
           <div className="db-menu" style={{ width: 360, padding: 0 }}>
             <div className="db-menu__header">
-              <strong>Comments</strong>
+              <strong>查询批注</strong>
               <span className="muted" style={{ marginLeft: 8, fontSize: 12 }}>
-                {tabComments.length} total
+                共 {tabComments.length} 条
               </span>
             </div>
             <div style={{ maxHeight: 280, overflowY: 'auto', padding: '8px 12px' }}>
               {tabComments.length === 0 ? (
                 <div className="muted" style={{ padding: '12px 0' }}>
-                  No comments yet. Start a thread about this query.
+                  暂无批注，可在下方发起协作讨论。
                 </div>
               ) : (
                 tabComments.map((comment) => (
@@ -460,7 +544,7 @@ export const EditorToolbar: React.FC<EditorToolbarProps> = ({
                       <button
                         type="button"
                         className="db-action db-action--small"
-                        aria-label={comment.resolved ? 'Reopen comment' : 'Resolve comment'}
+                        aria-label={comment.resolved ? '重新打开批注' : '标记为已解决'}
                         onClick={() => resolveComment(commentKey, comment.id)}
                       >
                         <Icon name={comment.resolved ? 'check-circle-filled' : 'circle'} size={14} />
@@ -468,7 +552,7 @@ export const EditorToolbar: React.FC<EditorToolbarProps> = ({
                       <button
                         type="button"
                         className="db-action db-action--small"
-                        aria-label="Delete comment"
+                        aria-label="删除批注"
                         onClick={() => deleteComment(commentKey, comment.id)}
                       >
                         <Icon name="trash" size={14} />
@@ -493,9 +577,9 @@ export const EditorToolbar: React.FC<EditorToolbarProps> = ({
               <Textarea
                 value={commentDraft}
                 onChange={(e) => setCommentDraft(e.target.value)}
-                placeholder="Add a comment"
+                placeholder="输入批注内容…"
                 style={{ minHeight: 56 }}
-                aria-label="Comment text"
+                aria-label="批注内容"
               />
               <div className="row" style={{ justifyContent: 'flex-end', marginTop: 8 }}>
                 <Button
@@ -505,10 +589,10 @@ export const EditorToolbar: React.FC<EditorToolbarProps> = ({
                   onClick={() => {
                     addComment(commentKey, commentDraft.trim());
                     setCommentDraft('');
-                    toast.success('Comment added');
+                    toast.success('已添加批注');
                   }}
                 >
-                  Comment
+                  发布
                 </Button>
               </div>
             </div>
@@ -516,8 +600,8 @@ export const EditorToolbar: React.FC<EditorToolbarProps> = ({
         </Dropdown>
 
         {minimal ? null : (
-          <Button variant="primary" icon="share" onClick={() => setModal({ type: 'share', tabId: tab.id })}>
-            <span className="db-editor-toolbar__label">Share</span>
+          <Button variant="primary" icon="share" aria-label="分享查询" onClick={() => setModal({ type: 'share', tabId: tab.id })}>
+            <span className="db-editor-toolbar__label">分享</span>
           </Button>
         )}
       </div>

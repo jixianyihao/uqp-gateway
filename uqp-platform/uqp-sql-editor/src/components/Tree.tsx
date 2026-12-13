@@ -61,7 +61,7 @@ export const Tree: React.FC<TreeProps> = ({
   ariaLabel,
   className,
   renderLabel,
-  emptyText = 'No items',
+  emptyText = '暂无条目',
 }) => {
   const controlled = expandedIds !== undefined;
   const [internal, setInternal] = useState<Set<string>>(() => toSet(defaultExpandedIds));

@@ -12,7 +12,12 @@ import {
   Textarea,
   toast,
 } from '../components';
+import { getWorkspaceBackend } from '../api/backend';
+import { httpWorkspaceBackend } from '../api/httpBackend';
+import { lakehouseApi } from '../api/lakehouseApi';
+import type { AclEntry } from '../api/WorkspaceBackend';
 import { copyText, formatDateTime, formatRelativeTime } from '../lib/format';
+import { buildRouteHash } from '../lib/router';
 import { nextScheduleRun, useAppStore } from '../store/appStore';
 import { CURRENT_USER } from '../store/seed';
 import type { QuerySchedule } from '../store/types';
@@ -21,12 +26,19 @@ interface BaseModalProps {
   onClose: () => void;
 }
 
+const CADENCE_CN: Record<QuerySchedule['cadence'], string> = {
+  hourly: '每小时',
+  daily: '每天',
+  weekly: '每周',
+};
+
 const SaveAsModal: React.FC<{ tabId: string; onClose: () => void }> = ({ tabId, onClose }) => {
   const tabs = useAppStore((s) => s.tabs);
   const queries = useAppStore((s) => s.queries);
+  const userAccount = useAppStore((s) => s.userAccount);
   const saveTabAs = useAppStore((s) => s.saveTabAs);
   const tab = tabs.find((item) => item.id === tabId);
-  const [name, setName] = useState(tab?.title === 'Untitled query' ? '' : (tab?.title ?? ''));
+  const [name, setName] = useState(tab?.title === '未命名查询' || tab?.title === '新建查询' ? '' : (tab?.title ?? ''));
   const [description, setDescription] = useState('');
   const duplicate = queries.some((query) => query.name.toLowerCase() === name.trim().toLowerCase());
 
@@ -34,64 +46,51 @@ const SaveAsModal: React.FC<{ tabId: string; onClose: () => void }> = ({ tabId, 
     <Modal
       open
       onClose={onClose}
-      title="Save query"
+      title="保存查询"
       footer={
         <>
-          <Button onClick={onClose}>Cancel</Button>
+          <Button onClick={onClose}>取消</Button>
           <Button
             variant="primary"
             icon="save"
             disabled={!name.trim() || duplicate}
             onClick={() => saveTabAs(tabId, name.trim(), description.trim())}
           >
-            Save
+            保存
           </Button>
         </>
       }
     >
       <div className="db-form-stack">
-        <Field
-          label="Name"
-          required
-          error={duplicate ? 'A query with this name already exists.' : undefined}
-        >
+        <Field label="查询名称" required error={duplicate ? '已存在同名查询，请更换名称。' : undefined}>
           <Input
             autoFocus
             value={name}
-            placeholder="Query name"
-            aria-label="Query name"
+            placeholder="请输入查询名称"
+            aria-label="查询名称"
             onChange={(event) => setName(event.target.value)}
             onKeyDown={(event) => {
               if (event.key === 'Enter' && name.trim() && !duplicate) saveTabAs(tabId, name.trim(), description.trim());
             }}
           />
         </Field>
-        <Field label="Description" hint="Optional. Shown in the Queries list and the query details panel.">
+        <Field label="说明" hint="选填，将展示在已保存查询列表与右侧查询详情中。">
           <Textarea
             value={description}
-            placeholder="What does this query answer?"
-            aria-label="Description"
+            placeholder="补充查询用途、统计口径或使用说明"
+            aria-label="查询说明"
             onChange={(event) => setDescription(event.target.value)}
           />
         </Field>
         <div className="muted" style={{ fontSize: 12 }}>
-          Saved to /Users/{CURRENT_USER.email}/Queries
+          保存路径：/个人目录/{userAccount || CURRENT_USER.account}/我的查询
         </div>
       </div>
     </Modal>
   );
 };
 
-const TIMEZONES = [
-  'UTC',
-  'America/Los_Angeles',
-  'America/New_York',
-  'Europe/London',
-  'Europe/Berlin',
-  'Asia/Shanghai',
-  'Asia/Singapore',
-  'Asia/Tokyo',
-];
+const TIMEZONES = ['Asia/Shanghai', 'UTC', 'Asia/Singapore', 'Asia/Tokyo'];
 
 const ScheduleModal: React.FC<{ tabId: string; onClose: () => void }> = ({ tabId, onClose }) => {
   const tabs = useAppStore((s) => s.tabs);
@@ -103,7 +102,7 @@ const ScheduleModal: React.FC<{ tabId: string; onClose: () => void }> = ({ tabId
 
   const [cadence, setCadence] = useState<QuerySchedule['cadence']>(query?.schedule?.cadence ?? 'daily');
   const [time, setTime] = useState(query?.schedule?.time ?? '08:00');
-  const [timezone, setTimezone] = useState(query?.schedule?.timezone ?? 'UTC');
+  const [timezone, setTimezone] = useState(query?.schedule?.timezone ?? 'Asia/Shanghai');
   const [paused, setPaused] = useState(query?.schedule?.paused ?? false);
 
   if (!tab) return null;
@@ -113,26 +112,64 @@ const ScheduleModal: React.FC<{ tabId: string; onClose: () => void }> = ({ tabId
       <Modal
         open
         onClose={onClose}
-        title="Schedule"
+        title="定时调度"
         footer={
           <>
-            <Button onClick={onClose}>Cancel</Button>
+            <Button onClick={onClose}>取消</Button>
             <Button variant="primary" icon="save" onClick={() => setModal({ type: 'save-as', tabId })}>
-              Save query
+              先保存查询
             </Button>
           </>
         }
       >
-        <Alert tone="info" title="Save the query first">
-          Schedules belong to a saved query. Save this query, then add a schedule.
+        <Alert tone="info" title="请先保存查询">
+          定时调度需绑定已保存查询。请先保存当前 SQL，再配置调度计划。
         </Alert>
       </Modal>
     );
   }
 
-  const save = () => {
+  const save = async () => {
     setQuerySchedule(query.id, { cadence, time, timezone, paused, nextRunAt: nextScheduleRun(cadence) });
-    toast.success(paused ? 'Schedule paused' : 'Schedule saved', `${query.name} · ${cadence} at ${time} ${timezone}`);
+    if (getWorkspaceBackend().mode === 'http') {
+      const [hh, mm] = (time || '08:00').split(':');
+      const cron =
+        cadence === 'hourly'
+          ? `${Number(mm) || 0} * * * *`
+          : cadence === 'weekly'
+            ? `${Number(mm) || 0} ${Number(hh) || 8} * * 1`
+            : `${Number(mm) || 0} ${Number(hh) || 8} * * *`;
+      const wh = useAppStore.getState().warehouses.find((w) => w.id === tab.warehouseId);
+      try {
+        await lakehouseApi.createJob({
+          name: `定时调度 · ${query.name}`,
+          description: `由 SQL 编辑器创建的定时作业（${CADENCE_CN[cadence]} ${time}）`,
+          scheduleCron: cron,
+          timezone,
+          enabled: !paused,
+          tags: ['SQL调度'],
+          tasks: [
+            {
+              name: query.name,
+              queryId: query.id,
+              sql: tab.sql || query.sql,
+              cid: wh?.cid ?? '',
+              engine: wh?.engine ?? 'TRINO',
+              catalog: tab.catalog || query.catalog,
+              schema: tab.schema || query.schema,
+              readOnly: tab.readOnly,
+            },
+          ],
+        });
+        toast.success('已持久化至作业调度中心', `${query.name} · Cron: ${cron}（可在「作业调度」立即运行）`);
+        onClose();
+        return;
+      } catch (err) {
+        toast.error('保存定时作业失败', err instanceof Error ? err.message : '请稍后重试');
+        return;
+      }
+    }
+    toast.success(paused ? '调度已暂停' : '调度已保存', `${query.name} · ${CADENCE_CN[cadence]} ${time}（${timezone}）`);
     onClose();
   };
 
@@ -140,7 +177,7 @@ const ScheduleModal: React.FC<{ tabId: string; onClose: () => void }> = ({ tabId
     <Modal
       open
       onClose={onClose}
-      title={`Schedule · ${query.name}`}
+      title={`定时调度 · ${query.name}`}
       footer={
         <>
           {query.schedule ? (
@@ -149,52 +186,52 @@ const ScheduleModal: React.FC<{ tabId: string; onClose: () => void }> = ({ tabId
               icon="trash"
               onClick={() => {
                 setQuerySchedule(query.id, null);
-                toast.info('Schedule removed', query.name);
+                toast.info('已移除调度', query.name);
                 onClose();
               }}
             >
-              Remove schedule
+              移除调度
             </Button>
           ) : (
             <span />
           )}
-          <Button onClick={onClose}>Cancel</Button>
-          <Button variant="primary" icon="calendar" onClick={save}>
-            Save schedule
+          <Button onClick={onClose}>取消</Button>
+          <Button variant="primary" icon="calendar" onClick={() => void save()}>
+            保存调度
           </Button>
         </>
       }
       footerBetween={Boolean(query.schedule)}
     >
       <div className="db-form-stack">
-        <Field label="Frequency">
+        <Field label="执行频率">
           <Select
-            aria-label="Frequency"
+            aria-label="执行频率"
             value={cadence}
             options={[
-              { value: 'hourly', label: 'Hourly' },
-              { value: 'daily', label: 'Daily' },
-              { value: 'weekly', label: 'Weekly' },
+              { value: 'hourly', label: '每小时' },
+              { value: 'daily', label: '每天' },
+              { value: 'weekly', label: '每周' },
             ]}
             onChange={(value) => setCadence(value as QuerySchedule['cadence'])}
           />
         </Field>
         <div className="db-form-grid">
-          <Field label="Time">
-            <Input type="time" value={time} aria-label="Time" onChange={(event) => setTime(event.target.value)} />
+          <Field label="触发时间">
+            <Input type="time" value={time} aria-label="触发时间" onChange={(event) => setTime(event.target.value)} />
           </Field>
-          <Field label="Timezone">
+          <Field label="时区">
             <Select
-              aria-label="Timezone"
+              aria-label="时区"
               value={timezone}
-              options={TIMEZONES.map((zone) => ({ value: zone, label: zone }))}
+              options={TIMEZONES.map((zone) => ({ value: zone, label: zone === 'Asia/Shanghai' ? '东八区（Asia/Shanghai）' : zone }))}
               onChange={setTimezone}
             />
           </Field>
         </div>
-        <Switch checked={paused} onChange={setPaused} label="Pause this schedule" />
+        <Switch checked={paused} onChange={setPaused} label="暂停该定时调度" />
         <div className="muted" style={{ fontSize: 12 }}>
-          {paused ? 'The query will not run until the schedule is resumed.' : `Next run ${formatRelativeTime(nextScheduleRun(cadence))}.`}
+          {paused ? '调度已暂停，恢复前不会自动触发。' : `预计下次执行：${formatRelativeTime(nextScheduleRun(cadence))}。`}
         </div>
       </div>
     </Modal>
@@ -202,26 +239,79 @@ const ScheduleModal: React.FC<{ tabId: string; onClose: () => void }> = ({ tabId
 };
 
 interface SharePerson {
-  email: string;
-  permission: 'Can view' | 'Can run' | 'Can edit';
+  account: string;
+  permission: '只读查看' | '允许运行' | '允许编辑';
 }
 
 const ShareModal: React.FC<{ tabId: string; onClose: () => void }> = ({ tabId, onClose }) => {
   const tabs = useAppStore((s) => s.tabs);
   const queries = useAppStore((s) => s.queries);
+  const tenantId = useAppStore((s) => s.tenantId);
+  const userAccount = useAppStore((s) => s.userAccount);
   const setModal = useAppStore((s) => s.setModal);
   const tab = tabs.find((item) => item.id === tabId);
   const query = tab?.queryId ? queries.find((item) => item.id === tab.queryId) : undefined;
   const [people, setPeople] = useState<SharePerson[]>([
-    { email: query?.owner ?? CURRENT_USER.email, permission: 'Can edit' },
+    { account: query?.owner ?? (userAccount || CURRENT_USER.account), permission: '允许编辑' },
   ]);
   const [invite, setInvite] = useState('');
-  const [permission, setPermission] = useState<SharePerson['permission']>('Can run');
-  const [workspaceAccess, setWorkspaceAccess] = useState<'none' | 'view' | 'run'>('view');
+  const [permission, setPermission] = useState<SharePerson['permission']>('允许运行');
+  const [tenantAccess, setTenantAccess] = useState<'none' | 'view' | 'edit'>('none');
+  const [savingAcl, setSavingAcl] = useState(false);
 
   useEffect(() => {
-    if (query) setPeople([{ email: query.owner, permission: 'Can edit' }]);
+    if (!query) return;
+    if (getWorkspaceBackend().mode === 'http') {
+      void httpWorkspaceBackend
+        .listQueryAcl(query.id)
+        .then((entries) => {
+          const tenantEntry = entries.find((e) => e.granteeKind === 'TENANT');
+          setTenantAccess(tenantEntry ? (tenantEntry.permission === 'EDIT' ? 'edit' : 'view') : 'none');
+          const users: SharePerson[] = [
+            { account: query.owner, permission: '允许编辑' },
+            ...entries
+              .filter((e) => e.granteeKind === 'USER' && e.granteeId !== query.owner)
+              .map((e) => ({
+                account: e.granteeId,
+                permission: (e.permission === 'EDIT' ? '允许编辑' : '只读查看') as SharePerson['permission'],
+              })),
+          ];
+          setPeople(users);
+        })
+        .catch(() => setPeople([{ account: query.owner, permission: '允许编辑' }]));
+    } else {
+      setPeople([{ account: query.owner, permission: '允许编辑' }]);
+    }
   }, [query]);
+
+  const saveShareSettings = async () => {
+    if (!query) return;
+    if (getWorkspaceBackend().mode !== 'http') {
+      onClose();
+      return;
+    }
+    setSavingAcl(true);
+    try {
+      const entries: AclEntry[] = [];
+      if (tenantAccess !== 'none') {
+        entries.push({ granteeKind: 'TENANT', granteeId: tenantId, permission: tenantAccess === 'edit' ? 'EDIT' : 'VIEW' });
+      }
+      for (const person of people.slice(1)) {
+        entries.push({
+          granteeKind: 'USER',
+          granteeId: person.account,
+          permission: person.permission === '允许编辑' ? 'EDIT' : 'VIEW',
+        });
+      }
+      await httpWorkspaceBackend.replaceQueryAcl(query.id, entries);
+      toast.success('同租户共享权限已保存', '变更已持久化并写入审计日志。');
+      onClose();
+    } catch (err: unknown) {
+      toast.error('保存共享权限失败', err instanceof Error ? err.message : '请稍后重试');
+    } finally {
+      setSavingAcl(false);
+    }
+  };
 
   if (!tab) return null;
 
@@ -230,81 +320,81 @@ const ShareModal: React.FC<{ tabId: string; onClose: () => void }> = ({ tabId, o
       <Modal
         open
         onClose={onClose}
-        title="Share"
+        title="分享查询"
         footer={
           <>
-            <Button onClick={onClose}>Cancel</Button>
+            <Button onClick={onClose}>取消</Button>
             <Button variant="primary" icon="save" onClick={() => setModal({ type: 'save-as', tabId })}>
-              Save query
+              先保存查询
             </Button>
           </>
         }
       >
-        <Alert tone="info" title="Save the query first">
-          Sharing works on saved queries. Save this query to get a link and permissions.
+        <Alert tone="info" title="请先保存查询">
+          仅已保存查询支持生成分享链接与配置同租户协作权限。
         </Alert>
       </Modal>
     );
   }
 
-  const link = `${window.location.origin}/editor/queries/${query.id}`;
+  const link = `${window.location.origin}${window.location.pathname}${buildRouteHash('sql-editor', { id: query.id })}`;
 
   return (
     <Modal
       open
       onClose={onClose}
-      title={`Share · ${query.name}`}
+      title={`分享 · ${query.name}`}
       footer={
         <>
           <Button
             icon="copy"
             onClick={() => {
               void copyText(link);
-              toast.success('Link copied', link);
+              toast.success('已复制分享链接', link);
             }}
           >
-            Copy link
+            复制链接
           </Button>
-          <Button variant="primary" onClick={onClose}>
-            Done
+          <Button variant="primary" loading={savingAcl} onClick={() => void saveShareSettings()}>
+            保存并完成
           </Button>
         </>
       }
     >
       <div className="db-form-stack">
-        <Field label="Link">
-          <Input value={link} readOnly aria-label="Query link" onFocus={(event) => event.currentTarget.select()} />
+        <Field label="访问链接" hint={`仅限所属租户（${tenantId}）内有权限成员打开。`}>
+          <Input value={link} readOnly aria-label="查询分享链接" onFocus={(event) => event.currentTarget.select()} />
         </Field>
 
-        <Field label="Workspace access">
+        <Field label="同租户默认权限">
           <Select
-            aria-label="Workspace access"
-            value={workspaceAccess}
+            aria-label="同租户默认权限"
+            value={tenantAccess}
             options={[
-              { value: 'none', label: 'Only people added below' },
-              { value: 'view', label: 'Everyone in the workspace can view' },
-              { value: 'run', label: 'Everyone in the workspace can run' },
+              { value: 'none', label: '仅下方指定人员可见（私有）' },
+              { value: 'view', label: '同租户成员可只读查看与运行（按各自表权限校验）' },
+              { value: 'edit', label: '同租户成员可共同编辑与保存版本' },
             ]}
-            onChange={(value) => setWorkspaceAccess(value as 'none' | 'view' | 'run')}
+            onChange={(value) => setTenantAccess(value as 'none' | 'view' | 'edit')}
           />
         </Field>
 
-        <Field label="Add people">
+        <Field label="添加同租户协作者">
           <div className="row gap-2">
             <Input
               value={invite}
-              placeholder="email@example.com"
-              aria-label="Email address"
+              placeholder="输入企业账号或工号"
+              aria-label="协作者账号"
               onChange={(event) => setInvite(event.target.value)}
             />
-            <div style={{ width: 140 }}>
+            <div style={{ width: 130 }}>
               <Select
-                aria-label="Permission"
+                aria-label="协作权限"
                 value={permission}
                 options={[
-                  { value: 'Can view', label: 'Can view' },
-                  { value: 'Can run', label: 'Can run' },
-                  { value: 'Can edit', label: 'Can edit' },
+                  { value: '只读查看', label: '只读查看' },
+                  { value: '允许运行', label: '允许运行' },
+                  { value: '允许编辑', label: '允许编辑' },
                 ]}
                 onChange={(value) => setPermission(value as SharePerson['permission'])}
               />
@@ -312,35 +402,35 @@ const ShareModal: React.FC<{ tabId: string; onClose: () => void }> = ({ tabId, o
             <Button
               disabled={!invite.trim()}
               onClick={() => {
-                setPeople((current) => [...current, { email: invite.trim(), permission }]);
+                setPeople((current) => [...current, { account: invite.trim(), permission }]);
                 setInvite('');
-                toast.success('Invitation sent', invite.trim());
+                toast.success('已添加协作者', invite.trim());
               }}
             >
-              Add
+              添加
             </Button>
           </div>
         </Field>
 
         <div>
           {people.map((person, index) => (
-            <div key={`${person.email}-${index}`} className="row gap-2" style={{ padding: '6px 0' }}>
+            <div key={`${person.account}-${index}`} className="row gap-2" style={{ padding: '6px 0' }}>
               <span className="truncate" style={{ flex: '1 1 auto' }}>
-                {person.email}
-                {index === 0 ? <Tag tone="neutral">Owner</Tag> : null}
+                {person.account}
+                {index === 0 ? <Tag tone="neutral">负责人</Tag> : null}
               </span>
               {index === 0 ? (
-                <span className="muted">Can edit</span>
+                <span className="muted">允许编辑</span>
               ) : (
-                <div style={{ width: 140 }}>
+                <div style={{ width: 130 }}>
                   <Select
                     size="small"
-                    aria-label={`Permission for ${person.email}`}
+                    aria-label={`${person.account} 的权限`}
                     value={person.permission}
                     options={[
-                      { value: 'Can view', label: 'Can view' },
-                      { value: 'Can run', label: 'Can run' },
-                      { value: 'Can edit', label: 'Can edit' },
+                      { value: '只读查看', label: '只读查看' },
+                      { value: '允许运行', label: '允许运行' },
+                      { value: '允许编辑', label: '允许编辑' },
                     ]}
                     onChange={(value) =>
                       setPeople((current) =>
@@ -355,7 +445,7 @@ const ShareModal: React.FC<{ tabId: string; onClose: () => void }> = ({ tabId, o
                   size="small"
                   variant="ghost"
                   icon="close"
-                  aria-label={`Remove ${person.email}`}
+                  aria-label={`移除 ${person.account}`}
                   onClick={() => setPeople((current) => current.filter((_, i) => i !== index))}
                 />
               )}
@@ -378,26 +468,26 @@ const RenameQueryModal: React.FC<{ queryId: string; onClose: () => void }> = ({ 
     <Modal
       open
       onClose={onClose}
-      title="Rename query"
+      title="重命名查询"
       footer={
         <>
-          <Button onClick={onClose}>Cancel</Button>
+          <Button onClick={onClose}>取消</Button>
           <Button
             variant="primary"
             disabled={!name.trim() || duplicate}
             onClick={() => {
               updateQuery(query.id, { name: name.trim() });
-              toast.success('Query renamed', name.trim());
+              toast.success('已重命名查询', name.trim());
               onClose();
             }}
           >
-            Rename
+            确定
           </Button>
         </>
       }
     >
-      <Field label="Name" required error={duplicate ? 'A query with this name already exists.' : undefined}>
-        <Input autoFocus value={name} aria-label="Query name" onChange={(event) => setName(event.target.value)} />
+      <Field label="查询名称" required error={duplicate ? '已存在同名查询，请更换名称。' : undefined}>
+        <Input autoFocus value={name} aria-label="查询名称" onChange={(event) => setName(event.target.value)} />
       </Field>
     </Modal>
   );
@@ -412,27 +502,26 @@ const DeleteQueryModal: React.FC<{ queryId: string; onClose: () => void }> = ({ 
     <Modal
       open
       onClose={onClose}
-      title="Delete query"
+      title="删除查询"
       footer={
         <>
-          <Button onClick={onClose}>Cancel</Button>
+          <Button onClick={onClose}>取消</Button>
           <Button
             variant="danger"
             icon="trash"
             onClick={() => {
               deleteQuery(query.id);
-              toast.success('Query deleted', query.name);
+              toast.success('已删除查询', query.name);
               onClose();
             }}
           >
-            Delete
+            确认删除
           </Button>
         </>
       }
     >
       <p>
-        Delete <strong>{query.name}</strong>? This removes the query, its version history and its workspace file. Open tabs
-        keep their SQL as an untitled query.
+        确定删除 <strong>{query.name}</strong> 吗？该操作将同时移除其版本历史与工作区文件记录，当前已打开的标签页内容会保留为未命名草稿。
       </p>
     </Modal>
   );
@@ -453,7 +542,7 @@ const QueryDetailsModal: React.FC<{ queryId: string; onClose: () => void }> = ({
       width={640}
       footer={
         <>
-          <Button onClick={onClose}>Close</Button>
+          <Button onClick={onClose}>关闭</Button>
           <Button
             variant="primary"
             icon="terminal"
@@ -462,7 +551,7 @@ const QueryDetailsModal: React.FC<{ queryId: string; onClose: () => void }> = ({
               onClose();
             }}
           >
-            Open in SQL editor
+            在 SQL 编辑器中打开
           </Button>
         </>
       }
@@ -471,20 +560,21 @@ const QueryDetailsModal: React.FC<{ queryId: string; onClose: () => void }> = ({
         {query.description ? <p>{query.description}</p> : null}
         <KeyValueList
           items={[
-            { label: 'Owner', value: query.owner },
-            { label: 'Catalog', value: query.catalog },
-            { label: 'Schema', value: query.schema },
-            { label: 'Warehouse', value: warehouse?.name ?? '—' },
-            { label: 'Created', value: formatDateTime(query.createdAt) },
-            { label: 'Updated', value: formatRelativeTime(query.updatedAt) },
-            { label: 'Runs', value: String(query.runCount) },
-            { label: 'Versions', value: String(query.versions.length) },
+            { label: '所属租户', value: query.tenantId },
+            { label: '负责人', value: query.owner },
+            { label: '数据目录', value: query.catalog },
+            { label: '默认库（Schema）', value: query.schema },
+            { label: '数据源引擎', value: warehouse ? `[${warehouse.engine}] ${warehouse.name}` : '—' },
+            { label: '创建时间', value: formatDateTime(query.createdAt) },
+            { label: '最近修改', value: formatRelativeTime(query.updatedAt) },
+            { label: '累计运行', value: `${query.runCount} 次` },
+            { label: '历史版本', value: `${query.versions.length} 个` },
             {
-              label: 'Schedule',
-              value: query.schedule ? `${query.schedule.cadence} at ${query.schedule.time} ${query.schedule.timezone}` : 'Not scheduled',
+              label: '定时调度',
+              value: query.schedule ? `${CADENCE_CN[query.schedule.cadence]} ${query.schedule.time}（${query.schedule.timezone}）` : '未配置',
             },
             {
-              label: 'Tags',
+              label: '标签',
               value: query.tags.length ? (
                 <span className="row gap-1" style={{ flexWrap: 'wrap' }}>
                   {query.tags.map((tag) => (
@@ -499,7 +589,7 @@ const QueryDetailsModal: React.FC<{ queryId: string; onClose: () => void }> = ({
             },
           ]}
         />
-        <pre className="db-genie__sql" style={{ maxHeight: 260, overflow: 'auto' }}>
+        <pre className="db-assistant__sql" style={{ maxHeight: 260, overflow: 'auto' }}>
           {query.sql}
         </pre>
       </div>
@@ -509,34 +599,33 @@ const QueryDetailsModal: React.FC<{ queryId: string; onClose: () => void }> = ({
 
 const SHORTCUTS: Array<{ group: string; items: Array<[string, string]> }> = [
   {
-    group: 'Query',
+    group: '查询执行',
     items: [
-      ['Run query', 'Ctrl+Enter'],
-      ['Cancel running query', 'Ctrl+Enter (while running)'],
-      ['Save query', 'Ctrl+S'],
-      ['Generate SQL with Genie Code', 'Ctrl+I'],
-      ['Format query', 'Edit › Format query'],
+      ['执行查询', 'Ctrl+Enter'],
+      ['保存查询', 'Ctrl+S'],
+      ['打开 SQL 助手', 'Ctrl+I'],
+      ['格式化 SQL', '更多操作 › 编辑 › 格式化 SQL'],
     ],
   },
   {
-    group: 'Panels',
+    group: '面板与导航',
     items: [
-      ['Catalog panel', 'Ctrl+Alt+C'],
-      ['Workspace panel', 'Ctrl+Alt+E'],
-      ['Parameters panel', 'Ctrl+Alt+R'],
-      ['Toggle navigation', 'Ctrl+Alt+S'],
-      ['Command palette', 'Ctrl+Shift+P'],
-      ['Global search', 'Ctrl+P'],
+      ['数据目录面板', 'Ctrl+Alt+C'],
+      ['工作区文件面板', 'Ctrl+Alt+E'],
+      ['查询参数面板', 'Ctrl+Alt+R'],
+      ['展开 / 折叠侧边栏', 'Ctrl+Alt+S'],
+      ['命令面板', 'Ctrl+Shift+P'],
+      ['全局搜索', 'Ctrl+P'],
     ],
   },
   {
-    group: 'Tabs and views',
+    group: '标签页与编辑',
     items: [
-      ['Close current tab', 'Ctrl+Alt+W'],
-      ['Switch to recent tab', 'Ctrl+E'],
-      ['Add split view', 'Ctrl+Alt+\\'],
-      ['Find in editor', 'Ctrl+F'],
-      ['Toggle comment', 'Ctrl+/'],
+      ['关闭当前标签页', 'Ctrl+Alt+W'],
+      ['切换到最近标签页', 'Ctrl+E'],
+      ['开启分屏视图', 'Ctrl+Alt+\\'],
+      ['编辑器内查找', 'Ctrl+F'],
+      ['切换行注释', 'Ctrl+/'],
     ],
   },
 ];
@@ -545,11 +634,11 @@ const ShortcutsModal: React.FC<BaseModalProps> = ({ onClose }) => (
   <Modal
     open
     onClose={onClose}
-    title="Keyboard shortcuts"
+    title="快捷键说明"
     width={520}
     footer={
       <Button variant="primary" onClick={onClose}>
-        Done
+        知道了
       </Button>
     }
   >
@@ -584,43 +673,43 @@ const FeedbackModal: React.FC<BaseModalProps> = ({ onClose }) => {
     <Modal
       open
       onClose={onClose}
-      title="Send feedback"
+      title="问题反馈"
       footer={
         <>
-          <Button onClick={onClose}>Cancel</Button>
+          <Button onClick={onClose}>取消</Button>
           <Button
             variant="primary"
             icon="send"
             disabled={!message.trim()}
             onClick={() => {
-              toast.success('Thanks for the feedback', 'It was recorded locally in this mock.');
+              toast.success('已收到反馈', '平台团队将跟进处理你的建议或问题。');
               onClose();
             }}
           >
-            Send
+            提交
           </Button>
         </>
       }
     >
       <div className="db-form-stack">
-        <Field label="Type">
+        <Field label="反馈类型">
           <Select
-            aria-label="Feedback type"
+            aria-label="反馈类型"
             value={kind}
             options={[
-              { value: 'feedback', label: 'General feedback' },
-              { value: 'bug', label: 'Bug report' },
-              { value: 'feature', label: 'Feature request' },
+              { value: 'feedback', label: '使用建议' },
+              { value: 'bug', label: '缺陷上报' },
+              { value: 'feature', label: '新功能需求' },
             ]}
             onChange={setKind}
           />
         </Field>
-        <Field label="Message" required>
+        <Field label="详细描述" required>
           <Textarea
             autoFocus
             value={message}
-            placeholder="What worked well? What was confusing?"
-            aria-label="Message"
+            placeholder="请描述遇到的问题、查询编号（queryId）或改进建议…"
+            aria-label="反馈内容"
             onChange={(event) => setMessage(event.target.value)}
           />
         </Field>
@@ -629,7 +718,7 @@ const FeedbackModal: React.FC<BaseModalProps> = ({ onClose }) => {
   );
 };
 
-/** 全局弹窗：按 store.modal 的类型渲染。仓库与工作区文件类弹窗由对应页面自行实现。 */
+/** 全局弹窗：按 store.modal 的类型渲染。 */
 export const Modals: React.FC = () => {
   const modal = useAppStore((s) => s.modal);
   const setModal = useAppStore((s) => s.setModal);

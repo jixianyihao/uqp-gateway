@@ -364,14 +364,22 @@ public final class TrinoSqlAnalyzer
             // Clears a client-side value; Trino answers with X-Trino-Clear-Session
             return new AnalysisResult(true, null, null, "RESET_SESSION", true, true, null, null, List.of());
         }
-        // Read-only metadata browsing (SHOW / DESCRIBE): open without table authz or concurrency slots
+        // Statistics can include bounds derived from real data. Walk subqueries just as for SELECT.
+        if (stmt instanceof ShowStats stats) {
+            ScopeVisitor visitor = new ScopeVisitor(sessionCatalog, sessionSchema);
+            visitor.process(stats.getRelation(), null);
+            if (visitor.errorCode != null) {
+                return err(visitor.errorCode, visitor.errorMessage);
+            }
+            return new AnalysisResult(true, null, null, "SHOWSTATS", true, false, null, null, List.copyOf(visitor.tables));
+        }
+        // Structural metadata browsing (SHOW / DESCRIBE) retains the existing discovery rules.
         if (stmt instanceof ShowCreate
                 || stmt instanceof ShowColumns
                 || stmt instanceof ShowSchemas
                 || stmt instanceof ShowTables
                 || stmt instanceof ShowFunctions
                 || stmt instanceof ShowSession
-                || stmt instanceof ShowStats
                 || stmt instanceof ShowBranches
                 || stmt instanceof ShowGrants
                 || stmt instanceof ShowRoles

@@ -66,7 +66,7 @@ export const DataGrid: React.FC<DataGridProps> = ({
   selectedRow,
   onRowClick,
   formatCell,
-  emptyText = 'No data',
+  emptyText = '暂无数据',
   ariaLabel,
   className,
   minColumnWidth = 96,

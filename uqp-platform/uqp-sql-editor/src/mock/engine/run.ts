@@ -17,7 +17,7 @@ export function positionOf(sql: string, offset: number): { line: number; column:
   return { line, column: limit - lastNewline };
 }
 
-/** Converts an engine error into the Databricks style error the UI shows. */
+/** 将引擎内部异常转换为统一查询错误结构。 */
 export function toQueryError(sql: string, error: SqlError, statementIndex: number): QueryError {
   const { line, column } = positionOf(sql, error.pos);
   const message =
@@ -42,17 +42,13 @@ function waitForDelay(ms: number, signal?: AbortSignal): Promise<boolean> {
   if (signal?.aborted) return Promise.resolve(true);
   if (ms <= 0) return Promise.resolve(false);
   return new Promise((resolve) => {
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const cleanup = (): void => {
-      if (timer !== undefined) clearTimeout(timer);
-      signal?.removeEventListener('abort', onAbort);
-    };
     const onAbort = (): void => {
-      cleanup();
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', onAbort);
       resolve(true);
     };
-    timer = setTimeout(() => {
-      cleanup();
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
       resolve(false);
     }, ms);
     signal?.addEventListener('abort', onAbort, { once: true });
@@ -102,7 +98,11 @@ export async function runQuery(sql: string, options: RunOptions = {}): Promise<R
       if (error instanceof SqlError) {
         return { results, error: toQueryError(sql, error, index) };
       }
-      throw error;
+      const message = error instanceof Error ? error.message : String(error);
+      return {
+        results,
+        error: toQueryError(sql, new SqlError('EXECUTION_ERROR', message || '查询执行异常', slice.start), index),
+      };
     }
   }
 
@@ -130,6 +130,10 @@ export function explain(
     if (error instanceof SqlError) {
       return { plan: '', error: toQueryError(sql, error, 0) };
     }
-    throw error;
+    const message = error instanceof Error ? error.message : String(error);
+    return {
+      plan: '',
+      error: toQueryError(sql, new SqlError('EXECUTION_ERROR', message || '执行计划生成异常', slice.start), 0),
+    };
   }
 }

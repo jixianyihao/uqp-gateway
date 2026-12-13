@@ -1,6 +1,7 @@
 import React, { useMemo, useState } from 'react';
 import { Button, IconButton, Input, SearchInput, Tooltip, Tree, toast, type TreeNode } from '../../components';
 import type { IconName } from '../../icons/Icon';
+import { useSavedQueryRefresh } from '../../lib/useSavedQueryRefresh';
 import { useAppStore } from '../../store/appStore';
 import type { WorkspaceFile } from '../../store/types';
 import { SidePanel } from './SidePanel';
@@ -39,6 +40,7 @@ function buildNodes(files: WorkspaceFile[], parentId: string | null, filter: str
 }
 
 export const WorkspacePanel: React.FC = () => {
+  useSavedQueryRefresh();
   const files = useAppStore((s) => s.files);
   const openQueryInTab = useAppStore((s) => s.openQueryInTab);
   const newTab = useAppStore((s) => s.newTab);
@@ -64,25 +66,25 @@ export const WorkspacePanel: React.FC = () => {
     createFolder(parentId, name);
     setFolderName('');
     setCreating(false);
-    toast.success('Folder created', name);
+    toast.success('文件夹已创建', name);
   };
 
   return (
     <SidePanel
-      title="Workspace"
+      title="工作区文件"
       icon="folder"
       onClose={() => setLeftPanel(null)}
       toolbar={
         <>
-          <SearchInput size="small" value={filter} onChange={setFilter} placeholder="Search files" aria-label="Search workspace files" />
-          <Tooltip content="New folder">
-            <IconButton icon="folder-plus" label="New folder" size="small" onClick={() => setCreating((v) => !v)} />
+          <SearchInput size="small" value={filter} onChange={setFilter} placeholder="搜索文件与查询" aria-label="搜索工作区文件" />
+          <Tooltip content="新建文件夹">
+            <IconButton icon="folder-plus" label="新建文件夹" size="small" onClick={() => setCreating((v) => !v)} />
           </Tooltip>
-          <Tooltip content="New query">
-            <IconButton icon="plus" label="New query" size="small" onClick={() => newTab()} />
+          <Tooltip content="新建查询">
+            <IconButton icon="plus" label="新建查询" size="small" onClick={() => newTab()} />
           </Tooltip>
-          <Tooltip content="Open Workspace">
-            <IconButton icon="arrow-up-right" label="Open Workspace" size="small" onClick={() => navigate('workspace')} />
+          <Tooltip content="打开完整工作区">
+            <IconButton icon="arrow-up-right" label="打开完整工作区" size="small" onClick={() => navigate('workspace')} />
           </Tooltip>
         </>
       }
@@ -93,8 +95,8 @@ export const WorkspacePanel: React.FC = () => {
             size="small"
             autoFocus
             value={folderName}
-            placeholder="Folder name"
-            aria-label="Folder name"
+            placeholder="请输入文件夹名称"
+            aria-label="文件夹名称"
             onChange={(e) => setFolderName(e.target.value)}
             onKeyDown={(e) => {
               if (e.key === 'Enter') create();
@@ -102,18 +104,18 @@ export const WorkspacePanel: React.FC = () => {
             }}
           />
           <Button size="small" variant="primary" disabled={!folderName.trim()} onClick={create}>
-            Create
+            创建
           </Button>
         </div>
       ) : null}
 
       <Tree
-        ariaLabel="Workspace files"
+        ariaLabel="工作区文件"
         nodes={nodes}
         expandedIds={expandedIds}
         onExpandedChange={setExpanded}
         selectedId={selectedId}
-        emptyText={normalizedFilter ? 'No files match the search.' : 'This workspace is empty.'}
+        emptyText={normalizedFilter ? '未找到匹配的文件。' : '当前工作区暂无文件。'}
         onSelect={(node) => setSelectedId(node.id)}
         onDoubleClick={(node) => {
           const file = files.find((item) => item.id === node.id);
@@ -128,7 +130,7 @@ export const WorkspacePanel: React.FC = () => {
                 <span className="spacer" />
                 <IconButton
                   icon="terminal"
-                  label={`Open ${file.name}`}
+                  label={`打开 ${file.name}`}
                   size="small"
                   onClick={(e) => {
                     e.stopPropagation();

@@ -117,7 +117,7 @@ export const PaletteOverlay: React.FC<PaletteOverlayProps> = ({ open, onClose, p
         <div ref={listRef} className="db-palette__list" role="listbox">
           {results.length === 0 ? (
             <div className="db-palette__item" aria-disabled="true" style={{ color: 'var(--db-text-subtle)' }}>
-              {emptyText ?? 'No results'}
+              {emptyText ?? '暂无匹配结果'}
             </div>
           ) : (
             results.map((item, index) => {
@@ -153,15 +153,15 @@ export const PaletteOverlay: React.FC<PaletteOverlayProps> = ({ open, onClose, p
           <span className="db-palette__hint">
             <span className="db-kbd">↑</span>
             <span className="db-kbd">↓</span>
-            to navigate
+            上下切换
           </span>
           <span className="db-palette__hint">
             <span className="db-kbd">Enter</span>
-            to open
+            打开
           </span>
           <span className="db-palette__hint">
             <span className="db-kbd">Esc</span>
-            to close
+            关闭
           </span>
         </div>
       </div>

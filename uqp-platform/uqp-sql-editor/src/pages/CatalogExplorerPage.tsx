@@ -13,10 +13,10 @@ import {
   Tree,
   type TreeNode,
 } from '../components';
+import { getWorkspaceBackend } from '../api/backend';
+import type { CatalogSearchHit, CatalogTreeNode, ColumnMeta, QueryResult, TableMeta } from '../api/WorkspaceBackend';
 import { Icon, type IconName } from '../icons/Icon';
 import { copyText, formatDateTime, formatNumber } from '../lib/format';
-import { findTable, getCatalogTree, previewTable, searchCatalog } from '../mock';
-import type { CatalogTreeNode, ColumnMeta } from '../mock';
 import { useAppStore } from '../store/appStore';
 
 /** 目录树里每种节点的图标。 */
@@ -92,8 +92,20 @@ interface TableCardProps {
 
 /** 一张表的摘要卡片。 */
 const TableCard: React.FC<TableCardProps> = ({ fqn, onSelect }) => {
+  const tenantId = useAppStore((s) => s.tenantId);
   const [catalog, schema, table] = fqn.split('.');
-  const meta = findTable(catalog, schema, table);
+  const [meta, setMeta] = useState<TableMeta | null>(null);
+  useEffect(() => {
+    let cancelled = false;
+    void getWorkspaceBackend()
+      .findTable(tenantId, catalog, schema, table)
+      .then((found) => {
+        if (!cancelled) setMeta(found);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [tenantId, catalog, schema, table]);
   return (
     <button type="button" className="db-explorer-card" onClick={() => onSelect(fqn)}>
       <span className="db-explorer-card__title">
@@ -101,7 +113,7 @@ const TableCard: React.FC<TableCardProps> = ({ fqn, onSelect }) => {
         {table}
       </span>
       <span className="db-explorer-card__meta">
-        {catalog}.{schema} · {meta ? `${formatNumber(meta.rowCount)} rows` : 'unknown table'}
+        {catalog}.{schema} · {meta ? `${formatNumber(meta.rowCount)} 行` : '加载中…'}
       </span>
     </button>
   );
@@ -128,18 +140,18 @@ const ColumnsTable: React.FC<ColumnsTableProps> = ({ columns }) => {
         <SearchInput
           value={query}
           onChange={setQuery}
-          placeholder="Search columns"
-          aria-label="Search columns"
+          placeholder="搜索字段名或类型…"
+          aria-label="搜索字段"
         />
       </div>
       <div className="db-page__tablewrap">
         <table className="db-table">
           <thead>
             <tr>
-              <th scope="col">Name</th>
-              <th scope="col">Type</th>
-              <th scope="col">Nullable</th>
-              <th scope="col">Comment</th>
+              <th scope="col">字段名</th>
+              <th scope="col">数据类型</th>
+              <th scope="col">允许为空</th>
+              <th scope="col">备注</th>
             </tr>
           </thead>
           <tbody>
@@ -152,7 +164,7 @@ const ColumnsTable: React.FC<ColumnsTableProps> = ({ columns }) => {
                   </span>
                 </td>
                 <td>{column.type.toUpperCase()}</td>
-                <td>{column.nullable ? 'Yes' : 'No'}</td>
+                <td>{column.nullable ? '是' : '否'}</td>
                 <td>{column.comment ?? '—'}</td>
               </tr>
             ))}
@@ -160,7 +172,7 @@ const ColumnsTable: React.FC<ColumnsTableProps> = ({ columns }) => {
         </table>
       </div>
       {filtered.length === 0 ? (
-        <EmptyState icon="search-empty" title="No columns" description="No column matches the search." compact />
+        <EmptyState icon="search-empty" title="未找到字段" description="没有匹配当前搜索条件的字段。" compact />
       ) : null}
     </div>
   );
@@ -171,6 +183,7 @@ const ColumnsTable: React.FC<ColumnsTableProps> = ({ columns }) => {
  * 选中的表保存在 store 的 navParams.table 里，所以离开页面再回来仍然是同一张表。
  */
 export const CatalogExplorerPage: React.FC = () => {
+  const tenantId = useAppStore((s) => s.tenantId);
   const navTable = useAppStore((s) => s.navParams.table);
   const setNavParam = useAppStore((s) => s.setNavParam);
   const addRecent = useAppStore((s) => s.addRecent);
@@ -184,8 +197,22 @@ export const CatalogExplorerPage: React.FC = () => {
   const [tab, setTab] = useState('overview');
   const [treeVersion, setTreeVersion] = useState(0);
   const [previewVersion, setPreviewVersion] = useState(0);
+  const [roots, setRoots] = useState<CatalogTreeNode[]>([]);
+  const [searchHits, setSearchHits] = useState<CatalogSearchHit[]>([]);
+  const [selectedMeta, setSelectedMeta] = useState<TableMeta | undefined>(undefined);
+  const [preview, setPreview] = useState<QueryResult | null>(null);
 
-  const roots = useMemo(() => getCatalogTree(), [treeVersion]);
+  useEffect(() => {
+    let cancelled = false;
+    void getWorkspaceBackend()
+      .getCatalogTree(tenantId)
+      .then((tree) => {
+        if (!cancelled) setRoots(tree);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [tenantId, treeVersion]);
   const model = useMemo(() => buildTreeModel(roots), [roots]);
 
   // 首次进入时展开两个根分组，让目录树不至于只有一行。
@@ -248,9 +275,24 @@ export const CatalogExplorerPage: React.FC = () => {
     [model, selectTable],
   );
 
-  const searchHits = useMemo(() => (search.trim() ? searchCatalog(search.trim(), 50) : []), [search]);
+  useEffect(() => {
+    const trimmed = search.trim();
+    if (!trimmed) {
+      setSearchHits([]);
+      return;
+    }
+    let cancelled = false;
+    void getWorkspaceBackend()
+      .searchCatalog(tenantId, trimmed, 50)
+      .then((hits) => {
+        if (!cancelled) setSearchHits(hits);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [tenantId, search]);
 
-  const onSearchHit = (hit: ReturnType<typeof searchCatalog>[number]) => {
+  const onSearchHit = (hit: CatalogSearchHit) => {
     if (hit.kind === 'table' || hit.kind === 'view') {
       selectTable(hit.path);
       setSearch('');
@@ -261,36 +303,58 @@ export const CatalogExplorerPage: React.FC = () => {
       setSearch('');
       return;
     }
-    toast.info(hit.name, `Use the tree to browse ${hit.kind}s.`);
+    toast.info(hit.name, '请在左侧目录树中展开浏览下级对象。');
   };
 
   const selectedFqn = navTable ?? '';
-  const selectedMeta = useMemo(() => {
-    if (!selectedFqn) return undefined;
+  useEffect(() => {
+    if (!selectedFqn) {
+      setSelectedMeta(undefined);
+      return;
+    }
     const parts = selectedFqn.split('.');
-    return parts.length === 3 ? findTable(parts[0], parts[1], parts[2]) : undefined;
-  }, [selectedFqn, treeVersion]);
+    if (parts.length !== 3) {
+      setSelectedMeta(undefined);
+      return;
+    }
+    let cancelled = false;
+    void getWorkspaceBackend()
+      .findTable(tenantId, parts[0], parts[1], parts[2])
+      .then((meta) => {
+        if (!cancelled) setSelectedMeta(meta ?? undefined);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [tenantId, selectedFqn, treeVersion]);
   const isFavorite = favoriteTables.includes(selectedFqn);
 
-  const preview = useMemo(() => {
-    if (!selectedMeta) return null;
-    try {
-      return previewTable(selectedMeta.catalog, selectedMeta.schema, selectedMeta.name, 50);
-    } catch {
-      return null;
+  useEffect(() => {
+    if (!selectedMeta) {
+      setPreview(null);
+      return;
     }
-  }, [selectedMeta, previewVersion]);
+    let cancelled = false;
+    void getWorkspaceBackend()
+      .previewTable(tenantId, selectedMeta.catalog, selectedMeta.schema, selectedMeta.name, 50)
+      .then((res) => {
+        if (!cancelled) setPreview(res);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [tenantId, selectedMeta, previewVersion]);
 
   const copyPath = async () => {
     const ok = await copyText(selectedFqn);
-    if (ok) toast.success('Path copied', selectedFqn);
-    else toast.error('Could not copy', 'The clipboard is not available in this browser.');
+    if (ok) toast.success('已复制完整表名', selectedFqn);
+    else toast.error('复制失败', '当前浏览器不允许访问剪贴板。');
   };
 
   const refresh = () => {
     setPreviewVersion((value) => value + 1);
     setTreeVersion((value) => value + 1);
-    toast.success('Table refreshed', 'The metadata and sample data were reloaded.');
+    toast.success('已刷新表元信息', '已重新加载字段结构与样例数据。');
   };
 
   const recentTables = recents.filter((item) => item.kind === 'table');
@@ -303,8 +367,8 @@ export const CatalogExplorerPage: React.FC = () => {
           <SearchInput
             value={search}
             onChange={setSearch}
-            placeholder="Search catalogs"
-            aria-label="Search catalogs"
+            placeholder="搜索目录、库、表或字段…"
+            aria-label="搜索数据目录"
           />
         </div>
         <div className="db-explorer__tree-body">
@@ -312,8 +376,8 @@ export const CatalogExplorerPage: React.FC = () => {
             searchHits.length === 0 ? (
               <EmptyState
                 icon="search-empty"
-                title="No results"
-                description={`Nothing in the catalog matches “${search.trim()}”.`}
+                title="没有匹配结果"
+                description={`数据目录中未找到包含「${search.trim()}」的对象。`}
                 compact
               />
             ) : (
@@ -353,8 +417,8 @@ export const CatalogExplorerPage: React.FC = () => {
                 selectedMeta ? `${selectedMeta.catalog}/${selectedMeta.schema}/${selectedMeta.name}` : null
               }
               onSelect={onTreeSelect}
-              ariaLabel="Catalog tree"
-              emptyText="No catalogs"
+              ariaLabel="数据目录树"
+              emptyText="暂无数据目录"
             />
           )}
         </div>
@@ -366,7 +430,7 @@ export const CatalogExplorerPage: React.FC = () => {
           <div className="db-explorer__body">
             <div className="db-explorer__cards">
               <section className="db-explorer__group">
-                <div className="db-page__section-title">Suggested</div>
+                <div className="db-page__section-title">常用样例表</div>
                 <div className="db-explorer__cardlist">
                   {SUGGESTED_TABLES.map((fqn) => (
                     <TableCard key={fqn} fqn={fqn} onSelect={selectTable} />
@@ -374,11 +438,11 @@ export const CatalogExplorerPage: React.FC = () => {
                 </div>
               </section>
               <section className="db-explorer__group">
-                <div className="db-page__section-title">Favorites</div>
+                <div className="db-page__section-title">我的收藏表</div>
                 <div className="db-explorer__cardlist">
                   {favoriteTables.length === 0 ? (
                     <div className="db-explorer__hint">
-                      Star a table to keep it here.
+                      在表详情页点击星标即可将常用表固定在此处。
                     </div>
                   ) : (
                     favoriteTables.map((fqn) => (
@@ -388,10 +452,10 @@ export const CatalogExplorerPage: React.FC = () => {
                 </div>
               </section>
               <section className="db-explorer__group">
-                <div className="db-page__section-title">Recents</div>
+                <div className="db-page__section-title">最近浏览</div>
                 <div className="db-explorer__cardlist">
                   {recentTables.length === 0 ? (
-                    <div className="db-explorer__hint">Tables you open appear here.</div>
+                    <div className="db-explorer__hint">最近打开过的数据表将显示在这里。</div>
                   ) : (
                     recentTables.map((item) => (
                       <TableCard key={item.refId} fqn={item.refId} onSelect={selectTable} />
@@ -405,10 +469,10 @@ export const CatalogExplorerPage: React.FC = () => {
           <div className="db-explorer__body">
             <EmptyState
               icon="warning"
-              title="Table not found"
-              description={`${selectedFqn} does not exist in the catalog any more.`}
+              title="未找到该数据表"
+              description={`当前目录中不存在表 ${selectedFqn}，可能已被删除或无访问权限。`}
               actions={
-                <Button onClick={() => setNavParam('table', undefined)}>Clear selection</Button>
+                <Button onClick={() => setNavParam('table', undefined)}>返回目录总览</Button>
               }
             />
           </div>
@@ -433,33 +497,33 @@ export const CatalogExplorerPage: React.FC = () => {
                 <div className="db-explorer__titlerow">
                   <span className="db-explorer__title">{selectedMeta.name}</span>
                   <Tag tone={selectedMeta.kind === 'view' ? 'purple' : 'teal'}>
-                    {selectedMeta.kind === 'view' ? 'View' : 'Table'}
+                    {selectedMeta.kind === 'view' ? '视图' : '数据表'}
                   </Tag>
                   <Tag tone="neutral" icon="database">
                     {selectedMeta.format.toUpperCase()}
                   </Tag>
                   <Tag tone="neutral" icon="list-numbered">
-                    {formatNumber(selectedMeta.rowCount)} rows
+                    {formatNumber(selectedMeta.rowCount)} 行
                   </Tag>
                 </div>
               </div>
               <div className="db-page__actions">
                 <IconButton
                   icon={isFavorite ? 'star-filled' : 'star'}
-                  label={isFavorite ? 'Remove from favorites' : 'Add to favorites'}
+                  label={isFavorite ? '取消收藏' : '收藏数据表'}
                   active={isFavorite}
                   onClick={() => toggleFavoriteTable(selectedFqn)}
                 />
                 <Button icon="copy" onClick={() => void copyPath()}>
-                  Copy path
+                  复制表名
                 </Button>
-                <IconButton icon="refresh" label="Refresh" onClick={refresh} />
+                <IconButton icon="refresh" label="刷新表元信息" onClick={refresh} />
                 <Button
                   variant="primary"
                   icon="terminal"
                   onClick={() => openTablePreview(selectedFqn)}
                 >
-                  Open in SQL editor
+                  在 SQL 编辑器中查询
                 </Button>
               </div>
             </header>
@@ -467,13 +531,13 @@ export const CatalogExplorerPage: React.FC = () => {
             <div className="db-explorer__tabs">
               <Tabs
                 tabs={[
-                  { id: 'overview', label: 'Overview' },
-                  { id: 'columns', label: 'Columns', badge: selectedMeta.columns.length },
-                  { id: 'sample', label: 'Sample Data' },
+                  { id: 'overview', label: '概览' },
+                  { id: 'columns', label: '字段结构', badge: selectedMeta.columns.length },
+                  { id: 'sample', label: '样例数据' },
                 ]}
                 value={tab}
                 onChange={setTab}
-                ariaLabel="Table details"
+                ariaLabel="数据表详情页签"
               />
             </div>
 
@@ -481,29 +545,29 @@ export const CatalogExplorerPage: React.FC = () => {
               {tab === 'overview' ? (
                 <>
                   <section className="db-explorer__section">
-                    <div className="db-page__section-title">About this table</div>
+                    <div className="db-page__section-title">基本信息</div>
                     <KeyValueList
                       items={[
-                        { label: 'Comment', value: selectedMeta.comment ?? '—' },
-                        { label: 'Owner', value: selectedMeta.owner },
-                        { label: 'Created', value: formatDateTime(selectedMeta.createdAt) },
-                        { label: 'Updated', value: formatDateTime(selectedMeta.updatedAt) },
-                        { label: 'Format', value: selectedMeta.format.toUpperCase() },
-                        { label: 'Row count', value: formatNumber(selectedMeta.rowCount) },
+                        { label: '表注释', value: selectedMeta.comment ?? '—' },
+                        { label: '负责人', value: selectedMeta.owner },
+                        { label: '创建时间', value: formatDateTime(selectedMeta.createdAt) },
+                        { label: '更新时间', value: formatDateTime(selectedMeta.updatedAt) },
+                        { label: '存储格式', value: selectedMeta.format.toUpperCase() },
+                        { label: '预估行数', value: formatNumber(selectedMeta.rowCount) },
                         {
-                          label: 'Tags',
+                          label: '标签',
                           value:
                             Object.keys(selectedMeta.tags).length === 0
                               ? '—'
                               : Object.entries(selectedMeta.tags)
                                   .map(([key, value]) => `${key}: ${value}`)
-                                  .join(', '),
+                                  .join('，'),
                         },
                       ]}
                     />
                   </section>
                   <section className="db-explorer__section">
-                    <div className="db-page__section-title">Columns</div>
+                    <div className="db-page__section-title">字段结构</div>
                     <ColumnsTable columns={selectedMeta.columns} />
                   </section>
                 </>
@@ -526,19 +590,18 @@ export const CatalogExplorerPage: React.FC = () => {
                             type: column.type,
                           }))}
                           rows={preview.rows}
-                          ariaLabel={`Sample data of ${selectedMeta.name}`}
+                          ariaLabel={`${selectedMeta.name} 样例数据`}
                         />
                       </div>
                       <div className="db-explorer__footer">
-                        Showing {formatNumber(preview.rows.length)} of{' '}
-                        {formatNumber(selectedMeta.rowCount)} rows
+                        当前展示前 {formatNumber(preview.rows.length)} 行（总计约 {formatNumber(selectedMeta.rowCount)} 行）
                       </div>
                     </>
                   ) : (
                     <EmptyState
                       icon="warning"
-                      title="No sample data"
-                      description="The preview could not be read for this table."
+                      title="暂无样例数据"
+                      description="未能读取该表的样例数据，请检查权限或稍后重试。"
                     />
                   )}
                 </section>

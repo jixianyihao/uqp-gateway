@@ -67,7 +67,7 @@ export const TabBar: React.FC<TabBarProps> = ({ pane }) => {
   };
 
   return (
-    <div className="db-tabbar" role="tablist" aria-label={pane === 'primary' ? 'Editor tabs' : 'Split view tabs'}>
+    <div className="db-tabbar" role="tablist" aria-label={pane === 'primary' ? '主编辑器标签栏' : '分屏编辑器标签栏'}>
       <div className="db-tabbar__tabs">
         {tabs.map((tab, index) => {
           const active = tab.id === selectedId;
@@ -124,7 +124,7 @@ export const TabBar: React.FC<TabBarProps> = ({ pane }) => {
                   className="db-input db-input--small"
                   style={{ height: 22, padding: '0 4px' }}
                   value={draft}
-                  aria-label="Rename tab"
+                  aria-label="重命名标签页"
                   onChange={(e) => setDraft(e.target.value)}
                   onClick={(e) => e.stopPropagation()}
                   onBlur={() => commitRename(tab)}
@@ -139,7 +139,7 @@ export const TabBar: React.FC<TabBarProps> = ({ pane }) => {
               )}
               <button
                 type="button"
-                aria-label={dirty ? `Close ${tab.title} (unsaved changes)` : `Close ${tab.title}`}
+                aria-label={dirty ? `关闭 ${tab.title}（有未保存修改）` : `关闭 ${tab.title}`}
                 className={cx('db-tabbar__close', dirty && 'db-tabbar__close--dirty')}
                 onClick={(e) => {
                   e.stopPropagation();
@@ -151,7 +151,7 @@ export const TabBar: React.FC<TabBarProps> = ({ pane }) => {
             </div>
           );
         })}
-        <button type="button" className="db-tabbar__new" aria-label="New query" onClick={() => newTab()}>
+        <button type="button" className="db-tabbar__new" aria-label="新建查询" onClick={() => newTab()}>
           <Icon name="plus" />
         </button>
       </div>
@@ -161,31 +161,31 @@ export const TabBar: React.FC<TabBarProps> = ({ pane }) => {
           <Dropdown
             align="end"
             trigger={({ 'aria-expanded': expanded, 'aria-haspopup': haspopup }) => (
-              <button type="button" className="db-action" aria-label="Tab actions" aria-expanded={expanded} aria-haspopup={haspopup}>
+              <button type="button" className="db-action" aria-label="标签页操作" aria-expanded={expanded} aria-haspopup={haspopup}>
                 <Icon name="chevron-down" />
               </button>
             )}
           >
             <Menu>
-              <MenuItem icon="history" label="Switch to recent tab" shortcut="Ctrl+E" onSelect={openRecentTab} />
-              <MenuItem icon="chevron-left" label="Switch to left tab" onSelect={() => switchRelative(-1)} />
-              <MenuItem icon="chevron-right" label="Switch to right tab" onSelect={() => switchRelative(1)} />
+              <MenuItem icon="history" label="切换到最近标签页" shortcut="Ctrl+E" onSelect={openRecentTab} />
+              <MenuItem icon="chevron-left" label="切换到左侧标签页" onSelect={() => switchRelative(-1)} />
+              <MenuItem icon="chevron-right" label="切换到右侧标签页" onSelect={() => switchRelative(1)} />
               <MenuSeparator />
-              <MenuItem icon="close" label="Close all tabs" onSelect={closeAllTabs} />
+              <MenuItem icon="close" label="关闭全部标签页" onSelect={closeAllTabs} />
               <MenuItem
                 icon="close"
-                label="Close current tab"
+                label="关闭当前标签页"
                 shortcut="Ctrl+Alt+W"
                 disabled={!activeTabId}
                 onSelect={() => activeTabId && closeTab(activeTabId)}
               />
               <MenuSeparator />
               {splitTabId ? (
-                <MenuItem icon="split-vertical" label="Close split view" onSelect={() => setSplitTab(null)} />
+                <MenuItem icon="split-vertical" label="关闭分屏视图" onSelect={() => setSplitTab(null)} />
               ) : (
                 <>
-                  <MenuItem icon="split-vertical" label="Add split view" shortcut="Ctrl+Alt+\" onSelect={() => addSplit('horizontal')} />
-                  <MenuItem icon="split-horizontal" label="Add vertical split view" onSelect={() => addSplit('vertical')} />
+                  <MenuItem icon="split-vertical" label="左右分屏" shortcut="Ctrl+Alt+\" onSelect={() => addSplit('horizontal')} />
+                  <MenuItem icon="split-horizontal" label="上下分屏" onSelect={() => addSplit('vertical')} />
                 </>
               )}
             </Menu>

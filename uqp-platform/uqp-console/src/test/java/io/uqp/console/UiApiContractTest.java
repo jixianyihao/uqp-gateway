@@ -41,8 +41,8 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
- * Every API call the UI makes (in web/src/App.tsx and the modules it loads) must reach a route of the real console with the same method, and only
- * routes a console session may call: the pages work against the final API, never against an internal endpoint.
+ * Every governance API call in the unified SPA (uqp-sql-editor/src/pages/GovernancePortalPage.tsx and its imported
+ * governance modules) must reach a real session route of uqp-console with the same method, never an internal endpoint.
  */
 class UiApiContractTest
 {
@@ -83,12 +83,25 @@ class UiApiContractTest
 
     static Path uiSourceRoot()
     {
-        for (Path candidate : List.of(Path.of("web/src"), Path.of("uqp-console/web/src"))) {
+        for (Path candidate : List.of(
+                Path.of("../uqp-sql-editor/src"),
+                Path.of("uqp-sql-editor/src"),
+                Path.of("web/src"),
+                Path.of("uqp-console/web/src"))) {
             if (Files.isDirectory(candidate)) {
                 return candidate.toAbsolutePath().normalize();
             }
         }
-        throw new IllegalStateException("Cannot locate React web/src directory from " + Path.of("").toAbsolutePath());
+        throw new IllegalStateException("Cannot locate unified frontend src directory from " + Path.of("").toAbsolutePath());
+    }
+
+    static Path governanceEntry(Path src)
+    {
+        Path portal = src.resolve("pages/GovernancePortalPage.tsx").normalize();
+        if (Files.isRegularFile(portal)) {
+            return portal;
+        }
+        return src.resolve("App.tsx").normalize();
     }
 
     private static Path resolveModule(Path fromFile, String specifier)
@@ -116,13 +129,14 @@ class UiApiContractTest
     }
 
     /**
-     * The modules the UI can load: App.tsx and everything it imports, statically or as a lazy page.
+     * The governance modules the unified UI can load: GovernancePortalPage.tsx (or legacy App.tsx) and everything it imports,
+     * statically or as a lazy page.
      */
     static List<Path> uiModules(Path src)
             throws IOException
     {
         Set<Path> seen = new TreeSet<>();
-        Deque<Path> todo = new ArrayDeque<>(List.of(src.resolve("App.tsx").normalize()));
+        Deque<Path> todo = new ArrayDeque<>(List.of(governanceEntry(src)));
         while (!todo.isEmpty()) {
             Path file = todo.poll();
             if (!seen.add(file)) {
@@ -255,7 +269,8 @@ class UiApiContractTest
             assertEquals(200, send(client.getOrigin(), "GET", "/healthz").statusCode());
             // An anonymous caller reaches neither the API nor the internal endpoints.
             assertEquals("LOGIN_REQUIRED", Json.tryParse(send(client.getOrigin(), "GET", "/api/v1/tenants").body()).path("code").asText());
-            assertEquals("UNAUTHORIZED", Json.tryParse(send(client.getOrigin(), "GET", "/internal/v1/serving/snapshot").body()).path("code").asText());
+            assertEquals("UNAUTHORIZED", Json.tryParse(send(client.getOrigin(), "GET", "/internal/v1/workspace/identity/alice").body()).path("code").asText());
+            assertEquals("NOT_FOUND", Json.tryParse(send(client.getOrigin(), "GET", "/internal/v1/serving/snapshot").body()).path("code").asText());
         });
     }
 
@@ -264,16 +279,20 @@ class UiApiContractTest
             throws Exception
     {
         Path src = uiSourceRoot();
+        Path entry = governanceEntry(src);
         List<Path> modules = uiModules(src);
-        Matcher page = Pattern.compile("import\\('\\./(pages/[^']+)'\\)").matcher(Files.readString(src.resolve("App.tsx"), StandardCharsets.UTF_8));
+        Matcher page = Pattern.compile("import\\('(\\.\\./governance/pages/[^']+|\\./pages/[^']+)'\\)").matcher(Files.readString(entry, StandardCharsets.UTF_8));
         int pages = 0;
         while (page.find()) {
             pages++;
-            Path target = resolveModule(src.resolve("App.tsx"), "./" + page.group(1));
+            Path target = resolveModule(entry, page.group(1));
             assertTrue(modules.contains(target), page.group(1) + " is routed but not scanned");
         }
-        assertTrue(pages >= 18, "the console's pages are routed from App.tsx: " + pages);
-        assertTrue(modules.contains(src.resolve("components/FormFields.tsx").normalize()), "modules the pages import are scanned too");
+        assertTrue(pages >= 18, "the console's pages are routed from " + entry.getFileName() + ": " + pages);
+        Path formFields = Files.isDirectory(src.resolve("governance"))
+                ? src.resolve("governance/components/FormFields.tsx").normalize()
+                : src.resolve("components/FormFields.tsx").normalize();
+        assertTrue(modules.contains(formFields), "modules the pages import are scanned too");
     }
 
     @Test

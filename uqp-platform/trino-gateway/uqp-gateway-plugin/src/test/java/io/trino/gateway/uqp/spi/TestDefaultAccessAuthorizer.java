@@ -21,6 +21,7 @@ import io.trino.gateway.uqp.config.UqpModels.AccountType;
 import io.trino.gateway.uqp.config.UqpModels.AnalyticSnapshot;
 import io.trino.gateway.uqp.config.UqpModels.EnterpriseIdentity;
 import io.trino.gateway.uqp.config.UqpModels.TableAccess;
+import io.trino.gateway.uqp.config.UqpModels.TableGrantResult;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -38,6 +39,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
@@ -125,6 +127,31 @@ class TestDefaultAccessAuthorizer
     private EnterpriseIdentity resolve()
     {
         return authorizer.resolveIdentity("alice", AccountType.PERSON, "ADHOC");
+    }
+
+    @Test
+    void cachedResourceIdentityDoesNotExtendDataAccessWhenTheAuthorityIsOffline()
+            throws IOException
+    {
+        server.createContext("/authz/table-grants", exchange -> respond(exchange, 200, """
+                {"grants":[{"permissionName":"lake","schema":"sales","table":"orders","read":["r_vip"],"write":["r_admin"]}]}
+                """));
+        EnterpriseIdentity identity = resolve();
+        TableAccess read = new TableAccess("lake", "sales", "orders", false);
+        TableAccess write = new TableAccess("lake", "sales", "orders", true);
+        var decision = authorizer.authorizeTables(identity, List.of(read, write));
+        assertThat(decision.allowed()).isFalse();
+        assertThat(decision.deniedTables()).containsExactly("lake.sales.orders(WRITE)");
+        assertThat(decision.results()).containsExactly(
+                new TableGrantResult("lake.sales.orders", false, true, List.of("r_vip")),
+                new TableGrantResult("lake.sales.orders", true, false, List.of()));
+
+        rolesStatus.set(503);
+        advance(Duration.ofSeconds(61));
+        assertThat(resolve().dataRoles()).containsExactly("r_vip");
+        assertThatThrownBy(() -> authorizer.authorizeTables(identity, List.of(read))).isInstanceOf(IOException.class);
+        rolesStatus.set(200);
+        assertThat(authorizer.authorizeTables(identity, List.of(read)).allowed()).isTrue();
     }
 
     @Test

@@ -41,8 +41,38 @@ public record ConsoleConfig(
         Set<String> admins,
         ZoneOffset usageDayOffset,
         int configReloadSeconds,
-        boolean seedDemo)
+        boolean seedDemo,
+        Path sessionKeyFile)
 {
+    public ConsoleConfig(
+            int port,
+            String dbUrl,
+            String dbUser,
+            String dbPassword,
+            String trinoRgDbUrl,
+            String trinoRgDbUser,
+            String trinoRgDbPassword,
+            Path masterKeyDir,
+            Path signKeyDir,
+            String signKid,
+            Path tlsCertFile,
+            Path tlsKeyFile,
+            Path internalTokensDir,
+            String gatewayAnalyticUrl,
+            Path caCertFile,
+            String ssoIntrospectUrl,
+            String ssoAudience,
+            String hrUrl,
+            String authzUrl,
+            Set<String> admins,
+            ZoneOffset usageDayOffset,
+            int configReloadSeconds,
+            boolean seedDemo)
+    {
+        this(port, dbUrl, dbUser, dbPassword, trinoRgDbUrl, trinoRgDbUser, trinoRgDbPassword, masterKeyDir,
+                signKeyDir, signKid, tlsCertFile, tlsKeyFile, internalTokensDir, gatewayAnalyticUrl, caCertFile,
+                ssoIntrospectUrl, ssoAudience, hrUrl, authzUrl, admins, usageDayOffset, configReloadSeconds, seedDemo, null);
+    }
     public static ConsoleConfig fromEnv()
             throws IOException
     {
@@ -102,7 +132,8 @@ public record ConsoleConfig(
                 parseOffset(get(env, "UQP_USAGE_DAY_OFFSET", "+08:00")),
                 parseSeconds("UQP_CONFIG_RELOAD_SECONDS", get(env, "UQP_CONFIG_RELOAD_SECONDS", "30")),
                 // Demo records (test datasources, accounts, local Trino) only for the local deployment.
-                "true".equalsIgnoreCase(get(env, "UQP_SEED_DEMO", "false")));
+                "true".equalsIgnoreCase(get(env, "UQP_SEED_DEMO", "false")),
+                get(env, "UQP_SESSION_KEY_FILE", null) == null ? null : Path.of(get(env, "UQP_SESSION_KEY_FILE", "")));
     }
 
     /** Never prints the database passwords. */

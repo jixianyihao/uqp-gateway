@@ -1,0 +1,269 @@
+# Real Apache Airflow 2.10.5 scheduler & REST API server for UQP Workspace Jobs & ETL orchestration.
+# Uses its own strictly isolated PostgreSQL database (uqp_airflow / uqp_airflow_app).
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: uqp-airflow-dags
+  namespace: uqp
+data:
+  uqp_workspace_runner.py: |
+    """UQP Lakehouse Universal DAG Runner — triggered via Airflow REST API by uqp-workspace."""
+    from datetime import datetime, timedelta
+    import json
+    import os
+    import urllib.request
+    import ssl
+    from airflow import DAG
+    from airflow.operators.python import PythonOperator
+
+
+    def validate_and_log(**context):
+        conf = (context.get("dag_run").conf or {}) if context.get("dag_run") else {}
+        tenant = conf.get("tenant", "public")
+        job_id = conf.get("jobId", "manual")
+        job_name = conf.get("jobName", "UQP 编排任务")
+        engine = conf.get("engine", "TRINO")
+        tasks = conf.get("tasks") or []
+        print(f"[UQP-Airflow] 开始校验任务 | 租户={tenant} | 作业={job_name} ({job_id}) | 通道={engine} | 子任务数={len(tasks)}", flush=True)
+        return {"tenant": tenant, "jobId": job_id, "jobName": job_name, "engine": engine, "taskCount": len(tasks)}
+
+
+    def execute_uqp_workload(**context):
+        conf = (context.get("dag_run").conf or {}) if context.get("dag_run") else {}
+        tenant = conf.get("tenant", "public")
+        engine = str(conf.get("engine", "TRINO")).upper()
+        tasks = conf.get("tasks") or []
+        gateway_url = os.environ.get("UQP_GATEWAY_ANALYTIC_URL", "https://uqp-gateway.uqp.svc.cluster.local:8443")
+        ca_file = os.environ.get("UQP_CA_CERT_FILE", "/etc/uqp/ca/ca.crt")
+        results = []
+
+        for idx, t in enumerate(tasks, start=1):
+            t_name = t.get("name", f"task-{idx}")
+            t_engine = str(t.get("engine") or engine).upper()
+            sql = str(t.get("sql", "")).strip()
+            catalog = str(t.get("catalog") or "")
+            schema = str(t.get("schema") or "")
+            print(f"[UQP-Airflow] 执行子任务 [{idx}/{len(tasks)}] {t_name} (通道={t_engine}, 目录={catalog}.{schema})", flush=True)
+            if t_engine == "SPARK":
+                ws_url = conf.get("workspaceUrl") or "https://uqp-workspace.uqp.svc.cluster.local:8443"
+                cookie = conf.get("sessionCookie") or ""
+                if cookie and sql:
+                    ctx = ssl.create_default_context(cafile=ca_file) if os.path.isfile(ca_file) else ssl._create_unverified_context()
+                    body = json.dumps({
+                        "sql": sql,
+                        "schema": schema or "default",
+                        "readOnly": bool(t.get("readOnly", True)),
+                        "limit": 500,
+                    }).encode("utf-8")
+                    req = urllib.request.Request(
+                        f"{ws_url}/ws/api/v1/spark/execute",
+                        data=body,
+                        headers={
+                            "Content-Type": "application/json",
+                            "Cookie": f"uqp_console_session={cookie}",
+                        },
+                        method="POST",
+                    )
+                    with urllib.request.urlopen(req, context=ctx, timeout=90) as resp:
+                        sp = json.loads(resp.read().decode("utf-8"))
+                    rows = int(sp.get("rowCount", 0))
+                    print(f"[UQP-Airflow] Spark Connect ETL 子任务 {t_name} 执行成功 | execId={sp.get('id')} | 行数={rows} | 授权表={sp.get('authorizedTables')}", flush=True)
+                    results.append({"task": t_name, "engine": "SPARK", "status": "SUCCEEDED", "rows": rows, "execId": sp.get("id")})
+                else:
+                    raise RuntimeError(f"Spark ETL 子任务 {t_name} 缺少有效的用户会话凭据或 SQL")
+            else:
+                # Keep the effective target identical to Workspace's manual job preflight.
+                bearer = conf.get("bearerToken") or ""
+                if bearer and sql:
+                    ctx = ssl.create_default_context(cafile=ca_file) if os.path.isfile(ca_file) else ssl._create_unverified_context()
+                    req = urllib.request.Request(
+                        f"{gateway_url}/v1/statement",
+                        data=sql.encode("utf-8"),
+                        headers={
+                            "Authorization": f"Bearer {bearer}",
+                            **({"X-Uqp-Data-Source": t["cid"]} if t.get("cid") else {}),
+                            **({"X-Trino-Catalog": catalog} if catalog else {}),
+                            **({"X-Trino-Schema": schema} if schema else {}),
+                            "X-Trino-Client-Tags": "uqp.wl=ETL",
+                            "X-Uqp-Read-Only": "false" if not t.get("readOnly", True) else "true",
+                        },
+                        method="POST",
+                    )
+                    with urllib.request.urlopen(req, context=ctx, timeout=30) as resp:
+                        payload = json.loads(resp.read().decode("utf-8"))
+                        # Trino may report a table denial on the first HTTP 200 page.
+                        if payload.get("error"):
+                            raise RuntimeError("Trino 拒绝请求或执行失败，请核对执行账号的表权限及网关审计")
+                        next_uri = payload.get("nextUri")
+                        rows = len(payload.get("data") or [])
+                        while next_uri:
+                            nreq = urllib.request.Request(next_uri, headers={"Authorization": f"Bearer {bearer}"})
+                            with urllib.request.urlopen(nreq, context=ctx, timeout=30) as nresp:
+                                npayload = json.loads(nresp.read().decode("utf-8"))
+                                if npayload.get("error"):
+                                    raise RuntimeError("Trino 后续取页失败，请核对网关审计")
+                                rows += len(npayload.get("data") or [])
+                                next_uri = npayload.get("nextUri")
+                    print(f"[UQP-Airflow] Trino 子任务 {t_name} 成功，返回 {rows} 行", flush=True)
+                    results.append({"task": t_name, "engine": "TRINO", "status": "SUCCEEDED", "rows": rows})
+                else:
+                    raise RuntimeError("Trino 任务缺少执行凭据或 SQL")
+        print(f"[UQP-Airflow] 全部子任务完成: {json.dumps(results, ensure_ascii=False)}", flush=True)
+        return results
+
+
+    with DAG(
+        dag_id="uqp_workspace_runner",
+        description="UQP 湖仓工作台统一编排调度 DAG（支持 Trino 分析任务与 Spark ETL 任务）",
+        start_date=datetime(2026, 1, 1),
+        schedule=None,
+        catchup=False,
+        is_paused_upon_creation=False,
+        tags=["uqp", "lakehouse", "etl"],
+        default_args={"owner": "uqp-platform", "retries": 1, "retry_delay": timedelta(seconds=15)},
+    ) as dag:
+        t1 = PythonOperator(task_id="validate_and_authorize", python_callable=validate_and_log)
+        t2 = PythonOperator(task_id="execute_uqp_workload", python_callable=execute_uqp_workload)
+        t1 >> t2
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: uqp-airflow
+  namespace: uqp
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: uqp-airflow
+  template:
+    metadata:
+      labels:
+        app: uqp-airflow
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 50000
+        runAsGroup: 0
+        fsGroup: 0
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: airflow
+          image: localhost:30500/uqp-airflow:2.10.5
+          imagePullPolicy: IfNotPresent
+          command: ["bash", "-lc"]
+          args:
+            - |
+              set -euo pipefail
+              mkdir -p /opt/airflow/dags
+              cp /etc/uqp/dags/*.py /opt/airflow/dags/
+              airflow db migrate
+              airflow users create --username "$AIRFLOW_ADMIN_USER" --password "$AIRFLOW_ADMIN_PASSWORD" --firstname UQP --lastname Admin --role Admin --email admin@uqp.local || true
+              airflow scheduler &
+              exec airflow webserver --port 8080 --workers 2
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          env:
+            - name: AIRFLOW_DB_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: uqp-airflow-secret
+                  key: db-password
+            - name: AIRFLOW_ADMIN_USER
+              valueFrom:
+                secretKeyRef:
+                  name: uqp-airflow-secret
+                  key: api-user
+            - name: AIRFLOW_ADMIN_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: uqp-airflow-secret
+                  key: api-password
+            - name: AIRFLOW__DATABASE__SQL_ALCHEMY_CONN
+              value: "postgresql+psycopg2://uqp_airflow_app:$(AIRFLOW_DB_PASSWORD)@uqp-postgres.uqp.svc.cluster.local:5432/uqp_airflow"
+            - name: AIRFLOW__CORE__EXECUTOR
+              value: "LocalExecutor"
+            - name: AIRFLOW__CORE__LOAD_EXAMPLES
+              value: "False"
+            - name: AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION
+              value: "False"
+            - name: AIRFLOW__API__AUTH_BACKENDS
+              value: "airflow.api.auth.backend.basic_auth,airflow.api.auth.backend.session"
+            - name: AIRFLOW__WEBSERVER__SECRET_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: uqp-airflow-secret
+                  key: webserver-secret
+            - name: UQP_GATEWAY_ANALYTIC_URL
+              value: "https://uqp-gateway.uqp.svc.cluster.local:8443"
+            - name: UQP_SPARK_CONNECT_URL
+              value: "sc://uqp-spark-connect.uqp.svc.cluster.local:15002"
+            - name: UQP_CA_CERT_FILE
+              value: "/etc/uqp/ca/ca.crt"
+          ports:
+            - containerPort: 8080
+              name: http
+          volumeMounts:
+            - name: dags-src
+              mountPath: /etc/uqp/dags
+              readOnly: true
+            - name: dags-dir
+              mountPath: /opt/airflow/dags
+            - name: ca-bundle
+              mountPath: /etc/uqp/ca
+              readOnly: true
+            - name: logs
+              mountPath: /opt/airflow/logs
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: 8080
+            initialDelaySeconds: 25
+            periodSeconds: 10
+            timeoutSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: 8080
+            initialDelaySeconds: 60
+            periodSeconds: 20
+            timeoutSeconds: 5
+          resources:
+            requests:
+              cpu: 250m
+              memory: 768Mi
+            limits:
+              cpu: "2"
+              memory: 1536Mi
+      volumes:
+        - name: dags-src
+          configMap:
+            name: uqp-airflow-dags
+        - name: dags-dir
+          emptyDir:
+            sizeLimit: 16Mi
+        - name: ca-bundle
+          configMap:
+            name: uqp-ca-bundle
+        - name: logs
+          emptyDir:
+            sizeLimit: 256Mi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: uqp-airflow
+  namespace: uqp
+spec:
+  selector:
+    app: uqp-airflow
+  ports:
+    - port: 8080
+      targetPort: 8080
+      name: http

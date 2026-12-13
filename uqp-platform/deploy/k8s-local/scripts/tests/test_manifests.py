@@ -210,7 +210,7 @@ def test_gateways_roll_without_refusing_connections(name, deployment):
 
 def test_all_app_deployments_harden_service_account_and_secret_modes():
     deployments = [d for f in sorted(K8S.glob("apps/*.yaml")) for d in load(f"apps/{f.name}") if d["kind"] == "Deployment"]
-    assert len(deployments) == 9
+    assert len(deployments) == 10
     for d in deployments:
         name = d["metadata"]["name"]
         pod = d["spec"]["template"]["spec"]
@@ -273,7 +273,7 @@ def test_trino_runs_g1_under_its_cpu_limit():
 
 
 def test_jvm_dockerfiles_allow_java_tool_options_overrides():
-    for dockerfile in ("Dockerfile.gateway", "Dockerfile.adapter", "Dockerfile.console", "Dockerfile.meter"):
+    for dockerfile in ("Dockerfile.gateway", "Dockerfile.adapter", "Dockerfile.console", "Dockerfile.workspace", "Dockerfile.meter"):
         text = (K8S / "docker" / dockerfile).read_text(encoding="utf-8")
         entrypoint = re.search(r"^ENTRYPOINT (.*?\])\s*$", text.replace("\\\n", " "), re.M | re.S).group(1)
         args = json.loads(entrypoint)
@@ -326,3 +326,19 @@ def test_console_has_its_own_account_on_trino_rg():
     # The platform role (gateway and console config database) gets nothing on trino_rg.
     assert "GRANT ALL PRIVILEGES ON DATABASE uqp_gateway TO uqp_admin;" in script
     assert "REVOKE ALL ON DATABASE trino_rg FROM uqp_admin;" in script
+
+
+def test_workspace_isolates_db_secrets_and_internal_token_scope():
+    ws = one("apps/09-workspace.yaml", "Deployment", "uqp-workspace")
+    c = container(ws)
+    e = env(c)
+    assert e["UQP_WORKSPACE_DB_URL"]["value"].endswith("/uqp_workspace?sslmode=disable")
+    assert secret_ref(e["UQP_WORKSPACE_DB_USER"]) == ("uqp-workspace-db-secret", "user")
+    assert secret_ref(e["UQP_WORKSPACE_DB_PASSWORD"]) == ("uqp-workspace-db-secret", "password")
+    secret_vols = {v["secret"]["secretName"] for v in ws["spec"]["template"]["spec"]["volumes"] if "secret" in v}
+    assert "uqp-console-master-key" not in secret_vols
+    assert "uqp-console-sign-private" not in secret_vols
+    assert "uqp-postgres-secret" not in secret_vols
+    assert "uqp-console-trino-rg" not in secret_vols
+    token_mount = next(m for m in c["volumeMounts"] if m["name"] == "internal-tokens")
+    assert token_mount["subPath"] == "workspace"

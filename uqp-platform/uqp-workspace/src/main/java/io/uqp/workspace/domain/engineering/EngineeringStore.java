@@ -1,0 +1,479 @@
+package io.uqp.workspace.domain.engineering;
+
+import com.fasterxml.jackson.databind.JsonNode;
+import io.uqp.workspace.WorkspaceApiException;
+import io.uqp.workspace.WorkspaceJson;
+import io.uqp.workspace.auth.WorkspaceAuth.AuthenticatedUser;
+import io.uqp.workspace.support.JobAccess;
+import io.uqp.workspace.support.JobAccess.Action;
+import io.uqp.workspace.support.ResourceAclService;
+import org.jdbi.v3.core.Jdbi;
+
+import java.time.Instant;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Objects;
+
+import static io.uqp.workspace.support.StoreSupport.*;
+
+/**
+ * Tenant-isolated repository for Data Engineering assets: Jobs, Job Runs, Visual Data Prep Flows, and Ingestion Pipelines.
+ */
+public final class EngineeringStore
+{
+    private final Jdbi jdbi;
+    private final ResourceAclService acl;
+
+    public EngineeringStore(Jdbi jdbi)
+    {
+        this.jdbi = jdbi;
+        this.acl = new ResourceAclService(jdbi);
+    }
+
+    /* ==================== Jobs & Runs ==================== */
+
+    public List<Map<String, Object>> listJobs(AuthenticatedUser user)
+    {
+        return jdbi.withHandle(h -> JobAccess.jobs(h, user, " ORDER BY j.updated_at DESC, j.id DESC")
+                .mapToMap().map(EngineeringStore::jobRow).list());
+    }
+
+    public Map<String, Object> getJob(AuthenticatedUser user, String id, Action action)
+    {
+        return jdbi.withHandle(h -> jobRow(JobAccess.requireJob(h, user, id, action)));
+    }
+
+    public Map<String, Object> createJob(AuthenticatedUser user, JsonNode body)
+    {
+        String tenant = user.tenant();
+        String owner = user.account();
+        String name = requireName(body.path("name").asText(""), "作业名称");
+        String id = newId("job");
+        Instant now = Instant.now();
+        return jdbi.inTransaction(h -> {
+            h.createUpdate("""
+                            INSERT INTO ws_job (id, tenant, name, description, owner, schedule_cron, timezone, enabled, favorite, max_retries, timeout_sec, tags_json, tasks_json, created_at, updated_at)
+                            VALUES (:id, :t, :name, :desc, :owner, :cron, :tz, :en, :fav, :ret, :to, :tags, :tasks, :now, :now)
+                            """)
+                    .bind("id", id).bind("t", tenant).bind("name", name)
+                    .bind("desc", body.path("description").asText("")).bind("owner", owner)
+                    .bind("cron", body.path("scheduleCron").asText(""))
+                    .bind("tz", nonBlank(body.path("timezone").asText(""), "Asia/Shanghai"))
+                    .bind("en", body.path("enabled").asBoolean(true))
+                    .bind("fav", body.path("favorite").asBoolean(false))
+                    .bind("ret", clamp(body.path("maxRetries").asInt(0), 0, 5))
+                    .bind("to", clamp(body.path("timeoutSec").asInt(300), 10, 3600))
+                    .bind("tags", toJsonArray(body.get("tags")))
+                    .bind("tasks", toJsonArray(body.get("tasks")))
+                    .bind("now", ts(now)).execute();
+            return jobRow(JobAccess.requireJob(h, user, id, Action.EDIT));
+        });
+    }
+
+    public Map<String, Object> updateJob(AuthenticatedUser user, String id, JsonNode body)
+    {
+        String tenant = user.tenant();
+        Instant now = Instant.now();
+        return jdbi.inTransaction(h -> {
+            // If a referenced query has been removed or unshared, let the original owner
+            // replace the full definition without disclosing the old SQL or losing history.
+            Map<String, Object> existing = JobAccess.lockJob(h, user, id, Action.VIEW);
+            if (!Boolean.TRUE.equals(existing.get("edit_allowed"))
+                    && !(Boolean.TRUE.equals(existing.get("creator")) && body.path("tasks").isArray() && !body.path("tasks").isEmpty())) {
+                throw WorkspaceApiException.forbidden("JOB_FORBIDDEN", "无权修改作业或引用的查询已不可用");
+            }
+            h.createUpdate("""
+                            UPDATE ws_job SET
+                              name = COALESCE(:name, name),
+                              description = COALESCE(:desc, description),
+                              schedule_cron = COALESCE(:cron, schedule_cron),
+                              timezone = COALESCE(:tz, timezone),
+                              enabled = COALESCE(:en, enabled),
+                              favorite = COALESCE(:fav, favorite),
+                              max_retries = COALESCE(:ret, max_retries),
+                              timeout_sec = COALESCE(:to, timeout_sec),
+                              tags_json = COALESCE(:tags, tags_json),
+                              tasks_json = COALESCE(:tasks, tasks_json),
+                              updated_at = :now
+                            WHERE id = :id AND tenant = :t
+                            """)
+                    .bind("name", body.has("name") ? requireName(body.path("name").asText(""), "作业名称") : null)
+                    .bind("desc", body.has("description") ? body.path("description").asText("") : null)
+                    .bind("cron", body.has("scheduleCron") ? body.path("scheduleCron").asText("") : null)
+                    .bind("tz", body.has("timezone") ? body.path("timezone").asText("Asia/Shanghai") : null)
+                    .bind("en", body.has("enabled") ? body.path("enabled").asBoolean() : null)
+                    .bind("fav", body.has("favorite") ? body.path("favorite").asBoolean() : null)
+                    .bind("ret", body.has("maxRetries") ? clamp(body.path("maxRetries").asInt(0), 0, 5) : null)
+                    .bind("to", body.has("timeoutSec") ? clamp(body.path("timeoutSec").asInt(300), 10, 3600) : null)
+                    .bind("tags", body.has("tags") ? toJsonArray(body.get("tags")) : null)
+                    .bind("tasks", body.has("tasks") ? toJsonArray(body.get("tasks")) : null)
+                    .bind("now", ts(now)).bind("id", id).bind("t", tenant).execute();
+            return jobRow(JobAccess.requireJob(h, user, id, Action.EDIT));
+        });
+    }
+
+    public void deleteJob(AuthenticatedUser user, String id)
+    {
+        jdbi.useTransaction(h -> {
+            JobAccess.lockJob(h, user, id, Action.MANAGE);
+            h.createUpdate("DELETE FROM ws_acl WHERE tenant=:t AND resource_kind='job' AND resource_id=:id")
+                    .bind("t", user.tenant()).bind("id", id).execute();
+            h.createUpdate("DELETE FROM ws_job WHERE tenant=:t AND id=:id")
+                    .bind("t", user.tenant()).bind("id", id).execute();
+        });
+    }
+
+    String insertJobRunStart(AuthenticatedUser user, String jobId, Map<String, Object> prepared, String triggerType)
+    {
+        String tenant = user.tenant();
+        String runId = newId("run");
+        Instant now = Instant.now();
+        jdbi.useTransaction(h -> {
+            Map<String, Object> current = jobRow(JobAccess.lockJob(h, user, jobId, Action.RUN));
+            for (String field : List.of("tasks", "name", "projectId", "maxRetries", "timeoutSec", "canViewLogs")) {
+                if (!Objects.equals(current.get(field), prepared.get(field))) {
+                    throw new WorkspaceApiException(409, "JOB_CHANGED", "作业或授权已变化，请刷新后重新运行");
+                }
+            }
+            h.createUpdate("""
+                            INSERT INTO ws_job_run (id, job_id, job_name, tenant, trigger_type, triggered_by, status, started_at, task_results_json)
+                            VALUES (:id, :jid, :jname, :t, :tr, :by, 'RUNNING', :now, '[]')
+                            """)
+                    .bind("id", runId).bind("jid", jobId).bind("jname", current.get("name")).bind("t", tenant)
+                    .bind("tr", triggerType).bind("by", user.account()).bind("now", ts(now)).execute();
+            h.createUpdate("UPDATE ws_job SET last_run_status = 'RUNNING', last_run_at = :now WHERE id = :jid AND tenant = :t")
+                    .bind("now", ts(now)).bind("jid", jobId).bind("t", tenant).execute();
+        });
+        return runId;
+    }
+
+    void finishJobRun(String tenant, String jobId, String runId, String status, long durationMs,
+            List<Map<String, Object>> taskResults, String errorMessage)
+    {
+        Instant now = Instant.now();
+        jdbi.useTransaction(h -> {
+            h.createUpdate("""
+                            UPDATE ws_job_run SET status = :st, finished_at = :now, duration_ms = :dur,
+                                   task_results_json = :tr, error_message = :err
+                            WHERE id = :id AND tenant = :t AND job_id = :job
+                            """)
+                    .bind("job", jobId).bind("st", status).bind("now", ts(now)).bind("dur", Math.max(0L, durationMs))
+                    .bind("tr", WorkspaceJson.write(taskResults)).bind("err", errorMessage)
+                    .bind("id", runId).bind("t", tenant).execute();
+            h.createUpdate("UPDATE ws_job SET last_run_status = :st, last_run_at = :now, updated_at = :now WHERE id = :jid AND tenant = :t")
+                    .bind("st", status).bind("now", ts(now)).bind("jid", jobId).bind("t", tenant).execute();
+        });
+    }
+
+    public List<Map<String, Object>> listJobRuns(AuthenticatedUser user, String jobId, int limit)
+    {
+        return jdbi.withHandle(h -> {
+            boolean byJob = jobId != null && !jobId.isBlank();
+            if (byJob) {
+                JobAccess.requireJob(h, user, jobId, Action.VIEW);
+            }
+            var q = JobAccess.runs(h, user, (byJob ? " AND j.id=:job" : "")
+                    + " ORDER BY r.started_at DESC, r.id DESC LIMIT :lim").bind("lim", clamp(limit, 1, 200));
+            if (byJob) q.bind("job", jobId);
+            return q.mapToMap().map(EngineeringStore::jobRunRow).list();
+        });
+    }
+
+    public Map<String, Object> getJobRun(AuthenticatedUser user, String runId)
+    {
+        return jobRunRow(visibleRun(user, runId));
+    }
+
+    private Map<String, Object> visibleRun(AuthenticatedUser user, String runId)
+    {
+        return jdbi.withHandle(h -> JobAccess.runs(h, user, " AND r.id=:id").bind("id", runId)
+                .mapToMap().findOne().orElseThrow(() -> WorkspaceApiException.notFound("运行记录不存在或不可见")));
+    }
+
+    JsonNode logTasks(AuthenticatedUser user, String runId)
+    {
+        var row = visibleRun(user, runId);
+        if (!Boolean.TRUE.equals(row.get("log_allowed"))) {
+            throw WorkspaceApiException.forbidden("JOB_LOG_FORBIDDEN", "未获授权查看此作业的日志");
+        }
+        return taskResults(row);
+    }
+
+    private static JsonNode taskResults(Map<String, Object> row)
+    {
+        JsonNode tasks = WorkspaceJson.tryParse(str(row.get("task_results_json")));
+        return tasks != null && tasks.isArray() ? tasks : WorkspaceJson.MAPPER.createArrayNode();
+    }
+
+    /* ==================== Visual Data Prep ==================== */
+
+    public List<Map<String, Object>> listPrepFlows(String tenant)
+    {
+        return jdbi.withHandle(h -> h.createQuery("SELECT * FROM ws_prep_flow WHERE tenant = :t ORDER BY updated_at DESC")
+                .bind("t", tenant).mapToMap().list().stream().map(EngineeringStore::prepFlowRow).toList());
+    }
+
+    public Map<String, Object> getPrepFlow(String tenant, String id)
+    {
+        return jdbi.withHandle(h -> h.createQuery("SELECT * FROM ws_prep_flow WHERE id = :id AND tenant = :t")
+                .bind("id", id).bind("t", tenant).mapToMap().findOne().map(EngineeringStore::prepFlowRow)
+                .orElseThrow(() -> WorkspaceApiException.notFound("数据准备流不存在或不属于当前租户")));
+    }
+
+    public Map<String, Object> createPrepFlow(String tenant, String owner, JsonNode body, String compiledSql)
+    {
+        String name = requireName(body.path("name").asText(""), "数据准备流名称");
+        String id = newId("prep");
+        Instant now = Instant.now();
+        jdbi.useHandle(h -> h.createUpdate("""
+                        INSERT INTO ws_prep_flow (id, tenant, name, description, owner, domain, certified, deprecated, favorite,
+                                                  source_cid, source_engine, source_catalog, source_schema, source_table, steps_json, compiled_sql, created_at, updated_at)
+                        VALUES (:id, :t, :name, :desc, :owner, :dom, :cert, :dep, :fav, :cid, :eng, :cat, :sch, :tbl, :steps, :sql, :now, :now)
+                        """)
+                .bind("id", id).bind("t", tenant).bind("name", name)
+                .bind("desc", body.path("description").asText("")).bind("owner", owner)
+                .bind("dom", body.path("domain").asText(""))
+                .bind("cert", body.path("certified").asBoolean(false))
+                .bind("dep", body.path("deprecated").asBoolean(false))
+                .bind("fav", body.path("favorite").asBoolean(false))
+                .bind("cid", body.path("sourceCid").asText(""))
+                .bind("eng", nonBlank(body.path("sourceEngine").asText(""), "TRINO").toUpperCase())
+                .bind("cat", body.path("sourceCatalog").asText(""))
+                .bind("sch", body.path("sourceSchema").asText(""))
+                .bind("tbl", body.path("sourceTable").asText(""))
+                .bind("steps", toJsonArray(body.get("steps")))
+                .bind("sql", nonNull(compiledSql)).bind("now", ts(now)).execute());
+        return getPrepFlow(tenant, id);
+    }
+
+    public Map<String, Object> updatePrepFlow(String tenant, String id, JsonNode body, String compiledSql)
+    {
+        Instant now = Instant.now();
+        jdbi.useHandle(h -> {
+            requireExists(h, "ws_prep_flow", id, tenant, "数据准备流不存在或不属于当前租户");
+            h.createUpdate("""
+                            UPDATE ws_prep_flow SET
+                              name = COALESCE(:name, name),
+                              description = COALESCE(:desc, description),
+                              domain = COALESCE(:dom, domain),
+                              certified = COALESCE(:cert, certified),
+                              deprecated = COALESCE(:dep, deprecated),
+                              favorite = COALESCE(:fav, favorite),
+                              source_cid = COALESCE(:cid, source_cid),
+                              source_engine = COALESCE(:eng, source_engine),
+                              source_catalog = COALESCE(:cat, source_catalog),
+                              source_schema = COALESCE(:sch, source_schema),
+                              source_table = COALESCE(:tbl, source_table),
+                              steps_json = COALESCE(:steps, steps_json),
+                              compiled_sql = COALESCE(:sql, compiled_sql),
+                              updated_at = :now
+                            WHERE id = :id AND tenant = :t
+                            """)
+                    .bind("name", body.has("name") ? requireName(body.path("name").asText(""), "数据准备流名称") : null)
+                    .bind("desc", body.has("description") ? body.path("description").asText("") : null)
+                    .bind("dom", body.has("domain") ? body.path("domain").asText("") : null)
+                    .bind("cert", body.has("certified") ? body.path("certified").asBoolean() : null)
+                    .bind("dep", body.has("deprecated") ? body.path("deprecated").asBoolean() : null)
+                    .bind("fav", body.has("favorite") ? body.path("favorite").asBoolean() : null)
+                    .bind("cid", body.has("sourceCid") ? body.path("sourceCid").asText("") : null)
+                    .bind("eng", body.has("sourceEngine") ? body.path("sourceEngine").asText("TRINO").toUpperCase() : null)
+                    .bind("cat", body.has("sourceCatalog") ? body.path("sourceCatalog").asText("") : null)
+                    .bind("sch", body.has("sourceSchema") ? body.path("sourceSchema").asText("") : null)
+                    .bind("tbl", body.has("sourceTable") ? body.path("sourceTable").asText("") : null)
+                    .bind("steps", body.has("steps") ? toJsonArray(body.get("steps")) : null)
+                    .bind("sql", compiledSql)
+                    .bind("now", ts(now)).bind("id", id).bind("t", tenant).execute();
+        });
+        return getPrepFlow(tenant, id);
+    }
+
+    public void deletePrepFlow(String tenant, String id)
+    {
+        deleteById(jdbi, "ws_prep_flow", tenant, id, "数据准备流不存在或不属于当前租户");
+    }
+
+    /* ==================== Data Ingestion ==================== */
+
+    public List<Map<String, Object>> listIngestionPipelines(AuthenticatedUser user)
+    {
+        return acl.visible(user, "ingestion", jdbi.withHandle(h -> h.createQuery(
+                        "SELECT * FROM ws_ingestion_pipeline WHERE tenant = :t ORDER BY updated_at DESC")
+                .bind("t", user.tenant()).mapToMap().map(row -> ingestionRow(row, user.account())).list()));
+    }
+
+    public Map<String, Object> requirePipeline(AuthenticatedUser user, String id, String permission)
+    {
+        Map<String, Object> pipeline = getIngestionPipeline(user.tenant(), user.account(), id);
+        acl.requireAccess(user, "ingestion", id, permission);
+        return pipeline;
+    }
+
+    private Map<String, Object> getIngestionPipeline(String tenant, String account, String id)
+    {
+        return jdbi.withHandle(h -> h.createQuery("SELECT * FROM ws_ingestion_pipeline WHERE id = :id AND tenant = :t")
+                .bind("id", id).bind("t", tenant).mapToMap().findOne().map(row -> ingestionRow(row, account))
+                .orElseThrow(() -> WorkspaceApiException.notFound("数据接入管道不存在或不属于当前租户")));
+    }
+
+    public Map<String, Object> createIngestionPipeline(String tenant, String owner, JsonNode body)
+    {
+        String name = requireName(body.path("name").asText(""), "接入管道名称");
+        String id = newId("ing");
+        Instant now = Instant.now();
+        jdbi.useHandle(h -> h.createUpdate("""
+                        INSERT INTO ws_ingestion_pipeline (id, tenant, name, description, owner, connector_type, source_config_json,
+                                                           target_cid, target_engine, target_catalog, target_schema, target_table, schedule_cron, status, created_at, updated_at)
+                        VALUES (:id, :t, :name, :desc, :owner, :conn, :scfg, :tcid, :teng, :tcat, :tsch, :ttbl, :cron, 'READY', :now, :now)
+                        """)
+                .bind("id", id).bind("t", tenant).bind("name", name)
+                .bind("desc", body.path("description").asText("")).bind("owner", owner)
+                .bind("conn", nonBlank(body.path("connectorType").asText(""), "MYSQL_SYNC").toUpperCase())
+                .bind("scfg", toJsonObject(body.get("sourceConfig")))
+                .bind("tcid", body.path("targetCid").asText(""))
+                .bind("teng", nonBlank(body.path("targetEngine").asText(""), "TRINO").toUpperCase())
+                .bind("tcat", body.path("targetCatalog").asText(""))
+                .bind("tsch", body.path("targetSchema").asText(""))
+                .bind("ttbl", body.path("targetTable").asText(""))
+                .bind("cron", body.path("scheduleCron").asText(""))
+                .bind("now", ts(now)).execute());
+        return getIngestionPipeline(tenant, owner, id);
+    }
+
+    public Map<String, Object> updateIngestionProbeResult(AuthenticatedUser user, String id, String status, long rows, String message)
+    {
+        Map<String, Object> response = requirePipeline(user, id, "VIEWER");
+        Instant now = Instant.now();
+        jdbi.useHandle(h -> h.createUpdate("""
+                        UPDATE ws_ingestion_pipeline SET status = :st, last_run_at = :now, updated_at = :now
+                        WHERE id = :id AND tenant = :t
+                        """)
+                .bind("st", status).bind("now", ts(now)).bind("id", id).bind("t", user.tenant()).execute());
+        response.put("status", status);
+        response.put("lastRunAt", now);
+        response.put("updatedAt", now);
+        response.put("lastRows", rows);
+        response.put("lastMessage", message);
+        return response;
+    }
+
+    public void deleteIngestionPipeline(AuthenticatedUser user, String id)
+    {
+        requirePipeline(user, id, "OWNER");
+        deleteById(jdbi, "ws_ingestion_pipeline", user.tenant(), id, "数据接入管道不存在或不属于当前租户");
+    }
+
+    /* ==================== Row Mappers ==================== */
+
+    private static Map<String, Object> jobRow(Map<String, Object> r)
+    {
+        Map<String, Object> m = new LinkedHashMap<>();
+        m.put("id", r.get("id"));
+        m.put("tenantId", r.get("tenant"));
+        m.put("name", r.get("name"));
+        m.put("description", r.get("description"));
+        m.put("owner", r.get("owner"));
+        m.put("scheduleCron", r.get("schedule_cron"));
+        m.put("timezone", r.get("timezone"));
+        m.put("enabled", Boolean.TRUE.equals(r.get("enabled")));
+        m.put("favorite", Boolean.TRUE.equals(r.get("favorite")));
+        m.put("maxRetries", r.get("max_retries"));
+        m.put("timeoutSec", r.get("timeout_sec"));
+        m.put("tags", parseJsonOr(r.get("tags_json"), List.of()));
+        m.put("projectId", r.get("project_id"));
+        m.put("canEdit", r.get("edit_allowed"));
+        m.put("canRun", r.get("run_allowed"));
+        m.put("canViewLogs", r.get("log_allowed"));
+        m.put("canDelete", r.get("manage_allowed"));
+        m.put("canManageAcl", r.get("manage_allowed"));
+        m.put("canBindProject", r.get("creator"));
+        m.put("tasks", Boolean.TRUE.equals(r.get("edit_allowed")) ? parseJsonOr(r.get("tasks_json"), List.of()) : List.of());
+        m.put("lastRunStatus", r.get("last_run_status"));
+        m.put("lastRunAt", toInstant(r.get("last_run_at")));
+        m.put("createdAt", toInstant(r.get("created_at")));
+        m.put("updatedAt", toInstant(r.get("updated_at")));
+        return m;
+    }
+
+    private static Map<String, Object> jobRunRow(Map<String, Object> r)
+    {
+        Map<String, Object> m = new LinkedHashMap<>();
+        m.put("id", r.get("id"));
+        m.put("jobId", r.get("job_id"));
+        m.put("jobName", r.get("job_name"));
+        m.put("tenantId", r.get("tenant"));
+        m.put("triggerType", r.get("trigger_type"));
+        m.put("triggeredBy", r.get("triggered_by"));
+        m.put("status", r.get("status"));
+        m.put("startedAt", toInstant(r.get("started_at")));
+        m.put("finishedAt", toInstant(r.get("finished_at")));
+        m.put("durationMs", r.get("duration_ms"));
+        m.put("canRun", r.get("run_allowed"));
+        m.put("canViewLogs", r.get("log_allowed"));
+        // Historical JSON can contain raw Airflow output, URLs, SQL, table names and exceptions.
+        // Even a LOG grant must use the separate, re-authorized and redacted endpoint.
+        var summary = WorkspaceJson.MAPPER.createArrayNode();
+        boolean airflow = false;
+        for (JsonNode task : taskResults(r)) {
+            var node = summary.addObject();
+            for (String field : List.of("taskName", "engine", "scheduler", "channel", "status",
+                    "attempts", "durationMs", "rowCount", "airflowState")) {
+                if (task.path(field).isTextual() || task.path(field).isNumber()) node.set(field, task.get(field));
+            }
+            airflow |= !task.path("airflowRunId").asText("").isBlank() || !task.path("airflowLog").asText("").isBlank();
+        }
+        m.put("taskResults", summary);
+        m.put("hasAirflowLogs", airflow && Boolean.TRUE.equals(r.get("log_allowed")));
+        m.put("errorMessage", "FAILED".equals(r.get("status")) ? "作业执行失败，请联系作业负责人或查看授权日志" : null);
+        return m;
+    }
+
+    private static Map<String, Object> prepFlowRow(Map<String, Object> r)
+    {
+        Map<String, Object> m = new LinkedHashMap<>();
+        m.put("id", r.get("id"));
+        m.put("tenantId", r.get("tenant"));
+        m.put("name", r.get("name"));
+        m.put("description", r.get("description"));
+        m.put("owner", r.get("owner"));
+        m.put("domain", r.get("domain"));
+        m.put("certified", Boolean.TRUE.equals(r.get("certified")));
+        m.put("deprecated", Boolean.TRUE.equals(r.get("deprecated")));
+        m.put("favorite", Boolean.TRUE.equals(r.get("favorite")));
+        m.put("sourceCid", r.get("source_cid"));
+        m.put("sourceEngine", r.get("source_engine"));
+        m.put("sourceCatalog", r.get("source_catalog"));
+        m.put("sourceSchema", r.get("source_schema"));
+        m.put("sourceTable", r.get("source_table"));
+        m.put("steps", parseJsonOr(r.get("steps_json"), List.of()));
+        m.put("compiledSql", r.get("compiled_sql"));
+        m.put("createdAt", toInstant(r.get("created_at")));
+        m.put("updatedAt", toInstant(r.get("updated_at")));
+        return m;
+    }
+
+    private static Map<String, Object> ingestionRow(Map<String, Object> r, String account)
+    {
+        Map<String, Object> m = new LinkedHashMap<>();
+        m.put("id", r.get("id"));
+        m.put("tenantId", r.get("tenant"));
+        m.put("name", r.get("name"));
+        m.put("description", r.get("description"));
+        m.put("owner", r.get("owner"));
+        m.put("connectorType", r.get("connector_type"));
+        m.put("sourceConfig", account.equals(r.get("owner")) ? parseJsonOr(r.get("source_config_json"), Map.of()) : Map.of());
+        m.put("targetCid", r.get("target_cid"));
+        m.put("targetEngine", r.get("target_engine"));
+        m.put("targetCatalog", r.get("target_catalog"));
+        m.put("targetSchema", r.get("target_schema"));
+        m.put("targetTable", r.get("target_table"));
+        m.put("scheduleCron", r.get("schedule_cron"));
+        m.put("status", r.get("status"));
+        m.put("lastRunAt", toInstant(r.get("last_run_at")));
+        m.put("lastRows", null);
+        m.put("lastMessage", null);
+        m.put("createdAt", toInstant(r.get("created_at")));
+        m.put("updatedAt", toInstant(r.get("updated_at")));
+        return m;
+    }
+}

@@ -36,7 +36,6 @@ class HandlerRulesTest
         assertTrue(message.contains("分析入口"), message);
         assertTrue(message.contains("不再放行任何普通 token"), message);
         assertFalse(message.contains("放行所有来源"), "the old, wrong explanation is gone: " + message);
-        assertTrue(NetworkHandler.lastNetworkMessage("serving").contains("在线入口"));
     }
 
     @Test

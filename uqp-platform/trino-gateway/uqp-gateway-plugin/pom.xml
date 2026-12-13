@@ -23,6 +23,23 @@
         </dependency>
 
         <dependency>
+            <groupId>io.uqp</groupId>
+            <artifactId>uqp-authorization</artifactId>
+            <version>1.0.0-SNAPSHOT</version>
+            <!-- gateway-ha already provides Jackson and Caffeine on the gateway classpath. -->
+            <exclusions>
+                <exclusion>
+                    <groupId>com.fasterxml.jackson.core</groupId>
+                    <artifactId>jackson-databind</artifactId>
+                </exclusion>
+                <exclusion>
+                    <groupId>com.github.ben-manes.caffeine</groupId>
+                    <artifactId>caffeine</artifactId>
+                </exclusion>
+            </exclusions>
+        </dependency>
+
+        <dependency>
             <groupId>redis.clients</groupId>
             <artifactId>jedis</artifactId>
             <version>5.2.0</version>

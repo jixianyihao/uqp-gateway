@@ -4,33 +4,8 @@
 {{- if and .Values.namespace (ne .Values.namespace .Release.Namespace) -}}
   {{- fail "values.namespace must match the Helm release namespace (--namespace)" -}}
 {{- end -}}
-{{- $legacy := dict -}}
-{{- range $name := list "uqp-db-adapter-analytic" "uqp-db-adapter-serving" "uqp-spark-adapter" -}}
-  {{- with (lookup "apps/v1" "StatefulSet" $.Release.Namespace $name) -}}
-    {{- $_ := set $legacy $name true -}}
-    {{- if or (gt (int .spec.replicas) 0) (gt (int (.status | default dict).replicas) 0) -}}
-      {{- fail (printf "Drain Adapter queries, scale legacy StatefulSet %s to zero and wait for its Pods to exit before installing the Adapter Deployments." $name) -}}
-    {{- end -}}
-  {{- end -}}
-{{- end -}}
-{{- if $legacy -}}
-  {{- range (lookup "v1" "Pod" .Release.Namespace "").items -}}
-    {{- $pod := .metadata.name -}}
-    {{- range .metadata.ownerReferences -}}
-      {{- if and (eq .kind "StatefulSet") (hasKey $legacy .name) -}}
-        {{- fail (printf "Legacy Adapter Pod %s still exists. Wait for it to exit before installing the Adapter Deployments." $pod) -}}
-      {{- end -}}
-    {{- end -}}
-  {{- end -}}
-{{- end -}}
 {{- $core := .Files.Get "files/core.yaml" | replace "uqp-helm-namespace" .Release.Namespace | fromYaml -}}
 {{- $sentinel := .Values.redisSentinel | default dict -}}
-{{- $servingCache := .Values.servingSnapshotCache | default dict -}}
-{{- $servingCacheClaim := $servingCache.existingClaim | default "" -}}
-{{- $createServingCachePvc := and (not $servingCacheClaim) (ne $servingCache.enabled false) (or ($servingCache.enabled | default false) (hasKey $servingCache "storageClassName") (hasKey $servingCache "size") (hasKey $servingCache "accessModes")) -}}
-{{- if $createServingCachePvc -}}
-  {{- $servingCacheClaim = "uqp-gateway-serving-cache" -}}
-{{- end -}}
 {{- with $sentinel -}}
   {{- $hosts := dict -}}
   {{- range .nodes -}}
@@ -41,12 +16,10 @@
 {{- end -}}
 {{- $objects := required "the chart is missing its generated core resources" $core.resources -}}
 {{- $dedicated := .Values.dedicatedGateways | default (list) -}}
-{{- $dedAnalyticApps := list -}}
-{{- $dedServingApps := list -}}
-{{- $baseTemplates := dict "analytic" (dict) "serving" (dict) -}}
+{{- $baseAnalytic := dict -}}
 {{- if $dedicated -}}
   {{- $seenNames := dict -}}
-  {{- $seenTenantModes := dict -}}
+  {{- $seenTenants := dict -}}
   {{- range $gw := $dedicated -}}
     {{- if or (not $gw.name) (not (regexMatch "^[a-z0-9]([-a-z0-9]{0,30}[a-z0-9])?$" $gw.name)) -}}
       {{- fail (printf "dedicatedGateways entry has invalid name %q" ($gw.name | default "")) -}}
@@ -61,39 +34,29 @@
     {{- if or (not $gw.tenant) (eq $gw.tenant "public") (not (regexMatch "^[a-z0-9][a-z0-9_-]{0,31}$" $gw.tenant)) -}}
       {{- fail (printf "dedicatedGateways %q has invalid tenant %q" $gw.name ($gw.tenant | default "")) -}}
     {{- end -}}
-    {{- if and (ne $gw.mode "analytic") (ne $gw.mode "serving") -}}
-      {{- fail (printf "dedicatedGateways %q has invalid mode %q" $gw.name ($gw.mode | default "")) -}}
+    {{- if ne $gw.mode "analytic" -}}
+      {{- fail (printf "dedicatedGateways %q has invalid mode %q (only analytic is supported)" $gw.name ($gw.mode | default "")) -}}
     {{- end -}}
-    {{- $tmKey := printf "%s:%s" $gw.tenant $gw.mode -}}
-    {{- if hasKey $seenTenantModes $tmKey -}}
-      {{- fail (printf "duplicate dedicatedGateways tenant and mode %q" $tmKey) -}}
+    {{- if hasKey $seenTenants $gw.tenant -}}
+      {{- fail (printf "duplicate dedicatedGateways tenant %q" $gw.tenant) -}}
     {{- end -}}
-    {{- $_ = set $seenTenantModes $tmKey true -}}
+    {{- $_ = set $seenTenants $gw.tenant true -}}
     {{- if and (hasKey $gw "replicas") (lt (int $gw.replicas) 1) -}}
       {{- fail (printf "dedicatedGateways %q replicas must be at least 1" $gw.name) -}}
-    {{- end -}}
-    {{- $fullName := printf "uqp-gateway-%s" $gw.name -}}
-    {{- if eq $gw.mode "analytic" -}}
-      {{- $dedAnalyticApps = append $dedAnalyticApps $fullName -}}
-    {{- else -}}
-      {{- $dedServingApps = append $dedServingApps $fullName -}}
     {{- end -}}
   {{- end -}}
   {{- range $obj := $objects -}}
     {{- $k := $obj.kind -}}
     {{- $n := $obj.metadata.name -}}
     {{- if or (and (eq $k "ConfigMap") (eq $n "uqp-gateway-analytic-config")) (and (ne $k "ConfigMap") (eq $n "uqp-gateway")) -}}
-      {{- $_ := set (index $baseTemplates "analytic") $k (deepCopy $obj) -}}
-    {{- else if or (and (eq $k "ConfigMap") (eq $n "uqp-gateway-serving-config")) (and (ne $k "ConfigMap") (eq $n "uqp-gateway-serving")) -}}
-      {{- $_ := set (index $baseTemplates "serving") $k (deepCopy $obj) -}}
+      {{- $_ := set $baseAnalytic $k (deepCopy $obj) -}}
     {{- end -}}
   {{- end -}}
 {{- end -}}
 {{- $configs := dict -}}
 {{- range $obj := $objects -}}
   {{- if eq $obj.kind "ConfigMap" -}}
-    {{- $mode := trimSuffix "-config" (trimPrefix "uqp-gateway-" $obj.metadata.name) -}}
-    {{- $proxies := get $.Values.trustedProxyCidrs $mode | default (list) -}}
+    {{- $proxies := get ($.Values.trustedProxyCidrs | default dict) "analytic" | default (list) -}}
     {{- range $proxies -}}{{ include "uqp.checkProxyNetwork" . }}{{- end -}}
     {{- $line := "" -}}
     {{- if $proxies -}}
@@ -103,8 +66,7 @@
     {{- $replicaAck := ternary "  uqp.redis.require-replica-ack: 'true'\n" "" ($.Values.redisRequireReplicaAck | default false) -}}
     {{- $config = replace "@@UQP_REDIS_REPLICA_ACK@@\n" $replicaAck $config -}}
     {{- $_ := set $obj.data "config.yaml" $config -}}
-    {{- $gateway := ternary "uqp-gateway-serving" "uqp-gateway" (eq $mode "serving") -}}
-    {{- $_ = set $configs $gateway (sha256sum $config) -}}
+    {{- $_ = set $configs "uqp-gateway" (sha256sum $config) -}}
   {{- end -}}
 {{- end -}}
 {{- range $obj := $objects -}}
@@ -124,46 +86,10 @@
         {{- $meta := $obj.spec.template.metadata -}}
         {{- $_ = set $meta "annotations" (merge (dict "checksum/uqp-gateway-config" (index $configs $name)) ($meta.annotations | default dict)) -}}
       {{- end -}}
-      {{- if and $servingCacheClaim (eq $name "uqp-gateway-serving") -}}
-        {{- $vols := list -}}
-        {{- range $v := $pod.volumes -}}
-          {{- if eq $v.name "snapshot-cache" -}}
-            {{- $vols = append $vols (dict "name" "snapshot-cache" "persistentVolumeClaim" (dict "claimName" $servingCacheClaim)) -}}
-          {{- else -}}
-            {{- $vols = append $vols $v -}}
-          {{- end -}}
-        {{- end -}}
-        {{- $_ := set $pod "volumes" $vols -}}
-      {{- end -}}
       {{- with $.Values.imagePullSecrets -}}
         {{- $refs := list -}}
         {{- range . -}}{{- $refs = append $refs (dict "name" .) -}}{{- end -}}
         {{- $_ = set $pod "imagePullSecrets" $refs -}}
-      {{- end -}}
-    {{- else if eq $obj.kind "NetworkPolicy" -}}
-      {{- $extraApps := list -}}
-      {{- $targetPort := 0 -}}
-      {{- if and $dedAnalyticApps (has $name (list "uqp-sql-parser" "uqp-db-adapter-analytic" "uqp-spark-adapter")) -}}
-        {{- $extraApps = $dedAnalyticApps -}}
-        {{- $targetPort = ternary 8090 8080 (eq $name "uqp-sql-parser") -}}
-      {{- else if and $dedServingApps (has $name (list "uqp-console" "uqp-db-adapter-serving")) -}}
-        {{- $extraApps = $dedServingApps -}}
-        {{- $targetPort = ternary 8443 8080 (eq $name "uqp-console") -}}
-      {{- end -}}
-      {{- if $extraApps -}}
-        {{- range $rule := $obj.spec.ingress -}}
-          {{- $matched := false -}}
-          {{- range $p := $rule.ports -}}
-            {{- if eq (int $p.port) $targetPort -}}{{- $matched = true -}}{{- end -}}
-          {{- end -}}
-          {{- if $matched -}}
-            {{- $from := $rule.from | default (list) -}}
-            {{- range $app := $extraApps -}}
-              {{- $from = append $from (dict "podSelector" (dict "matchLabels" (dict "app" $app))) -}}
-            {{- end -}}
-            {{- $_ := set $rule "from" $from -}}
-          {{- end -}}
-        {{- end -}}
       {{- end -}}
     {{- end }}
 ---
@@ -171,7 +97,6 @@
   {{- end }}
 {{- end }}
 {{- range $gw := $dedicated -}}
-  {{- $mode := $gw.mode -}}
   {{- $tenant := $gw.tenant -}}
   {{- $fullName := printf "uqp-gateway-%s" $gw.name -}}
   {{- $cmName := printf "%s-config" $fullName -}}
@@ -179,13 +104,12 @@
   {{- if hasKey $gw "replicas" -}}
     {{- $gwReplicas = int $gw.replicas -}}
   {{- end -}}
-  {{- $modeTemplates := index $baseTemplates $mode -}}
-  {{- $gwLabels := dict "app" $fullName "uqp.io/gateway-mode" $mode "uqp.io/owner-tenant" $tenant -}}
-  {{- $cm := deepCopy (index $modeTemplates "ConfigMap") -}}
+  {{- $gwLabels := dict "app" $fullName "uqp.io/gateway-mode" "analytic" "uqp.io/owner-tenant" $tenant -}}
+  {{- $cm := deepCopy (index $baseAnalytic "ConfigMap") -}}
   {{- $_ := set $cm.metadata "name" $cmName -}}
   {{- $_ = set $cm.metadata "namespace" $.Release.Namespace -}}
   {{- $_ = set $cm.metadata "labels" (mergeOverwrite (deepCopy ($cm.metadata.labels | default dict)) (deepCopy $gwLabels)) -}}
-  {{- $proxies := get ($.Values.trustedProxyCidrs | default dict) $mode | default (list) -}}
+  {{- $proxies := get ($.Values.trustedProxyCidrs | default dict) "analytic" | default (list) -}}
   {{- if hasKey $gw "trustedProxyCidrs" -}}
     {{- $proxies = $gw.trustedProxyCidrs | default (list) -}}
   {{- end -}}
@@ -197,21 +121,18 @@
   {{- $config := get $cm.data "config.yaml" | replace "@@UQP_TRUSTED_PROXIES@@\n" $line -}}
   {{- $replicaAck := ternary "  uqp.redis.require-replica-ack: 'true'\n" "" ($.Values.redisRequireReplicaAck | default false) -}}
   {{- $config = replace "@@UQP_REDIS_REPLICA_ACK@@\n" $replicaAck $config -}}
-  {{- $modeLine := printf "  uqp.mode: %s\n" $mode -}}
+  {{- $modeLine := "  uqp.mode: analytic\n" -}}
   {{- if not (contains $modeLine $config) -}}
     {{- fail (printf "failed to inject uqp.owner-tenant into dedicated gateway %q config: missing %q" $gw.name $modeLine) -}}
   {{- end -}}
   {{- $ownerLine := printf "  uqp.owner-tenant: %s\n" (quote $tenant) -}}
   {{- $config = replace $modeLine (printf "%s%s" $modeLine $ownerLine) $config -}}
-  {{- if not (contains $ownerLine $config) -}}
-    {{- fail (printf "failed to inject uqp.owner-tenant into dedicated gateway %q config" $gw.name) -}}
-  {{- end -}}
   {{- $_ = set $cm.data "config.yaml" $config -}}
   {{- $cmHash := sha256sum $config }}
 ---
 {{ toYaml $cm }}
   {{- if ge $gwReplicas 2 -}}
-    {{- $pdb := deepCopy (index $modeTemplates "PodDisruptionBudget") -}}
+    {{- $pdb := deepCopy (index $baseAnalytic "PodDisruptionBudget") -}}
     {{- $_ := set $pdb.metadata "name" $fullName -}}
     {{- $_ = set $pdb.metadata "namespace" $.Release.Namespace -}}
     {{- $_ = set $pdb.metadata "labels" (mergeOverwrite (deepCopy ($pdb.metadata.labels | default dict)) (deepCopy $gwLabels)) -}}
@@ -219,7 +140,7 @@
 ---
 {{ toYaml $pdb }}
   {{- end -}}
-  {{- $deploy := deepCopy (index $modeTemplates "Deployment") -}}
+  {{- $deploy := deepCopy (index $baseAnalytic "Deployment") -}}
   {{- $_ = set $deploy.metadata "name" $fullName -}}
   {{- $_ = set $deploy.metadata "namespace" $.Release.Namespace -}}
   {{- $_ = set $deploy.metadata "labels" (mergeOverwrite (deepCopy ($deploy.metadata.labels | default dict)) (deepCopy $gwLabels)) -}}
@@ -263,14 +184,14 @@
   {{- end }}
 ---
 {{ toYaml $deploy }}
-  {{- $svc := deepCopy (index $modeTemplates "Service") -}}
+  {{- $svc := deepCopy (index $baseAnalytic "Service") -}}
   {{- $_ = set $svc.metadata "name" $fullName -}}
   {{- $_ = set $svc.metadata "namespace" $.Release.Namespace -}}
   {{- $_ = set $svc.metadata "labels" (mergeOverwrite (deepCopy ($svc.metadata.labels | default dict)) (deepCopy $gwLabels)) -}}
   {{- $_ = set $svc.spec.selector "app" $fullName }}
 ---
 {{ toYaml $svc }}
-  {{- $np := deepCopy (index $modeTemplates "NetworkPolicy") -}}
+  {{- $np := deepCopy (index $baseAnalytic "NetworkPolicy") -}}
   {{- $_ = set $np.metadata "name" $fullName -}}
   {{- $_ = set $np.metadata "namespace" $.Release.Namespace -}}
   {{- $_ = set $np.metadata "labels" (mergeOverwrite (deepCopy ($np.metadata.labels | default dict)) (deepCopy $gwLabels)) -}}
@@ -294,26 +215,3 @@
 ---
 {{ toYaml $np }}
 {{- end -}}
-{{- if $createServingCachePvc }}
----
-apiVersion: v1
-kind: PersistentVolumeClaim
-metadata:
-  name: {{ $servingCacheClaim | quote }}
-  namespace: {{ .Release.Namespace | quote }}
-  labels:
-    app: uqp-gateway-serving
-    app.kubernetes.io/name: uqp-gateway-serving
-    app.kubernetes.io/instance: {{ .Release.Name | quote }}
-spec:
-  accessModes:
-    {{- range ($servingCache.accessModes | default (list "ReadWriteMany")) }}
-    - {{ . | quote }}
-    {{- end }}
-  {{- if $servingCache.storageClassName }}
-  storageClassName: {{ $servingCache.storageClassName | quote }}
-  {{- end }}
-  resources:
-    requests:
-      storage: {{ $servingCache.size | default "64Mi" | quote }}
-{{- end }}

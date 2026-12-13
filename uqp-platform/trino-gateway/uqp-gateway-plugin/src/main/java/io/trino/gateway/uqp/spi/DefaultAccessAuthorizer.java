@@ -28,8 +28,8 @@ import io.trino.gateway.uqp.config.UqpModels.EnterpriseIdentity;
 import io.trino.gateway.uqp.config.UqpModels.ServiceAccountMeta;
 import io.trino.gateway.uqp.config.UqpModels.TableAccess;
 import io.trino.gateway.uqp.config.UqpModels.TableGrantResult;
-import io.trino.gateway.uqp.config.UqpModels.TableId;
 import io.trino.gateway.uqp.spi.UqpSpis.AccessAuthorizer;
+import io.uqp.authorization.TableAuthorizer;
 
 import java.io.IOException;
 import java.net.URI;
@@ -40,8 +40,6 @@ import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.ArrayList;
-import java.util.HashMap;
-import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -62,15 +60,9 @@ public class DefaultAccessAuthorizer
     private final UqpConfig config;
     private final UqpAnalyticConfigStore configStore;
     private final HttpClient hrClient;
-    private final HttpClient authzClient;
+    private final TableAuthorizer tableAuthorizer;
     private final Cache<String, CachedIdentity> identityCache;
     private final Cache<String, EnterpriseIdentity> lastGoodIdentity;
-    private final Cache<String, Set<String>> rolesCache;
-    private final Cache<TableId, TableGrantEntry> tableGrantCache;
-
-    private record TableGrantEntry(Set<String> readRoles, Set<String> writeRoles) {}
-
-    private static final TableGrantEntry NO_GRANT = new TableGrantEntry(Set.of(), Set.of());
 
     private record CachedIdentity(EnterpriseIdentity identity, boolean complete) {}
 
@@ -84,7 +76,9 @@ public class DefaultAccessAuthorizer
         this.config = requireNonNull(config, "config is null");
         this.configStore = requireNonNull(configStore, "configStore is null");
         this.hrClient = HttpClient.newBuilder().connectTimeout(config.hrTimeout()).build();
-        this.authzClient = HttpClient.newBuilder().connectTimeout(config.authzTimeout()).build();
+        this.tableAuthorizer = new TableAuthorizer(
+                HttpClient.newBuilder().connectTimeout(config.authzTimeout()).build(),
+                config.authzUrl(), config.authzTimeout(), config.authzCacheSize(), ticker::read);
         this.identityCache = Caffeine.newBuilder()
                 .ticker(ticker)
                 .maximumSize(config.identityCacheSize())
@@ -94,16 +88,6 @@ public class DefaultAccessAuthorizer
                 .ticker(ticker)
                 .maximumSize(config.identityCacheSize())
                 .expireAfterWrite(LAST_GOOD_IDENTITY_TTL)
-                .build();
-        this.rolesCache = Caffeine.newBuilder()
-                .ticker(ticker)
-                .maximumSize(config.authzCacheSize())
-                .expireAfterWrite(Duration.ofSeconds(60))
-                .build();
-        this.tableGrantCache = Caffeine.newBuilder()
-                .ticker(ticker)
-                .maximumSize(config.authzCacheSize())
-                .expireAfterWrite(Duration.ofSeconds(60))
                 .build();
     }
 
@@ -123,7 +107,7 @@ public class DefaultAccessAuthorizer
         boolean complete = true;
         Set<String> roles;
         try {
-            roles = fetchDataRoles(account);
+            roles = tableAuthorizer.roles(account);
         }
         catch (IOException | RuntimeException e) {
             log.warn("Role lookup failed for %s: %s", account, e.getMessage());
@@ -196,122 +180,22 @@ public class DefaultAccessAuthorizer
     public AuthzDecision authorizeTables(EnterpriseIdentity identity, List<TableAccess> tables)
             throws IOException
     {
-        if (tables.isEmpty()) {
-            return new AuthzDecision(true, List.of(), List.of());
-        }
-        Set<String> userRoles = fetchDataRoles(identity.account());
-        List<TableAccess> missing = new ArrayList<>();
-        Map<TableId, TableGrantEntry> grantMap = new HashMap<>();
-
-        for (TableAccess ta : tables) {
-            TableId key = ta.tableId();
-            TableGrantEntry entry = tableGrantCache.getIfPresent(key);
-            if (entry != null) {
-                grantMap.put(key, entry);
-            }
-            else {
-                missing.add(ta);
-            }
-        }
-        if (!missing.isEmpty()) {
-            Map<TableId, TableGrantEntry> fetched = fetchTableGrants(missing);
-            for (TableAccess access : missing) {
-                TableId key = access.tableId();
-                TableGrantEntry entry = fetched.get(key);
-                if (entry != null) {
-                    tableGrantCache.put(key, entry);
-                    grantMap.put(key, entry);
-                }
-            }
-        }
-
-        List<TableGrantResult> results = new ArrayList<>();
+        // Identity can outlive a data grant. Only use the account for authorization.
+        List<TableAuthorizer.Access> accesses = tables.stream()
+                .map(t -> new TableAuthorizer.Access(t.permissionName(), t.schema(), t.table(), t.write()))
+                .toList();
+        List<TableAuthorizer.Decision> decisions = tableAuthorizer.authorize(identity.account(), accesses);
+        List<TableGrantResult> results = new ArrayList<>(tables.size());
         List<String> denied = new ArrayList<>();
-        for (TableAccess ta : tables) {
-            TableId key = ta.tableId();
-            TableGrantEntry entry = grantMap.getOrDefault(key, NO_GRANT);
-            Set<String> requiredRoles = ta.write() ? entry.writeRoles() : entry.readRoles();
-            List<String> matched = userRoles.stream().filter(requiredRoles::contains).sorted().toList();
-            boolean ok = !matched.isEmpty();
-            results.add(new TableGrantResult(key.fullName(), ta.write(), ok, matched));
-            if (!ok) {
-                denied.add(key.fullName() + "(" + (ta.write() ? "WRITE" : "READ") + ")");
+        for (int i = 0; i < tables.size(); i++) {
+            TableAccess table = tables.get(i);
+            TableAuthorizer.Decision decision = decisions.get(i);
+            String name = table.tableId().fullName();
+            results.add(new TableGrantResult(name, table.write(), decision.allowed(), decision.matchedRoles()));
+            if (!decision.allowed()) {
+                denied.add(name + "(" + (table.write() ? "WRITE" : "READ") + ")");
             }
         }
         return new AuthzDecision(denied.isEmpty(), results, denied);
     }
-
-    private Set<String> fetchDataRoles(String account)
-            throws IOException
-    {
-        Set<String> cached = rolesCache.getIfPresent(account);
-        if (cached != null) {
-            return cached;
-        }
-        if (config.authzUrl().isBlank()) {
-            throw new IOException("Authz URL is not configured");
-        }
-        String url = config.authzUrl().replaceAll("/+$", "") + "/accounts/" + URLEncoder.encode(account, StandardCharsets.UTF_8) + "/data-roles";
-        HttpRequest req = HttpRequest.newBuilder(URI.create(url)).timeout(config.authzTimeout()).GET().build();
-        try {
-            HttpResponse<String> resp = authzClient.send(req, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
-            if (resp.statusCode() != 200) {
-                throw new IOException("Authz data-roles returned HTTP " + resp.statusCode());
-            }
-            JsonNode root = MAPPER.readTree(resp.body());
-            Set<String> roles = new HashSet<>();
-            root.path("roles").forEach(r -> roles.add(r.asText()));
-            Set<String> immutable = Set.copyOf(roles);
-            rolesCache.put(account, immutable);
-            return immutable;
-        }
-        catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-            throw new IOException("Authz data-roles interrupted", e);
-        }
-    }
-
-    private Map<TableId, TableGrantEntry> fetchTableGrants(List<TableAccess> tables)
-            throws IOException
-    {
-        if (config.authzUrl().isBlank()) {
-            throw new IOException("Authz URL is not configured");
-        }
-        List<Map<String, String>> reqTables = tables.stream()
-                .map(t -> Map.of("permissionName", t.permissionName(), "schema", t.schema(), "table", t.table()))
-                .toList();
-        String body = MAPPER.writeValueAsString(Map.of("tables", reqTables));
-        String url = config.authzUrl().replaceAll("/+$", "") + "/table-grants";
-        HttpRequest req = HttpRequest.newBuilder(URI.create(url))
-                .timeout(config.authzTimeout())
-                .header("Content-Type", "application/json")
-                .POST(HttpRequest.BodyPublishers.ofString(body, StandardCharsets.UTF_8))
-                .build();
-        try {
-            HttpResponse<String> resp = authzClient.send(req, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
-            if (resp.statusCode() != 200) {
-                throw new IOException("Authz table-grants returned HTTP " + resp.statusCode());
-            }
-            JsonNode root = MAPPER.readTree(resp.body());
-            Map<TableId, TableGrantEntry> out = new HashMap<>();
-            for (JsonNode g : root.path("grants")) {
-                if (!g.path("permissionName").isTextual() || !g.path("schema").isTextual() || !g.path("table").isTextual()) {
-                    continue;
-                }
-                TableId key = new TableId(g.get("permissionName").textValue(), g.get("schema").textValue(), g.get("table").textValue());
-                Set<String> read = new HashSet<>();
-                g.path("read").forEach(n -> read.add(n.asText()));
-                Set<String> write = new HashSet<>();
-                g.path("write").forEach(n -> write.add(n.asText()));
-                out.merge(key, new TableGrantEntry(Set.copyOf(read), Set.copyOf(write)),
-                        (first, duplicate) -> first.equals(duplicate) ? first : NO_GRANT);
-            }
-            return out;
-        }
-        catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-            throw new IOException("Authz table-grants interrupted", e);
-        }
-    }
-
 }

@@ -57,7 +57,7 @@ export const SearchInput: React.FC<SearchInputProps> = ({ value, onChange, short
         <button
           type="button"
           className="db-action db-action--small"
-          aria-label="Clear search"
+          aria-label="清空搜索"
           onClick={() => {
             onChange('');
             onClear?.();
@@ -117,9 +117,6 @@ export const Select: React.FC<SelectProps> = ({ options, size = 'medium', placeh
         </option>
       ))}
     </select>
-    <span className="db-select-wrap__chevron">
-      <Icon name="chevron-down" />
-    </span>
   </div>
 );
 

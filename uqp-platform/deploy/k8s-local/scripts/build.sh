@@ -10,7 +10,7 @@ usage() {
 说明:
   - Maven 在 uqp-maven-builder:25 容器里构建：源码用 tar 拷进容器自己的文件系统（跳过 target、.generated），
     依赖缓存放在 Docker 卷 uqp-m2-cache，只把最终 jar 拷出到 uqp-platform/target/image-context。
-  - 网关从 uqp-platform/trino-gateway 独立构建 gateway-ha 和 uqp-gateway-plugin，跳过上游网页界面；
+  - 网关从 uqp-platform/trino-gateway 构建 gateway-ha、uqp-gateway-plugin 和公共库 uqp-authorization，跳过上游网页界面；
     网关镜像带 Prometheus JMX 代理（9404 端口，配置见 docker/gateway-jmx-exporter.yaml）。
   - 默认跑单元测试；网关只跑平台自己的测试（uqp-gateway-plugin 和扩展点契约测试）。
   - bd-cli 把平台内部 CA（.generated/ca.crt，公开的证书）打进 jar 作为内置信任；缺少时先生成。
@@ -18,7 +18,7 @@ usage() {
 
 选项:
   --only <list>        只构建指定组件（逗号分隔，可重复），可选:
-                       gateway, adapter, console, meter, client, parser
+                       gateway, console, workspace, meter, client
   --skip-tests         跳过单元测试
   --tag <tag>          镜像标签（默认当前时间 yyyyMMdd-HHmmss）
   --builder <image>    Maven 构建镜像（默认 uqp-maven-builder:25）
@@ -27,7 +27,7 @@ usage() {
 
 示例:
   ./build.sh
-  ./build.sh --only gateway,adapter --skip-tests
+  ./build.sh --only gateway,workspace --skip-tests
 EOF
 }
 
@@ -79,11 +79,10 @@ detect_python() {
 component_image() {
   case "$1" in
     gateway) printf 'uqp-gateway' ;;
-    adapter) printf 'uqp-adapter' ;;
     console) printf 'uqp-console' ;;
+    workspace) printf 'uqp-workspace' ;;
     meter) printf 'uqp-usage-meter' ;;
     client) printf 'uqp-client' ;;
-    parser) printf 'uqp-sql-parser' ;;
     *) return 1 ;;
   esac
 }
@@ -91,11 +90,10 @@ component_image() {
 component_dockerfile() {
   case "$1" in
     gateway) printf 'Dockerfile.gateway' ;;
-    adapter) printf 'Dockerfile.adapter' ;;
     console) printf 'Dockerfile.console' ;;
+    workspace) printf 'Dockerfile.workspace' ;;
     meter) printf 'Dockerfile.meter' ;;
     client) printf 'Dockerfile.client' ;;
-    parser) printf '' ;;
     *) return 1 ;;
   esac
 }
@@ -103,18 +101,17 @@ component_dockerfile() {
 component_module() {
   case "$1" in
     gateway) printf '' ;;
-    adapter) printf 'uqp-adapter' ;;
     console) printf 'uqp-console' ;;
+    workspace) printf 'uqp-workspace' ;;
     meter) printf 'uqp-usage-meter' ;;
     client) printf 'bd-cli' ;;
-    parser) printf '' ;;
     *) return 1 ;;
   esac
 }
 
 is_valid_component() {
   case "$1" in
-    gateway|adapter|console|meter|client|parser) return 0 ;;
+    gateway|console|workspace|meter|client) return 0 ;;
     *) return 1 ;;
   esac
 }
@@ -126,7 +123,7 @@ append_only_items() {
   IFS=',' read -r -a parts <<< "$raw"
   local item existing dup
   for item in "${parts[@]}"; do
-    is_valid_component "$item" || die "未知组件 '$item'（可选: gateway, adapter, console, meter, client, parser）" 2
+    is_valid_component "$item" || die "未知组件 '$item'（可选: gateway, console, workspace, meter, client）" 2
     dup=0
     for existing in "${ONLY[@]+"${ONLY[@]}"}"; do
       if [[ "$existing" == "$item" ]]; then
@@ -205,7 +202,7 @@ while (($# > 0)); do
 done
 
 if ((!ONLY_SET)); then
-  ONLY=(gateway adapter console meter client parser)
+  ONLY=(gateway console workspace meter client)
 fi
 ((${#ONLY[@]} > 0)) || die "--only 不能为空" 2
 [[ -n "$TAG" ]] || die "--tag 不能为空" 2
@@ -224,12 +221,13 @@ TAG_FILE="$K8S/.generated/image-tags.json"
 CA_FILE="$K8S/.generated/ca.crt"
 HOST_UID="$(id -u)"
 HOST_GID="$(id -g)"
-# Extra tar exclusions are passed as positional arguments to the builder shell.
-SOURCE_COPY='set -e; mkdir -p /b; tar -C /src --exclude=target --exclude=.generated --exclude=node_modules --exclude=__pycache__ "$@" -cf - . | tar -C /b -xf -; cd /b'
+# The builder receives tar options and platform-relative source paths as positional arguments.
+SOURCE_COPY='set -e; mkdir -p /b; tar -C /src --exclude=target --exclude=.generated --exclude=node_modules --exclude=__pycache__ -cf - "$@" | tar -C /b -xf -; cd /b'
 
 MODULES=()
 HAS_BD_CLI=0
 HAS_CONSOLE=0
+HAS_WORKSPACE=0
 HAS_GATEWAY=0
 for name in "${ONLY[@]}"; do
   if [[ "$name" == "gateway" ]]; then
@@ -243,6 +241,8 @@ for name in "${ONLY[@]}"; do
       HAS_BD_CLI=1
     elif [[ "$mod" == "uqp-console" ]]; then
       HAS_CONSOLE=1
+    elif [[ "$mod" == "uqp-workspace" ]]; then
+      HAS_WORKSPACE=1
     fi
   fi
 done
@@ -257,20 +257,27 @@ if [[ -e "$IMAGE_CONTEXT" ]] && ! rm -rf "$IMAGE_CONTEXT" 2>/dev/null; then
 fi
 mkdir -p "$IMAGE_CONTEXT"
 
-if ((HAS_CONSOLE)) && [[ -f "$PLATFORM/uqp-console/web/package.json" ]]; then
-  write_step "构建控制台前端（React + TSX + Vite）"
+if ((HAS_CONSOLE || HAS_WORKSPACE)) && [[ -f "$PLATFORM/uqp-sql-editor/package.json" ]]; then
+  write_step "构建统一湖仓工作台与治理前端（单源码 uqp-sql-editor）"
   if command -v pnpm >/dev/null 2>&1; then
-    if [[ ! -d "$PLATFORM/uqp-console/web/node_modules" ]]; then
-      pnpm --dir "$PLATFORM/uqp-console/web" install --frozen-lockfile
+    if [[ ! -d "$PLATFORM/uqp-sql-editor/node_modules" ]]; then
+      pnpm --dir "$PLATFORM/uqp-sql-editor" install --frozen-lockfile
     fi
-    pnpm --dir "$PLATFORM/uqp-console/web" run build
+    if ((HAS_WORKSPACE)); then
+      VITE_PLANE="workspace" VITE_BASE="./" VITE_OUT_DIR="$PLATFORM/uqp-workspace/src/main/resources/ui" pnpm --dir "$PLATFORM/uqp-sql-editor" run build
+    fi
+    if ((HAS_CONSOLE)); then
+      VITE_PLANE="console" VITE_BASE="/ui/" VITE_OUT_DIR="$PLATFORM/uqp-console/src/main/resources/ui" pnpm --dir "$PLATFORM/uqp-sql-editor" run build
+    fi
   elif command -v npm >/dev/null 2>&1; then
-    if [[ ! -d "$PLATFORM/uqp-console/web/node_modules" ]]; then
-      npm --prefix "$PLATFORM/uqp-console/web" install
+    if ((HAS_WORKSPACE)); then
+      VITE_PLANE="workspace" VITE_BASE="./" VITE_OUT_DIR="$PLATFORM/uqp-workspace/src/main/resources/ui" npm --prefix "$PLATFORM/uqp-sql-editor" run build
     fi
-    npm --prefix "$PLATFORM/uqp-console/web" run build
+    if ((HAS_CONSOLE)); then
+      VITE_PLANE="console" VITE_BASE="/ui/" VITE_OUT_DIR="$PLATFORM/uqp-console/src/main/resources/ui" npm --prefix "$PLATFORM/uqp-sql-editor" run build
+    fi
   else
-    die "构建控制台前端需要 pnpm 或 npm，请先安装 Node.js"
+    die "构建统一前端需要 pnpm 或 npm，请先安装 Node.js"
   fi
 fi
 
@@ -297,17 +304,17 @@ if ((${#MODULES[@]} > 0)); then
   modules_csv="$(join_by ',' "${MODULES[@]}")"
   copy_cmd="$(join_by ' && ' "${copy_cmds[@]}")"
   mvn_script="${SOURCE_COPY}; mvn -B -T 1 -pl ${modules_csv} -am package ${tests_flag} ${ca_property}; ${copy_cmd}; chown -R ${HOST_UID}:${HOST_GID} /out"
-  docker run --rm "${mounts[@]}" "$BUILDER" sh -c "$mvn_script" sh --exclude=./trino-gateway
+  docker run --rm "${mounts[@]}" "$BUILDER" sh -c "$mvn_script" sh --exclude=./trino-gateway .
 fi
 
 if ((HAS_GATEWAY)); then
-  write_step "Maven 构建网关（gateway-ha + uqp-gateway-plugin）"
+  write_step "Maven 构建网关（uqp-authorization + gateway-ha + uqp-gateway-plugin）"
   # Only the platform's own tests: the plugin's and the fork's extension-point contract tests (upstream's
   # need Docker for Testcontainers).
   if ((SKIP_TESTS)); then
     gw_tests="-DskipTests"
   else
-    gw_tests="-Dtest='io/trino/gateway/uqp/**,io/trino/gateway/proxyserver/extension/**' -Dsurefire.failIfNoSpecifiedTests=false"
+    gw_tests="-Dtest='io/uqp/authorization/**,io/trino/gateway/uqp/**,io/trino/gateway/proxyserver/extension/**' -Dsurefire.failIfNoSpecifiedTests=false"
   fi
   gw_copy='mkdir -p /out/gateway-ha/target /out/uqp-gateway-plugin/target && cp gateway-ha/target/gateway-ha-23-SNAPSHOT-jar-with-dependencies.jar /out/gateway-ha/target/ && cp -r uqp-gateway-plugin/target/uqp-gateway-plugin-23-SNAPSHOT.jar uqp-gateway-plugin/target/plugin-libs /out/uqp-gateway-plugin/target/'
   # skip.installnodepnpm / skip.pnpm: the upstream web UI is switched off (HLD 3.3), so Node.js is not needed.
@@ -316,8 +323,8 @@ if ((HAS_GATEWAY)); then
   # plugin-libs copy runs through it.
   airbase='-Dair.check.skip-all=true -Dair.check.skip-dependency=false -Dair.check.fail-dependency=false'
   # The source export has no .git directory after the move to the monorepo.
-  gw_script="${SOURCE_COPY}; mvn -B -T 1 -pl uqp-gateway-plugin -am package -Dmaven.gitcommitid.skip=true -Dskip.installnodepnpm -Dskip.pnpm ${airbase} ${gw_tests}; ${gw_copy}; chown -R ${HOST_UID}:${HOST_GID} /out"
-  docker run --rm -v "${M2_VOLUME}:/root/.m2" -v "${GATEWAY_DIR}:/src:ro" -v "${IMAGE_CONTEXT}:/out" "$BUILDER" sh -c "$gw_script"
+  gw_script="${SOURCE_COPY}; cd trino-gateway; mvn -B -T 1 -pl uqp-gateway-plugin -am package -Dmaven.gitcommitid.skip=true -Dskip.installnodepnpm -Dskip.pnpm ${airbase} ${gw_tests}; test -s uqp-gateway-plugin/target/plugin-libs/uqp-authorization-1.0.0-SNAPSHOT.jar; ${gw_copy}; chown -R ${HOST_UID}:${HOST_GID} /out"
+  docker run --rm -v "${M2_VOLUME}:/root/.m2" -v "${PLATFORM}:/src:ro" -v "${IMAGE_CONTEXT}:/out" "$BUILDER" sh -c "$gw_script" sh pom.xml uqp-authorization trino-gateway
   cp "$DOCKER_DIR/gateway-jmx-exporter.yaml" "$IMAGE_CONTEXT/"
 fi
 
@@ -326,11 +333,7 @@ for name in "${ONLY[@]}"; do
   dockerfile="$(component_dockerfile "$name")"
   ref="${image}:${TAG}"
   write_step "构建镜像 $ref"
-  if [[ -n "$dockerfile" ]]; then
-    docker build -q -t "$ref" -f "$DOCKER_DIR/$dockerfile" "$IMAGE_CONTEXT"
-  else
-    docker build -q -t "$ref" "$PLATFORM/uqp-sql-parser"
-  fi
+  docker build -q -t "$ref" -f "$DOCKER_DIR/$dockerfile" "$IMAGE_CONTEXT"
 done
 
 BUILT_IMAGES=()

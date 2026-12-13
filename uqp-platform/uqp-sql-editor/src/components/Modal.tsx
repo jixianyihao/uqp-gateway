@@ -1,21 +1,18 @@
 import React, { useEffect, useRef } from 'react';
 import { createPortal } from 'react-dom';
 import { IconButton } from './Button';
+import { registerEscapeDismiss } from './escapeStack';
 
 const cx = (...parts: Array<string | false | null | undefined>) => parts.filter(Boolean).join(' ');
 
 function useDismiss(open: boolean, onClose: () => void, overlayRef: React.RefObject<HTMLDivElement | null>) {
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
+
   useEffect(() => {
     if (!open) return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        e.stopPropagation();
-        onClose();
-      }
-    };
-    document.addEventListener('keydown', onKeyDown, true);
-    return () => document.removeEventListener('keydown', onKeyDown, true);
-  }, [open, onClose]);
+    return registerEscapeDismiss(() => onCloseRef.current());
+  }, [open]);
 
   useEffect(() => {
     if (!open) return;
@@ -78,7 +75,7 @@ export const Modal: React.FC<ModalProps> = ({
         {(title || !hideClose) && (
           <div className="db-modal__header">
             <div className="db-modal__title">{title}</div>
-            {!hideClose && <IconButton icon="close" label="Close" onClick={onClose} />}
+            {!hideClose && <IconButton icon="close" label="关闭" onClick={onClose} />}
           </div>
         )}
         <div className={cx('db-modal__body', bodyClassName)}>{children}</div>
@@ -117,7 +114,7 @@ export const Drawer: React.FC<DrawerProps> = ({ open, onClose, title, children, 
       <div role="dialog" aria-modal="true" className={cx('db-drawer', className)} style={{ width }}>
         <div className="db-drawer__header">
           <div className="db-modal__title">{title}</div>
-          <IconButton icon="close" label="Close" onClick={onClose} />
+          <IconButton icon="close" label="关闭" onClick={onClose} />
         </div>
         <div className="db-drawer__body">{children}</div>
         {footer ? <div className="db-drawer__footer">{footer}</div> : null}

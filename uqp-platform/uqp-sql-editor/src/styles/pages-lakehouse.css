@@ -3,11 +3,12 @@
 /* ---------- 表格容器（窄屏横向滚动而不是撑破页面） ---------- */
 
 .db-table-scroll { width: 100%; overflow-x: auto; }
-.db-table-scroll > .db-table { min-width: 880px; }
-.db-table-scroll--wide > .db-table { min-width: 1040px; }
+.db-table-scroll > .db-table { min-width: 760px; }
+.db-table-scroll--wide > .db-table { min-width: 960px; }
 
 .db-table th.db-rowactions,
 .db-table td.db-rowactions { width: 44px; text-align: right; padding-left: 0; padding-right: 4px; }
+.db-table .db-rowactions.db-query-actions { display: table-cell; width: 134px; white-space: nowrap; padding-left: 8px; }
 
 /* 行操作列固定在右侧，横向滚动时仍然可点。 */
 .db-table-scroll .db-table th.db-rowactions,
@@ -163,3 +164,322 @@
 
 /* 标签页放在 .db-tabsline 里时，去掉 .db-tabs 自带的下边框和左右内边距，避免出现双线。 */
 .db-tabsline > .db-tabs { height: 40px; padding: 0; border-bottom: 0; }
+
+
+/* ==================== V2 Full Lakehouse Platform Layouts ==================== */
+
+.lh-kpi-strip {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+  gap: 12px;
+  margin-bottom: 16px;
+}
+
+.lh-kpi-card {
+  padding: 12px 14px;
+  border: 1px solid var(--db-border-base);
+  border-radius: var(--db-radius-md);
+  background: var(--db-surface-base);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.lh-kpi-card__label {
+  font-size: 12px;
+  color: var(--db-text-subtle);
+}
+
+.lh-kpi-card__value {
+  font-size: 22px;
+  font-weight: var(--db-font-weight-semibold);
+  color: var(--db-text-base);
+  line-height: 28px;
+}
+
+.lh-kpi-card__sub {
+  font-size: 11px;
+  color: var(--db-text-subtle);
+}
+
+.lh-filterbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 14px;
+}
+
+.lh-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 28px;
+  padding: 0 10px;
+  border-radius: 14px;
+  border: 1px solid var(--db-border-base);
+  background: var(--db-surface-base);
+  color: var(--db-text-secondary);
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.lh-chip:hover {
+  border-color: var(--db-accent-border);
+  color: var(--db-text-base);
+}
+
+.lh-chip--active {
+  border-color: var(--db-accent-border);
+  background: var(--db-accent-surface-subtle);
+  color: var(--db-accent-text);
+  font-weight: var(--db-font-weight-semibold);
+}
+
+.lh-card-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(300px, 1fr));
+  gap: 14px;
+}
+
+.lh-card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 16px;
+  border: 1px solid var(--db-border-base);
+  border-radius: var(--db-radius-md);
+  background: var(--db-surface-base);
+  transition: border-color 120ms ease, box-shadow 120ms ease;
+}
+
+.lh-card:hover {
+  border-color: var(--db-accent-border);
+  box-shadow: 0 2px 10px rgba(17, 24, 39, 0.05);
+}
+
+.lh-card__head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.lh-card__title {
+  font-size: 14px;
+  font-weight: var(--db-font-weight-semibold);
+  color: var(--db-text-base);
+  line-height: 20px;
+}
+
+.lh-card__desc {
+  font-size: 12.5px;
+  color: var(--db-text-secondary);
+  line-height: 18px;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+.lh-card__foot {
+  margin-top: auto;
+  padding-top: 8px;
+  border-top: 1px solid var(--db-border-subtle);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--db-text-subtle);
+}
+
+/* 12-column Dashboard BI Canvas */
+.lh-dash-grid {
+  display: grid;
+  grid-template-columns: repeat(12, minmax(0, 1fr));
+  gap: 14px;
+}
+
+.lh-widget {
+  display: flex;
+  flex-direction: column;
+  border: 1px solid var(--db-border-base);
+  border-radius: var(--db-radius-md);
+  background: var(--db-surface-base);
+  min-height: 240px;
+  overflow: hidden;
+}
+
+.lh-widget__head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 10px 12px;
+  border-bottom: 1px solid var(--db-border-subtle);
+  background: var(--db-surface-subtle);
+}
+
+.lh-widget__body {
+  flex: 1 1 auto;
+  padding: 12px;
+  min-height: 180px;
+  display: flex;
+  flex-direction: column;
+  overflow: auto;
+}
+
+.lh-kpi-big {
+  font-size: 34px;
+  font-weight: 700;
+  color: var(--db-accent-text);
+  line-height: 44px;
+  margin: auto 0;
+}
+
+/* Interactive Notebook Cells */
+.lh-nb-list {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.lh-nb-cell {
+  border: 1px solid var(--db-border-base);
+  border-radius: var(--db-radius-md);
+  background: var(--db-surface-base);
+  overflow: hidden;
+}
+
+.lh-nb-cell__head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 8px 12px;
+  background: var(--db-surface-subtle);
+  border-bottom: 1px solid var(--db-border-subtle);
+}
+
+.lh-nb-cell__head .db-select {
+  height: 28px;
+  line-height: 26px;
+  font-size: 12px;
+}
+
+.lh-nb-cell__editor {
+  width: 100%;
+  min-height: 96px;
+  padding: 10px 12px;
+  border: 0;
+  outline: none;
+  resize: vertical;
+  font-family: var(--db-mono);
+  font-size: 12.5px;
+  line-height: 19px;
+  background: var(--db-surface-base);
+  color: var(--db-text-base);
+}
+
+.lh-nb-cell__output {
+  border-top: 1px solid var(--db-border-subtle);
+  padding: 10px 12px;
+  background: var(--db-surface-subtle);
+}
+
+/* Split Workbench (Genie / Playground / Visual Prep / Experiments) */
+.lh-split {
+  display: grid;
+  grid-template-columns: 300px minmax(0, 1fr);
+  gap: 16px;
+  min-height: 540px;
+}
+
+.lh-split--wide-left {
+  grid-template-columns: 360px minmax(0, 1fr);
+}
+
+.lh-pane {
+  border: 1px solid var(--db-border-base);
+  border-radius: var(--db-radius-md);
+  background: var(--db-surface-base);
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  overflow: hidden;
+}
+
+.lh-pane__head {
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--db-border-subtle);
+  background: var(--db-surface-subtle);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-weight: var(--db-font-weight-semibold);
+}
+
+.lh-pane__body {
+  padding: 14px;
+  overflow: auto;
+  flex: 1 1 auto;
+}
+
+.lh-chat-msg {
+  padding: 12px 14px;
+  border-radius: var(--db-radius-md);
+  border: 1px solid var(--db-border-subtle);
+  background: var(--db-surface-subtle);
+  margin-bottom: 12px;
+}
+
+.lh-chat-msg--user {
+  background: var(--db-accent-surface-subtle);
+  border-color: var(--db-accent-border);
+}
+
+.lh-step-card {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 12px;
+  border: 1px solid var(--db-border-base);
+  border-radius: var(--db-radius-sm);
+  background: var(--db-surface-subtle);
+  margin-bottom: 8px;
+}
+
+.lh-histogram-box {
+  padding: 12px 16px;
+  border: 1px solid var(--db-border-base);
+  border-radius: var(--db-radius-md);
+  background: var(--db-surface-base);
+  margin-bottom: 16px;
+}
+
+.lh-md-preview {
+  font-size: 13.5px;
+  line-height: 1.65;
+  color: var(--db-text-base);
+  white-space: pre-wrap;
+}
+
+.lh-domain-strip {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 14px;
+}
+
+@media (max-width: 1024px) {
+  .lh-split,
+  .lh-split--wide-left {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+.db-job-grant { flex-wrap: wrap; }
+.db-job-grant .db-select-wrap { width: auto; min-width: 100px; }

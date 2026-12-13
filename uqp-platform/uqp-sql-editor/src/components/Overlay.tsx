@@ -1,5 +1,6 @@
 import React, { createContext, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
+import { registerEscapeDismiss } from './escapeStack';
 
 /** 把内容渲染到 body，避免被父级 overflow 裁剪。 */
 export const Portal: React.FC<{ children: React.ReactNode; container?: Element | null }> = ({
@@ -33,8 +34,8 @@ export function computePosition(
   const side = opts.side ?? 'bottom';
   const align = opts.align ?? 'start';
   const offset = opts.offset ?? 4;
-  let top = 0;
-  let left = 0;
+  let top: number;
+  let left: number;
 
   if (side === 'bottom' || side === 'top') {
     top = side === 'bottom' ? anchor.bottom + offset : anchor.top - offset - panel.height;
@@ -161,7 +162,7 @@ export const Popover: React.FC<PopoverProps> = ({
       window.removeEventListener('scroll', onScrollOrResize, true);
       ro?.disconnect();
     };
-  }, [open, reposition, children]);
+  }, [open, reposition]);
 
   useEffect(() => {
     if (!open || !parent) return;
@@ -169,6 +170,14 @@ export const Popover: React.FC<PopoverProps> = ({
     if (!node) return;
     return parent.registerChild(node);
   }, [open, parent]);
+
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
+
+  useEffect(() => {
+    if (!open || !closeOnEscape) return;
+    return registerEscapeDismiss(() => onCloseRef.current?.());
+  }, [open, closeOnEscape]);
 
   useEffect(() => {
     if (!open) return;
@@ -183,19 +192,11 @@ export const Popover: React.FC<PopoverProps> = ({
       if (childNodes.some((el) => el.contains(target))) return;
       onClose?.();
     };
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (closeOnEscape && e.key === 'Escape') {
-        e.stopPropagation();
-        onClose?.();
-      }
-    };
     document.addEventListener('pointerdown', onPointerDown, true);
-    document.addEventListener('keydown', onKeyDown, true);
     return () => {
       document.removeEventListener('pointerdown', onPointerDown, true);
-      document.removeEventListener('keydown', onKeyDown, true);
     };
-  }, [open, closeOnOutside, closeOnEscape, anchor, ignore, onClose, childNodes]);
+  }, [open, closeOnOutside, anchor, ignore, onClose, childNodes]);
 
   if (!open) return null;
 

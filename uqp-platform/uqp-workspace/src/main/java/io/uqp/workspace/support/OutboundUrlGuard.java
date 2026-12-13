@@ -1,0 +1,154 @@
+package io.uqp.workspace.support;
+
+import io.uqp.workspace.WorkspaceApiException;
+
+import java.net.Inet4Address;
+import java.net.Inet6Address;
+import java.net.InetAddress;
+import java.net.URI;
+import java.net.UnknownHostException;
+import java.util.Locale;
+import java.util.Set;
+
+/**
+ * Production outbound HTTP SSRF guard with DNS resolution and RFC1918/loopback/link-local/CGNAT/ULA blocking.
+ * Private targets are blocked with HTTP 400 {@code SSRF_BLOCKED} unless explicitly allowed via {@code UQP_OUTBOUND_ALLOWLIST}.
+ */
+public final class OutboundUrlGuard
+{
+    private static volatile Set<String> configuredAllowlist = Set.of();
+
+    private OutboundUrlGuard() {}
+
+    public static void configureAllowlist(Set<String> allowlist)
+    {
+        configuredAllowlist = allowlist == null ? Set.of() : Set.copyOf(allowlist);
+    }
+
+    public static URI validate(String rawUrl)
+    {
+        return validate(rawUrl, configuredAllowlist);
+    }
+
+    public static URI validate(String rawUrl, Set<String> allowlist)
+    {
+        if (rawUrl == null || rawUrl.isBlank()) {
+            throw WorkspaceApiException.badRequest("INVALID_URL", "外部服务地址不能为空");
+        }
+        URI uri;
+        try {
+            uri = URI.create(rawUrl.trim());
+        }
+        catch (IllegalArgumentException e) {
+            throw WorkspaceApiException.badRequest("INVALID_URL", "服务地址格式不合法：" + e.getMessage());
+        }
+        String scheme = uri.getScheme() == null ? "" : uri.getScheme().toLowerCase(Locale.ROOT);
+        if (!"http".equals(scheme) && !"https".equals(scheme)) {
+            throw WorkspaceApiException.badRequest("SSRF_BLOCKED", "仅允许 http 或 https 协议地址");
+        }
+        String host = uri.getHost();
+        if (host == null || host.isBlank()) {
+            throw WorkspaceApiException.badRequest("INVALID_URL", "服务地址缺少有效主机名");
+        }
+        String lowerHost = host.toLowerCase(Locale.ROOT);
+        if (lowerHost.startsWith("[") && lowerHost.endsWith("]")) {
+            lowerHost = lowerHost.substring(1, lowerHost.length() - 1);
+        }
+        // Cloud metadata endpoints are ALWAYS forbidden regardless of allowlist
+        if (lowerHost.equals("metadata.google.internal")
+                || lowerHost.equals("metadata")
+                || lowerHost.equals("0.0.0.0")
+                || lowerHost.startsWith("169.254.")
+                || lowerHost.startsWith("fd00:ec2::")) {
+            throw WorkspaceApiException.badRequest("SSRF_BLOCKED", "目标地址命中云元数据/链路本地安全拦截规则");
+        }
+
+        if (isExplicitlyAllowed(lowerHost, allowlist)) {
+            return uri;
+        }
+
+        // Resolve ALL DNS A/AAAA records and block any private/loopback/link-local/CGNAT/ULA address
+        try {
+            InetAddress[] resolved = InetAddress.getAllByName(host);
+            for (InetAddress addr : resolved) {
+                if (isPrivateOrSpecialAddress(addr)) {
+                    throw WorkspaceApiException.badRequest("SSRF_BLOCKED",
+                            "目标主机 " + host + " 解析到内网/回环/保留 IP 段，已被 SSRF 安全策略拦截（如需放行请管理员配置 UQP_OUTBOUND_ALLOWLIST）");
+                }
+            }
+        }
+        catch (WorkspaceApiException e) {
+            throw e;
+        }
+        catch (UnknownHostException e) {
+            // If hostname is a raw private literal pattern or unresolvable internal service name, block `.svc` / `.local`
+            if (lowerHost.equals("localhost") || lowerHost.endsWith(".local") || lowerHost.endsWith(".internal")
+                    || lowerHost.endsWith(".svc") || lowerHost.endsWith(".cluster.local")) {
+                throw WorkspaceApiException.badRequest("SSRF_BLOCKED",
+                        "目标内网域名 " + host + " 不在出口白名单内，已被 SSRF 安全策略拦截");
+            }
+        }
+        return uri;
+    }
+
+    static boolean isPrivateOrSpecialAddress(InetAddress addr)
+    {
+        if (addr.isAnyLocalAddress()
+                || addr.isLoopbackAddress()
+                || addr.isLinkLocalAddress()
+                || addr.isSiteLocalAddress()
+                || addr.isMulticastAddress()) {
+            return true;
+        }
+        byte[] b = addr.getAddress();
+        if (addr instanceof Inet4Address && b.length == 4) {
+            int b0 = b[0] & 0xFF;
+            int b1 = b[1] & 0xFF;
+            // 100.64.0.0/10 (RFC 6598 CGNAT) or 0.0.0.0/8
+            if (b0 == 0 || (b0 == 100 && (b1 & 0xC0) == 64)) {
+                return true;
+            }
+        }
+        if (addr instanceof Inet6Address && b.length == 16) {
+            int first = b[0] & 0xFF;
+            // fc00::/7 Unique Local Addresses (ULA)
+            if ((first & 0xFE) == 0xFC) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean isExplicitlyAllowed(String lowerHost, Set<String> allowlist)
+    {
+        if (allowlist == null || allowlist.isEmpty()) {
+            return false;
+        }
+        for (String entry : allowlist) {
+            if (entry == null || entry.isBlank()) continue;
+            String rule = entry.trim().toLowerCase(Locale.ROOT);
+            if (rule.equals(lowerHost)) {
+                return true;
+            }
+            if (rule.startsWith(".") && lowerHost.endsWith(rule)) {
+                return true;
+            }
+            if (rule.startsWith("*.") && lowerHost.endsWith(rule.substring(1))) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    public static String maskSecretHint(String rawSecret)
+    {
+        if (rawSecret == null || rawSecret.isBlank()) {
+            return "";
+        }
+        String t = rawSecret.trim();
+        if (t.length() <= 8) {
+            return "****";
+        }
+        return t.substring(0, 4) + "..." + t.substring(t.length() - 4);
+    }
+}

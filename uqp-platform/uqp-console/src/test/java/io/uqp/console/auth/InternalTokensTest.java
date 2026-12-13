@@ -51,14 +51,16 @@ class InternalTokensTest
     {
         Files.writeString(dir.resolve("serving"), "s-token\n");
         Files.writeString(dir.resolve("adapter"), "  a-token ");
+        Files.writeString(dir.resolve("workspace"), "w-token\n");
         InternalTokens tokens = new InternalTokens(dir, Clock.fixed(T0, ZoneOffset.UTC));
         assertEquals(Set.of(Caller.SERVING), tokens.callersOf("Bearer s-token"));
         assertEquals(Set.of(Caller.ADAPTER), tokens.callersOf(" Bearer a-token "));
+        assertEquals(Set.of(Caller.WORKSPACE), tokens.callersOf("Bearer w-token"));
         assertEquals(Set.of(), tokens.callersOf("Bearer s-token2"));
         assertEquals(Set.of(), tokens.callersOf("s-token"));
         assertEquals(Set.of(), tokens.callersOf("Basic s-token"));
         assertEquals(Set.of(), tokens.callersOf(null));
-        assertTrue(tokens.present(Caller.SERVING) && tokens.present(Caller.ADAPTER));
+        assertTrue(tokens.present(Caller.SERVING) && tokens.present(Caller.ADAPTER) && tokens.present(Caller.WORKSPACE));
     }
 
     @Test

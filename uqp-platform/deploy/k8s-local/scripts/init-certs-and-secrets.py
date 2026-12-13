@@ -45,10 +45,20 @@ CONSOLE_SAN = ",".join([
     "IP:127.0.0.1",
 ])
 
+WORKSPACE_SAN = ",".join([
+    "DNS:uqp-workspace",
+    "DNS:uqp-workspace.uqp",
+    "DNS:uqp-workspace.uqp.svc",
+    "DNS:uqp-workspace.uqp.svc.cluster.local",
+    "DNS:localhost",
+    "IP:127.0.0.1",
+])
+
 # 5-year leaf certificates signed by the internal CA: name -> (CN, SAN, workloads to restart after rotation)
 LEAVES = {
     "gateway-tls": ("uqp-gateway.uqp.svc.cluster.local", GATEWAY_SAN, ["deploy/uqp-gateway", "deploy/uqp-gateway-serving"]),
     "console-tls": ("uqp-console.uqp.svc.cluster.local", CONSOLE_SAN, ["deploy/uqp-console"]),
+    "workspace-tls": ("uqp-workspace.uqp.svc.cluster.local", WORKSPACE_SAN, ["deploy/uqp-workspace"]),
     "relay-a-mtls": ("cluster-a-relay", None, []),
     "relay-b-mtls": ("cluster-b-relay", None, []),
 }
@@ -74,8 +84,15 @@ VALUES = {
     "internal-token-serving": (_token, ["deploy/uqp-console", "deploy/uqp-gateway-serving"]),
     "internal-token-adapter": (_token, ["deploy/uqp-console", "deploy/uqp-db-adapter-analytic",
                                         "deploy/uqp-db-adapter-serving"]),
-    "scs-token": (_token, ["deploy/uqp-spark-adapter", "deploy/uqp-spark-connect"]),
-    "serving-hmac": (lambda: secrets.token_hex(32), ["deploy/uqp-gateway-serving"]),
+    "internal-token-workspace": (_token, ["deploy/uqp-console", "deploy/uqp-workspace"]),
+    "session-key": (_token, ["deploy/uqp-console", "deploy/uqp-workspace"]),
+    "workspace-db-password": (_password, ["deploy/uqp-workspace"]),
+    "airflow-db-password": (_password, ["deploy/uqp-airflow"]),
+    "airflow-api-password": (_password, ["deploy/uqp-airflow", "deploy/uqp-workspace"]),
+    "airflow-webserver-secret": (_token, ["deploy/uqp-airflow"]),
+    "jupyter-token": (_token, ["deploy/uqp-jupyter", "deploy/uqp-workspace"]),
+    "scs-token": (_token, ["deploy/uqp-workspace", "deploy/uqp-spark-connect"]),
+    "serving-hmac": (lambda: secrets.token_hex(32), []),
     "redis-password": (_password, ["statefulset/uqp-redis", "deploy/uqp-gateway", "deploy/uqp-usage-meter"]),
     "trino-shared-secret": (_token, ["deploy/uqp-trino"]),
     "trino-rg-password": (_password, ["deploy/uqp-trino"]),
@@ -316,6 +333,8 @@ class Generator:
                                 "ca.crt": ca},
             "uqp-console-tls": {"tls.crt": (d / "console-tls.crt").read_bytes(),
                                 "tls.key": (d / "console-tls.key").read_bytes()},
+            "uqp-workspace-tls": {"tls.crt": (d / "workspace-tls.crt").read_bytes(),
+                                  "tls.key": (d / "workspace-tls.key").read_bytes()},
             **{f"uqp-{n}": {"tls.crt": (d / f"{n}.crt").read_bytes(),
                             "tls.key": (d / f"{n}.key").read_bytes(),
                             "ca.crt": ca} for n in ("relay-a-mtls", "relay-b-mtls")},
@@ -326,9 +345,18 @@ class Generator:
             "uqp-console-master-key": master,
             "uqp-serving-hmac": {"key": self.value("serving-hmac")},
             "uqp-scs-token": {"token": self.value("scs-token")},
-            # Each caller mounts only its own key; the console mounts both.
+            # Each caller mounts only its own key; the console mounts all.
             "uqp-internal-tokens": {"serving": self.value("internal-token-serving"),
-                                    "adapter": self.value("internal-token-adapter")},
+                                    "adapter": self.value("internal-token-adapter"),
+                                    "workspace": self.value("internal-token-workspace")},
+            "uqp-session-secret": {"session-key": self.value("session-key")},
+            "uqp-workspace-db-secret": {"user": b"uqp_workspace_app",
+                                        "password": self.value("workspace-db-password")},
+            "uqp-airflow-secret": {"db-password": self.value("airflow-db-password"),
+                                   "api-user": b"uqp_airflow",
+                                   "api-password": self.value("airflow-api-password"),
+                                   "webserver-secret": self.value("airflow-webserver-secret")},
+            "uqp-jupyter-secret": {"token": self.value("jupyter-token")},
             "uqp-redis-secret": {"password": self.value("redis-password")},
             "uqp-postgres-secret": postgres,
             "uqp-trino-secret": {"shared-secret": self.value("trino-shared-secret"),

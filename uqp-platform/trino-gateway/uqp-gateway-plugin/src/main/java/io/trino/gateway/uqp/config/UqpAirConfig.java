@@ -31,8 +31,6 @@ import jakarta.validation.constraints.NotNull;
 import java.time.DateTimeException;
 import java.time.ZoneOffset;
 import java.util.List;
-import java.util.Locale;
-import java.util.Set;
 import java.util.regex.Pattern;
 
 import static java.util.concurrent.TimeUnit.HOURS;
@@ -64,11 +62,8 @@ public class UqpAirConfig
     private String authzUrl = "";
     private Duration authzTimeout = new Duration(3, SECONDS);
     private long authzCacheSize = 200_000;
-    private String parserUrl = "";
-    private Duration parserTimeout = new Duration(2, SECONDS);
     private int parseCacheMaxSqlChars = 32_768;
     private Duration configReloadInterval = new Duration(30, SECONDS);
-    private Duration adapterDnsReloadInterval = new Duration(5, SECONDS);
     private String redisUri = "";
     private Duration redisTimeout = new Duration(200, MILLISECONDS);
     private boolean redisRequireReplicaAck;
@@ -78,15 +73,6 @@ public class UqpAirConfig
     private String forwardSignActiveKid = "k1";
     private String kafkaBootstrapServers = "";
     private String kafkaClientConfigFile = "";
-    private String servingSnapshotSource = "console";
-    private String servingSnapshotUrl = "";
-    // LLD 1.3: on the persistent volume, so a restart while the console is down keeps the last snapshot
-    private String servingSnapshotCacheFile = "/var/cache/uqp/serving-snapshot.json";
-    private String servingSnapshotFallbackFile = "";
-    private String servingInternalTokenFile = "/etc/uqp/internal-api/token";
-    private String servingHmacKeyFile = "/etc/uqp/serving-hmac/key";
-    private boolean servingHttpApiEnabled;
-    private boolean servingTrinoSingleCoordinatorRequired;
     private TrinoRoutingSelectorMode trinoRoutingSelectorMode = TrinoRoutingSelectorMode.OFF;
     private int trinoRoutingSelectorCanaryPercent;
 
@@ -323,33 +309,6 @@ public class UqpAirConfig
         return this;
     }
 
-    @NotNull
-    public String getParserUrl()
-    {
-        return parserUrl;
-    }
-
-    @Config("uqp.parser.url")
-    public UqpAirConfig setParserUrl(String parserUrl)
-    {
-        this.parserUrl = parserUrl;
-        return this;
-    }
-
-    @NotNull
-    @MinDuration("1ms")
-    public Duration getParserTimeout()
-    {
-        return parserTimeout;
-    }
-
-    @Config("uqp.parser.timeout")
-    public UqpAirConfig setParserTimeout(Duration parserTimeout)
-    {
-        this.parserTimeout = parserTimeout;
-        return this;
-    }
-
     @Min(1)
     public int getParseCacheMaxSqlChars()
     {
@@ -374,20 +333,6 @@ public class UqpAirConfig
     public UqpAirConfig setConfigReloadInterval(Duration configReloadInterval)
     {
         this.configReloadInterval = configReloadInterval;
-        return this;
-    }
-
-    @NotNull
-    @MinDuration("1s")
-    public Duration getAdapterDnsReloadInterval()
-    {
-        return adapterDnsReloadInterval;
-    }
-
-    @Config("uqp.adapter.dns-reload-interval")
-    public UqpAirConfig setAdapterDnsReloadInterval(Duration adapterDnsReloadInterval)
-    {
-        this.adapterDnsReloadInterval = adapterDnsReloadInterval;
         return this;
     }
 
@@ -525,126 +470,11 @@ public class UqpAirConfig
     }
 
     @NotNull
-    public String getServingSnapshotSource()
-    {
-        return servingSnapshotSource;
-    }
-
-    @Config("uqp.serving.snapshot-source")
-    public UqpAirConfig setServingSnapshotSource(String servingSnapshotSource)
-    {
-        this.servingSnapshotSource = servingSnapshotSource;
-        return this;
-    }
-
-    @AssertTrue(message = "uqp.serving.snapshot-source must be console or file")
-    public boolean isServingSnapshotSourceValid()
-    {
-        return servingSnapshotSource == null || Set.of("console", "file").contains(servingSnapshotSource.trim().toLowerCase(Locale.ENGLISH));
-    }
-
-    @NotNull
-    public String getServingSnapshotUrl()
-    {
-        return servingSnapshotUrl;
-    }
-
-    @Config("uqp.serving.snapshot-url")
-    public UqpAirConfig setServingSnapshotUrl(String servingSnapshotUrl)
-    {
-        this.servingSnapshotUrl = servingSnapshotUrl;
-        return this;
-    }
-
-    @NotNull
-    public String getServingSnapshotCacheFile()
-    {
-        return servingSnapshotCacheFile;
-    }
-
-    @Config("uqp.serving.snapshot-cache-file")
-    public UqpAirConfig setServingSnapshotCacheFile(String servingSnapshotCacheFile)
-    {
-        this.servingSnapshotCacheFile = servingSnapshotCacheFile;
-        return this;
-    }
-
-    @NotNull
-    public String getServingSnapshotFallbackFile()
-    {
-        return servingSnapshotFallbackFile;
-    }
-
-    @Config("uqp.serving.snapshot-fallback-file")
-    public UqpAirConfig setServingSnapshotFallbackFile(String servingSnapshotFallbackFile)
-    {
-        this.servingSnapshotFallbackFile = servingSnapshotFallbackFile;
-        return this;
-    }
-
-    @NotNull
-    public String getServingInternalTokenFile()
-    {
-        return servingInternalTokenFile;
-    }
-
-    @Config("uqp.serving.internal-token-file")
-    public UqpAirConfig setServingInternalTokenFile(String servingInternalTokenFile)
-    {
-        this.servingInternalTokenFile = servingInternalTokenFile;
-        return this;
-    }
-
-    @NotNull
-    public String getServingHmacKeyFile()
-    {
-        return servingHmacKeyFile;
-    }
-
-    @Config("uqp.serving.query-id-hmac-key-file")
-    public UqpAirConfig setServingHmacKeyFile(String servingHmacKeyFile)
-    {
-        this.servingHmacKeyFile = servingHmacKeyFile;
-        return this;
-    }
-
-    public boolean isServingHttpApiEnabled()
-    {
-        return servingHttpApiEnabled;
-    }
-
-    /**
-     * The website entry's own JSON API (/uqp/v1/query/**), off by default: the website uses the Trino protocol.
-     */
-    @Config("uqp.serving.http-api.enabled")
-    public UqpAirConfig setServingHttpApiEnabled(boolean servingHttpApiEnabled)
-    {
-        this.servingHttpApiEnabled = servingHttpApiEnabled;
-        return this;
-    }
-
-    public boolean isServingTrinoSingleCoordinatorRequired()
-    {
-        return servingTrinoSingleCoordinatorRequired;
-    }
-
-    @Config("uqp.serving.trino-protocol.require-single-coordinator")
-    public UqpAirConfig setServingTrinoSingleCoordinatorRequired(boolean required)
-    {
-        this.servingTrinoSingleCoordinatorRequired = required;
-        return this;
-    }
-
-    @NotNull
     public TrinoRoutingSelectorMode getTrinoRoutingSelectorMode()
     {
         return trinoRoutingSelectorMode;
     }
 
-    /**
-     * How analytic Trino submissions invoke Trino Gateway's native {@code RoutingGroupSelector}
-     * (FILE rules or EXTERNAL routing service) behind UQP's tenant and session-limit guardrails.
-     */
     @Config("uqp.trino.routing-selector.mode")
     public UqpAirConfig setTrinoRoutingSelectorMode(TrinoRoutingSelectorMode trinoRoutingSelectorMode)
     {

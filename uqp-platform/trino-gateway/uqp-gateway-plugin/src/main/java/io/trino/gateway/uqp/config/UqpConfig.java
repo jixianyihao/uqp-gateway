@@ -40,11 +40,8 @@ public record UqpConfig(
         String authzUrl,
         Duration authzTimeout,
         long authzCacheSize,
-        String parserUrl,
-        Duration parserTimeout,
         int parseCacheMaxSqlChars,
         Duration configReloadInterval,
-        Duration adapterDnsReloadInterval,
         String redisUri,
         Duration redisTimeout,
         boolean redisRequireReplicaAck,
@@ -54,14 +51,6 @@ public record UqpConfig(
         String forwardSignActiveKid,
         String kafkaBootstrapServers,
         String kafkaClientConfigFile,
-        String servingSnapshotSource,
-        String servingSnapshotUrl,
-        String servingSnapshotCacheFile,
-        String servingSnapshotFallbackFile,
-        String servingInternalTokenFile,
-        String servingHmacKeyFile,
-        boolean servingHttpApiEnabled,
-        boolean servingTrinoSingleCoordinatorRequired,
         TrinoRoutingSelectorMode trinoRoutingSelectorMode,
         int trinoRoutingSelectorCanaryPercent,
         String gatewayInstanceId)
@@ -78,8 +67,7 @@ public record UqpConfig(
 
     public enum Mode
     {
-        ANALYTIC,
-        SERVING
+        ANALYTIC
     }
 
     public enum TrinoRoutingSelectorMode
@@ -110,11 +98,8 @@ public record UqpConfig(
                 c.getAuthzUrl().trim(),
                 toJava(c.getAuthzTimeout()),
                 c.getAuthzCacheSize(),
-                c.getParserUrl().trim(),
-                toJava(c.getParserTimeout()),
                 c.getParseCacheMaxSqlChars(),
                 toJava(c.getConfigReloadInterval()),
-                toJava(c.getAdapterDnsReloadInterval()),
                 c.getRedisUri().trim(),
                 toJava(c.getRedisTimeout()),
                 c.isRedisRequireReplicaAck(),
@@ -124,22 +109,11 @@ public record UqpConfig(
                 c.getForwardSignActiveKid().trim(),
                 c.getKafkaBootstrapServers().trim(),
                 c.getKafkaClientConfigFile().trim(),
-                c.getServingSnapshotSource().trim(),
-                c.getServingSnapshotUrl().trim(),
-                c.getServingSnapshotCacheFile().trim(),
-                c.getServingSnapshotFallbackFile().trim(),
-                c.getServingInternalTokenFile().trim(),
-                c.getServingHmacKeyFile().trim(),
-                c.isServingHttpApiEnabled(),
-                c.isServingTrinoSingleCoordinatorRequired(),
                 c.getTrinoRoutingSelectorMode(),
                 c.getTrinoRoutingSelectorCanaryPercent(),
                 podName == null || podName.isBlank() ? "uqp-gw-local" : podName);
     }
 
-    /**
-     * Builds the config from raw {@code serverConfig} properties with the server's defaults and validation (used by tests).
-     */
     public static UqpConfig fromProperties(Map<String, String> properties)
     {
         try (ConfigurationFactory factory = new ConfigurationFactory(properties)) {

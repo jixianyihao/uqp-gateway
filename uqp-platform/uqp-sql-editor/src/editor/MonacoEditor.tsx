@@ -1,8 +1,31 @@
 import { forwardRef, useEffect, useImperativeHandle, useRef } from 'react';
-import * as monaco from 'monaco-editor';
+import * as monaco from 'monaco-editor/editor/editor.api';
+// 仅按需引入 SQL 语法高亮与编辑器核心交互特性，剔除 TypeScript/CSS/HTML/JSON 等冗余语言包与 worker。
+import 'monaco-editor/languages/definitions/sql/register';
+import 'monaco-editor/editor/browser/coreCommands';
+import 'monaco-editor/editor/browser/widget/codeEditor/codeEditorWidget';
+import 'monaco-editor/editor/contrib/bracketMatching/browser/bracketMatching';
+import 'monaco-editor/editor/contrib/clipboard/browser/clipboard';
+import 'monaco-editor/editor/contrib/comment/browser/comment';
+import 'monaco-editor/editor/contrib/contextmenu/browser/contextmenu';
+import 'monaco-editor/editor/contrib/cursorUndo/browser/cursorUndo';
+import 'monaco-editor/editor/contrib/find/browser/findController';
+import 'monaco-editor/editor/contrib/folding/browser/folding';
+import 'monaco-editor/editor/contrib/gotoError/browser/gotoError';
+import 'monaco-editor/editor/contrib/hover/browser/hoverContribution';
+import 'monaco-editor/editor/contrib/indentation/browser/indentation';
+import 'monaco-editor/editor/contrib/lineSelection/browser/lineSelection';
+import 'monaco-editor/editor/contrib/linesOperations/browser/linesOperations';
+import 'monaco-editor/editor/contrib/multicursor/browser/multicursor';
+import 'monaco-editor/editor/contrib/suggest/browser/suggestController';
+import 'monaco-editor/editor/contrib/wordOperations/browser/wordOperations';
+import 'monaco-editor/editor/common/standaloneStrings';
+import 'monaco-editor/features/codicon/register';
 // monaco-editor 0.58 的 exports 映射是 "./*" -> "./esm/vs/*.js"，所以这里用去掉 esm/vs 前缀的短路径。
 import editorWorker from 'monaco-editor/editor/editor.worker?worker';
-import { completeSql, type CompletionItem } from '../mock';
+import { getWorkspaceBackend } from '../api/backend';
+import type { CompletionItem, QueryError } from '../api/WorkspaceBackend';
+import { useAppStore } from '../store/appStore';
 
 const cx = (...parts: Array<string | false | null | undefined>) => parts.filter(Boolean).join(' ');
 
@@ -81,10 +104,12 @@ const completionContext = { catalog: 'samples', schema: 'tpch' };
 
 monaco.languages.registerCompletionItemProvider('sql', {
   triggerCharacters: ['.'],
-  provideCompletionItems(model, position) {
+  async provideCompletionItems(model, position) {
     const sql = model.getValue();
     const offset = model.getOffsetAt(position);
-    const items = completeSql(sql, offset, {
+    const tenantId = useAppStore.getState().tenantId;
+    const items = await getWorkspaceBackend().completeSql(sql, offset, {
+      tenantId,
       defaultCatalog: completionContext.catalog,
       defaultSchema: completionContext.schema,
     });
@@ -163,19 +188,25 @@ export interface MonacoEditorProps {
   onGenerate?: () => void;
   onFocus?: () => void;
   focused?: boolean;
+  /** 最近一次执行失败的行列错误信息，用于在编辑器内画红色波浪线标注。 */
+  errorMarker?: QueryError | null;
   className?: string;
 }
 
 const FONT_FAMILY = 'ui-monospace, "Cascadia Mono", "SF Mono", Menlo, Consolas, "DejaVu Sans Mono", monospace';
 
 export const MonacoEditor = forwardRef<MonacoEditorHandle, MonacoEditorProps>(function MonacoEditor(
-  { tabId, value, onChange, catalog, schema, onRun, onSave, onGenerate, onFocus, focused, className },
+  { tabId, value, onChange, catalog, schema, onRun, onSave, onGenerate, onFocus, focused, errorMarker, className },
   ref,
 ) {
   const hostRef = useRef<HTMLDivElement | null>(null);
   const editorRef = useRef<monaco.editor.IStandaloneCodeEditor | null>(null);
   const valueRef = useRef(value);
   valueRef.current = value;
+  const catalogRef = useRef(catalog);
+  catalogRef.current = catalog;
+  const schemaRef = useRef(schema);
+  schemaRef.current = schema;
   const callbacks = useRef({ onChange, onRun, onSave, onGenerate, onFocus });
   callbacks.current = { onChange, onRun, onSave, onGenerate, onFocus };
 
@@ -212,21 +243,42 @@ export const MonacoEditor = forwardRef<MonacoEditorHandle, MonacoEditorProps>(fu
       selectionHighlight: false,
       // 关闭实验性的 EditContext：隐藏 textarea 在各宿主与输入法下更稳。
       editContext: false,
-      ariaLabel: 'SQL editor',
+      ariaLabel: 'SQL 编辑器',
     });
     editorRef.current = editor;
 
     editor.onDidChangeModelContent(() => {
+      const model = editor.getModel();
+      if (model) monaco.editor.setModelMarkers(model, 'uqp-sql', []);
       const next = editor.getValue();
       if (next !== valueRef.current) {
         valueRef.current = next;
         callbacks.current.onChange(next);
       }
     });
-    editor.onDidFocusEditorText(() => callbacks.current.onFocus?.());
-    editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.Enter, () => callbacks.current.onRun?.());
-    editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyS, () => callbacks.current.onSave?.());
-    editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyI, () => callbacks.current.onGenerate?.());
+    editor.onDidFocusEditorText(() => {
+      completionContext.catalog = catalogRef.current;
+      completionContext.schema = schemaRef.current;
+      callbacks.current.onFocus?.();
+    });
+    editor.addAction({
+      id: 'uqp.runQuery',
+      label: '执行 SQL',
+      keybindings: [monaco.KeyMod.CtrlCmd | monaco.KeyCode.Enter],
+      run: () => callbacks.current.onRun?.(),
+    });
+    editor.addAction({
+      id: 'uqp.saveQuery',
+      label: '保存 SQL',
+      keybindings: [monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyS],
+      run: () => callbacks.current.onSave?.(),
+    });
+    editor.addAction({
+      id: 'uqp.generateSql',
+      label: '打开 SQL 助手',
+      keybindings: [monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyI],
+      run: () => callbacks.current.onGenerate?.(),
+    });
 
     return () => {
       const model = editor.getModel();
@@ -266,6 +318,30 @@ export const MonacoEditor = forwardRef<MonacoEditorHandle, MonacoEditorProps>(fu
       model.setValue(value);
     }
   }, [value]);
+
+  // 执行报错时在对应行列渲染 Monaco 行内红线标注（支持悬停查看中文诊断）
+  useEffect(() => {
+    const model = editorRef.current?.getModel();
+    if (!model) return;
+    if (!errorMarker || errorMarker.code === 'CANCELLED' || errorMarker.line <= 0) {
+      monaco.editor.setModelMarkers(model, 'uqp-sql', []);
+      return;
+    }
+    const lineCount = model.getLineCount();
+    const line = Math.max(1, Math.min(errorMarker.line, lineCount));
+    const maxCol = model.getLineMaxColumn(line);
+    const startCol = Math.max(1, Math.min(errorMarker.column || 1, maxCol));
+    monaco.editor.setModelMarkers(model, 'uqp-sql', [
+      {
+        severity: monaco.MarkerSeverity.Error,
+        startLineNumber: line,
+        startColumn: startCol,
+        endLineNumber: line,
+        endColumn: Math.max(startCol + 1, maxCol),
+        message: `[${errorMarker.code}] ${errorMarker.message}`,
+      },
+    ]);
+  }, [errorMarker, tabId]);
 
   useImperativeHandle(
     ref,

@@ -463,7 +463,14 @@ export function callScalarFunction(
       const pattern = toText(arg(1));
       if (text === null || pattern === null) return null;
       const group = toNumber(arg(2)) ?? 0;
-      const match = new RegExp(pattern).exec(text);
+      let regex: RegExp;
+      try {
+        regex = new RegExp(pattern);
+      } catch (err) {
+        const reason = err instanceof Error ? err.message : String(err);
+        throw new SqlError('INVALID_REGEX', `正则表达式无效：${reason}`, pos);
+      }
+      const match = regex.exec(text);
       if (!match) return null;
       return match[group] ?? '';
     }

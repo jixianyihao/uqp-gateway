@@ -283,20 +283,19 @@
 .db-select {
   width: 100%;
   height: var(--db-input-height);
-  padding: 0 30px 0 var(--db-input-padding-x);
+  padding: 0 8px;
   border: 1px solid var(--db-input-border);
   border-radius: var(--db-input-radius);
   background: var(--db-input-surface);
   color: var(--db-input-text);
   font-size: var(--db-input-font-size);
   outline: none;
-  appearance: none;
   cursor: pointer;
 }
 .db-select:hover:not(:disabled) { border-color: var(--db-input-border-hover); }
 .db-select:focus { border-color: var(--db-input-border-focus); box-shadow: 0 0 0 1px var(--db-input-border-focus); }
 .db-select:disabled { background: var(--db-input-surface-disabled); color: var(--db-text-disabled); cursor: not-allowed; }
-.db-select--small { height: var(--db-input-height-small); padding: 0 26px 0 8px; font-size: 12px; }
+.db-select--small { height: var(--db-input-height-small); padding: 0 8px; font-size: 12px; }
 .db-select-wrap__chevron {
   position: absolute;
   right: 8px;
@@ -373,7 +372,7 @@
   transition: transform 0.15s;
 }
 .db-switch--on .db-switch__thumb { transform: translateX(12px); }
-.db-switch-row { display: inline-flex; align-items: center; gap: 8px; cursor: pointer; user-select: none; }
+.db-switch-row { display: inline-flex; align-items: center; gap: 8px; cursor: pointer; user-select: none; white-space: nowrap; flex: none; }
 
 /* ---------- 标签页 ---------- */
 

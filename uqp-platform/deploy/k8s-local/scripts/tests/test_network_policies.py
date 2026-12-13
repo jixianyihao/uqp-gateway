@@ -10,13 +10,16 @@ POLICIES = K8S / "infra" / "10-network-policies.yaml"
 # Service URLs configured in application manifests must be allowed by the target workload's NetworkPolicy.
 OWNED = ["apps/01-gateway-analytic.yaml", "apps/02-gateway-serving.yaml", "apps/04-db-adapters.yaml",
          "apps/05-spark-adapter.yaml", "apps/06-sql-parser.yaml", "apps/07-usage-meter.yaml", "apps/08-client.yaml",
+         "apps/09-workspace.yaml",
          "infra/04-trino.yaml", "infra/08-postgres-setup.yaml", "infra/09-kafka-topics.yaml"]
 SERVICE_URL = re.compile(r"(uqp-[a-z0-9-]+)\.uqp\.svc\.cluster\.local:(\d+)")
 
 # (source app, target app, port) the platform needs; some come from the console's tables, not from manifests.
 REQUIRED = [
     ("uqp-client", "uqp-gateway", 8443), ("uqp-client", "uqp-gateway-serving", 8443),
-    ("uqp-client", "uqp-console", 8443), ("uqp-client", "uqp-trino", 8080),
+    ("uqp-client", "uqp-console", 8443), ("uqp-client", "uqp-workspace", 8443), ("uqp-client", "uqp-trino", 8080),
+    ("uqp-workspace", "uqp-console", 8443), ("uqp-workspace", "uqp-gateway", 8443),
+    ("uqp-workspace", "uqp-postgres", 5432), ("uqp-workspace", "uqp-redis", 6379),
     ("uqp-console", "uqp-gateway", 8443), ("uqp-console", "uqp-postgres", 5432),
     ("uqp-console", "uqp-trino", 8080),  # GET /v1/info when a Trino cluster is registered
     ("uqp-gateway-serving", "uqp-console", 8443),
@@ -51,6 +54,12 @@ FORBIDDEN = [
     ("uqp-gateway", "uqp-db-adapter-serving", 8080),
     ("uqp-client", "uqp-usage-meter", 8081),
     ("uqp-gateway", "uqp-usage-meter", 8081),
+    ("uqp-workspace", "uqp-kafka", 9092),
+    ("uqp-workspace", "uqp-sql-parser", 8090),
+    ("uqp-workspace", "uqp-trino", 8080),
+    ("uqp-workspace", "uqp-spark-connect", 15002),
+    ("uqp-workspace", "uqp-db-adapter-analytic", 8080),
+    ("uqp-workspace", "uqp-db-adapter-serving", 8080),
 ]
 
 

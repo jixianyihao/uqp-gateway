@@ -1,0 +1,156 @@
+# Standalone Helm Chart for UQP Lakehouse Workbench (uqp-workspace).
+# Deployed independently from the core UQP Gateway & Console chart (deploy/k8s-production/chart),
+# with its own isolated PostgreSQL database (uqp_workspace), independent Redis, and independent domain.
+
+# Empty uses the Helm release namespace. Set namespace when pinning to a specific target namespace.
+namespace: ""
+
+# Immutable registry/repository@sha256 image digest for uqp-workspace (required).
+image: ""
+imagePullSecrets: []
+
+replicas: 2
+
+resources:
+  requests:
+    cpu: 500m
+    memory: 1Gi
+  limits:
+    cpu: "2"
+    memory: 1Gi
+
+jvmOptions: "-XX:InitialRAMPercentage=55.0 -XX:MaxRAMPercentage=55.0 -XX:MaxGCPauseMillis=100 -XX:MaxDirectMemorySize=128m"
+
+# Dedicated PostgreSQL database for uqp-workspace ONLY (must contain keys: url, user, password).
+# Must NEVER point to uqp_gateway or reuse uqp-postgres-secret.
+database:
+  secretName: uqp-workspace-db-secret
+
+# Dedicated Redis credentials for uqp-workspace (must contain key: uri; plus sentinel-user/sentinel-password if Sentinel enabled).
+redis:
+  secretName: uqp-workspace-redis-secret
+  # Optional Redis Sentinel topology (masterName + 3 distinct host:port nodes + optional caConfigMap).
+  sentinel: {}
+
+tls:
+  secretName: uqp-workspace-tls
+  # ConfigMap containing ca.crt trusted when calling uqp-console and uqp-gateway over HTTPS.
+  caConfigMap: uqp-workspace-ca-bundle
+
+session:
+  # HMAC session signing key Secret (key: session-key). Keep isolated unless sharing SSO session cookies with Console.
+  secretName: uqp-workspace-session-secret
+
+tokenCrypto:
+  # Optional dedicated AES-256-GCM Secret (key: token-crypto-key) for encrypting AI Gateway / Serving API keys & SSO tokens.
+  secretName: ""
+
+# Upstream UQP Control Plane (uqp-console) connection — separate deployment / namespace / cluster.
+console:
+  # Required internal HTTPS URL of uqp-console (e.g. https://uqp-console.uqp-core.svc.cluster.local:8443).
+  url: ""
+  # Dedicated Secret holding ONLY the single workspace internal token (key: workspace).
+  # Never mount uqp-console's full uqp-internal-tokens Secret.
+  tokenSecretName: uqp-workspace-console-token
+  # Optional browser-facing URL of the standalone UQP Console (shown as external link for admins).
+  publicUrl: ""
+  # Strictly standalone by default (false = zero /api/v1/** reverse proxying; admins open console.publicUrl directly).
+  proxyEnabled: false
+
+# Upstream UQP Data Runtime Plane (uqp-gateway) connection — separate deployment / namespace / cluster.
+gateway:
+  # Required HTTPS URL of uqp-gateway analytic endpoint (e.g. https://uqp-gateway.uqp-core.svc.cluster.local:8443).
+  url: ""
+  # Optional public-facing gateway URL displayed in connection guides.
+  publicUrl: ""
+  # Comma-separated allowed host suffixes for per-tenant dedicated gateways.
+  dedicatedAllowedHosts: ""
+
+sso:
+  # Required enterprise SSO introspect endpoint URL.
+  introspectUrl: ""
+  audience: "uqp-gateway"
+  allowTokenLogin: false
+  # Optional standard OIDC Authorization Code + PKCE login configuration.
+  oidc:
+    enabled: false
+    issuerUrl: ""
+    clientId: ""
+    clientSecretName: ""
+    redirectUri: ""
+
+# Enterprise table authorization endpoint (shared with Trino Gateway & Spark AuthZ).
+authz:
+  url: ""
+
+# Independent Spark Connect / Spark on K8s ETL engine (direct channel, bypassing Trino Gateway).
+sparkConnect:
+  url: ""
+  # Full allowlist. Use the same enterprise permissionName as Gateway for the same data.
+  catalogPermissions: "spark_catalog=spark,spark=spark"
+  tokenSecretName: ""
+  maxConcurrency: 4
+  arrowMemoryMb: 128
+
+# Independent Apache Airflow scheduler (with its own uqp_airflow metadata database).
+airflow:
+  url: ""
+  authSecretName: ""
+  defaultDagId: "uqp_workspace_runner"
+  publicUrl: ""
+
+# Independent real JupyterHub / JupyterLab instance manager.
+jupyter:
+  url: ""
+  tokenSecretName: ""
+  publicUrl: ""
+
+# Multi-replica HA spill storage (local or s3-compatible object storage).
+spill:
+  mode: "local"
+  s3Endpoint: ""
+  s3Bucket: ""
+  s3SecretName: ""
+
+# Production security hardening controls.
+security:
+  # Personal Bearer access to /ws/api/v1/cli/queries is independent of sso.allowTokenLogin.
+  cliQueriesEnabled: false
+  csrfEnforceOrigin: true
+  loginRateLimitPerMin: 30
+  outboundAllowlist: ""
+
+query:
+  previewMaxRows: 2000
+  execIdleTimeoutSec: 300
+  resultCacheTtlSec: 60
+  retentionDays: 90
+  auditRetentionDays: 180
+
+service:
+  type: ClusterIP
+  port: 8443
+
+ingress:
+  enabled: false
+  className: ""
+  annotations: {}
+  hosts: []
+  tls: []
+
+networkPolicy:
+  enabled: true
+  # Namespace labels allowed to reach uqp-workspace:8443 (e.g. Ingress Controller / API Gateway namespaces).
+  clientNamespaceLabels:
+    - uqp.io/workspace-client: "true"
+  monitoringNamespaceLabel:
+    uqp.io/monitoring-client: "true"
+
+monitoring:
+  podMonitor:
+    enabled: false
+    tls: {}
+  prometheusRule:
+    enabled: false
+  interval: "30s"
+  labels: {}

@@ -326,6 +326,49 @@ describe('mock sql engine', () => {
     expect(outcome.results[0].rows).toHaveLength(8);
     expect(outcome.results[0].rows.map((row) => row[0])).toContain('lineitem');
   });
+
+  it('returns one row for global aggregates over zero rows', async () => {
+    const outcome = await runQuery(
+      'SELECT count(*) AS cnt, sum(c_acctbal) AS total FROM samples.tpch.customer WHERE 1 = 0',
+      FAST,
+    );
+    expect(outcome.error).toBeUndefined();
+    expect(outcome.results[0].rows).toEqual([[0, null]]);
+  });
+
+  it('groups rows when GROUP BY has no aggregate function', async () => {
+    const grouped = await runQuery(
+      'SELECT c_mktsegment FROM samples.tpch.customer GROUP BY c_mktsegment ORDER BY c_mktsegment',
+      FAST,
+    );
+    const distinct = await runQuery(
+      'SELECT DISTINCT c_mktsegment FROM samples.tpch.customer ORDER BY c_mktsegment',
+      FAST,
+    );
+    expect(grouped.error).toBeUndefined();
+    expect(grouped.results[0].rows).toEqual(distinct.results[0].rows);
+    expect(grouped.results[0].rows.length).toBeLessThan(20);
+  });
+
+  it('supports ORDER BY on aggregate expressions', async () => {
+    const outcome = await runQuery(
+      'SELECT c_mktsegment FROM samples.tpch.customer GROUP BY c_mktsegment ORDER BY count(*) DESC LIMIT 2',
+      FAST,
+    );
+    expect(outcome.error).toBeUndefined();
+    expect(outcome.results[0].rows).toHaveLength(2);
+  });
+
+  it('turns invalid regex and oversized range into clean QueryError without throwing', async () => {
+    const badRegex = await runQuery("SELECT regexp_extract('abc', '[unclosed')", FAST);
+    expect(badRegex.error?.code).toBe('INVALID_REGEX');
+
+    const hugeRange = await runQuery('SELECT * FROM range(0, 1000000000)', FAST);
+    expect(hugeRange.error?.code).toBe('RANGE_TOO_LARGE');
+
+    const zeroStep = await runQuery('SELECT * FROM range(0, 10, 0)', FAST);
+    expect(zeroStep.error?.code).toBe('INVALID_ARGUMENT');
+  });
 });
 
 describe('mock catalog', () => {
@@ -353,8 +396,8 @@ describe('mock catalog', () => {
 
   it('builds the schema browser tree', () => {
     const tree = getCatalogTree();
-    const organization = tree.find((node) => node.label === 'My organization');
-    const shares = tree.find((node) => node.label === 'Shares received');
+    const organization = tree.find((node) => node.label === '本组织目录');
+    const shares = tree.find((node) => node.label === '共享数据目录');
     expect(organization).toBeDefined();
     expect(shares).toBeDefined();
     expect(organization?.children?.map((node) => node.label)).toEqual(['workspace', 'system']);
@@ -367,14 +410,14 @@ describe('mock catalog', () => {
     expect(customer?.children?.[0].kind).toBe('column');
 
     const group = findNode(tree, 'samples/tpch/tables');
-    expect(group?.label).toBe('Tables (8)');
+    expect(group?.label).toBe('数据表 (8)');
     expect(group?.kind).toBe('tableGroup');
 
     const views = findNode(tree, 'system/information_schema/views');
-    expect(views?.label).toBe('Views (5)');
+    expect(views?.label).toBe('视图 (5)');
 
     const empty = findNode(tree, 'system/default/empty');
-    expect(empty?.label).toBe('No data');
+    expect(empty?.label).toBe('暂无数据');
     expect(empty?.kind).toBe('empty');
   });
 

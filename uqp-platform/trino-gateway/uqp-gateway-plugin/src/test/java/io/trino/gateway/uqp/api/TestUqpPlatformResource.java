@@ -23,7 +23,6 @@ import io.trino.gateway.uqp.config.UqpAnalyticConfigStore;
 import io.trino.gateway.uqp.config.UqpConfig;
 import io.trino.gateway.uqp.config.UqpModels.AnalyticSnapshot;
 import io.trino.gateway.uqp.quota.RedisQuotaManager;
-import io.trino.gateway.uqp.routing.HeadlessAdapterDiscovery;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.ws.rs.core.Response;
 import org.junit.jupiter.api.BeforeAll;
@@ -89,7 +88,7 @@ class TestUqpPlatformResource
         when(store.getSnapshot()).thenReturn(snapshot);
         audit = new RecordingAuditPublisher();
         quota = mock(RedisQuotaManager.class);
-        resource = new UqpPlatformResource(new UqpAuthService(config, store, null, null, audit), null, quota);
+        resource = new UqpPlatformResource(new UqpAuthService(config, store, null, audit), null, quota);
     }
 
     @Test
@@ -222,7 +221,7 @@ class TestUqpPlatformResource
     }
 
     @Test
-    void cancelQueryStopsAdapterOrTrinoBackendAndReleasesSlot()
+    void cancelQueryStopsTrinoBackendAndReleasesSlot()
             throws Exception
     {
         UqpConfig config = UqpConfig.fromProperties(Map.of(
@@ -233,22 +232,14 @@ class TestUqpPlatformResource
                 Set.of(), Map.of(), Map.of(), List.of("0.0.0.0/0"));
         UqpAnalyticConfigStore store = mock(UqpAnalyticConfigStore.class);
         when(store.getSnapshot()).thenReturn(snapshot);
-        HeadlessAdapterDiscovery discovery = mock(HeadlessAdapterDiscovery.class);
         QueryHistoryManager history = mock(QueryHistoryManager.class);
         UqpForwardJwtSigner signer = new UqpForwardJwtSigner(config);
         UqpPlatformResource full = new UqpPlatformResource(
-                new UqpAuthService(config, store, null, null, audit),
-                store, quota, discovery, history, signer);
+                new UqpAuthService(config, store, null, audit),
+                store, quota, history, signer);
 
         HttpServer server = HttpServer.create(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0), 0);
         AtomicInteger trinoDeletes = new AtomicInteger();
-        server.createContext("/internal/v1/queries/q_adapter/cancel", exchange -> {
-            byte[] bytes = "{\"canceled\":true}".getBytes(StandardCharsets.UTF_8);
-            exchange.getResponseHeaders().add("Content-Type", "application/json");
-            exchange.sendResponseHeaders(200, bytes.length);
-            exchange.getResponseBody().write(bytes);
-            exchange.close();
-        });
         server.createContext("/v1/query/q_trino", exchange -> {
             if ("DELETE".equals(exchange.getRequestMethod())) {
                 trinoDeletes.incrementAndGet();
@@ -260,25 +251,15 @@ class TestUqpPlatformResource
         try {
             String baseUrl = "http://127.0.0.1:" + server.getAddress().getPort();
             when(quota.isEnabled()).thenReturn(true);
-            when(quota.releaseSlot("q_adapter", false)).thenReturn(true);
-            when(discovery.resolveDirectPodUrlByQueryId("q_adapter")).thenReturn(Optional.of(baseUrl));
-
-            Response adapterResp = full.cancelQuery(console("/uqp/v1/queries/cancel"), Map.of("queryId", "q_adapter"));
-            assertThat(adapterResp.getStatus()).isEqualTo(200);
-            assertThat(entity(adapterResp))
-                    .containsEntry("target", "adapter")
-                    .containsEntry("backendCanceled", true)
-                    .containsEntry("slotReleased", true);
-
-            when(discovery.resolveDirectPodUrlByQueryId("q_trino")).thenReturn(Optional.empty());
             when(history.getBackendForQueryId("q_trino")).thenReturn(baseUrl);
-            when(quota.releaseSlot("q_trino", false)).thenReturn(false);
+            when(quota.releaseSlot("q_trino", false)).thenReturn(true);
 
             Response trinoResp = full.cancelQuery(console("/uqp/v1/queries/cancel"), Map.of("queryId", "q_trino"));
             assertThat(trinoResp.getStatus()).isEqualTo(200);
             assertThat(entity(trinoResp))
                     .containsEntry("target", "trino")
-                    .containsEntry("backendCanceled", true);
+                    .containsEntry("backendCanceled", true)
+                    .containsEntry("slotReleased", true);
             assertThat(trinoDeletes.get()).isEqualTo(1);
 
             assertError(full.cancelQuery(console("/uqp/v1/queries/cancel"), Map.of("queryId", "p_pending")), 400, "BAD_REQUEST");

@@ -4,7 +4,7 @@
 {{- $interval := $monitoring.interval | default "30s" -}}
 {{- $extraLabels := $monitoring.labels | default dict -}}
 {{- if $podMonitor.enabled }}
-{{- $gwApps := list "uqp-gateway" "uqp-gateway-serving" -}}
+{{- $gwApps := list "uqp-gateway" -}}
 {{- range (.Values.dedicatedGateways | default (list)) -}}
   {{- $gwApps = append $gwApps (printf "uqp-gateway-%s" .name) -}}
 {{- end -}}
@@ -80,28 +80,6 @@ spec:
 apiVersion: monitoring.coreos.com/v1
 kind: PodMonitor
 metadata:
-  name: uqp-adapters
-  namespace: {{ .Release.Namespace | quote }}
-  labels:
-    app.kubernetes.io/name: uqp-adapters
-    app.kubernetes.io/instance: {{ .Release.Name | quote }}
-    {{- range $k, $v := $extraLabels }}
-    {{ $k }}: {{ $v | quote }}
-    {{- end }}
-spec:
-  selector:
-    matchExpressions:
-      - key: app
-        operator: In
-        values: ["uqp-db-adapter-analytic", "uqp-db-adapter-serving", "uqp-spark-adapter"]
-  podMetricsEndpoints:
-    - port: metrics
-      path: /metrics
-      interval: {{ $interval | quote }}
----
-apiVersion: monitoring.coreos.com/v1
-kind: PodMonitor
-metadata:
   name: uqp-usage-meter
   namespace: {{ .Release.Namespace | quote }}
   labels:
@@ -137,7 +115,7 @@ spec:
     - name: uqp.availability
       rules:
         - alert: UqpPodScrapeDown
-          expr: up{namespace={{ .Release.Namespace | quote }},pod=~"uqp-(gateway|console|usage-meter|db-adapter|spark-adapter).*"} == 0
+          expr: up{namespace={{ .Release.Namespace | quote }},pod=~"uqp-(gateway|console|usage-meter).*"} == 0
           for: 2m
           labels:
             severity: critical
@@ -185,13 +163,6 @@ spec:
             severity: warning
           annotations:
             summary: "UQP Usage Meter encountered malformed records or Redis data errors"
-        - alert: UqpAdapterRejectionsIncreasing
-          expr: sum(increase(uqp_adapter_rejected_total{namespace={{ .Release.Namespace | quote }}}[5m])) > 0
-          for: 2m
-          labels:
-            severity: warning
-          annotations:
-            summary: "UQP Adapter is rejecting queries (capacity or guard limits)"
         - alert: UqpDeliveryPendingApprovalsStale
           expr: max(uqp_console_approvals_delivery_pending{namespace={{ .Release.Namespace | quote }}}) > 0
           for: 1h
@@ -215,13 +186,6 @@ spec:
             severity: warning
           annotations:
             summary: "UQP Gateway skipped invalid config rows during reload"
-        - alert: UqpServingSnapshotStale
-          expr: max(uqp_serving_snapshot_age_seconds{namespace={{ .Release.Namespace | quote }}}) > 120
-          for: 3m
-          labels:
-            severity: warning
-          annotations:
-            summary: "UQP Serving Gateway snapshot age exceeds 120s"
         - alert: UqpGatewaySlotBypassed
           expr: sum(increase(uqp_slot_bypassed_total{namespace={{ .Release.Namespace | quote }}}[5m])) > 0
           for: 1m
@@ -236,11 +200,4 @@ spec:
             severity: warning
           annotations:
             summary: "UQP Gateway dropped audit records (Kafka unavailable or queue full)"
-        - alert: UqpAdapterUsageReceiptFailed
-          expr: sum(increase(uqp_usage_receipt_failed_total{namespace={{ .Release.Namespace | quote }}}[5m])) > 0
-          for: 3m
-          labels:
-            severity: warning
-          annotations:
-            summary: "UQP Adapter failed to emit usage receipts"
 {{- end }}

@@ -1,0 +1,40 @@
+{{- $ing := .Values.ingress | default dict -}}
+{{- if $ing.enabled }}
+{{- $svcPort := int ((.Values.service | default dict).port | default 8443) -}}
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: uqp-workspace
+  namespace: {{ .Release.Namespace | quote }}
+  labels:
+    app: uqp-workspace
+    app.kubernetes.io/name: uqp-workspace
+    app.kubernetes.io/instance: {{ .Release.Name | quote }}
+  {{- with $ing.annotations }}
+  annotations:
+{{ toYaml . | indent 4 }}
+  {{- end }}
+spec:
+  {{- if $ing.className }}
+  ingressClassName: {{ $ing.className | quote }}
+  {{- end }}
+  {{- with $ing.tls }}
+  tls:
+{{ toYaml . | indent 4 }}
+  {{- end }}
+  rules:
+    {{- range $host := ($ing.hosts | default (list)) }}
+    - host: {{ $host.host | quote }}
+      http:
+        paths:
+          {{- range $p := ($host.paths | default (list (dict "path" "/" "pathType" "Prefix"))) }}
+          - path: {{ $p.path | quote }}
+            pathType: {{ $p.pathType | quote }}
+            backend:
+              service:
+                name: uqp-workspace
+                port:
+                  number: {{ $svcPort }}
+          {{- end }}
+    {{- end }}
+{{- end }}

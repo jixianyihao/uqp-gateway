@@ -6,7 +6,6 @@ import io.uqp.console.api.ApprovalHandler;
 import io.uqp.console.api.AuditLog;
 import io.uqp.console.api.ChangeHandler;
 import io.uqp.console.api.DataSourceHandler;
-import io.uqp.console.api.InternalHandler;
 import io.uqp.console.api.NetworkHandler;
 import io.uqp.console.api.OverviewHandler;
 import io.uqp.console.api.PersonRevocationHandler;
@@ -23,6 +22,7 @@ import io.uqp.console.api.TrinoBackendHandler;
 import io.uqp.console.api.TrinoBackstopHandler;
 import io.uqp.console.api.TrinoRoutingHandler;
 import io.uqp.console.api.UsageHandler;
+import io.uqp.console.api.WorkspaceInternalHandler;
 import io.uqp.console.auth.AccessGuard;
 import io.uqp.console.auth.ConsoleUsers;
 import io.uqp.console.auth.InternalTokens;
@@ -116,7 +116,8 @@ public final class ConsoleApp
 
         ServiceTokenService tokens = new ServiceTokenService(config.signKeyDir(), config.signKid());
         GatewayClient gateway = new GatewayClient(config.gatewayAnalyticUrl(), GatewayClient.httpClient(config.caCertFile()), tokens);
-        SessionService sessions = new SessionService(() -> crypto.deriveKey(SessionService.KEY_LABEL), config.admins(), Clock.systemUTC());
+        java.util.function.Supplier<byte[]> sessionKey = sessionKeySupplier(config, crypto);
+        SessionService sessions = new SessionService(sessionKey, config.admins(), Clock.systemUTC());
         ConsoleUsers users = new ConsoleUsers(jdbi, sessions::isPlatformAdmin);
         AccessGuard guard = new AccessGuard(sessions, internalTokens, users::of, s -> SessionService.isRevoked(jdbi, s));
         SsoClient sso = new SsoClient(config.ssoIntrospectUrl(), config.ssoAudience(), plainHttp);
@@ -222,7 +223,26 @@ public final class ConsoleApp
         new PersonRevocationHandler(jdbi, audit).register(router);
         new DataSourceHandler(jdbi, audit, crypto).register(router, restorers);
         new ChangeHandler(jdbi, audit, restorers).register(router);
-        new InternalHandler(jdbi, crypto, internalTokens).register(router);
+        new WorkspaceInternalHandler(jdbi, new ConsoleUsers(jdbi, sessions::isPlatformAdmin), directory, gateway, config.configReloadSeconds(), config.usageDayOffset()).register(router);
+    }
+
+    private static java.util.function.Supplier<byte[]> sessionKeySupplier(ConsoleConfig config, SecretCrypto crypto)
+    {
+        java.nio.file.Path file = config.sessionKeyFile();
+        if (file != null && java.nio.file.Files.isRegularFile(file)) {
+            try {
+                byte[] raw = java.nio.file.Files.readString(file, java.nio.charset.StandardCharsets.UTF_8).trim()
+                        .getBytes(java.nio.charset.StandardCharsets.UTF_8);
+                if (raw.length >= 16) {
+                    log.info("Using dedicated shared session signing key from {}", file);
+                    return () -> raw;
+                }
+            }
+            catch (java.io.IOException e) {
+                log.warn("Could not read UQP_SESSION_KEY_FILE {}; falling back to derived key: {}", file, e.toString());
+            }
+        }
+        return () -> crypto.deriveKey(SessionService.KEY_LABEL);
     }
 
     private static boolean configDatabaseReady(Jdbi jdbi)

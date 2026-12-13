@@ -1,0 +1,420 @@
+package io.uqp.workspace.domain.analytics;
+
+import com.fasterxml.jackson.databind.JsonNode;
+import io.uqp.workspace.WorkspaceApiException;
+import io.uqp.workspace.WorkspaceConfig.JupyterConfig;
+import io.uqp.workspace.WorkspaceJson;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
+import java.io.IOException;
+import java.net.URI;
+import java.net.URLEncoder;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
+import java.net.http.WebSocket;
+import java.nio.charset.StandardCharsets;
+import java.time.Duration;
+import java.time.Instant;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionStage;
+import java.util.concurrent.TimeUnit;
+
+/**
+ * Real JupyterLab / JupyterHub REST API + WebSocket Kernel Channels client.
+ * Manages real Python / PySpark interactive compute instances (connected to Spark Connect & Trino Gateway)
+ * from inside {@code uqp-workspace}'s Notebooks workbench.
+ */
+public final class JupyterInstanceClient
+{
+    private static final Logger log = LoggerFactory.getLogger(JupyterInstanceClient.class);
+    private static final Duration TIMEOUT = Duration.ofSeconds(15);
+
+    private final JupyterConfig config;
+    private final HttpClient http;
+
+    public JupyterInstanceClient(JupyterConfig config, HttpClient http)
+    {
+        this.config = config == null ? JupyterConfig.DISABLED : config;
+        this.http = http;
+    }
+
+    public boolean isEnabled()
+    {
+        return config.enabled();
+    }
+
+    public Map<String, Object> status(String tenant, String account)
+    {
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("enabled", isEnabled());
+        out.put("mode", config.mode());
+        out.put("tenant", tenant);
+        out.put("account", account);
+        out.put("publicUrl", launchUrl(account));
+        if (!isEnabled()) {
+            out.put("healthy", false);
+            out.put("state", "DISABLED");
+            out.put("kernels", List.of());
+            out.put("files", List.of());
+            return out;
+        }
+        try {
+            if (config.isHub()) {
+                HttpResponse<String> resp = send("GET", "/hub/api/users/" + encode(account), null);
+                JsonNode userNode = WorkspaceJson.tryParse(resp.body());
+                boolean running = resp.statusCode() == 200 && userNode != null && !userNode.path("server").asText("").isEmpty();
+                out.put("healthy", resp.statusCode() == 200 || resp.statusCode() == 404);
+                out.put("state", running ? "RUNNING" : "STOPPED");
+                out.put("kernels", List.of());
+                out.put("files", List.of());
+                return out;
+            }
+            HttpResponse<String> apiResp = send("GET", "/api/status", null);
+            boolean healthy = apiResp.statusCode() == 200;
+            out.put("healthy", healthy);
+            out.put("state", healthy ? "RUNNING" : "UNAVAILABLE");
+            if (healthy) {
+                JsonNode st = WorkspaceJson.tryParse(apiResp.body());
+                out.put("connections", st != null ? st.path("connections").asInt(0) : 0);
+                out.put("started", st != null ? st.path("started").asText("") : "");
+                out.put("kernels", listKernels());
+                out.put("files", listFiles(""));
+            }
+            else {
+                out.put("kernels", List.of());
+                out.put("files", List.of());
+            }
+        }
+        catch (Exception e) {
+            out.put("healthy", false);
+            out.put("state", "ERROR");
+            out.put("error", e.getMessage());
+            out.put("kernels", List.of());
+            out.put("files", List.of());
+        }
+        return out;
+    }
+
+    public Map<String, Object> startInstance(String tenant, String account)
+    {
+        requireEnabled();
+        if (config.isHub()) {
+            HttpResponse<String> resp = send("POST", "/hub/api/users/" + encode(account) + "/server", "{}");
+            if (resp.statusCode() >= 400) {
+                throw new WorkspaceApiException(502, "JUPYTER_START_FAILED", "拉起 JupyterHub 实例失败（HTTP " + resp.statusCode() + "）");
+            }
+            return status(tenant, account);
+        }
+        // In JupyterLab instance mode, ensure at least one live Python 3 / PySpark kernel is started
+        List<Map<String, Object>> kernels = listKernels();
+        if (kernels.isEmpty()) {
+            createKernel("python3");
+        }
+        return status(tenant, account);
+    }
+
+    public Map<String, Object> stopInstance(String tenant, String account, String kernelId)
+    {
+        requireEnabled();
+        if (config.isHub()) {
+            send("DELETE", "/hub/api/users/" + encode(account) + "/server", null);
+            return status(tenant, account);
+        }
+        if (kernelId != null && !kernelId.isBlank()) {
+            send("DELETE", "/api/kernels/" + encode(kernelId.trim()), null);
+        }
+        else {
+            for (Map<String, Object> k : listKernels()) {
+                send("DELETE", "/api/kernels/" + encode(String.valueOf(k.get("id"))), null);
+            }
+        }
+        return status(tenant, account);
+    }
+
+    public List<Map<String, Object>> listFiles(String path)
+    {
+        if (!isEnabled() || config.isHub()) {
+            return List.of();
+        }
+        String p = (path == null || path.isBlank()) ? "" : "/" + path.replaceAll("^/+", "");
+        HttpResponse<String> resp = send("GET", "/api/contents" + p, null);
+        if (resp.statusCode() != 200) {
+            return List.of();
+        }
+        JsonNode root = WorkspaceJson.tryParse(resp.body());
+        List<Map<String, Object>> out = new ArrayList<>();
+        if (root != null && root.has("content") && root.get("content").isArray()) {
+            for (JsonNode item : root.get("content")) {
+                Map<String, Object> m = new LinkedHashMap<>();
+                m.put("name", item.path("name").asText(""));
+                m.put("path", item.path("path").asText(""));
+                m.put("type", item.path("type").asText("file"));
+                m.put("lastModified", item.path("last_modified").asText(""));
+                out.add(m);
+            }
+        }
+        return out;
+    }
+
+    /**
+     * Executes Python / PySpark code on a real Jupyter Kernel via Jupyter Server's WebSocket Channels API.
+     */
+    public Map<String, Object> executeCode(String tenant, String account, String kernelId, String code, long timeoutMs)
+    {
+        requireEnabled();
+        if (code == null || code.isBlank()) {
+            throw WorkspaceApiException.badRequest("EMPTY_CODE", "执行代码不能为空");
+        }
+        String activeKernel = (kernelId != null && !kernelId.isBlank()) ? kernelId.trim() : ensureKernelId();
+        long t0 = System.currentTimeMillis();
+        String msgId = UUID.randomUUID().toString();
+        String sessionId = UUID.randomUUID().toString();
+
+        StringBuilder stdout = new StringBuilder();
+        StringBuilder stderr = new StringBuilder();
+        List<String> results = new ArrayList<>();
+        String[] errorBox = new String[1];
+        CompletableFuture<Void> done = new CompletableFuture<>();
+
+        URI wsUri = buildKernelWsUri(activeKernel);
+        WebSocket.Builder wsBuilder = http.newWebSocketBuilder().connectTimeout(Duration.ofSeconds(10));
+        if (config.token() != null && !config.token().isBlank()) {
+            wsBuilder.header("Authorization", "token " + config.token());
+        }
+
+        StringBuilder frameBuf = new StringBuilder();
+        WebSocket ws;
+        try {
+            ws = wsBuilder.buildAsync(wsUri, new WebSocket.Listener()
+            {
+                @Override
+                public CompletionStage<?> onText(WebSocket webSocket, CharSequence data, boolean last)
+                {
+                    frameBuf.append(data);
+                    if (last) {
+                        String raw = frameBuf.toString();
+                        frameBuf.setLength(0);
+                        handleKernelMessage(raw, msgId, stdout, stderr, results, errorBox, done);
+                    }
+                    webSocket.request(1);
+                    return null;
+                }
+
+                @Override
+                public void onError(WebSocket webSocket, Throwable error)
+                {
+                    done.completeExceptionally(error);
+                }
+            }).get(10, TimeUnit.SECONDS);
+        }
+        catch (Exception e) {
+            throw new WorkspaceApiException(502, "JUPYTER_WS_FAILED", "连接 Jupyter Kernel WebSocket 失败：" + e.getMessage());
+        }
+
+        try {
+            Map<String, Object> header = new LinkedHashMap<>();
+            header.put("msg_id", msgId);
+            header.put("username", account);
+            header.put("session", sessionId);
+            header.put("date", Instant.now().toString());
+            header.put("msg_type", "execute_request");
+            header.put("version", "5.3");
+
+            Map<String, Object> content = new LinkedHashMap<>();
+            content.put("code", code);
+            content.put("silent", false);
+            content.put("store_history", true);
+            content.put("user_expressions", Map.of());
+            content.put("allow_stdin", false);
+            content.put("stop_on_error", true);
+
+            Map<String, Object> msg = new LinkedHashMap<>();
+            msg.put("header", header);
+            msg.put("parent_header", Map.of());
+            msg.put("metadata", Map.of("uqp_tenant", tenant, "uqp_account", account));
+            msg.put("content", content);
+            msg.put("channel", "shell");
+
+            ws.sendText(WorkspaceJson.write(msg), true).join();
+            done.get(Math.max(5_000L, timeoutMs), TimeUnit.MILLISECONDS);
+        }
+        catch (Exception e) {
+            if (errorBox[0] == null) {
+                errorBox[0] = "Kernel 执行超时或异常：" + e.getMessage();
+            }
+        }
+        finally {
+            try {
+                ws.sendClose(WebSocket.NORMAL_CLOSURE, "done");
+            }
+            catch (Exception ignored) {
+            }
+        }
+
+        long durationMs = Math.max(1L, System.currentTimeMillis() - t0);
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("kernelId", activeKernel);
+        out.put("status", errorBox[0] == null ? "SUCCEEDED" : "FAILED");
+        out.put("stdout", stdout.toString());
+        out.put("stderr", stderr.toString());
+        out.put("results", results);
+        out.put("error", errorBox[0]);
+        out.put("durationMs", durationMs);
+        return out;
+    }
+
+    private static void handleKernelMessage(
+            String raw,
+            String expectedMsgId,
+            StringBuilder stdout,
+            StringBuilder stderr,
+            List<String> results,
+            String[] errorBox,
+            CompletableFuture<Void> done)
+    {
+        JsonNode root = WorkspaceJson.tryParse(raw);
+        if (root == null) return;
+        String parentId = root.path("parent_header").path("msg_id").asText("");
+        if (!expectedMsgId.equals(parentId)) return;
+        String msgType = root.path("msg_type").asText("");
+        JsonNode content = root.path("content");
+        switch (msgType) {
+            case "stream" -> {
+                String text = content.path("text").asText("");
+                if ("stderr".equals(content.path("name").asText(""))) stderr.append(text);
+                else stdout.append(text);
+            }
+            case "execute_result", "display_data" -> {
+                String plain = content.path("data").path("text/plain").asText("");
+                if (!plain.isBlank()) results.add(plain);
+            }
+            case "error" -> {
+                String ename = content.path("ename").asText("Error");
+                String evalue = content.path("evalue").asText("");
+                errorBox[0] = ename + ": " + evalue;
+            }
+            case "status" -> {
+                if ("idle".equals(content.path("execution_state").asText(""))) {
+                    done.complete(null);
+                }
+            }
+            case "execute_reply" -> {
+                if (!"ok".equals(content.path("status").asText("ok")) && errorBox[0] == null) {
+                    errorBox[0] = content.path("ename").asText("Error") + ": " + content.path("evalue").asText("");
+                }
+            }
+            default -> {
+            }
+        }
+    }
+
+    private List<Map<String, Object>> listKernels()
+    {
+        HttpResponse<String> resp = send("GET", "/api/kernels", null);
+        if (resp.statusCode() != 200) return List.of();
+        JsonNode arr = WorkspaceJson.tryParse(resp.body());
+        List<Map<String, Object>> out = new ArrayList<>();
+        if (arr != null && arr.isArray()) {
+            for (JsonNode k : arr) {
+                Map<String, Object> m = new LinkedHashMap<>();
+                m.put("id", k.path("id").asText(""));
+                m.put("name", k.path("name").asText("python3"));
+                m.put("executionState", k.path("execution_state").asText("idle"));
+                m.put("lastActivity", k.path("last_activity").asText(""));
+                out.add(m);
+            }
+        }
+        return out;
+    }
+
+    private String ensureKernelId()
+    {
+        List<Map<String, Object>> existing = listKernels();
+        if (!existing.isEmpty()) {
+            return String.valueOf(existing.getFirst().get("id"));
+        }
+        return createKernel("python3");
+    }
+
+    private String createKernel(String name)
+    {
+        HttpResponse<String> resp = send("POST", "/api/kernels", WorkspaceJson.write(Map.of("name", name)));
+        if (resp.statusCode() < 200 || resp.statusCode() >= 300) {
+            throw new WorkspaceApiException(502, "JUPYTER_KERNEL_CREATE_FAILED", "创建 Jupyter Kernel 失败（HTTP " + resp.statusCode() + "）");
+        }
+        JsonNode node = WorkspaceJson.tryParse(resp.body());
+        String id = node != null ? node.path("id").asText("") : "";
+        if (id.isBlank()) {
+            throw new WorkspaceApiException(502, "JUPYTER_KERNEL_CREATE_FAILED", "Jupyter 返回的 Kernel ID 为空");
+        }
+        return id;
+    }
+
+    private String launchUrl(String account)
+    {
+        if (config.publicUrl() == null || config.publicUrl().isBlank()) return "";
+        if (config.isHub()) {
+            return config.publicUrl() + "/user/" + encode(account) + "/lab";
+        }
+        if (config.token() != null && !config.token().isBlank()) {
+            return config.publicUrl() + "/lab?token=" + encode(config.token());
+        }
+        return config.publicUrl() + "/lab";
+    }
+
+    private URI buildKernelWsUri(String kernelId)
+    {
+        String base = config.url();
+        String wsBase = base.startsWith("https://") ? "wss://" + base.substring("https://".length())
+                : (base.startsWith("http://") ? "ws://" + base.substring("http://".length()) : base);
+        String suffix = "/api/kernels/" + encode(kernelId) + "/channels";
+        if (config.token() != null && !config.token().isBlank()) {
+            suffix += "?token=" + encode(config.token());
+        }
+        return URI.create(wsBase + suffix);
+    }
+
+    private void requireEnabled()
+    {
+        if (!isEnabled()) {
+            throw new WorkspaceApiException(503, "JUPYTER_NOT_CONFIGURED", "未配置真实 Jupyter 实例服务");
+        }
+    }
+
+    private HttpResponse<String> send(String method, String path, String jsonBody)
+    {
+        HttpRequest.Builder b = HttpRequest.newBuilder(URI.create(config.url() + path)).timeout(TIMEOUT);
+        if (config.token() != null && !config.token().isBlank()) {
+            b.header("Authorization", "token " + config.token());
+        }
+        if (jsonBody != null) {
+            b.header("Content-Type", "application/json");
+            b.method(method, HttpRequest.BodyPublishers.ofString(jsonBody, StandardCharsets.UTF_8));
+        }
+        else {
+            b.method(method, HttpRequest.BodyPublishers.noBody());
+        }
+        try {
+            return http.send(b.build(), HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+        }
+        catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new WorkspaceApiException(502, "JUPYTER_INTERRUPTED", "请求 Jupyter 服务被中断");
+        }
+        catch (IOException e) {
+            throw new WorkspaceApiException(502, "JUPYTER_UNREACHABLE", "无法连接真实 Jupyter 服务：" + e.getMessage());
+        }
+    }
+
+    private static String encode(String s)
+    {
+        return URLEncoder.encode(s, StandardCharsets.UTF_8);
+    }
+}

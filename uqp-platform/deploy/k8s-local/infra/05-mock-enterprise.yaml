@@ -5,10 +5,15 @@ metadata:
   namespace: uqp
 data:
   server.py: |
+    import base64
+    import hashlib
     import json
+    import secrets
     import time
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-    from urllib.parse import parse_qs, urlparse
+    from urllib.parse import parse_qs, urlencode, urlparse
+
+    OIDC_CODES = {}
 
     USERS = {
         "person-alice": {"sub": "alice", "employeeId": "E1001", "deptPath": ["D0", "D_DATA", "D_BI"], "roles": ["r_analyst", "r_sales"]},
@@ -77,9 +82,27 @@ data:
             self.wfile.write(body)
 
         def do_GET(self):
-            p = urlparse(self.path).path
+            parsed = urlparse(self.path)
+            p = parsed.path
             if p == "/healthz":
                 return self._send(200, {"status": "ok"})
+            if p == "/oidc/authorize":
+                qs = parse_qs(parsed.query)
+                redirect_uri = (qs.get("redirect_uri") or [""])[0]
+                state = (qs.get("state") or [""])[0]
+                nonce = (qs.get("nonce") or [""])[0]
+                challenge = (qs.get("code_challenge") or [""])[0]
+                user_tok = (qs.get("login_hint") or ["person-vip"])[0]
+                if user_tok not in USERS:
+                    user_tok = "person-vip"
+                code = "oidc_" + secrets.token_urlsafe(16)
+                OIDC_CODES[code] = {"challenge": challenge, "nonce": nonce, "token": user_tok, "redirect_uri": redirect_uri}
+                sep = "&" if "?" in redirect_uri else "?"
+                loc = f"{redirect_uri}{sep}{urlencode({'code': code, 'state': state})}"
+                self.send_response(302)
+                self.send_header("Location", loc)
+                self.end_headers()
+                return
             if p.startswith("/hr/employees/"):
                 acct = p.split("/hr/employees/", 1)[1]
                 emp = EMPLOYEES.get(acct)
@@ -95,6 +118,21 @@ data:
             p = urlparse(self.path).path
             length = int(self.headers.get("Content-Length", "0"))
             raw = self.rfile.read(length).decode("utf-8")
+            if p == "/oidc/token":
+                form = parse_qs(raw)
+                code = (form.get("code") or [""])[0]
+                verifier = (form.get("code_verifier") or [""])[0]
+                rec = OIDC_CODES.pop(code, None)
+                if not rec:
+                    return self._send(400, {"error": "invalid_grant"})
+                if rec["challenge"]:
+                    digest = hashlib.sha256(verifier.encode("ascii")).digest()
+                    computed = base64.urlsafe_b64encode(digest).decode("ascii").rstrip("=")
+                    if computed != rec["challenge"]:
+                        return self._send(400, {"error": "invalid_pkce_verifier"})
+                hdr = base64.urlsafe_b64encode(b'{"alg":"none","typ":"JWT"}').decode("ascii").rstrip("=")
+                pld = base64.urlsafe_b64encode(json.dumps({"sub": USERS[rec["token"]]["sub"], "nonce": rec["nonce"]}).encode("utf-8")).decode("ascii").rstrip("=")
+                return self._send(200, {"access_token": rec["token"], "token_type": "Bearer", "id_token": f"{hdr}.{pld}."})
             if p == "/sso/introspect":
                 form = parse_qs(raw)
                 tok = (form.get("token") or [""])[0]

@@ -18,7 +18,6 @@ import io.trino.gateway.uqp.auth.UqpAuthService;
 import io.trino.gateway.uqp.auth.UqpAuthService.AuthFailureException;
 import io.trino.gateway.uqp.auth.UqpForwardJwtSigner;
 import io.trino.gateway.uqp.config.UqpConfig;
-import io.trino.gateway.uqp.config.UqpConfig.Mode;
 import jakarta.annotation.Priority;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.ws.rs.container.ContainerRequestContext;
@@ -35,8 +34,8 @@ import java.util.Set;
 import static java.util.Objects.requireNonNull;
 
 /**
- * Path allowlist in front of everything else (HLD 3.1, LLD 2.1). Upstream's own web UI, query history, login and
- * other APIs are closed; upstream backend management is open only to the console's service account (HLD 3.3).
+ * Path allowlist in front of everything else. Upstream's own web UI, query history, login and
+ * other APIs are closed; upstream backend management is open only to the console's service account.
  */
 @PreMatching
 @Priority(900)
@@ -52,7 +51,6 @@ public class UqpPathGuardFilter
 
     private static final Set<String> PROBE_PATHS = Set.of("/trino-gateway/livez", "/trino-gateway/readyz", "/uqp/readyz", "/v1/info");
 
-    private final UqpConfig config;
     private final UqpAuthService authService;
 
     @Context
@@ -61,7 +59,7 @@ public class UqpPathGuardFilter
     @Inject
     public UqpPathGuardFilter(UqpConfig config, UqpAuthService authService)
     {
-        this.config = requireNonNull(config, "config is null");
+        requireNonNull(config, "config is null");
         this.authService = requireNonNull(authService, "authService is null");
     }
 
@@ -75,7 +73,7 @@ public class UqpPathGuardFilter
     {
         String rawPath = ctx.getUriInfo().getRequestUri().getRawPath();
         String method = ctx.getMethod();
-        Access access = isWellFormed(rawPath) ? access(config.mode(), config.servingHttpApiEnabled(), method, rawPath) : Access.DENIED;
+        Access access = isWellFormed(rawPath) ? access(method, rawPath) : Access.DENIED;
         switch (access) {
             case OPEN -> {}
             case CONSOLE_ADMIN -> requireConsoleAdmin(ctx, request);
@@ -83,7 +81,6 @@ public class UqpPathGuardFilter
         }
     }
 
-    // HLD 3.1: no "..", "//", "%" or ";", and no "." segment, so every allowed path has a single spelling
     static boolean isWellFormed(String rawPath)
     {
         return rawPath != null
@@ -96,52 +93,27 @@ public class UqpPathGuardFilter
                 && !rawPath.endsWith("/.");
     }
 
-    static Access access(Mode mode, boolean servingHttpApi, String method, String path)
+    static Access access(String method, String path)
     {
         if ("GET".equals(method) && PROBE_PATHS.contains(path)) {
             return Access.OPEN;
         }
-        // Trino protocol: submission only on the exact path (the interceptor governs it); paging, cancel and heartbeat
-        // only on Trino's URI shape, where the random slug in the URI is the credential
         if ("POST".equals(method) && "/v1/statement".equals(path)) {
             return Access.OPEN;
         }
         if (UqpForwardJwtSigner.isPagingRequest(method, path)) {
             return Access.OPEN;
         }
-        return mode == Mode.SERVING ? servingAccess(servingHttpApi, method, path) : analyticAccess(method, path);
-    }
-
-    private static Access servingAccess(boolean httpApi, String method, String path)
-    {
-        // The website uses the Trino protocol; its own JSON API stays closed unless uqp.serving.http-api.enabled
-        if (!httpApi) {
-            return Access.DENIED;
-        }
-        if ("POST".equals(method) && ("/uqp/v1/query/sync".equals(path) || "/uqp/v1/query/async".equals(path))) {
-            return Access.OPEN;
-        }
-        if (("GET".equals(method) || "DELETE".equals(method)) && path.startsWith("/uqp/v1/query/async/")) {
-            return Access.OPEN;
-        }
-        return Access.DENIED;
-    }
-
-    private static Access analyticAccess(String method, String path)
-    {
-        // These endpoints authenticate the caller themselves
-        if ("POST".equals(method) && ("/uqp/v1/token".equals(path) || "/uqp/v1/usage/reset".equals(path)
+        if ("POST".equals(method) && ("/uqp/v1/token".equals(path) || "/uqp/v1/authorize".equals(path) || "/uqp/v1/usage/reset".equals(path)
                 || "/uqp/v1/slots/release".equals(path) || "/uqp/v1/queries/cancel".equals(path))) {
             return Access.OPEN;
         }
         if ("GET".equals(method) && ("/uqp/v1/catalogs".equals(path) || "/uqp/v1/usage".equals(path))) {
             return Access.OPEN;
         }
-        // Upstream registers backends here with no authentication of its own, so only the console's account may call it
         if (path.startsWith("/gateway/backend/")) {
             return Access.CONSOLE_ADMIN;
         }
-        // Everything else upstream serves (web UI, query history, login and OAuth, /api, /entity, /metrics) stays closed
         return Access.DENIED;
     }
 

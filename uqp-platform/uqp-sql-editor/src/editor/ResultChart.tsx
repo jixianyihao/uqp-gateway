@@ -2,7 +2,7 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Dropdown, Menu, MenuItem, Segmented, Select, SelectOption } from '../components';
 import { Icon, type IconName } from '../icons/Icon';
 import { formatNumber } from '../lib/format';
-import type { QueryResult } from '../mock/types';
+import type { QueryResult } from '../api/WorkspaceBackend';
 import type { ChartConfig, ChartType } from '../store/types';
 
 const PALETTE = [
@@ -19,11 +19,11 @@ const PALETTE = [
 ];
 
 const CHART_TYPES: Array<{ value: ChartType; label: string; icon: IconName }> = [
-  { value: 'bar', label: 'Bar', icon: 'chart-bar' },
-  { value: 'line', label: 'Line', icon: 'chart-line' },
-  { value: 'area', label: 'Area', icon: 'chart-area' },
-  { value: 'pie', label: 'Pie', icon: 'chart-pie' },
-  { value: 'scatter', label: 'Scatter', icon: 'chart-scatter' },
+  { value: 'bar', label: '柱状图', icon: 'chart-bar' },
+  { value: 'line', label: '折线图', icon: 'chart-line' },
+  { value: 'area', label: '面积图', icon: 'chart-area' },
+  { value: 'pie', label: '饼图', icon: 'chart-pie' },
+  { value: 'scatter', label: '散点图', icon: 'chart-scatter' },
 ];
 
 const MAX_CATEGORIES = 40;
@@ -136,7 +136,7 @@ export const ResultChart: React.FC<ResultChartProps> = ({ result, config, onConf
   useEffect(() => {
     const el = hostRef.current;
     if (!el) return;
-    const update = () => setSize({ width: Math.max(240, el.clientWidth - 24), height: Math.max(180, el.clientHeight - 24) });
+    const update = () => setSize({ width: Math.max(240, el.clientWidth - 20), height: Math.max(120, el.clientHeight - 16) });
     update();
     if (typeof ResizeObserver === 'undefined') return;
     const observer = new ResizeObserver(update);
@@ -163,7 +163,7 @@ export const ResultChart: React.FC<ResultChartProps> = ({ result, config, onConf
     onConfigChange({ ...config, y: next });
   };
 
-  const pad = { left: 56, right: 16, top: 16, bottom: 40 };
+  const pad = { left: 56, right: 16, top: 12, bottom: 32 };
   const plotWidth = Math.max(80, size.width - pad.left - pad.right);
   const plotHeight = Math.max(60, size.height - pad.top - pad.bottom);
   const allValues = data.series.flatMap((series) => series.values);
@@ -270,7 +270,7 @@ export const ResultChart: React.FC<ResultChartProps> = ({ result, config, onConf
       .sort((a, b) => b.value - a.value);
     const top = slices.slice(0, 8);
     const rest = slices.slice(8);
-    if (rest.length) top.push({ category: 'Other', value: rest.reduce((sum, slice) => sum + slice.value, 0) });
+    if (rest.length) top.push({ category: '其他', value: rest.reduce((sum, slice) => sum + slice.value, 0) });
     const total = top.reduce((sum, slice) => sum + slice.value, 0) || 1;
     const radius = Math.min(plotWidth, plotHeight) / 2 - 8;
     const cx = pad.left + plotWidth / 2;
@@ -304,7 +304,7 @@ export const ResultChart: React.FC<ResultChartProps> = ({ result, config, onConf
     <div className="db-chart">
       <div className="db-chart__toolbar">
         <Segmented
-          ariaLabel="Chart type"
+          ariaLabel="图表类型"
           options={CHART_TYPES}
           value={config.type}
           onChange={(value) => onConfigChange({ ...config, type: value as ChartType })}
@@ -312,7 +312,7 @@ export const ResultChart: React.FC<ResultChartProps> = ({ result, config, onConf
         <div style={{ width: 180 }}>
           <Select
             size="small"
-            aria-label="X axis"
+            aria-label="X 轴字段"
             value={config.x === null ? '' : String(config.x)}
             options={columnOptions}
             onChange={(value) => onConfigChange({ ...config, x: value === '' ? null : Number(value) })}
@@ -323,7 +323,7 @@ export const ResultChart: React.FC<ResultChartProps> = ({ result, config, onConf
           trigger={({ 'aria-expanded': expanded, 'aria-haspopup': haspopup }) => (
             <button type="button" className="db-btn db-btn--small" aria-expanded={expanded} aria-haspopup={haspopup}>
               <Icon name="columns" />
-              <span>Y axis</span>
+              <span>Y 轴指标</span>
               <span className="db-badge">{config.y.length}</span>
               <Icon name="chevron-down" />
             </button>
@@ -331,7 +331,7 @@ export const ResultChart: React.FC<ResultChartProps> = ({ result, config, onConf
         >
           <Menu style={{ minWidth: 220 }}>
             {numericColumns.length === 0 ? (
-              <MenuItem label="No numeric columns" disabled />
+              <MenuItem label="无数值列可选" disabled />
             ) : (
               numericColumns.map(({ column, index }) => (
                 <MenuItem
@@ -348,20 +348,20 @@ export const ResultChart: React.FC<ResultChartProps> = ({ result, config, onConf
         <div style={{ width: 180 }}>
           <Select
             size="small"
-            aria-label="Group by"
+            aria-label="分组字段"
             value={config.group === null ? '' : String(config.group)}
-            options={[{ value: '', label: 'No grouping' }, ...columnOptions]}
+            options={[{ value: '', label: '不分组' }, ...columnOptions]}
             onChange={(value) => onConfigChange({ ...config, group: value === '' ? null : Number(value) })}
           />
         </div>
       </div>
 
       {data.categories.length === 0 ? (
-        <div className="db-chart__hint">Pick at least one numeric column for the Y axis.</div>
+        <div className="db-chart__hint">请至少选择一个数值列作为 Y 轴指标。</div>
       ) : (
         <>
           <div ref={hostRef} className="db-chart__canvas">
-            <svg width={size.width} height={size.height} role="img" aria-label={`${config.type} chart of the query result`}>
+            <svg width={size.width} height={size.height} role="img" aria-label="查询结果可视化图表">
               {config.type === 'pie' ? renderPie() : renderCartesian()}
             </svg>
           </div>
@@ -375,7 +375,7 @@ export const ResultChart: React.FC<ResultChartProps> = ({ result, config, onConf
                   </span>
                 ))}
             {data.categories.length >= MAX_CATEGORIES ? (
-              <span className="db-chart__legend-item">Showing the top {MAX_CATEGORIES} categories</span>
+              <span className="db-chart__legend-item">仅展示前 {MAX_CATEGORIES} 个分类</span>
             ) : null}
           </div>
         </>

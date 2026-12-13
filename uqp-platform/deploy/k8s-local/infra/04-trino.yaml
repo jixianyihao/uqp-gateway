@@ -53,6 +53,13 @@ data:
     connector.name=tpch
   memory.properties: |
     connector.name=memory
+  mysql.properties: |
+    connector.name=mysql
+    connection-url=jdbc:mysql://uqp-biz-mysql.uqp.svc.cluster.local:3306
+    connection-user=biz_ro
+    connection-password=biz_ro_pass_2026
+    case-insensitive-name-matching=true
+    metadata.cache-ttl=30s
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -121,6 +128,9 @@ spec:
             - name: config
               mountPath: /etc/trino/catalog/memory.properties
               subPath: memory.properties
+            - name: config
+              mountPath: /etc/trino/catalog/mysql.properties
+              subPath: mysql.properties
             - name: gateway-keys
               mountPath: /etc/trino/gateway-keys
               readOnly: true

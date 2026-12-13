@@ -1,5 +1,7 @@
 # UQP 开发与本机部署（Docker Desktop Kubernetes）
 
+本机示例的 `uqp-client` 预设工作台地址，`bd-cli save` 和 `bd-cli run` 默认使用工作台。需要离线书签时加 `--local`。跨端验收可单独运行 `verify-all-e2e.py --only workspace_cli`，详见 [CLI 与 Workspace 手册](../../../docs/workspace-cli.md)。
+
 本手册包括模块源码、单元测试和本机 Kubernetes 联调。生产环境使用[Helm 发布手册](../k8s-production/README.md#helm-发布)。
 
 <a id="modules"></a>

@@ -34,7 +34,7 @@ export const SidePanel: React.FC<SidePanelProps> = ({
       {icon ? <Icon name={icon} /> : null}
       <span className="db-side-panel__title">{title}</span>
       {actions}
-      <IconButton icon={right ? 'chevrons-right' : 'chevrons-left'} label={`Close ${title} panel`} onClick={onClose} />
+      <IconButton icon={right ? 'chevrons-right' : 'chevrons-left'} label={`收起${title}面板`} onClick={onClose} />
     </div>
     {toolbar ? <div className="db-side-panel__toolbar">{toolbar}</div> : null}
     <div className="db-side-panel__body">{children}</div>

@@ -33,6 +33,7 @@ import socket
 import ssl
 import subprocess
 import sys
+import tempfile
 import time
 import traceback
 import urllib.error
@@ -42,6 +43,7 @@ import urllib.request
 GW_ANALYTIC = os.environ.get("GW_ANALYTIC", "https://uqp-gateway.uqp.svc.cluster.local:8443")
 GW_SERVING = os.environ.get("GW_SERVING", "https://uqp-gateway-serving.uqp.svc.cluster.local:8443")
 CONSOLE = os.environ.get("CONSOLE", "https://uqp-console.uqp.svc.cluster.local:8443")
+WORKSPACE = os.environ.get("WORKSPACE", "https://uqp-workspace.uqp.svc.cluster.local:8443")
 TRINO = os.environ.get("TRINO", "http://uqp-trino.uqp.svc.cluster.local:8080")
 CA_FILE = os.environ.get("BD_CLI_CA_FILE", "/etc/uqp/ca/ca.crt")
 ADMIN_TOKEN = os.environ.get("UQP_E2E_ADMIN_TOKEN", "person-vip")   # vip_admin is in UQP_CONSOLE_ADMINS
@@ -880,6 +882,7 @@ def step_e4():
 
 def step_e6():
     env = dict(os.environ)
+    env.pop("BD_CLI_WORKSPACE_URL", None)  # This section verifies offline bookmarks and export/import.
     env["BD_CLI_TOKEN"] = "person-alice"
     env["BD_CLI_HOME"] = f"/tmp/bd-cli-e2e-{int(time.time())}"   # fresh history and bookmarks per run
 
@@ -1072,13 +1075,412 @@ def step_e7():
         time.sleep(ANALYTIC_WAIT)
 
 
+def _ws_login(token: str) -> tuple[str, dict]:
+    r = http_req(f"{WORKSPACE}/ws/api/v1/session", method="POST",
+                 headers={"Content-Type": "application/json"},
+                 body=json.dumps({"token": token}))
+    expect(r.status == 200, f"workspace login for {token} failed: {r}")
+    set_cookie = r.headers.get("Set-Cookie", "")
+    m = re.search(r"(uqp_console_session=[^;]+)", set_cookie)
+    expect(m, f"no uqp_console_session cookie in {set_cookie}")
+    return m.group(1), r.json()
+
+
+def _ws_run_sql(cookie: str, sql: str, cid: str | None = None, engine: str = "TRINO",
+                catalog: str = "", schema: str = "", read_only: bool = True, wait: bool = True) -> dict:
+    payload = {"sql": sql, "engine": engine, "catalog": catalog, "schema": schema, "readOnly": read_only, "limit": 200}
+    if cid:
+        payload["cid"] = cid
+    r = http_req(f"{WORKSPACE}/ws/api/v1/statements", method="POST",
+                 headers={"Cookie": cookie, "Content-Type": "application/json"},
+                 body=json.dumps(payload))
+    expect(r.status == 202, f"submit statement failed: {r}")
+    st = r.json()
+    if not wait:
+        return st
+    exec_id = st["id"]
+    deadline = time.time() + 90
+    while st.get("status") == "RUNNING" and time.time() < deadline:
+        time.sleep(0.35)
+        pr = http_req(f"{WORKSPACE}/ws/api/v1/statements/{exec_id}", headers={"Cookie": cookie})
+        expect(pr.status == 200, f"poll {exec_id} failed: {pr}")
+        st = pr.json()
+    return st
+
+
+def step_workspace_cli():
+    """Create one named fixture as Alice and use only its returned id for mutation and cleanup."""
+    cookie, session = _ws_login("person-alice")
+    headers = {"Cookie": cookie, "Content-Type": "application/json"}
+    stamp = f"cli-e2e-{time.time_ns()}"
+    with tempfile.TemporaryDirectory(prefix="uqp-cli-") as home:
+        env = dict(os.environ, BD_CLI_TOKEN="person-alice", BD_CLI_HOME=home, BD_CLI_WORKSPACE_URL=WORKSPACE)
+
+        def cli(*args):
+            p = subprocess.run(["bd-cli", *args, "--agent"], env=env, capture_output=True, text=True, timeout=60)
+            expect(p.returncode == 0, f"bd-cli {args[0]} failed (exit {p.returncode})")
+            return json.loads(p.stdout)
+
+        save = ("save", stamp, "--workspace", "--request-id", stamp, "--catalog", "tpch", "--sql", "SELECT 12 AS total")
+        saved = cli(*save)
+        qid = saved["id"]
+        expect(saved["owner"] == session["account"] and saved["target"] == "workspace"
+               and re.fullmatch(r"qry-[a-f0-9]{12}", qid), "wrong CLI target or user")
+        url = f"{WORKSPACE}/ws/api/v1/queries/{qid}"
+        try:
+            expect(cli(*save)["id"] == qid, "retry produced a duplicate query")
+            rows = http_req(f"{WORKSPACE}/ws/api/v1/queries", headers=headers).json()["queries"]
+            found = [q for q in rows if q["id"] == qid and q["source"] == "bd-cli"]
+            expect(len(found) == 1 and len(found[0]["versions"]) == 1, "saved query missing from user's list")
+            run = http_req(f"{url}/run", method="POST", headers=headers, body="{}")
+            expect(run.status == 202, f"read-only submit returned HTTP {run.status}")
+            view = run.json()
+            deadline = time.monotonic() + 60
+            while view["status"] == "RUNNING" and time.monotonic() < deadline:
+                time.sleep(0.25)
+                view = http_req(f"{WORKSPACE}/ws/api/v1/statements/{view['id']}", headers=headers).json()
+            expect(view["status"] == "SUCCEEDED" and view["readOnly"] and int(view["rows"][0][0]) == 12,
+                   "unexpected read-only result")
+            edit = http_req(url, method="PUT", headers=headers, body=json.dumps({"sql": "SELECT 13 AS total"}))
+            expect(edit.status == 200 and cli("workspace", "get", qid, "--sql")["sql"] == "SELECT 13 AS total",
+                   "CLI did not read the browser's latest version")
+        finally:
+            deleted = http_req(url, method="DELETE", headers=headers)
+            expect(deleted.status == 204, f"failed to remove own CLI fixture {qid}")
+    ok("CLI create / retry -> browser list / read-only run / edit -> CLI latest version")
+
+
+def step_workspace():
+    # 1. Unified SPA, CSP (Monaco worker-src blob:), healthz/readyz
+    r = http_req(f"{WORKSPACE}/healthz")
+    expect(r.status == 200 and r.json().get("service") == "uqp-workspace", f"healthz: {r}")
+    r = http_req(f"{WORKSPACE}/readyz")
+    expect(r.status == 200 and r.json().get("db") is True and r.json().get("redis") is True, f"readyz: {r}")
+    r = http_req(f"{WORKSPACE}/")
+    expect(r.status == 200 and "UQP" in r.body, f"root SPA: {r.status}")
+    csp = r.headers.get("Content-Security-Policy", "")
+    expect("worker-src 'self' blob:" in csp and "frame-ancestors 'none'" in csp, f"CSP mismatch: {csp}")
+    ok("uqp-workspace HTTPS /healthz, /readyz (PG+Redis), unified SPA & Monaco CSP")
+
+    # 2. Unified single SSO login + strict RBAC isolation on /api/v1/**
+    alice_cookie, alice_sess = _ws_login("person-alice")
+    expect(alice_sess.get("account") == "alice" and alice_sess.get("role") == "member", f"alice session: {alice_sess}")
+    r_gov_denied = http_req(f"{WORKSPACE}/api/v1/tenants", headers={"Cookie": alice_cookie})
+    expect(r_gov_denied.status == 403 and r_gov_denied.code() == "NOT_ADMIN",
+           f"regular analyst alice must get 403 NOT_ADMIN on /api/v1/tenants, got {r_gov_denied}")
+    r_internal = http_req(f"{WORKSPACE}/internal/v1/datasources/48/connection", headers={"Cookie": alice_cookie})
+    expect(r_internal.status in (403, 404), f"/internal must never be proxied, got {r_internal.status}")
+    ok("regular user alice logs into workspace and is strictly blocked (403 NOT_ADMIN) from /api/v1/** & /internal/**")
+
+    vip_cookie, vip_sess = _ws_login(ADMIN_TOKEN)
+    expect(vip_sess.get("role") == "platform_admin", f"vip_admin session: {vip_sess}")
+    r_gov_ok = http_req(f"{WORKSPACE}/api/v1/tenants", headers={"Cookie": vip_cookie})
+    expect(r_gov_ok.status == 200 and isinstance(r_gov_ok.json().get("tenants"), list),
+           f"platform admin single-SSO cookie must open /api/v1/tenants without second login: {r_gov_ok}")
+    ok("platform admin vip_admin single SSO login unlocks BOTH /ws/api/v1/** and proxied /api/v1/**")
+
+    # 3. Real catalogs + lazy metadata discovery + live quota
+    r_cats = http_req(f"{WORKSPACE}/ws/api/v1/catalogs", headers={"Cookie": alice_cookie})
+    expect(r_cats.status == 200, f"catalogs failed: {r_cats}")
+    cats = r_cats.json().get("catalogs", [])
+    expect(len(cats) >= 1, f"no catalogs returned: {cats}")
+    by_engine = {c["engine"]: c for c in cats}
+    ok(f"real gateway catalogs loaded ({len(cats)} entries; engines={sorted(by_engine.keys())})")
+
+    trino_ds = next((c for c in cats if c["engine"] == "TRINO" and c["catalog"] == "tpch"), by_engine.get("TRINO"))
+    expect(trino_ds is not None, f"no TRINO catalog found in {cats}")
+    r_sch = http_req(f"{WORKSPACE}/ws/api/v1/catalogs/{trino_ds['cid']}/schemas?engine=TRINO&catalog={trino_ds['catalog']}",
+                     headers={"Cookie": alice_cookie})
+    expect(r_sch.status == 200 and "tiny" in r_sch.json().get("schemas", []), f"Trino schemas: {r_sch}")
+    r_tbl = http_req(f"{WORKSPACE}/ws/api/v1/catalogs/{trino_ds['cid']}/tables?engine=TRINO&catalog={trino_ds['catalog']}&schema=tiny",
+                     headers={"Cookie": alice_cookie})
+    expect(r_tbl.status == 200 and "region" in r_tbl.json().get("tables", []), f"Trino tables: {r_tbl}")
+    r_col = http_req(f"{WORKSPACE}/ws/api/v1/catalogs/{trino_ds['cid']}/columns?engine=TRINO&catalog={trino_ds['catalog']}&schema=tiny&table=region",
+                     headers={"Cookie": alice_cookie})
+    expect(r_col.status == 200 and any(c["name"] == "regionkey" for c in r_col.json().get("columns", [])), f"Trino cols: {r_col}")
+    ok("lazy catalog discovery works (Trino schemas -> tables -> columns)")
+
+    r_quota = http_req(f"{WORKSPACE}/ws/api/v1/quota", headers={"Cookie": alice_cookie})
+    expect(r_quota.status == 200 and r_quota.json().get("tenantId") == alice_sess["tenantId"], f"quota: {r_quota}")
+    ok(f"real quota API returned tenant={r_quota.json().get('tenantId')} liveUsageAvailable={r_quota.json().get('liveUsageAvailable')}")
+
+    # 4. Real multi-engine SQL execution (Trino + MySQL + Spark)
+    st_trino = _ws_run_sql(alice_cookie, "SELECT regionkey, name FROM tpch.tiny.region ORDER BY regionkey",
+                           cid=trino_ds["cid"], engine="TRINO", catalog="tpch", schema="tiny", read_only=True)
+    expect(st_trino.get("status") == "SUCCEEDED" and st_trino.get("rowCount") == 5, f"Trino exec failed: {st_trino}")
+    ok(f"Trino SQL succeeded via workspace (5 rows, {st_trino.get('durationMs')}ms)")
+
+    mysql_ds = by_engine.get("MYSQL")
+    if mysql_ds:
+        st_mysql = _ws_run_sql(alice_cookie, "SELECT COUNT(*) AS cnt FROM uqp_biz.orders",
+                               cid=mysql_ds["cid"], engine="MYSQL", catalog=mysql_ds["catalog"], schema="uqp_biz", read_only=True)
+        expect(st_mysql.get("status") == "SUCCEEDED" and st_mysql.get("rowCount") == 1, f"MySQL exec failed: {st_mysql}")
+        ok(f"MySQL SQL succeeded via workspace (cid={mysql_ds['cid']}, cnt={st_mysql['rows'][0][0]})")
+
+    spark_ds = by_engine.get("SPARK")
+    if spark_ds:
+        st_spark = _ws_run_sql(alice_cookie, SPARK_E1, cid=spark_ds["cid"], engine="SPARK",
+                               catalog=spark_ds["catalog"], schema="default", read_only=True)
+        expect(st_spark.get("status") == "SUCCEEDED" and st_spark.get("rowCount", 0) >= 1, f"Spark exec failed: {st_spark}")
+        ok(f"Spark SQL succeeded via workspace (cid={spark_ds['cid']}, {st_spark.get('rowCount')} rows)")
+
+    # 5. Real security guardrails: READ_ONLY_MODE & TABLE_DENIED
+    if mysql_ds:
+        st_ro = _ws_run_sql(alice_cookie, "DELETE FROM uqp_biz.orders WHERE 1 = 0",
+                            cid=mysql_ds["cid"], engine="MYSQL", catalog=mysql_ds["catalog"], schema="uqp_biz", read_only=True)
+        expect(st_ro.get("status") == "FAILED" and (st_ro.get("error") or {}).get("code") == "READ_ONLY_MODE",
+               f"readOnly write should fail READ_ONLY_MODE, got {st_ro}")
+        ok("X-Uqp-Read-Only write guardrail blocked DELETE with READ_ONLY_MODE")
+
+        st_denied = _ws_run_sql(alice_cookie, "SELECT * FROM uqp_biz.secret_ledger LIMIT 1",
+                                cid=mysql_ds["cid"], engine="MYSQL", catalog=mysql_ds["catalog"], schema="uqp_biz", read_only=True)
+        expect(st_denied.get("status") == "FAILED" and (st_denied.get("error") or {}).get("code") == "TABLE_DENIED",
+               f"secret table should fail TABLE_DENIED for alice, got {st_denied}")
+        ok("enterprise table authorization blocked secret_ledger with 403 TABLE_DENIED")
+
+    # 6. Cancel releases gateway concurrency slots cleanly
+    st_long = _ws_run_sql(alice_cookie, TRINO_LONG, cid=trino_ds["cid"], engine="TRINO", catalog="tpch", schema="sf1", read_only=True, wait=False)
+    time.sleep(0.8)
+    r_cancel = http_req(f"{WORKSPACE}/ws/api/v1/statements/{st_long['id']}", method="DELETE", headers={"Cookie": alice_cookie})
+    expect(r_cancel.status == 200 and r_cancel.json().get("status") == "CANCELLED", f"cancel failed: {r_cancel}")
+    time.sleep(1.5)
+    r_q_after = http_req(f"{WORKSPACE}/ws/api/v1/quota", headers={"Cookie": alice_cookie})
+    live = (r_q_after.json().get("liveUsage") or {})
+    expect(int(live.get("trinoConcurrency", 0)) == 0, f"gateway concurrency slot leaked after cancel: {live}")
+    ok("DELETE /ws/api/v1/statements/{id} cancelled in-flight query and released Redis concurrency slot to 0")
+
+    # 7. Audited UTF-8 BOM CSV export
+    r_csv = http_req(f"{WORKSPACE}/ws/api/v1/statements/{st_trino['id']}/download?format=csv", headers={"Cookie": alice_cookie})
+    expect(r_csv.status == 200 and r_csv.body.startswith("\ufeff") and "AFRICA" in r_csv.body,
+           f"CSV export missing UTF-8 BOM or data: status={r_csv.status} body={short(r_csv.body, 120)}")
+    ok("audited CSV export carries UTF-8 BOM for Windows Excel")
+
+    # 8. Tenant-isolated saved queries, versioning, cross-tenant denial & audit log
+    q_created = http_req(f"{WORKSPACE}/ws/api/v1/queries", method="POST",
+                         headers={"Cookie": alice_cookie, "Content-Type": "application/json"},
+                         body=json.dumps({"name": "E2E 验证查询", "sql": "SELECT 1", "cid": trino_ds["cid"], "engine": "TRINO", "catalog": "tpch", "schema": "tiny"}))
+    expect(q_created.status == 201, f"create query failed: {q_created}")
+    qid = q_created.json()["id"]
+    try:
+        q_upd = http_req(f"{WORKSPACE}/ws/api/v1/queries/{qid}", method="PUT",
+                         headers={"Cookie": alice_cookie, "Content-Type": "application/json"},
+                         body=json.dumps({"sql": "SELECT 2", "comment": "E2E 第二版"}))
+        expect(q_upd.status == 200 and len(q_upd.json().get("versions", [])) == 2, f"query version bump failed: {q_upd}")
+
+        # Cross-tenant ACL share MUST be forbidden
+        r_bad_acl = http_req(f"{WORKSPACE}/ws/api/v1/queries/{qid}/acl", method="PUT",
+                             headers={"Cookie": alice_cookie, "Content-Type": "application/json"},
+                             body=json.dumps({"entries": [{"granteeKind": "TENANT", "granteeId": "other_tenant_x", "permission": "VIEW"}]}))
+        expect(r_bad_acl.status == 403 and r_bad_acl.code() == "CROSS_TENANT_SHARE_DENIED",
+               f"cross-tenant share must be refused: {r_bad_acl}")
+
+        # Cross-tenant read/delete isolation check (flagship_admin belongs to another tenant when seeded)
+        flagship_cookie, flagship_sess = _ws_login("person-flagship")
+        if flagship_sess.get("tenantId") != alice_sess.get("tenantId"):
+            r_xread = http_req(f"{WORKSPACE}/ws/api/v1/queries/{qid}", headers={"Cookie": flagship_cookie})
+            expect(r_xread.status in (403, 404), f"cross-tenant read must fail 403/404: {r_xread}")
+            r_xdel = http_req(f"{WORKSPACE}/ws/api/v1/queries/{qid}", method="DELETE", headers={"Cookie": flagship_cookie})
+            expect(r_xdel.status in (403, 404), f"cross-tenant delete must fail 403/404: {r_xdel}")
+            ok(f"cross-tenant isolation verified ({flagship_sess['tenantId']} blocked from {alice_sess['tenantId']} query)")
+
+        r_audit = http_req(f"{WORKSPACE}/ws/api/v1/audit?limit=50", headers={"Cookie": alice_cookie})
+        actions = {row.get("action") for row in r_audit.json().get("logs", [])}
+        expect({"LOGIN", "RUN_QUERY", "CANCEL_QUERY", "EXPORT_RESULT", "QUERY_CREATE", "QUERY_UPDATE"}.issubset(actions),
+               f"audit log missing expected actions: {actions}")
+        ok("ws_audit_log recorded LOGIN, RUN_QUERY, CANCEL_QUERY, EXPORT_RESULT, QUERY_CREATE, QUERY_UPDATE")
+    finally:
+        http_req(f"{WORKSPACE}/ws/api/v1/queries/{qid}", method="DELETE", headers={"Cookie": alice_cookie})
+
+    # 9. V2 Full Lakehouse Platform E2E (real PG persistence + real Trino execution + tenant isolation + SSRF/AES guards)
+    cleanup_v2 = []
+    try:
+        r_boot = http_req(f"{WORKSPACE}/ws/api/v1/bootstrap", headers={"Cookie": alice_cookie})
+        expect(r_boot.status == 200 and (r_boot.json().get("capabilities") or {}).get("lakehouseFull") is True,
+               f"bootstrap lakehouseFull flag missing: {r_boot}")
+
+        # 9a. Marketplace built-in dashboard template one-click install + live Trino refresh
+        r_mkt = http_req(f"{WORKSPACE}/ws/api/v1/marketplace/listings", headers={"Cookie": alice_cookie})
+        listings = r_mkt.json().get("listings", [])
+        dash_tpl = next((l for l in listings if l.get("assetKind") == "DASHBOARD_TEMPLATE"), None)
+        expect(dash_tpl is not None, f"built-in marketplace dashboard template missing: {listings}")
+        r_inst = http_req(f"{WORKSPACE}/ws/api/v1/marketplace/listings/{dash_tpl['id']}/install", method="POST",
+                          headers={"Cookie": alice_cookie, "Content-Type": "application/json"}, body="{}")
+        expect(r_inst.status == 201 and r_inst.json().get("installedAssetId"), f"marketplace install failed: {r_inst}")
+        dash_id = r_inst.json()["installedAssetId"]
+        cleanup_v2.append((f"/ws/api/v1/dashboards/{dash_id}", alice_cookie))
+        r_ref = http_req(f"{WORKSPACE}/ws/api/v1/dashboards/{dash_id}/refresh", method="POST",
+                         headers={"Cookie": alice_cookie, "Content-Type": "application/json"}, body="{}")
+        expect(r_ref.status == 200 and any(w.get("lastResult") for w in r_ref.json().get("widgets", [])),
+               f"dashboard live Trino refresh failed: {r_ref}")
+        ok(f"V2 Marketplace install -> Dashboard ({dash_id}) live Trino widget refresh succeeded")
+
+        # 9b. Notebook create + real Trino cell execution
+        r_nb = http_req(f"{WORKSPACE}/ws/api/v1/notebooks", method="POST",
+                        headers={"Cookie": alice_cookie, "Content-Type": "application/json"},
+                        body=json.dumps({
+                            "name": "E2E 笔记本", "defaultCid": trino_ds["cid"], "defaultEngine": "TRINO",
+                            "defaultCatalog": "tpch", "defaultSchema": "tiny",
+                            "cells": [{"cellType": "SQL", "title": "区域统计", "content": "SELECT COUNT(*) AS cnt FROM tpch.tiny.region", "readOnly": True}],
+                        }))
+        expect(r_nb.status == 201, f"notebook create failed: {r_nb}")
+        nb_id = r_nb.json()["id"]
+        cell_id = r_nb.json()["cells"][0]["id"]
+        cleanup_v2.append((f"/ws/api/v1/notebooks/{nb_id}", alice_cookie))
+        r_nb_run = http_req(f"{WORKSPACE}/ws/api/v1/notebooks/{nb_id}/cells/{cell_id}/run", method="POST",
+                            headers={"Cookie": alice_cookie, "Content-Type": "application/json"}, body="{}")
+        expect(r_nb_run.status == 200 and (r_nb_run.json().get("execution") or {}).get("status") == "SUCCEEDED",
+               f"notebook cell run failed: {r_nb_run}")
+        ok(f"V2 Interactive Notebook ({nb_id}) cell real Trino execution succeeded")
+
+        # 9c. SQL Alert create + live Trino evaluation
+        r_alrt = http_req(f"{WORKSPACE}/ws/api/v1/alerts", method="POST",
+                          headers={"Cookie": alice_cookie, "Content-Type": "application/json"},
+                          body=json.dumps({
+                              "name": "E2E 订单数告警", "sql": "SELECT COUNT(*) AS cnt FROM tpch.tiny.region",
+                              "cid": trino_ds["cid"], "engine": "TRINO", "catalog": "tpch", "schema": "tiny",
+                              "valueColumn": "cnt", "operator": "GT", "threshold": 3, "severity": "WARNING",
+                          }))
+        expect(r_alrt.status == 201, f"alert create failed: {r_alrt}")
+        alrt_id = r_alrt.json()["id"]
+        cleanup_v2.append((f"/ws/api/v1/alerts/{alrt_id}", alice_cookie))
+        r_eval = http_req(f"{WORKSPACE}/ws/api/v1/alerts/{alrt_id}/evaluate", method="POST",
+                          headers={"Cookie": alice_cookie, "Content-Type": "application/json"}, body="{}")
+        expect(r_eval.status == 200 and r_eval.json().get("state") == "TRIGGERED" and r_eval.json().get("observedValue") == "5",
+               f"alert evaluate failed: {r_eval}")
+        ok("V2 SQL Alert live Trino evaluation accurately triggered (observed=5 > 3)")
+
+        # 9d. Multi-task Job create + live run + global Runs history
+        r_job = http_req(f"{WORKSPACE}/ws/api/v1/jobs", method="POST",
+                         headers={"Cookie": alice_cookie, "Content-Type": "application/json"},
+                         body=json.dumps({
+                             "name": "E2E 多任务作业", "scheduleCron": "0 8 * * *",
+                             "tasks": [
+                                 {"name": "任务1", "sql": "SELECT COUNT(*) FROM tpch.tiny.region", "cid": trino_ds["cid"], "engine": "TRINO", "catalog": "tpch", "readOnly": True},
+                                 {"name": "任务2", "sql": "SELECT COUNT(*) FROM tpch.tiny.nation", "cid": trino_ds["cid"], "engine": "TRINO", "catalog": "tpch", "readOnly": True},
+                             ],
+                         }))
+        expect(r_job.status == 201, f"job create failed: {r_job}")
+        job_id = r_job.json()["id"]
+        cleanup_v2.append((f"/ws/api/v1/jobs/{job_id}", alice_cookie))
+        r_jrun = http_req(f"{WORKSPACE}/ws/api/v1/jobs/{job_id}/run", method="POST",
+                          headers={"Cookie": alice_cookie, "Content-Type": "application/json"}, body="{}")
+        expect(r_jrun.status == 200 and r_jrun.json().get("status") == "SUCCEEDED" and len(r_jrun.json().get("taskResults", [])) == 2,
+               f"job run failed: {r_jrun}")
+        ok("V2 Multi-Task Job executed 2 Trino tasks sequentially and persisted to ws_job_run")
+
+        # 9e. Visual Data Prep compile + live Trino preview
+        r_prep = http_req(f"{WORKSPACE}/ws/api/v1/prep-flows/preview", method="POST",
+                          headers={"Cookie": alice_cookie, "Content-Type": "application/json"},
+                          body=json.dumps({
+                              "sourceCid": trino_ds["cid"], "sourceEngine": "TRINO",
+                              "sourceCatalog": "tpch", "sourceSchema": "tiny", "sourceTable": "orders",
+                              "steps": [
+                                  {"type": "AGGREGATE", "groupBy": ["orderpriority"], "metrics": [{"func": "COUNT", "column": "*", "alias": "cnt"}]},
+                                  {"type": "SORT", "column": "cnt", "direction": "DESC"},
+                                  {"type": "LIMIT", "limit": 5},
+                              ],
+                          }))
+        expect(r_prep.status == 200 and (r_prep.json().get("execution") or {}).get("status") == "SUCCEEDED",
+               f"visual prep live preview failed: {r_prep}")
+        ok("V2 Visual Data Prep compiled safe CTE SQL and previewed live Trino rows")
+
+        # 9f. Genie Controlled NL2SQL + Feature Table live profiling
+        r_gn = http_req(f"{WORKSPACE}/ws/api/v1/genie/spaces", method="POST",
+                        headers={"Cookie": alice_cookie, "Content-Type": "application/json"},
+                        body=json.dumps({
+                            "name": "E2E 问数空间", "cid": trino_ds["cid"], "engine": "TRINO",
+                            "catalog": "tpch", "schema": "tiny", "tables": ["region"],
+                        }))
+        expect(r_gn.status == 201, f"genie space create failed: {r_gn}")
+        gn_id = r_gn.json()["id"]
+        cleanup_v2.append((f"/ws/api/v1/genie/spaces/{gn_id}", alice_cookie))
+        r_ask = http_req(f"{WORKSPACE}/ws/api/v1/genie/spaces/{gn_id}/ask", method="POST",
+                         headers={"Cookie": alice_cookie, "Content-Type": "application/json"},
+                         body=json.dumps({"question": "统计 region 表总行数"}))
+        expect(r_ask.status == 200 and r_ask.json().get("status") == "SUCCEEDED", f"genie ask failed: {r_ask}")
+
+        r_ft = http_req(f"{WORKSPACE}/ws/api/v1/features", method="POST",
+                        headers={"Cookie": alice_cookie, "Content-Type": "application/json"},
+                        body=json.dumps({
+                            "name": "E2E 国家特征表", "cid": trino_ds["cid"], "engine": "TRINO",
+                            "catalog": "tpch", "schema": "tiny", "tableName": "nation", "primaryKeys": ["nationkey"],
+                        }))
+        expect(r_ft.status == 201, f"feature create failed: {r_ft}")
+        ft_id = r_ft.json()["id"]
+        cleanup_v2.append((f"/ws/api/v1/features/{ft_id}", alice_cookie))
+        r_prof = http_req(f"{WORKSPACE}/ws/api/v1/features/{ft_id}/profile", method="POST",
+                          headers={"Cookie": alice_cookie, "Content-Type": "application/json"}, body="{}")
+        expect(r_prof.status == 200 and (r_prof.json().get("lastProfile") or {}).get("totalRows") == 25,
+               f"feature live profile failed: {r_prof}")
+        ok("V2 Genie NL2SQL and Feature Store live Trino profiling (25 rows) succeeded")
+
+        # 9g. ML Lifecycle (Experiment -> Run -> Model -> Stage) + AI Gateway SSRF/AES + Cross-tenant V2 isolation
+        r_exp = http_req(f"{WORKSPACE}/ws/api/v1/experiments", method="POST",
+                         headers={"Cookie": alice_cookie, "Content-Type": "application/json"},
+                         body=json.dumps({"name": "E2E 流失预测实验", "expType": "ML"}))
+        expect(r_exp.status == 201, f"experiment create failed: {r_exp}")
+        exp_id = r_exp.json()["id"]
+        cleanup_v2.append((f"/ws/api/v1/experiments/{exp_id}", alice_cookie))
+        r_mlrun = http_req(f"{WORKSPACE}/ws/api/v1/experiments/{exp_id}/runs", method="POST",
+                           headers={"Cookie": alice_cookie, "Content-Type": "application/json"},
+                           body=json.dumps({"runName": "r1", "params": {"lr": 0.05}, "metrics": {"auc": 0.94}}))
+        expect(r_mlrun.status == 201 and len(r_mlrun.json().get("runs", [])) == 1, f"ml run failed: {r_mlrun}")
+
+        r_mdl = http_req(f"{WORKSPACE}/ws/api/v1/models", method="POST",
+                         headers={"Cookie": alice_cookie, "Content-Type": "application/json"},
+                         body=json.dumps({"name": f"e2e_mdl_{int(time.time())}", "framework": "XGBoost"}))
+        expect(r_mdl.status == 201, f"model create failed: {r_mdl}")
+        mdl_id = r_mdl.json()["id"]
+        ver_id = r_mdl.json()["versions"][0]["id"]
+        cleanup_v2.append((f"/ws/api/v1/models/{mdl_id}", alice_cookie))
+        r_stg = http_req(f"{WORKSPACE}/ws/api/v1/models/{mdl_id}/versions/{ver_id}/stage", method="PUT",
+                         headers={"Cookie": alice_cookie, "Content-Type": "application/json"},
+                         body=json.dumps({"stage": "PRODUCTION"}))
+        expect(r_stg.status == 200 and r_stg.json()["versions"][0]["stage"] == "PRODUCTION", f"model stage failed: {r_stg}")
+
+        # SSRF metadata URL MUST be blocked on AI Gateway
+        r_ssrf = http_req(f"{WORKSPACE}/ws/api/v1/ai/endpoints", method="POST",
+                          headers={"Cookie": alice_cookie, "Content-Type": "application/json"},
+                          body=json.dumps({"name": "bad", "baseUrl": "http://169.254.169.254/v1", "modelName": "x"}))
+        expect(r_ssrf.status == 403 and r_ssrf.code() == "SSRF_BLOCKED", f"SSRF must be blocked: {r_ssrf}")
+
+        # Built-in SQL Assistant chat works out-of-the-box & logs usage
+        r_chat = http_req(f"{WORKSPACE}/ws/api/v1/ai/chat", method="POST",
+                          headers={"Cookie": alice_cookie, "Content-Type": "application/json"},
+                          body=json.dumps({"endpointId": "builtin-uqp-sql", "messages": [{"role": "user", "content": "优化 SQL 性能"}]}))
+        expect(r_chat.status == 200 and "SELECT" in r_chat.json().get("content", ""), f"ai chat failed: {r_chat}")
+
+        # Cross-tenant isolation on V2 dashboards
+        flagship_cookie, flagship_sess = _ws_login("person-flagship")
+        if flagship_sess.get("tenantId") != alice_sess.get("tenantId"):
+            r_x = http_req(f"{WORKSPACE}/ws/api/v1/dashboards/{dash_id}", headers={"Cookie": flagship_cookie})
+            expect(r_x.status in (403, 404), f"cross-tenant V2 dashboard must be blocked: {r_x}")
+        ok("V2 ML Lifecycle (Exp->Run->Model->Prod), AI Gateway SSRF/Chat & V2 cross-tenant isolation verified")
+    finally:
+        for path, ck in reversed(cleanup_v2):
+            http_req(f"{WORKSPACE}{path}", method="DELETE", headers={"Cookie": ck})
+
+
+def host_workspace_db():
+    ws_priv = kubectl("exec", "statefulset/uqp-postgres", "--", "sh", "-c",
+                      'PGPASSWORD="$POSTGRES_PASSWORD" psql -U postgres -d uqp_workspace -At -F "," -c "'
+                      'SELECT '
+                      'has_database_privilege(\'uqp_workspace_app\', \'uqp_workspace\', \'CONNECT\'), '
+                      'has_database_privilege(\'uqp_workspace_app\', \'uqp_gateway\', \'CONNECT\'), '
+                      'has_database_privilege(\'uqp_workspace_app\', \'trino_rg\', \'CONNECT\'), '
+                      'has_database_privilege(\'uqp_admin\', \'uqp_workspace\', \'CONNECT\')"').stdout.strip()
+    expect(ws_priv == "t,f,f,f", f"uqp_workspace_app DB privilege isolation failed: {ws_priv}")
+    ok("PostgreSQL isolation verified: uqp_workspace_app -> uqp_workspace ONLY (zero access to uqp_gateway/trino_rg)")
+
+
 POD_STEPS = {
     "netpol": step_netpol, "m1": step_m1, "console": step_console, "serving": step_serving, "e1": step_e1,
     "spark": step_spark, "e2_quota": step_e2_quota, "e2_no_meter": step_e2_no_meter,
     "replay_prepare": step_replay_prepare, "replay_check": step_replay_check,
     "backstop_queries": step_backstop_queries, "negative": step_negative, "networks": step_networks, "e4": step_e4,
     "e6": step_e6, "serving_disable": step_serving_disable, "serving_token": step_serving_token,
-    "outage_check": step_outage_check, "e7": step_e7,
+    "outage_check": step_outage_check, "e7": step_e7, "workspace": step_workspace,
+    "workspace_cli": step_workspace_cli,
 }
 
 
@@ -1263,7 +1665,7 @@ def host_outage_end():
 HOST_STEPS = {
     "infra": host_infra, "meter_pause": host_meter_pause, "meter_resume": host_meter_resume, "replay_send": host_replay_send,
     "backstop_check": host_backstop_check, "metrics": host_metrics, "outage_start": host_outage_start,
-    "outage_end": host_outage_end,
+    "outage_end": host_outage_end, "workspace_db": host_workspace_db,
 }
 
 
@@ -1299,6 +1701,9 @@ SECTIONS = [
     Section("serving-disable", "website grants per account; a disabled website account is refused through the snapshot",
             [("pod", "serving_disable")], {GW, CON}),
     Section("e7", "E7 tenants: quotas, allow-list, admin scope, department move", [("pod", "e7")], {GW, CON, "tenancy"}),
+    Section("workspace_cli", "personal CLI and browser saved-query round trip", [("pod", "workspace_cli")], {GW, CON}),
+    Section("workspace", "unified workspace: DB isolation, single SSO, Trino/MySQL/Spark, RBAC, cancel slot release, cross-tenant isolation, BOM export & audit",
+            [("host", "workspace_db"), ("pod", "workspace")], {GW, CON}),
     Section("e3", "E3 website keeps serving from the PVC cache with the console down",
             [("pod", "serving_token"), ("host", "outage_start"), ("pod", "outage_check"), ("host", "outage_end", "always")],
             {GW, CON, "outage"}),

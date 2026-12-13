@@ -34,7 +34,7 @@ public final class NetworkHandler
     private record AddInput(
             @NotBlank(message = "入口不能为空")
             @Size(max = 16, message = "入口最多 16 个字符")
-            @OneOf(value = {"analytic", "serving"}, message = "入口只能是 analytic、serving")
+            @OneOf(value = {"analytic"}, message = "入口仅支持 analytic")
             String entry,
             @NotBlank(message = "网段不能为空")
             @Size(max = 64, message = "网段最多 64 个字符")
@@ -42,8 +42,8 @@ public final class NetworkHandler
             String cidr) {}
 
     private record EntryParam(
-            @NotBlank(message = "入口只能是 analytic、serving")
-            @OneOf(value = {"analytic", "serving"}, message = "入口只能是 analytic、serving")
+            @NotBlank(message = "入口仅支持 analytic")
+            @OneOf(value = {"analytic"}, message = "入口仅支持 analytic")
             String entry) {}
 
     private final Jdbi jdbi;
@@ -79,7 +79,7 @@ public final class NetworkHandler
     private Object list(Request req)
     {
         return jdbi.withHandle(h -> Map.of("allowedNetworks",
-                h.createQuery("SELECT entry, cidr FROM uqp_allowed_network ORDER BY entry, cidr")
+                h.createQuery("SELECT entry, cidr FROM uqp_allowed_network WHERE entry = 'analytic' ORDER BY entry, cidr")
                         .mapToMap()
                         .map(r -> json(r.get("entry").toString(), r.get("cidr").toString()))
                         .list()));
@@ -161,6 +161,6 @@ public final class NetworkHandler
 
     private static String entryName(String entry)
     {
-        return "serving".equals(entry) ? "在线入口" : "分析入口";
+        return "分析入口";
     }
 }

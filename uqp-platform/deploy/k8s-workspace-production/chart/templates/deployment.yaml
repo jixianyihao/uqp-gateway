@@ -1,0 +1,440 @@
+{{- include "uqp-workspace.validateNamespace" . -}}
+{{- $ns := .Release.Namespace -}}
+{{- $replicas := int (.Values.replicas | default 2) -}}
+{{- if lt $replicas 1 -}}{{- fail "replicas must be at least 1" -}}{{- end -}}
+{{- $dbSecret := include "uqp-workspace.assertIsolatedSecret" (required "database.secretName is required" .Values.database.secretName) -}}
+{{- $redisSecret := include "uqp-workspace.assertIsolatedSecret" (required "redis.secretName is required" .Values.redis.secretName) -}}
+{{- $tlsSecret := include "uqp-workspace.assertIsolatedSecret" (required "tls.secretName is required" .Values.tls.secretName) -}}
+{{- $sessionSecret := include "uqp-workspace.assertIsolatedSecret" (required "session.secretName is required" .Values.session.secretName) -}}
+{{- $consoleTokenSecret := include "uqp-workspace.assertIsolatedSecret" (required "console.tokenSecretName is required" .Values.console.tokenSecretName) -}}
+{{- $tokenCryptoSecret := "" -}}
+{{- if (.Values.tokenCrypto | default dict).secretName -}}
+  {{- $tokenCryptoSecret = include "uqp-workspace.assertIsolatedSecret" .Values.tokenCrypto.secretName -}}
+{{- end -}}
+{{- $spark := .Values.sparkConnect | default dict -}}
+{{- $sparkTokenSecret := "" -}}
+{{- if $spark.tokenSecretName -}}
+  {{- $sparkTokenSecret = include "uqp-workspace.assertIsolatedSecret" $spark.tokenSecretName -}}
+{{- end -}}
+{{- $airflow := .Values.airflow | default dict -}}
+{{- $airflowAuthSecret := "" -}}
+{{- if $airflow.authSecretName -}}
+  {{- $airflowAuthSecret = include "uqp-workspace.assertIsolatedSecret" $airflow.authSecretName -}}
+{{- end -}}
+{{- $jupyter := .Values.jupyter | default dict -}}
+{{- $jupyterTokenSecret := "" -}}
+{{- if $jupyter.tokenSecretName -}}
+  {{- $jupyterTokenSecret = include "uqp-workspace.assertIsolatedSecret" $jupyter.tokenSecretName -}}
+{{- end -}}
+{{- $oidc := (.Values.sso | default dict).oidc | default dict -}}
+{{- $oidcSecret := "" -}}
+{{- if $oidc.clientSecretName -}}
+  {{- $oidcSecret = include "uqp-workspace.assertIsolatedSecret" $oidc.clientSecretName -}}
+{{- end -}}
+{{- $spill := .Values.spill | default dict -}}
+{{- $spillS3Secret := "" -}}
+{{- if $spill.s3SecretName -}}
+  {{- $spillS3Secret = include "uqp-workspace.assertIsolatedSecret" $spill.s3SecretName -}}
+{{- end -}}
+{{- $security := .Values.security | default dict -}}
+{{- $query := .Values.query | default dict -}}
+{{- $sentinel := (.Values.redis | default dict).sentinel | default dict -}}
+{{- with $sentinel -}}
+  {{- $hosts := dict -}}
+  {{- range .nodes -}}
+    {{- if gt (int (last (splitList ":" .))) 65535 -}}{{ fail "redis.sentinel.nodes contains an invalid port" }}{{- end -}}
+    {{- $_ := set $hosts (trimSuffix "." (lower (regexReplaceAll ":[0-9]+$" . ""))) true -}}
+  {{- end -}}
+  {{- if ne (len $hosts) 3 -}}{{ fail "redis.sentinel.nodes must use three different hosts" }}{{- end -}}
+{{- end -}}
+{{- $consoleUrl := required "console.url is required" .Values.console.url -}}
+{{- $gatewayUrl := required "gateway.url is required" .Values.gateway.url -}}
+{{- $ssoUrl := required "sso.introspectUrl is required" .Values.sso.introspectUrl -}}
+{{- $proxyEnabled := false -}}
+{{- if hasKey (.Values.console | default dict) "proxyEnabled" -}}{{- $proxyEnabled = .Values.console.proxyEnabled -}}{{- end -}}
+{{- $defaultRes := dict "requests" (dict "cpu" "500m" "memory" "1Gi") "limits" (dict "cpu" "2" "memory" "1Gi") -}}
+{{- $res := mergeOverwrite (deepCopy $defaultRes) (deepCopy (.Values.resources | default dict)) -}}
+{{- $jvmOpts := .Values.jvmOptions | default "-XX:InitialRAMPercentage=55.0 -XX:MaxRAMPercentage=55.0 -XX:MaxGCPauseMillis=100 -XX:MaxDirectMemorySize=128m" -}}
+{{- if ge $replicas 2 }}
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: uqp-workspace
+  namespace: {{ $ns | quote }}
+  labels:
+    app: uqp-workspace
+    app.kubernetes.io/name: uqp-workspace
+    app.kubernetes.io/instance: {{ .Release.Name | quote }}
+spec:
+  maxUnavailable: 1
+  selector:
+    matchLabels:
+      app: uqp-workspace
+---
+{{- end }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: uqp-workspace
+  namespace: {{ $ns | quote }}
+  labels:
+    app: uqp-workspace
+    app.kubernetes.io/name: uqp-workspace
+    app.kubernetes.io/instance: {{ .Release.Name | quote }}
+spec:
+  replicas: {{ $replicas }}
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
+  selector:
+    matchLabels:
+      app: uqp-workspace
+  template:
+    metadata:
+      labels:
+        app: uqp-workspace
+        app.kubernetes.io/name: uqp-workspace
+        app.kubernetes.io/instance: {{ .Release.Name | quote }}
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/path: "/metrics"
+        prometheus.io/port: "8443"
+        prometheus.io/scheme: "https"
+    spec:
+      automountServiceAccountToken: false
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- range . }}
+        - name: {{ . | quote }}
+        {{- end }}
+      {{- end }}
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              app: uqp-workspace
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: workspace
+          image: {{ include "uqp-workspace.image" .Values.image | quote }}
+          imagePullPolicy: IfNotPresent
+          env:
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: UQP_WORKSPACE_PORT
+              value: "8443"
+            - name: UQP_TLS_CERT_FILE
+              value: "/etc/uqp/tls/tls.crt"
+            - name: UQP_TLS_KEY_FILE
+              value: "/etc/uqp/tls/tls.key"
+            - name: UQP_CA_CERT_FILE
+              value: "/etc/uqp/ca/ca.crt"
+            - name: UQP_WORKSPACE_DB_URL
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $dbSecret | quote }}
+                  key: url
+            - name: UQP_WORKSPACE_DB_USER
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $dbSecret | quote }}
+                  key: user
+            - name: UQP_WORKSPACE_DB_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $dbSecret | quote }}
+                  key: password
+            - name: UQP_REDIS_URI
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $redisSecret | quote }}
+                  key: uri
+            {{- if $sentinel }}
+            - name: UQP_REDIS_SENTINEL_NODES
+              value: {{ join "," $sentinel.nodes | quote }}
+            - name: UQP_REDIS_SENTINEL_MASTER
+              value: {{ $sentinel.masterName | quote }}
+            - name: UQP_REDIS_SENTINEL_USER
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $redisSecret | quote }}
+                  key: sentinel-user
+            - name: UQP_REDIS_SENTINEL_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $redisSecret | quote }}
+                  key: sentinel-password
+            {{- if $sentinel.caConfigMap }}
+            - name: UQP_REDIS_CA_FILE
+              value: "/etc/uqp/redis-ca/ca.crt"
+            {{- end }}
+            {{- end }}
+            - name: UQP_SESSION_KEY_FILE
+              value: "/etc/uqp/session/session-key"
+            {{- if $tokenCryptoSecret }}
+            - name: UQP_TOKEN_CRYPTO_KEY_FILE
+              value: "/etc/uqp/token-crypto/token-crypto-key"
+            {{- end }}
+            - name: UQP_CONSOLE_URL
+              value: {{ $consoleUrl | quote }}
+            - name: UQP_CONSOLE_WORKSPACE_TOKEN_FILE
+              value: "/etc/uqp/console-token/workspace"
+            - name: UQP_CONSOLE_PROXY_ENABLED
+              value: {{ ternary "true" "false" $proxyEnabled | quote }}
+            {{- if .Values.console.publicUrl }}
+            - name: UQP_CONSOLE_PUBLIC_URL
+              value: {{ .Values.console.publicUrl | quote }}
+            {{- end }}
+            - name: UQP_GATEWAY_ANALYTIC_URL
+              value: {{ $gatewayUrl | quote }}
+            {{- if .Values.gateway.publicUrl }}
+            - name: UQP_GATEWAY_PUBLIC_URL
+              value: {{ .Values.gateway.publicUrl | quote }}
+            {{- end }}
+            {{- if .Values.gateway.dedicatedAllowedHosts }}
+            - name: UQP_DEDICATED_GATEWAY_ALLOWED_HOSTS
+              value: {{ .Values.gateway.dedicatedAllowedHosts | quote }}
+            {{- end }}
+            - name: UQP_SSO_INTROSPECT_URL
+              value: {{ $ssoUrl | quote }}
+            - name: UQP_SSO_AUDIENCE
+              value: {{ (.Values.sso.audience | default "uqp-gateway") | quote }}
+            - name: UQP_ALLOW_TOKEN_LOGIN
+              value: {{ ternary "true" "false" ((.Values.sso | default dict).allowTokenLogin | default false) | quote }}
+            {{- if $oidc.enabled }}
+            - name: UQP_OIDC_ENABLED
+              value: "true"
+            - name: UQP_OIDC_ISSUER_URL
+              value: {{ $oidc.issuerUrl | quote }}
+            - name: UQP_OIDC_CLIENT_ID
+              value: {{ $oidc.clientId | quote }}
+            - name: UQP_OIDC_REDIRECT_URI
+              value: {{ $oidc.redirectUri | quote }}
+            {{- if $oidcSecret }}
+            - name: UQP_OIDC_CLIENT_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $oidcSecret | quote }}
+                  key: client-secret
+            {{- end }}
+            {{- end }}
+            {{- if (.Values.authz | default dict).url }}
+            - name: UQP_AUTHZ_URL
+              value: {{ .Values.authz.url | quote }}
+            {{- end }}
+            {{- if $spark.url }}
+            - name: UQP_SPARK_CONNECT_URL
+              value: {{ $spark.url | quote }}
+            - name: UQP_SPARK_CATALOG_PERMISSIONS
+              value: {{ $spark.catalogPermissions | default "spark_catalog=spark,spark=spark" | quote }}
+            - name: UQP_SPARK_MAX_CONCURRENCY
+              value: {{ ($spark.maxConcurrency | default 4) | toString | quote }}
+            - name: UQP_SPARK_ARROW_MEMORY_MB
+              value: {{ ($spark.arrowMemoryMb | default 128) | toString | quote }}
+            {{- if $sparkTokenSecret }}
+            - name: UQP_SPARK_CONNECT_TOKEN_FILE
+              value: "/etc/uqp/scs-token/token"
+            {{- end }}
+            {{- end }}
+            {{- if $airflow.url }}
+            - name: UQP_AIRFLOW_URL
+              value: {{ $airflow.url | quote }}
+            - name: UQP_AIRFLOW_DEFAULT_DAG_ID
+              value: {{ ($airflow.defaultDagId | default "uqp_workspace_runner") | quote }}
+            {{- if $airflow.publicUrl }}
+            - name: UQP_AIRFLOW_PUBLIC_URL
+              value: {{ $airflow.publicUrl | quote }}
+            {{- end }}
+            {{- if $airflowAuthSecret }}
+            - name: UQP_AIRFLOW_USER
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $airflowAuthSecret | quote }}
+                  key: api-user
+            - name: UQP_AIRFLOW_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $airflowAuthSecret | quote }}
+                  key: api-password
+            {{- end }}
+            {{- end }}
+            {{- if $jupyter.url }}
+            - name: UQP_JUPYTER_URL
+              value: {{ $jupyter.url | quote }}
+            {{- if $jupyter.publicUrl }}
+            - name: UQP_JUPYTER_PUBLIC_URL
+              value: {{ $jupyter.publicUrl | quote }}
+            {{- end }}
+            {{- if $jupyterTokenSecret }}
+            - name: UQP_JUPYTER_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $jupyterTokenSecret | quote }}
+                  key: token
+            {{- end }}
+            {{- end }}
+            - name: UQP_SPILL_MODE
+              value: {{ ($spill.mode | default "local") | quote }}
+            {{- if eq ($spill.mode | default "local") "s3" }}
+            - name: UQP_SPILL_S3_ENDPOINT
+              value: {{ $spill.s3Endpoint | quote }}
+            - name: UQP_SPILL_S3_BUCKET
+              value: {{ $spill.s3Bucket | quote }}
+            {{- if $spillS3Secret }}
+            - name: UQP_SPILL_S3_ACCESS_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $spillS3Secret | quote }}
+                  key: access-key
+            - name: UQP_SPILL_S3_SECRET_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $spillS3Secret | quote }}
+                  key: secret-key
+            {{- end }}
+            {{- end }}
+            - name: UQP_WORKSPACE_CLI_QUERIES_ENABLED
+              value: {{ ternary "true" "false" ($security.cliQueriesEnabled | default false) | quote }}
+            - name: UQP_CSRF_ENFORCE_ORIGIN
+              value: {{ ternary "true" "false" (ne $security.csrfEnforceOrigin false) | quote }}
+            - name: UQP_LOGIN_RATE_LIMIT_PER_MIN
+              value: {{ ($security.loginRateLimitPerMin | default 30) | toString | quote }}
+            {{- if $security.outboundAllowlist }}
+            - name: UQP_OUTBOUND_ALLOWLIST
+              value: {{ $security.outboundAllowlist | quote }}
+            {{- end }}
+            - name: UQP_PREVIEW_MAX_ROWS
+              value: {{ ($query.previewMaxRows | default 2000) | toString | quote }}
+            - name: UQP_EXEC_IDLE_TIMEOUT_SEC
+              value: {{ ($query.execIdleTimeoutSec | default 300) | toString | quote }}
+            - name: UQP_RESULT_CACHE_TTL_SEC
+              value: {{ (get $query "resultCacheTtlSec" | toString) | default "60" | quote }}
+            - name: UQP_RETENTION_DAYS
+              value: {{ ($query.retentionDays | default 90) | toString | quote }}
+            - name: UQP_AUDIT_RETENTION_DAYS
+              value: {{ ($query.auditRetentionDays | default 180) | toString | quote }}
+            - name: UQP_SPILL_DIR
+              value: "/tmp/ws-results"
+            - name: JAVA_TOOL_OPTIONS
+              value: {{ $jvmOpts | quote }}
+          ports:
+            - containerPort: 8443
+              name: https
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+            - name: tls
+              mountPath: /etc/uqp/tls
+              readOnly: true
+            - name: session-key
+              mountPath: /etc/uqp/session
+              readOnly: true
+            {{- if $tokenCryptoSecret }}
+            - name: token-crypto
+              mountPath: /etc/uqp/token-crypto
+              readOnly: true
+            {{- end }}
+            - name: console-token
+              mountPath: /etc/uqp/console-token/workspace
+              subPath: workspace
+              readOnly: true
+            {{- if $sparkTokenSecret }}
+            - name: scs-token
+              mountPath: /etc/uqp/scs-token
+              readOnly: true
+            {{- end }}
+            - name: ca-bundle
+              mountPath: /etc/uqp/ca
+              readOnly: true
+            {{- if $sentinel.caConfigMap }}
+            - name: redis-ca
+              mountPath: /etc/uqp/redis-ca
+              readOnly: true
+            {{- end }}
+          startupProbe:
+            httpGet:
+              path: /healthz
+              port: 8443
+              scheme: HTTPS
+            periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 30
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: 8443
+              scheme: HTTPS
+            initialDelaySeconds: 5
+            periodSeconds: 5
+            timeoutSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: 8443
+              scheme: HTTPS
+            initialDelaySeconds: 20
+            periodSeconds: 20
+            timeoutSeconds: 3
+            failureThreshold: 3
+          lifecycle:
+            preStop:
+              exec:
+                command: ["sh", "-c", "sleep 5"]
+          resources:
+{{ toYaml $res | indent 12 }}
+      volumes:
+        - name: tmp
+          emptyDir:
+            sizeLimit: 256Mi
+        - name: tls
+          secret:
+            secretName: {{ $tlsSecret | quote }}
+            defaultMode: 0440
+        - name: session-key
+          secret:
+            secretName: {{ $sessionSecret | quote }}
+            defaultMode: 0440
+        {{- if $tokenCryptoSecret }}
+        - name: token-crypto
+          secret:
+            secretName: {{ $tokenCryptoSecret | quote }}
+            defaultMode: 0440
+        {{- end }}
+        - name: console-token
+          secret:
+            secretName: {{ $consoleTokenSecret | quote }}
+            defaultMode: 0440
+        {{- if $sparkTokenSecret }}
+        - name: scs-token
+          secret:
+            secretName: {{ $sparkTokenSecret | quote }}
+            defaultMode: 0440
+        {{- end }}
+        - name: ca-bundle
+          configMap:
+            name: {{ .Values.tls.caConfigMap | quote }}
+        {{- if $sentinel.caConfigMap }}
+        - name: redis-ca
+          configMap:
+            name: {{ $sentinel.caConfigMap | quote }}
+            items:
+              - key: ca.crt
+                path: ca.crt
+        {{- end }}

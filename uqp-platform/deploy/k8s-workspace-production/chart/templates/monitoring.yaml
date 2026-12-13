@@ -1,0 +1,80 @@
+{{- $monitoring := .Values.monitoring | default dict -}}
+{{- $podMonitor := $monitoring.podMonitor | default dict -}}
+{{- $prometheusRule := $monitoring.prometheusRule | default dict -}}
+{{- $interval := $monitoring.interval | default "30s" -}}
+{{- $extraLabels := $monitoring.labels | default dict -}}
+{{- if $podMonitor.enabled }}
+apiVersion: monitoring.coreos.com/v1
+kind: PodMonitor
+metadata:
+  name: uqp-workspace
+  namespace: {{ .Release.Namespace | quote }}
+  labels:
+    app.kubernetes.io/name: uqp-workspace
+    app.kubernetes.io/instance: {{ .Release.Name | quote }}
+    {{- range $k, $v := $extraLabels }}
+    {{ $k }}: {{ $v | quote }}
+    {{- end }}
+spec:
+  selector:
+    matchLabels:
+      app: uqp-workspace
+  podMetricsEndpoints:
+    - port: https
+      path: /metrics
+      scheme: https
+      {{- $tls := $podMonitor.tls | default dict }}
+      {{- $caMap := $tls.caConfigMap | default "" }}
+      {{- $caKey := $tls.caConfigMapKey | default "ca.crt" }}
+      {{- $insecure := not $caMap }}
+      {{- if hasKey $tls "insecureSkipVerify" }}
+        {{- $insecure = $tls.insecureSkipVerify }}
+      {{- end }}
+      {{- $serverName := $tls.serverName | default (printf "uqp-workspace.%s.svc" .Release.Namespace) }}
+      tlsConfig:
+        insecureSkipVerify: {{ $insecure }}
+        {{- if not $insecure }}
+        {{- if $serverName }}
+        serverName: {{ $serverName | quote }}
+        {{- end }}
+        {{- if $caMap }}
+        ca:
+          configMap:
+            name: {{ $caMap | quote }}
+            key: {{ $caKey | quote }}
+        {{- end }}
+        {{- end }}
+      interval: {{ $interval | quote }}
+{{- end }}
+{{- if $prometheusRule.enabled }}
+---
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: uqp-workspace-alerts
+  namespace: {{ .Release.Namespace | quote }}
+  labels:
+    app.kubernetes.io/name: uqp-workspace-alerts
+    app.kubernetes.io/instance: {{ .Release.Name | quote }}
+    {{- range $k, $v := $extraLabels }}
+    {{ $k }}: {{ $v | quote }}
+    {{- end }}
+spec:
+  groups:
+    - name: uqp-workspace.availability
+      rules:
+        - alert: UqpWorkspaceScrapeDown
+          expr: up{namespace={{ .Release.Namespace | quote }},pod=~"uqp-workspace-.*"} == 0
+          for: 2m
+          labels:
+            severity: critical
+          annotations:
+            summary: "UQP Workspace pod target {{`{{ $labels.pod }}`}} scrape is down"
+        - alert: UqpWorkspaceErrorRateElevated
+          expr: sum(rate(uqp_workspace_errors_total{namespace={{ .Release.Namespace | quote }}}[5m])) > 0.2
+          for: 3m
+          labels:
+            severity: warning
+          annotations:
+            summary: "UQP Workspace 4xx/5xx error rate is elevated"
+{{- end }}

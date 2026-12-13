@@ -1,7 +1,7 @@
 import React, { useMemo } from 'react';
+import { useCatalogs } from '../api/backend';
 import { toast } from '../components';
-import { NAV_GROUPS } from '../layout/nav';
-import { getCatalogs } from '../mock';
+import { getNavGroups } from '../layout/nav';
 import { useAppStore } from '../store/appStore';
 import { PaletteOverlay, type PaletteItem } from './PaletteOverlay';
 
@@ -13,7 +13,14 @@ const HIT_ICON = {
   column: 'column',
 } as const;
 
-/** 全局搜索（Ctrl+P）：catalog 对象、已保存查询、工作区文件、仓库、最近访问、页面。 */
+const STATUS_CN: Record<string, string> = {
+  running: '运行中',
+  starting: '启动中',
+  stopping: '停止中',
+  stopped: '已停止',
+};
+
+/** 全局搜索（Ctrl+P）：数据表、已保存查询、工作区文件、数据源引擎、最近访问与页面。 */
 export const GlobalSearch: React.FC = () => {
   const open = useAppStore((s) => s.globalSearchOpen);
   const setOpen = useAppStore((s) => s.setGlobalSearchOpen);
@@ -21,24 +28,28 @@ export const GlobalSearch: React.FC = () => {
   const files = useAppStore((s) => s.files);
   const warehouses = useAppStore((s) => s.warehouses);
   const recents = useAppStore((s) => s.recents);
+  const tenantId = useAppStore((s) => s.tenantId);
+  const userRole = useAppStore((s) => s.userRole);
+  const capabilities = useAppStore((s) => s.capabilities);
+  const { catalogs } = useCatalogs(tenantId);
 
   const items = useMemo<PaletteItem[]>(() => {
     const state = useAppStore.getState();
 
     const recentItems: PaletteItem[] = recents.slice(0, 8).map((recent) => ({
       id: `recent-${recent.id}`,
-      group: 'Recent',
+      group: '最近访问',
       title: recent.name,
       subtitle: recent.path,
       icon: recent.kind === 'query' ? 'file-code' : recent.kind === 'table' ? 'table' : recent.kind === 'notebook' ? 'notebook' : 'dashboard',
       onSelect: () => {
         if (recent.kind === 'query') state.openQueryInTab(recent.refId);
         else if (recent.kind === 'table') state.navigate('catalog', { table: recent.refId });
-        else toast.info(recent.name, 'Notebooks and dashboards are not part of this mock.');
+        else toast.info(recent.name, '该类型资产将在后续阶段开放查看。');
       },
     }));
 
-    const catalogItems: PaletteItem[] = getCatalogs()
+    const catalogItems: PaletteItem[] = catalogs
       .flatMap((catalog) =>
         catalog.schemas.flatMap((schema) =>
           schema.tables.map((table) => ({
@@ -53,7 +64,7 @@ export const GlobalSearch: React.FC = () => {
       .slice(0, 14)
       .map((entry) => ({
         id: `cat-${entry.fqn}`,
-        group: 'Tables',
+        group: '数据表',
         title: entry.name,
         subtitle: entry.namespace,
         icon: HIT_ICON[entry.kind],
@@ -63,7 +74,7 @@ export const GlobalSearch: React.FC = () => {
 
     const queryItems: PaletteItem[] = queries.map((query) => ({
       id: `query-${query.id}`,
-      group: 'Queries',
+      group: '已保存查询',
       title: query.name,
       subtitle: query.owner,
       icon: 'file-code',
@@ -75,7 +86,7 @@ export const GlobalSearch: React.FC = () => {
       .filter((file) => file.type !== 'folder')
       .map((file) => ({
         id: `file-${file.id}`,
-        group: 'Workspace files',
+        group: '工作区文件',
         title: file.name,
         subtitle: file.path,
         icon: file.type === 'query' ? 'file-code' : file.type === 'notebook' ? 'notebook' : file.type === 'dashboard' ? 'dashboard' : 'file',
@@ -88,20 +99,20 @@ export const GlobalSearch: React.FC = () => {
 
     const warehouseItems: PaletteItem[] = warehouses.map((warehouse) => ({
       id: `warehouse-${warehouse.id}`,
-      group: 'SQL warehouses',
-      title: warehouse.name,
-      subtitle: warehouse.status,
+      group: '数据源与引擎',
+      title: `[${warehouse.engine}] ${warehouse.name}`,
+      subtitle: `cid=${warehouse.cid} · ${STATUS_CN[warehouse.status] ?? warehouse.status}`,
       icon: 'server',
-      keywords: warehouse.description,
+      keywords: `${warehouse.description} ${warehouse.engine} cid=${warehouse.cid}`,
       onSelect: () => state.navigate('sql-warehouses'),
     }));
 
-    const pageItems: PaletteItem[] = NAV_GROUPS.flatMap((group) =>
+    const pageItems: PaletteItem[] = getNavGroups(userRole, capabilities).flatMap((group) =>
       group.items
         .filter((item) => item.id !== 'new')
         .map((item) => ({
           id: `page-${item.id}`,
-          group: 'Pages',
+          group: '功能页面',
           title: item.label,
           subtitle: group.label ?? undefined,
           icon: item.icon,
@@ -110,15 +121,15 @@ export const GlobalSearch: React.FC = () => {
     );
 
     return [...recentItems, ...catalogItems, ...queryItems, ...fileItems, ...warehouseItems, ...pageItems];
-  }, [queries, files, warehouses, recents]);
+  }, [catalogs, queries, files, warehouses, recents, userRole, capabilities]);
 
   return (
     <PaletteOverlay
       open={open}
       onClose={() => setOpen(false)}
-      placeholder="Search tables, queries, files and pages"
+      placeholder="搜索数据表、查询、文件与功能页面…"
       items={items}
-      emptyText="No matches"
+      emptyText="没有找到匹配项"
     />
   );
 };

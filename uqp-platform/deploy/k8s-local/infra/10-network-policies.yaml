@@ -1,9 +1,4 @@
-# Who may connect to whom (LLD 8.1): each policy lists the only pods a workload accepts connections from.
-# Egress stays open (DNS, the enterprise stand-ins). A pod always accepts traffic from its own node, so the
-# kubelet's probes keep working, and kubectl exec / port-forward are not network traffic.
-# Left open on purpose: uqp-mock-enterprise and uqp-biz-mysql, which stand in for systems outside the cluster.
-# Labels other clusters' setups add: namespaces with uqp.io/gateway-client=true may query the gateways, pods with
-# uqp.io/relay=true are the cross-cluster mTLS relays, and the "monitoring" namespace runs Prometheus.
+# Who may connect to whom (LLD 8.1): Pure Trino 3-service core + independent Workspace + Airflow + Jupyter + Spark Connect.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -20,13 +15,16 @@ spec:
       from:
         - podSelector:
             matchExpressions:
-              - {key: app, operator: In, values: [uqp-client, uqp-console]}   # people, agents, console admin calls
+              - {key: app, operator: In, values: [uqp-client, uqp-console, uqp-workspace, uqp-airflow, uqp-jupyter]}
         - podSelector:
             matchLabels:
               uqp.io/relay: "true"
         - namespaceSelector:
             matchLabels:
               uqp.io/gateway-client: "true"
+        - namespaceSelector:
+            matchLabels:
+              uqp.io/analytic-client: "true"
     - ports:
         - port: 9404
       from:
@@ -34,38 +32,6 @@ spec:
             matchLabels:
               kubernetes.io/metadata.name: monitoring
 ---
-apiVersion: networking.k8s.io/v1
-kind: NetworkPolicy
-metadata:
-  name: uqp-gateway-serving
-  namespace: uqp
-spec:
-  podSelector:
-    matchLabels:
-      app: uqp-gateway-serving
-  policyTypes: ["Ingress"]
-  ingress:
-    - ports:
-        - port: 8443
-      from:
-        - podSelector:
-            matchLabels:
-              app: uqp-client   # plays the website locally
-        - podSelector:
-            matchLabels:
-              uqp.io/relay: "true"
-        - namespaceSelector:
-            matchLabels:
-              uqp.io/gateway-client: "true"
-    - ports:
-        - port: 9404
-      from:
-        - namespaceSelector:
-            matchLabels:
-              kubernetes.io/metadata.name: monitoring
----
-# The console's internal endpoints answer only their own token (snapshot: serving gateway; credentials: db-adapters).
-# uqp-client reaches the admin API with a console session (e2e); admins use kubectl port-forward locally.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -84,64 +50,10 @@ spec:
             matchExpressions:
               - key: app
                 operator: In
-                values: [uqp-gateway-serving, uqp-db-adapter-analytic, uqp-db-adapter-serving, uqp-client]
+                values: [uqp-client, uqp-workspace]
         - namespaceSelector:
             matchLabels:
               uqp.io/console-client: "true"
----
-apiVersion: networking.k8s.io/v1
-kind: NetworkPolicy
-metadata:
-  name: uqp-db-adapter-analytic
-  namespace: uqp
-spec:
-  podSelector:
-    matchLabels:
-      app: uqp-db-adapter-analytic
-  policyTypes: ["Ingress"]
-  ingress:
-    - ports:
-        - port: 8080
-      from:
-        - podSelector:
-            matchLabels:
-              app: uqp-gateway
----
-apiVersion: networking.k8s.io/v1
-kind: NetworkPolicy
-metadata:
-  name: uqp-db-adapter-serving
-  namespace: uqp
-spec:
-  podSelector:
-    matchLabels:
-      app: uqp-db-adapter-serving
-  policyTypes: ["Ingress"]
-  ingress:
-    - ports:
-        - port: 8080
-      from:
-        - podSelector:
-            matchLabels:
-              app: uqp-gateway-serving
----
-apiVersion: networking.k8s.io/v1
-kind: NetworkPolicy
-metadata:
-  name: uqp-spark-adapter
-  namespace: uqp
-spec:
-  podSelector:
-    matchLabels:
-      app: uqp-spark-adapter
-  policyTypes: ["Ingress"]
-  ingress:
-    - ports:
-        - port: 8080
-      from:
-        - podSelector:
-            matchLabels:
-              app: uqp-gateway
 ---
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
@@ -161,8 +73,6 @@ spec:
             matchLabels:
               kubernetes.io/metadata.name: monitoring
 ---
-# Trino answers only GET /v1/info without the gateway's JWT. The console reads it (node.environment) when a Trino
-# cluster is registered; uqp-client only for the e2e check that Trino itself refuses calls without the JWT.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -179,8 +89,9 @@ spec:
       from:
         - podSelector:
             matchExpressions:
-              - {key: app, operator: In, values: [uqp-gateway, uqp-gateway-serving, uqp-console, uqp-client]}
+              - {key: app, operator: In, values: [uqp-gateway, uqp-console, uqp-client]}
 ---
+# Spark Connect accepts connections ONLY from Workspace, Airflow ETL workers, and JupyterLab instances.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -196,26 +107,44 @@ spec:
         - port: 15002
       from:
         - podSelector:
-            matchLabels:
-              app: uqp-spark-adapter
+            matchExpressions:
+              - {key: app, operator: In, values: [uqp-workspace, uqp-airflow, uqp-jupyter]}
 ---
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
-  name: uqp-sql-parser
+  name: uqp-airflow
   namespace: uqp
 spec:
   podSelector:
     matchLabels:
-      app: uqp-sql-parser
+      app: uqp-airflow
   policyTypes: ["Ingress"]
   ingress:
     - ports:
-        - port: 8090
+        - port: 8080
       from:
         - podSelector:
-            matchLabels:
-              app: uqp-gateway
+            matchExpressions:
+              - {key: app, operator: In, values: [uqp-workspace, uqp-client]}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: uqp-jupyter
+  namespace: uqp
+spec:
+  podSelector:
+    matchLabels:
+      app: uqp-jupyter
+  policyTypes: ["Ingress"]
+  ingress:
+    - ports:
+        - port: 8888
+      from:
+        - podSelector:
+            matchExpressions:
+              - {key: app, operator: In, values: [uqp-workspace, uqp-client]}
 ---
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
@@ -233,7 +162,7 @@ spec:
       from:
         - podSelector:
             matchExpressions:
-              - {key: app, operator: In, values: [uqp-gateway, uqp-usage-meter]}
+              - {key: app, operator: In, values: [uqp-gateway, uqp-usage-meter, uqp-workspace]}
 ---
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
@@ -251,10 +180,8 @@ spec:
       from:
         - podSelector:
             matchExpressions:
-              - {key: app, operator: In, values: [uqp-gateway, uqp-console, uqp-trino, uqp-postgres-setup]}
+              - {key: app, operator: In, values: [uqp-gateway, uqp-console, uqp-trino, uqp-postgres-setup, uqp-workspace, uqp-airflow]}
 ---
-# Kafka has no authentication, so only the audit producers, the usage meter and the topic job may connect
-# (and the broker itself, for the Kafka tools run inside its pod).
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -273,5 +200,28 @@ spec:
             matchExpressions:
               - key: app
                 operator: In
-                values: [uqp-gateway, uqp-gateway-serving, uqp-db-adapter-analytic, uqp-db-adapter-serving,
-                         uqp-spark-adapter, uqp-trino, uqp-usage-meter, uqp-kafka-topics, uqp-kafka]
+                values: [uqp-gateway, uqp-trino, uqp-usage-meter, uqp-kafka-topics, uqp-kafka]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: uqp-workspace
+  namespace: uqp
+spec:
+  podSelector:
+    matchLabels:
+      app: uqp-workspace
+  policyTypes: ["Ingress"]
+  ingress:
+    - ports:
+        - port: 8443
+      from:
+        - podSelector:
+            matchExpressions:
+              - {key: app, operator: In, values: [uqp-client, uqp-airflow]}
+        - namespaceSelector:
+            matchLabels:
+              uqp.io/console-client: "true"
+        - namespaceSelector:
+            matchLabels:
+              uqp.io/workspace-client: "true"

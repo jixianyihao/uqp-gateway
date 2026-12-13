@@ -5,10 +5,10 @@ import type { EditorTab, ParameterType, QueryParameter } from '../../store/types
 import { SidePanel } from './SidePanel';
 
 const TYPE_OPTIONS = [
-  { value: 'string', label: 'String' },
-  { value: 'number', label: 'Number' },
-  { value: 'date', label: 'Date' },
-  { value: 'boolean', label: 'Boolean' },
+  { value: 'string', label: '字符串' },
+  { value: 'number', label: '数值' },
+  { value: 'date', label: '日期' },
+  { value: 'boolean', label: '布尔值' },
 ];
 
 export const ParametersPanel: React.FC<{ tab: EditorTab | null }> = ({ tab }) => {
@@ -42,7 +42,7 @@ export const ParametersPanel: React.FC<{ tab: EditorTab | null }> = ({ tab }) =>
 
   return (
     <SidePanel
-      title="Parameters"
+      title="查询参数"
       icon="sliders"
       onClose={() => setLeftPanel(null)}
       toolbar={
@@ -61,7 +61,7 @@ export const ParametersPanel: React.FC<{ tab: EditorTab | null }> = ({ tab }) =>
             commit([...rows, { name, type: 'string', value: '', detected: false }]);
           }}
         >
-          Add parameter
+          新增参数
         </Button>
       }
     >
@@ -69,16 +69,16 @@ export const ParametersPanel: React.FC<{ tab: EditorTab | null }> = ({ tab }) =>
         <EmptyState
           compact
           icon="sliders"
-          title="No parameters"
-          description="Use :name or {{name}} in the query and the parameter shows up here with a value."
+          title="暂无查询参数"
+          description="在 SQL 中使用 :参数名 或 {{参数名}} 占位符后，参数会自动出现在此处。"
         />
       ) : (
         <>
           <div className="muted" style={{ fontSize: 12, padding: '0 4px 6px' }}>
-            Values are substituted when the query runs. Parameters that appear in the SQL are detected automatically.
+            执行查询时将按词法安全替换参数值，SQL 中出现的参数会被自动识别。
           </div>
           {rows.map((row, index) => (
-            <div className="db-param-row" key={`${row.name}-${index}`}>
+            <div className="db-param-row" key={row.detected ? `detected-${row.name}` : `manual-${index}`}>
               {row.detected ? (
                 <span className="truncate" title={row.name} style={{ fontFamily: 'var(--db-mono)', fontSize: 12 }}>
                   :{row.name}
@@ -87,35 +87,35 @@ export const ParametersPanel: React.FC<{ tab: EditorTab | null }> = ({ tab }) =>
                 <Input
                   size="small"
                   value={row.name}
-                  aria-label="Parameter name"
+                  aria-label="参数名称"
                   onChange={(e) => update(index, { name: e.target.value.replace(/[^\w]/g, '') })}
                 />
               )}
               <Select
                 size="small"
-                aria-label={`Type for ${row.name}`}
+                aria-label={`参数 ${row.name} 的类型`}
                 value={row.type}
                 options={TYPE_OPTIONS}
                 onChange={(value) => update(index, { type: value as ParameterType })}
               />
               <Input
                 size="small"
-                aria-label={`Value for ${row.name}`}
+                aria-label={`参数 ${row.name} 的取值`}
                 type={row.type === 'date' ? 'date' : row.type === 'number' ? 'number' : 'text'}
                 value={row.value}
-                placeholder={row.type === 'boolean' ? 'true / false' : 'value'}
+                placeholder={row.type === 'boolean' ? 'true / false' : '请输入取值'}
                 onChange={(e) => update(index, { value: e.target.value })}
               />
               {row.detected ? (
-                <Tooltip content="Used in the query">
+                <Tooltip content="已在 SQL 中引用">
                   <span className="muted" style={{ display: 'inline-flex', justifyContent: 'center' }}>
-                    <IconButton icon="link" label="Used in the query" size="small" disabled />
+                    <IconButton icon="link" label="已在 SQL 中引用" size="small" disabled />
                   </span>
                 </Tooltip>
               ) : (
                 <IconButton
                   icon="close"
-                  label={`Remove ${row.name}`}
+                  label={`删除参数 ${row.name}`}
                   size="small"
                   onClick={() => commit(rows.filter((_, i) => i !== index))}
                 />

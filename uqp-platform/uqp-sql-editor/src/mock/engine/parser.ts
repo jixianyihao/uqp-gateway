@@ -454,7 +454,7 @@ class Parser {
 
   private parseIdentifierPath(): string[] {
     const parts: string[] = [];
-    let token = this.next();
+    const token = this.next();
     if (token.kind !== 'ident' && token.kind !== 'quotedIdent') this.fail(token);
     parts.push(this.identifier(token));
     while (this.isPunct('.')) {

@@ -7,6 +7,7 @@
         <groupId>io.airlift</groupId>
         <artifactId>airbase</artifactId>
         <version>423</version>
+        <relativePath/>
     </parent>
 
     <groupId>io.trino.gateway</groupId>
@@ -28,6 +29,7 @@
     </licenses>
 
     <modules>
+        <module>../uqp-authorization</module>
         <module>gateway-ha</module>
         <module>uqp-gateway-plugin</module>
         <module>webapp</module>

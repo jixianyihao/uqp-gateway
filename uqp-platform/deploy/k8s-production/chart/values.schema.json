@@ -1,5 +1,5 @@
 {
-  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$schema": "https://json-schema.org/draft-07/schema#",
   "type": "object",
   "additionalProperties": false,
   "required": ["namespace", "images", "replicas", "resources", "imagePullSecrets", "trustedProxyCidrs", "archive"],
@@ -18,13 +18,13 @@
     "namespace": {"type": "string", "maxLength": 63, "pattern": "^(|[a-z0-9]([-a-z0-9]*[a-z0-9])?)$"},
     "images": {
       "type": "object",
-      "propertyNames": {"enum": ["uqp-gateway", "uqp-console", "uqp-adapter", "uqp-sql-parser", "uqp-usage-meter"]},
-      "required": ["uqp-gateway", "uqp-console", "uqp-adapter", "uqp-sql-parser", "uqp-usage-meter"],
+      "propertyNames": {"enum": ["uqp-gateway", "uqp-console", "uqp-usage-meter"]},
+      "required": ["uqp-gateway", "uqp-console", "uqp-usage-meter"],
       "additionalProperties": {"$ref": "#/definitions/image"}
     },
     "replicas": {
       "type": "object", "propertyNames": {"$ref": "#/definitions/workload"},
-      "required": ["uqp-gateway", "uqp-gateway-serving", "uqp-console", "uqp-db-adapter-analytic", "uqp-db-adapter-serving", "uqp-spark-adapter", "uqp-sql-parser", "uqp-usage-meter"],
+      "required": ["uqp-gateway", "uqp-console", "uqp-usage-meter"],
       "additionalProperties": {"type": "integer", "minimum": 1, "maximum": 2147483647}
     },
     "resources": {
@@ -39,28 +39,9 @@
       "additionalProperties": {"type": "string", "minLength": 1, "pattern": "^[^\\r\\n]*\\S[^\\r\\n]*$"}
     },
     "imagePullSecrets": {"type": "array", "uniqueItems": true, "items": {"$ref": "#/definitions/resourceName"}},
-    "servingSnapshotCache": {
-      "type": "object", "additionalProperties": false,
-      "properties": {
-        "enabled": {"type": "boolean"},
-        "existingClaim": {"$ref": "#/definitions/resourceName"},
-        "storageClassName": {"$ref": "#/definitions/resourceName"},
-        "accessModes": {
-          "type": "array", "minItems": 1, "uniqueItems": true,
-          "items": {"enum": ["ReadWriteOnce", "ReadWriteMany", "ReadOnlyMany", "ReadWriteOncePod"]}
-        },
-        "size": {"$ref": "#/definitions/quantity"}
-      },
-      "allOf": [
-        {
-          "if": {"required": ["existingClaim"]},
-          "then": {"not": {"anyOf": [{"required": ["storageClassName"]}, {"required": ["size"]}, {"required": ["accessModes"]}]}}
-        }
-      ]
-    },
     "trustedProxyCidrs": {
       "type": "object", "additionalProperties": false,
-      "properties": {"analytic": {"$ref": "#/definitions/networks"}, "serving": {"$ref": "#/definitions/networks"}}
+      "properties": {"analytic": {"$ref": "#/definitions/networks"}}
     },
     "dedicatedGateways": {
       "type": "array",
@@ -71,7 +52,7 @@
         "properties": {
           "name": {"type": "string", "pattern": "^[a-z0-9]([-a-z0-9]{0,30}[a-z0-9])?$", "not": {"enum": ["analytic", "serving"]}},
           "tenant": {"type": "string", "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$", "not": {"const": "public"}},
-          "mode": {"enum": ["analytic", "serving"]},
+          "mode": {"enum": ["analytic"]},
           "replicas": {"type": "integer", "minimum": 1, "maximum": 2147483647},
           "resources": {
             "type": "object", "additionalProperties": false,
@@ -140,8 +121,8 @@
       "type": "string",
       "pattern": "^([a-z0-9-]+(\\.[a-z0-9-]+)+(:[0-9]+)?|[a-z0-9-]+:[0-9]+)/[a-z0-9]+([._/-][a-z0-9]+)*@sha256:[0-9a-f]{64}$"
     },
-    "workload": {"enum": ["uqp-gateway", "uqp-gateway-serving", "uqp-console", "uqp-db-adapter-analytic", "uqp-db-adapter-serving", "uqp-spark-adapter", "uqp-sql-parser", "uqp-usage-meter"]},
-    "jvmWorkload": {"enum": ["uqp-gateway", "uqp-gateway-serving", "uqp-console", "uqp-db-adapter-analytic", "uqp-db-adapter-serving", "uqp-spark-adapter", "uqp-usage-meter"]},
+    "workload": {"enum": ["uqp-gateway", "uqp-console", "uqp-usage-meter"]},
+    "jvmWorkload": {"enum": ["uqp-gateway", "uqp-console", "uqp-usage-meter"]},
     "resourceName": {"type": "string", "maxLength": 253, "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$"},
     "networks": {"type": "array", "uniqueItems": true, "items": {"type": "string", "maxLength": 49, "pattern": "^[a-fA-F0-9:.]+(/[1-9][0-9]{0,2})?$"}},
     "quantities": {

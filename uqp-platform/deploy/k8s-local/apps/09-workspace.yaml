@@ -1,0 +1,242 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: uqp-workspace
+  namespace: uqp
+spec:
+  replicas: 2
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
+  selector:
+    matchLabels:
+      app: uqp-workspace
+  template:
+    metadata:
+      labels:
+        app: uqp-workspace
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: workspace
+          image: uqp-workspace:local   # tag set by deploy.sh
+          imagePullPolicy: IfNotPresent
+          env:
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: UQP_WORKSPACE_PORT
+              value: "8443"
+            - name: UQP_TLS_CERT_FILE
+              value: "/etc/uqp/tls/tls.crt"
+            - name: UQP_TLS_KEY_FILE
+              value: "/etc/uqp/tls/tls.key"
+            - name: UQP_CA_CERT_FILE
+              value: "/etc/uqp/ca/ca.crt"
+            - name: UQP_WORKSPACE_DB_URL
+              value: "jdbc:postgresql://uqp-postgres.uqp.svc.cluster.local:5432/uqp_workspace?sslmode=disable"
+            - name: UQP_WORKSPACE_DB_USER
+              valueFrom:
+                secretKeyRef:
+                  name: uqp-workspace-db-secret
+                  key: user
+            - name: UQP_WORKSPACE_DB_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: uqp-workspace-db-secret
+                  key: password
+            - name: UQP_REDIS_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: uqp-redis-secret
+                  key: password
+            - name: UQP_REDIS_URI
+              value: "redis://default:$(UQP_REDIS_PASSWORD)@uqp-redis.uqp.svc.cluster.local:6379/1"
+            - name: UQP_SESSION_KEY_FILE
+              value: "/etc/uqp/session/session-key"
+            - name: UQP_CONSOLE_URL
+              value: "https://uqp-console.uqp.svc.cluster.local:8443"
+            - name: UQP_CONSOLE_WORKSPACE_TOKEN_FILE
+              value: "/etc/uqp/internal-tokens/workspace"
+            - name: UQP_GATEWAY_ANALYTIC_URL
+              value: "https://uqp-gateway.uqp.svc.cluster.local:8443"
+            - name: UQP_DEDICATED_GATEWAY_ALLOWED_HOSTS
+              value: ".uqp.svc.cluster.local,uqp-gateway"
+            - name: UQP_SPARK_CONNECT_URL
+              value: "sc://uqp-spark-connect.uqp.svc.cluster.local:15002"
+            - name: UQP_SPARK_CONNECT_TOKEN_FILE
+              value: "/etc/uqp/scs-token/token"
+            - name: UQP_SPARK_CONNECT_MAX_CONCURRENCY
+              value: "4"
+            - name: UQP_ARROW_MEMORY_MB
+              value: "64"
+            # Local demo only. This runner calls the interactive APIs with the user's session.
+            - name: UQP_AIRFLOW_DEMO_CALLBACK_URL
+              value: "https://uqp-workspace.uqp.svc.cluster.local:8443"
+            - name: UQP_CONSOLE_PUBLIC_URL
+              value: "http://localhost:28081/ui/"
+            - name: UQP_AIRFLOW_URL
+              value: "http://uqp-airflow.uqp.svc.cluster.local:8080"
+            - name: UQP_AIRFLOW_PUBLIC_URL
+              value: "http://localhost:28082"
+            - name: UQP_AIRFLOW_USER
+              valueFrom:
+                secretKeyRef:
+                  name: uqp-airflow-secret
+                  key: api-user
+                  optional: true
+            - name: UQP_AIRFLOW_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: uqp-airflow-secret
+                  key: api-password
+                  optional: true
+            - name: UQP_AIRFLOW_DEFAULT_DAG_ID
+              value: "uqp_workspace_runner"
+            - name: UQP_JUPYTER_URL
+              value: "http://uqp-jupyter.uqp.svc.cluster.local:8888"
+            - name: UQP_JUPYTER_PUBLIC_URL
+              value: "http://localhost:28888"
+            - name: UQP_JUPYTER_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: uqp-jupyter-secret
+                  key: token
+                  optional: true
+            - name: UQP_AUTHZ_URL
+              value: "http://uqp-mock-enterprise.uqp.svc.cluster.local:8091/authz"
+            - name: UQP_SSO_INTROSPECT_URL
+              value: "http://uqp-mock-enterprise.uqp.svc.cluster.local:8091/sso/introspect"
+            - name: UQP_SSO_AUDIENCE
+              value: "uqp-gateway"
+            - name: UQP_OIDC_AUTHORIZE_URL
+              value: "http://uqp-mock-enterprise.uqp.svc.cluster.local:8091/oidc/authorize"
+            - name: UQP_OIDC_TOKEN_URL
+              value: "http://uqp-mock-enterprise.uqp.svc.cluster.local:8091/oidc/token"
+            - name: UQP_OIDC_CLIENT_ID
+              value: "uqp-workspace"
+            - name: UQP_OIDC_CLIENT_SECRET
+              value: "uqp-workspace-dev-secret"
+            - name: UQP_ALLOW_TOKEN_LOGIN
+              value: "true"
+            - name: UQP_WORKSPACE_CLI_QUERIES_ENABLED
+              value: "true"
+            - name: UQP_CSRF_ENFORCE_ORIGIN
+              value: "true"
+            - name: UQP_LOGIN_RATE_LIMIT_PER_MIN
+              value: "30"
+            - name: UQP_OUTBOUND_ALLOWLIST
+              value: ".uqp.svc.cluster.local"
+            - name: UQP_RESULT_CACHE_TTL_SEC
+              value: "60"
+            - name: UQP_RETENTION_DAYS
+              value: "90"
+            - name: UQP_AUDIT_RETENTION_DAYS
+              value: "180"
+            - name: UQP_PREVIEW_MAX_ROWS
+              value: "2000"
+            - name: UQP_SPILL_DIR
+              value: "/tmp/ws-results"
+            - name: JAVA_TOOL_OPTIONS
+              value: "-XX:InitialRAMPercentage=25.0 -XX:MaxRAMPercentage=50.0 -XX:MaxGCPauseMillis=100 -XX:MaxDirectMemorySize=128m"
+          ports:
+            - containerPort: 8443
+              name: https
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+            - name: tls
+              mountPath: /etc/uqp/tls
+              readOnly: true
+            - name: session-key
+              mountPath: /etc/uqp/session
+              readOnly: true
+            - name: internal-tokens
+              mountPath: /etc/uqp/internal-tokens/workspace
+              subPath: workspace
+              readOnly: true
+            - name: scs-token
+              mountPath: /etc/uqp/scs-token
+              readOnly: true
+            - name: ca-bundle
+              mountPath: /etc/uqp/ca
+              readOnly: true
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: 8443
+              scheme: HTTPS
+            initialDelaySeconds: 5
+            periodSeconds: 5
+            timeoutSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: 8443
+              scheme: HTTPS
+            initialDelaySeconds: 20
+            periodSeconds: 20
+            timeoutSeconds: 3
+            failureThreshold: 3
+          lifecycle:
+            preStop:
+              exec:
+                command: ["sh", "-c", "sleep 5"]
+          resources:
+            requests:
+              cpu: 100m
+              memory: 320Mi
+            limits:
+              cpu: "1"
+              memory: 768Mi
+      volumes:
+        - name: tmp
+          emptyDir:
+            sizeLimit: 256Mi
+        - name: tls
+          secret:
+            secretName: uqp-workspace-tls
+            defaultMode: 0440
+        - name: session-key
+          secret:
+            secretName: uqp-session-secret
+            defaultMode: 0440
+        - name: internal-tokens
+          secret:
+            secretName: uqp-internal-tokens
+            defaultMode: 0440
+        - name: scs-token
+          secret:
+            secretName: uqp-scs-token
+            defaultMode: 0440
+        - name: ca-bundle
+          configMap:
+            name: uqp-ca-bundle
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: uqp-workspace
+  namespace: uqp
+spec:
+  selector:
+    app: uqp-workspace
+  ports:
+    - port: 8443
+      targetPort: 8443
+      name: https

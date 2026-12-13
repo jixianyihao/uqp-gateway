@@ -2,7 +2,7 @@
 
 ## 0 总体架构与运行基线
 
-人工查询、调度作业和智能体都通过统一查询网关 `uqp-gateway` 提交标准 Trino 协议请求。网关验证身份和表权限，按租户匹配资源组，再把查询送到相应的引擎或 DB Proxy。[产品与治理边界](concepts.md#product-scope)
+**当前表授权路径**　Workspace、bd-cli 和智能体的 Trino SQL 进入分析网关，Workspace 的 Spark Connect 直连请求在本地调用同一授权模块。企业 Airflow 原生 Spark 保持现有执行链路。本文保留早期多引擎代理设计，当前生效的接口、目录映射、缓存与部署顺序见[表级读写权限手册](table-authorization.md)。
 
 <a id="architecture-overview"></a>
 
@@ -199,6 +199,7 @@ sequenceDiagram
 | 通用 | `GET /trino-gateway/livez`、`GET /trino-gateway/readyz`、`GET /uqp/readyz` | 免认证。生产 NetworkPolicy 按来源和 TCP 8443 放行，获准连接此端口的客户端也能访问探针。 | 网关存活、上游内核就绪、UQP 就绪（§2.8） |
 | 通用 | `GET /v1/info` | 无 | 网关本地返回版本信息，无需连接后端 |
 | 分析 | `POST /v1/statement` | token + 来源 + 表权限 + 并发/用量 | 经 `UqpProxyInterceptor` 治理后转发 |
+| 分析 | `POST /uqp/v1/authorize` | 使用当前账号和原 SQL 检查目录、租户、资源组与表权限 | 仅返回授权结果、账号、租户和摘要，不提交 SQL，不占用槽位 |
 | 分析 | `GET/HEAD/DELETE /v1/statement/...` | 分页 URI 中的随机串（Trino 协议） | 分别用于取页、心跳和取消，占位生命周期见 §2.6 |
 | 分析 | `POST /uqp/v1/token`、`GET /uqp/v1/catalogs` | token + 来源 | 预登记人 token / 返回开放 `cid` 目录 |
 | 分析 | `GET/POST /gateway/backend/*`、`GET /uqp/v1/usage`、`POST /uqp/v1/usage/reset`、`POST /uqp/v1/slots/release`、`POST /uqp/v1/queries/cancel` | token + 来源 + 仅 `svc_uqp_console` | 管理后端、查看与重置用量、释放占位、终止查询（§2.8） |
@@ -247,13 +248,8 @@ sequenceDiagram
 
 1. **会话属性安全校验**：解析全部 `X-Trino-Session`（URL 解码、不分大小写），禁止客户端设置 `query_max_run_time`、`query_max_execution_time`、`query_max_planning_time`、`resource_overcommit`、`retry_policy` 及任何 `uqp_*` 前缀（否则 `SESSION_PROPERTY_DENIED`）；允许客户端调低 CPU/扫描量/内存上限，提交时与资源组上限取较小者。
 2. **只读降权头**：若请求带 `X-Uqp-Read-Only: true`（如 `bd-cli --read-only` / `--agent`），记录只读标记；后续凡识别出任何写目标表或写语句类型，一律回 `READ_ONLY_MODE`（只收紧不放宽）。
-3. **按引擎解析与热缓存**：
-   - **词法预检跳过冗余解析**：提交前先经注释感知词法预检（`TrinoSqlAnalyzer.couldBeLocalUseOrShowCatalogs` / `couldBeSystemProbe`），仅当首语句可能是 `USE` / `SHOW CATALOGS` 或非 Trino 会话含 `system` 探测时才调用 Trino 解析器；普通 Spark / MySQL / Doris / ClickHouse 查询**完全跳过 Trino ANTLR4 解析**。
-   - **Trino SQL**：网关内直接用 `trino-parser` `SqlParser` 解析，内置有界 Caffeine 缓存（key 为 `(sessionCatalog, sessionSchema, sqlHash)`，上限 100,000、TTL 15 分钟，受 `parseCacheMaxSqlChars` 限制，分析与在线双入口共享）；单次作用域遍历收集真实表与写目标（严格按 CTE 非递归/递归作用域消除 CTE 别名，按会话 `catalog`/`schema` 补全表名，补不全回 `PARSE_INCOMPLETE`；遇 `TableFunctionInvocation`、`SET PATH`、调用存储过程或 Iceberg `$` 元数据表回 `UNSUPPORTED_STATEMENT` / `METADATA_TABLE_DENIED`；引用其他数据源 catalog 回 `CROSS_DATASOURCE`）。
-   - **Spark / MySQL / CK / Doris 分析 SQL**：网关先按 Java 字符串长度检查 SQL，超过 524,288 个 UTF-16 代码单元就返回 `SQL_TOO_LONG`。通过后复用提交入口的 `sqlHash` 查本地有界解析缓存（key 为 `(dialect, defaultSchema, sqlHash)`，上限 100,000、TTL 15 分钟）。未命中则调 `uqp-sql-parser` 的 `POST /v1/analyze`，请求超时为 2 秒。多语句、带 catalog 前缀或解析不完整的 SQL 会被拒绝。解析服务不可用时网关返回 `503 PARSER_UNAVAILABLE`，可重试的解析失败不写入缓存。解析服务自身的长度与 CPU 限额见 §7。
-4. **表权限判定（`AccessAuthorizer` SPI）**：
-   - Trino `information_schema` 与扩展库标准表结构探测跳过表权限，系统进程/查询列表表直接回 `SYSTEM_TABLE_DENIED`；
-   - 其余表将 `catalog` 替换为 `uqp_datasource` 登记的 `permissionName`，批量调 `AccessAuthorizer.authorize(identity, tableAccesses)`（本地 Caffeine 缓存，上限 200,000，TTL 60s；不可用回 `503 AUTHZ_UNAVAILABLE`；任一表无权回 `PERMISSION_DENIED / TABLE_DENIED` 并列明被拒表与读写）。
+3. **解析业务表与写目标**。当前分析网关只执行 Trino SQL，使用 `TrinoSqlAnalyzer` 按会话目录、schema 和 SQL 摘要缓存语法分析结果。遍历查询作用域，排除 CTE 别名，补全表名，并检查写入目标。解析不完整时返回 `PARSE_INCOMPLETE`。Workspace 直连 Spark Connect 由 `SparkTableAccess` 识别受支持的 Spark 语法，对无法确认读写范围的语句拒绝执行。
+4. **表权限判定**。Gateway 的 `AccessAuthorizer.authorizeTables` 和 Workspace 的 Spark 直连入口都调用 `uqp-authorization`。每张表按服务端映射的 `permissionName`、schema、表名及所需操作匹配当前账号的数据角色。Trino 信息架构和 JDBC 标准结构探测沿用原规则，`SHOW STATS` 需要来源表 READ。缺少授权返回 `TABLE_DENIED`，无有效授权依据且权限中心不可用时返回 `AUTHZ_UNAVAILABLE`。授权缓存有效期为 60 秒。
 
 ### 2.5 分析模式：资源组、选路与 Headless Adapter 发现
 
@@ -746,6 +742,8 @@ UQP 的 CLI 选项、历史和 Agent 输出集中在 `io.trino.cli.bd`。下表�
 
 ### 10.2 个人本地查询历史与常用书签（SQLite）
 
+当 `BD_CLI_WORKSPACE_URL` 已设置，`save` 和 `run` 默认访问 Workspace 的已保存查询，显式 `--local` 选择下述本机书签。个人分析沿用 Gateway 的身份、资源组、并发与计量，工作台负责查询归属、ACL 和版本。详见[跨端分析及容量基线](workspace-cli.md)。
+
 本机维护单文件 SQLite 历史库（路径 `$BD_CLI_HOME/history.db`，默认 `~/.bd-cli/history.db`，权限 `0600`）：
 - 本地磁盘使用 SQLite WAL，检测到网络文件系统时使用 DELETE 日志模式。CLI 在查询收尾时同步写历史，遇到数据库锁可等待最多 3 秒；写入失败时向 stderr 提示，保留原查询状态。[数据库设置](../uqp-platform/bd-cli/src/main/java/io/trino/cli/bd/BdHistoryStore.java#L191) · [历史写入](../uqp-platform/bd-cli/src/main/java/io/trino/cli/bd/BdCli.java#L292)
 - 历史库保存 SQL 文本和截短的错误消息，不单独保存登录凭据或结果行。SQL 字面量、注释及错误消息中的敏感值会随文本保存。单条 SQL 超过 64 KiB 时截断并置 `sql_truncated=1`。每 100 条历史记录清理一次，仅保留 90 天内最新的 10,000 条；书签不自动清理。[入库字段与容量限制](../uqp-platform/bd-cli/src/main/java/io/trino/cli/bd/BdHistoryStore.java#L346)
@@ -794,7 +792,7 @@ CREATE TABLE IF NOT EXISTS saved_query (
 );
 ```
 
-核心子命令（均支持 `--output-format JSON`）：
+常用子命令
 
 | 命令 | 作用 |
 |---|---|
@@ -802,8 +800,11 @@ CREATE TABLE IF NOT EXISTS saved_query (
 | `bd-cli history [--cid c30] [--status ok\|fail] [--search orders] [--limit 20]` | 查最近历史或经 FTS5 按表名/关键词全文检索 |
 | `bd-cli history top [--cid c30] [--table orders] [--days 30] [--limit 10]` | 按「使用频次 × 近期衰减（半衰期 14 天）」推荐本人高频成功 SQL 与常用表（JSON 输出为 `{queries, tables}`） |
 | `bd-cli rerun <id> [--dry-run]` | 还原原 `cid` 与 `schema` 重跑历史查询 |
-| `bd-cli save <name> (--from <id> \| --sql <SQL> [--cid …] [--schema …]) [--desc "…"] [--tags …]` | 固化常用书签（永不淘汰） |
-| `bd-cli run <name> [--var dt=2026-11-30] [--dry-run]` | 运行书签替换变量并累加 `use_count` |
+| `bd-cli save <name> --workspace --catalog <catalog> --sql <SQL> --agent` | 创建工作台个人查询，返回 ID 和浏览器链接 |
+| `bd-cli workspace list --agent`、`bd-cli workspace get <id> --sql --agent` | 查看获授权的查询列表，或按 ID 取最新定义 |
+| `bd-cli run <id> --workspace --agent` | 以本人身份对原数据源只读执行当前版本 |
+| `bd-cli save <name> --local (--from <id> \| --sql <SQL> [--cid …] [--schema …]) [--desc "…"] [--tags …]` | 固化本地书签 |
+| `bd-cli run <name> --local [--var dt=2026-11-30] [--dry-run]` | 运行本地书签，替换变量并累加 `use_count` |
 | `bd-cli history export <file>` / `import <file>` | 导出全部书签，以及最近最多 10,000 条执行成功且 SQL 文本完整的历史记录。导入时保留较新的书签，跳过已有历史。[导出筛选](../uqp-platform/bd-cli/src/main/java/io/trino/cli/bd/BdHistoryStore.java#L633) |
 
 ### 10.3 构建裁剪、AppCDS 加速与容器持久化

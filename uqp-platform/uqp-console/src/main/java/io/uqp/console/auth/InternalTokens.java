@@ -36,7 +36,9 @@ public final class InternalTokens
         /** The serving gateway: only the configuration snapshot. */
         SERVING("serving"),
         /** The db-adapters: only the decrypted connection lookup. */
-        ADAPTER("adapter");
+        ADAPTER("adapter"),
+        /** The workspace service: only read-only tenant identity, revocation, and quota lookup. */
+        WORKSPACE("workspace");
 
         private final String file;
 

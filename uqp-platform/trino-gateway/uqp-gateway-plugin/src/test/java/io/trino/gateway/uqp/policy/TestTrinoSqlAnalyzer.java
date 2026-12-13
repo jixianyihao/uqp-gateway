@@ -195,7 +195,6 @@ class TestTrinoSqlAnalyzer
                 "SHOW TABLES FROM other_cat.hr",
                 "SHOW FUNCTIONS",
                 "SHOW SESSION",
-                "SHOW STATS FOR lake.hr.salaries",
                 "SHOW BRANCHES FROM TABLE lake.hr.salaries")) {
             AnalysisResult res = TrinoSqlAnalyzer.analyze(sql, null, null);
             assertThat(res.ok()).as(sql).isTrue();
@@ -203,6 +202,18 @@ class TestTrinoSqlAnalyzer
             assertThat(res.bypassSlotAndAuthz()).as(sql).isTrue();
             assertThat(res.tables()).as(sql).isEmpty();
         }
+    }
+
+    @Test
+    void statisticsRequireReadAccessToEverySource()
+    {
+        AnalysisResult simple = analyze("SHOW STATS FOR orders");
+        assertThat(simple.readOnly()).isTrue();
+        assertThat(simple.bypassSlotAndAuthz()).isFalse();
+        assertThat(tables(simple)).containsExactly("lake.sales.orders:R");
+        AnalysisResult joined = analyze("SHOW STATS FOR (SELECT * FROM orders JOIN lake.hr.salaries ON true)");
+        assertThat(tables(joined)).containsExactlyInAnyOrder("lake.sales.orders:R", "lake.hr.salaries:R");
+        assertThat(TrinoSqlAnalyzer.analyze("SHOW STATS FOR orders", null, null).ok()).isFalse();
     }
 
     @Test

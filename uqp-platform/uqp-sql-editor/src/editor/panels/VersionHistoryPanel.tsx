@@ -17,17 +17,17 @@ export const VersionHistoryPanel: React.FC<{ tab: EditorTab | null }> = ({ tab }
   const latest = versions[0];
 
   return (
-    <SidePanel title="Version history" icon="history" right onClose={() => setRightPanel(null)}>
+    <SidePanel title="版本历史" icon="history" right onClose={() => setRightPanel(null)}>
       {!tab || versions.length === 0 ? (
         <EmptyState
           compact
           icon="history"
-          title="No versions yet"
-          description="Save the query to create the first version. Every save adds an entry here."
+          title="暂无历史版本"
+          description="保存查询后会自动生成版本记录，每次保存都会留存历史快照以便回滚。"
           actions={
             tab ? (
               <Button size="small" variant="primary" icon="save" onClick={() => saveTab(tab.id)}>
-                Save
+                立即保存
               </Button>
             ) : undefined
           }
@@ -52,26 +52,26 @@ export const VersionHistoryPanel: React.FC<{ tab: EditorTab | null }> = ({ tab }
               }}
             >
               <div className="row gap-2">
-                <strong>Version {version.version}</strong>
+                <strong>版本 v{version.version}</strong>
                 {isLatest ? (
                   <Tag tone="accent" icon="check">
-                    Current
+                    当前版本
                   </Tag>
                 ) : null}
                 <span className="spacer" />
                 <IconButton
                   icon="copy"
-                  label="Copy SQL"
+                  label="复制该版本 SQL"
                   size="small"
                   onClick={(e) => {
                     e.stopPropagation();
                     void copyText(version.sql);
-                    toast.success('Copied', `Version ${version.version}`);
+                    toast.success('已复制 SQL', `版本 v${version.version}`);
                   }}
                 />
                 <IconButton
                   icon="history"
-                  label={`Restore version ${version.version}`}
+                  label={`回滚至版本 v${version.version}`}
                   size="small"
                   disabled={isLatest}
                   onClick={(e) => {

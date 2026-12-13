@@ -13,8 +13,6 @@
  */
 package io.trino.gateway.uqp.api;
 
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
 import com.google.inject.Inject;
 import io.airlift.log.Logger;
 import io.trino.gateway.ha.router.QueryHistoryManager;
@@ -25,10 +23,9 @@ import io.trino.gateway.uqp.config.PemTrust;
 import io.trino.gateway.uqp.config.UqpAnalyticConfigStore;
 import io.trino.gateway.uqp.config.UqpModels.CatalogMeta;
 import io.trino.gateway.uqp.config.UqpModels.DataSourceMeta;
+import io.trino.gateway.uqp.config.UqpModels.EngineType;
 import io.trino.gateway.uqp.config.UqpModels.ResourceGroupMeta;
 import io.trino.gateway.uqp.quota.RedisQuotaManager;
-import io.trino.gateway.uqp.routing.HeadlessAdapterDiscovery;
-import io.trino.gateway.uqp.routing.HeadlessAdapterDiscovery.OwnerRouteException;
 import jakarta.annotation.Nullable;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.ws.rs.Consumes;
@@ -41,9 +38,6 @@ import jakarta.ws.rs.core.Context;
 import jakarta.ws.rs.core.MediaType;
 import jakarta.ws.rs.core.Response;
 
-import java.io.ByteArrayOutputStream;
-import java.io.IOException;
-import java.io.InputStream;
 import java.net.URI;
 import java.net.URLEncoder;
 import java.net.http.HttpClient;
@@ -56,7 +50,6 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
-import java.util.Optional;
 import java.util.OptionalInt;
 import java.util.Set;
 
@@ -68,17 +61,13 @@ public class UqpPlatformResource
 {
     private static final Logger log = Logger.get(UqpPlatformResource.class);
     private static final Set<String> METERS = Set.of("cpu", "spark");
-    private static final ObjectMapper JSON = new ObjectMapper();
     private static final Duration BACKEND_CANCEL_TIMEOUT = Duration.ofSeconds(5);
-    private static final int MAX_CANCEL_RESPONSE_BYTES = 64 * 1024;
 
     private final UqpAuthService authService;
     @Nullable
     private final UqpAnalyticConfigStore analyticStore;
     @Nullable
     private final RedisQuotaManager quotaManager;
-    @Nullable
-    private final HeadlessAdapterDiscovery adapterDiscovery;
     @Nullable
     private final QueryHistoryManager queryHistoryManager;
     @Nullable
@@ -90,7 +79,7 @@ public class UqpPlatformResource
             @Nullable UqpAnalyticConfigStore analyticStore,
             @Nullable RedisQuotaManager quotaManager)
     {
-        this(authService, analyticStore, quotaManager, null, null, null, defaultCancelClient());
+        this(authService, analyticStore, quotaManager, null, null, defaultCancelClient());
     }
 
     @Inject
@@ -98,18 +87,16 @@ public class UqpPlatformResource
             UqpAuthService authService,
             @Nullable UqpAnalyticConfigStore analyticStore,
             @Nullable RedisQuotaManager quotaManager,
-            @Nullable HeadlessAdapterDiscovery adapterDiscovery,
             @Nullable QueryHistoryManager queryHistoryManager,
             @Nullable UqpForwardJwtSigner forwardJwtSigner)
     {
-        this(authService, analyticStore, quotaManager, adapterDiscovery, queryHistoryManager, forwardJwtSigner, defaultCancelClient());
+        this(authService, analyticStore, quotaManager, queryHistoryManager, forwardJwtSigner, defaultCancelClient());
     }
 
     UqpPlatformResource(
             UqpAuthService authService,
             @Nullable UqpAnalyticConfigStore analyticStore,
             @Nullable RedisQuotaManager quotaManager,
-            @Nullable HeadlessAdapterDiscovery adapterDiscovery,
             @Nullable QueryHistoryManager queryHistoryManager,
             @Nullable UqpForwardJwtSigner forwardJwtSigner,
             HttpClient cancelHttpClient)
@@ -117,7 +104,6 @@ public class UqpPlatformResource
         this.authService = requireNonNull(authService, "authService is null");
         this.analyticStore = analyticStore;
         this.quotaManager = quotaManager;
-        this.adapterDiscovery = adapterDiscovery;
         this.queryHistoryManager = queryHistoryManager;
         this.forwardJwtSigner = forwardJwtSigner;
         this.cancelHttpClient = requireNonNull(cancelHttpClient, "cancelHttpClient is null");
@@ -131,28 +117,6 @@ public class UqpPlatformResource
     static HttpClient defaultCancelClient(java.nio.file.Path caBundle)
     {
         return PemTrust.configureTls(HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(3)), caBundle).build();
-    }
-
-    private static String readBoundedBody(HttpResponse<InputStream> resp)
-            throws IOException
-    {
-        try (InputStream in = resp.body()) {
-            ByteArrayOutputStream out = new ByteArrayOutputStream(256);
-            byte[] buf = new byte[4096];
-            int total = 0;
-            int read;
-            while ((read = in.read(buf)) != -1) {
-                int allowed = Math.min(read, MAX_CANCEL_RESPONSE_BYTES - total);
-                if (allowed > 0) {
-                    out.write(buf, 0, allowed);
-                    total += allowed;
-                }
-                if (total >= MAX_CANCEL_RESPONSE_BYTES) {
-                    break;
-                }
-            }
-            return out.toString(StandardCharsets.UTF_8);
-        }
     }
 
     @POST
@@ -182,31 +146,18 @@ public class UqpPlatformResource
         }
         List<Map<String, Object>> out = new ArrayList<>();
         for (DataSourceMeta ds : analyticStore.getSnapshot().dataSourcesByCid().values()) {
-            if (!ds.active()) {
+            if (!ds.active() || ds.engine() != EngineType.TRINO) {
                 continue;
             }
-            String dialect = ds.engine().name().toLowerCase(Locale.ENGLISH);
-            if (ds.catalogs().isEmpty()) {
+            for (CatalogMeta c : ds.catalogs()) {
                 Map<String, Object> row = new LinkedHashMap<>();
                 row.put("cid", ds.cid());
-                row.put("catalog", "c" + ds.cid());
-                row.put("catalogs", List.of("c" + ds.cid()));
+                row.put("catalog", c.name());
+                row.put("catalogs", List.of(c.name()));
                 row.put("name", ds.name());
                 row.put("engine", ds.engine().name());
-                row.put("dialect", dialect);
+                row.put("dialect", "trino");
                 out.add(row);
-            }
-            else {
-                for (CatalogMeta c : ds.catalogs()) {
-                    Map<String, Object> row = new LinkedHashMap<>();
-                    row.put("cid", ds.cid());
-                    row.put("catalog", c.name());
-                    row.put("catalogs", List.of(c.name()));
-                    row.put("name", ds.name());
-                    row.put("engine", ds.engine().name());
-                    row.put("dialect", dialect);
-                    out.add(row);
-                }
             }
         }
         return Response.ok(out).build();
@@ -361,50 +312,7 @@ public class UqpPlatformResource
         String backendError = null;
         String encodedQueryId = URLEncoder.encode(queryId, StandardCharsets.UTF_8);
 
-        if (adapterDiscovery != null) {
-            Optional<String> adapterUrl = Optional.empty();
-            try {
-                adapterUrl = adapterDiscovery.resolveDirectPodUrlByQueryId(queryId);
-            }
-            catch (OwnerRouteException e) {
-                target = "adapter";
-                backendStatus = e.status();
-                backendError = e.getMessage();
-            }
-            if (adapterUrl.isPresent()) {
-                target = "adapter";
-                String baseUrl = adapterUrl.get().replaceAll("/+$", "");
-                String url = baseUrl + "/internal/v1/queries/" + encodedQueryId + "/cancel";
-                HttpRequest.Builder reqBuilder = HttpRequest.newBuilder(URI.create(url))
-                        .timeout(BACKEND_CANCEL_TIMEOUT)
-                        .POST(HttpRequest.BodyPublishers.noBody());
-                if (forwardJwtSigner != null && forwardJwtSigner.isReady()) {
-                    reqBuilder.header("Authorization", "Bearer " + forwardJwtSigner.signForSubject(UqpForwardJwtSigner.INTERNAL_SUBJECT));
-                }
-                try {
-                    HttpResponse<InputStream> resp = cancelHttpClient.send(reqBuilder.build(), HttpResponse.BodyHandlers.ofInputStream());
-                    String respBody = readBoundedBody(resp);
-                    backendStatus = resp.statusCode();
-                    if (resp.statusCode() >= 200 && resp.statusCode() < 300) {
-                        JsonNode node = !respBody.isBlank() ? JSON.readTree(respBody) : null;
-                        backendCanceled = node != null && node.path("canceled").asBoolean(false);
-                    }
-                    else {
-                        backendError = "Adapter 返回 HTTP " + resp.statusCode();
-                    }
-                }
-                catch (InterruptedException e) {
-                    Thread.currentThread().interrupt();
-                    backendError = "调用 Adapter 终止接口被中断";
-                }
-                catch (Exception e) {
-                    log.warn(e, "Adapter cancel failed for query %s", queryId);
-                    backendError = e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName();
-                }
-            }
-        }
-
-        if ("unknown".equals(target) && queryHistoryManager != null) {
+        if (queryHistoryManager != null) {
             String backendUrl = queryHistoryManager.getBackendForQueryId(queryId);
             if (backendUrl != null && !backendUrl.isBlank()) {
                 target = "trino";

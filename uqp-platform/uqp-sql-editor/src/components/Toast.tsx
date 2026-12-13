@@ -92,7 +92,7 @@ const ToastView: React.FC<{ item: ToastItem }> = ({ item }) => {
           </div>
         ) : null}
       </div>
-      <IconButton icon="close" label="Close" size="small" onClick={() => dismiss(item.id)} />
+      <IconButton icon="close" label="关闭" size="small" onClick={() => dismiss(item.id)} />
     </div>
   );
 };

@@ -1,0 +1,15 @@
+# Real JupyterLab + PySpark 4.0.5 (Spark Connect) + Trino client runtime image for UQP Workspace Jupyter instances.
+FROM apache/spark:4.0.5@sha256:45eb1b8261a89bc7692be05aa4664676856f1c886cecc7b97b4e10f635b45b3c
+USER root
+RUN pip install --no-cache-dir \
+        "jupyterlab>=4.3,<5" "ipykernel>=6.29" "trino>=0.331" "requests>=2.32" \
+        "grpcio>=1.67" "grpcio-status>=1.67" "protobuf>=5.27" "pyarrow>=17" "pandas>=2.2" "numpy>=1.26" \
+    && mkdir -p /home/spark/work /home/spark/.jupyter /home/spark/.local /home/spark/.ipython \
+    && chown -R 185:185 /home/spark
+USER 185:185
+ENV HOME=/home/spark
+ENV SPARK_HOME=/opt/spark
+ENV PYTHONPATH=/opt/spark/python:/opt/spark/python/lib/py4j-0.10.9.9-src.zip
+WORKDIR /home/spark/work
+EXPOSE 8888
+ENTRYPOINT ["python3", "-m", "jupyterlab", "--ip=0.0.0.0", "--port=8888", "--no-browser", "--ServerApp.allow_origin=*"]

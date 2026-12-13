@@ -17,17 +17,18 @@ import {
 } from '../components';
 import { Icon, type IconName } from '../icons/Icon';
 import { formatBytes, formatDateTime, formatRelativeTime } from '../lib/format';
+import { useSavedQueryRefresh } from '../lib/useSavedQueryRefresh';
 import { useAppStore } from '../store/appStore';
 import type { WorkspaceFile, WorkspaceFileType } from '../store/types';
 
 const cx = (...parts: Array<string | false | null | undefined>) => parts.filter(Boolean).join(' ');
 
 const TYPE_LABEL: Record<WorkspaceFileType, string> = {
-  folder: 'Folder',
-  query: 'Query',
-  notebook: 'Notebook',
-  dashboard: 'Dashboard',
-  file: 'File',
+  folder: '文件夹',
+  query: 'SQL 查询',
+  notebook: '笔记本',
+  dashboard: '看板',
+  file: '文件',
 };
 
 const FILE_ICON: Record<WorkspaceFileType, IconName> = {
@@ -43,6 +44,7 @@ const FILE_ICON: Record<WorkspaceFileType, IconName> = {
  * 当前目录保存在 store 的 navParams.folder 里，根目录用 undefined 表示。
  */
 export const WorkspacePage: React.FC = () => {
+  const refreshQueries = useSavedQueryRefresh();
   const files = useAppStore((s) => s.files);
   const navFolder = useAppStore((s) => s.navParams.folder);
   const setNavParam = useAppStore((s) => s.setNavParam);
@@ -109,18 +111,16 @@ export const WorkspacePage: React.FC = () => {
       openQueryInTab(file.queryId);
       return;
     }
-    toast.info('Not available in this mock', `${file.type} files cannot be opened in this replica.`);
+    toast.info('暂未开放', `${TYPE_LABEL[file.type]}类型文件将在后续阶段支持直接打开。`);
   };
 
   const onRowClick = (event: React.MouseEvent<HTMLTableRowElement>, file: WorkspaceFile) => {
-    // 行内按钮（更多操作）自己处理点击。
     if ((event.target as HTMLElement).closest('button')) return;
     openFile(file);
   };
 
   const onRowKeyDown = (event: React.KeyboardEvent<HTMLTableRowElement>, file: WorkspaceFile) => {
     if (event.key !== 'Enter' && event.key !== ' ') return;
-    // 行内按钮自己响应键盘事件。
     if ((event.target as HTMLElement).closest('button')) return;
     event.preventDefault();
     openFile(file);
@@ -132,7 +132,7 @@ export const WorkspacePage: React.FC = () => {
     const folder = createFolder(navFolder ?? null, name);
     setNewFolderOpen(false);
     setNewFolderName('');
-    if (folder) toast.success('Folder created', folder.path);
+    if (folder) toast.success('已创建文件夹', folder.path);
   };
 
   const submitRename = () => {
@@ -141,10 +141,9 @@ export const WorkspacePage: React.FC = () => {
     renameFile(renameTarget.id, name);
     setRenameTarget(null);
     setRenameValue('');
-    toast.success('Renamed', name);
+    toast.success('已重命名', name);
   };
 
-  /** 移动目标里可以选择的目录（排除自身与自己的子目录）。 */
   const folderOptions = useMemo(() => {
     const excluded = new Set<string>();
     if (moveTarget?.type === 'folder') {
@@ -175,14 +174,14 @@ export const WorkspacePage: React.FC = () => {
     moveFile(moveTarget.id, moveParentId);
     const target = moveParentId ? files.find((file) => file.id === moveParentId) : undefined;
     setMoveTarget(null);
-    toast.success('Moved', `${moveTarget.name} → ${target?.path ?? '/'}`);
+    toast.success('已移动', `${moveTarget.name} → ${target?.path ?? '/'}`);
   };
 
   const submitDelete = () => {
     if (!deleteTarget) return;
     deleteFile(deleteTarget.id);
     setDeleteTarget(null);
-    toast.success('Deleted', deleteTarget.name);
+    toast.success('已删除', deleteTarget.name);
   };
 
   const isEmpty = visible.length === 0;
@@ -191,15 +190,15 @@ export const WorkspacePage: React.FC = () => {
     <div className="db-page">
       <header className="db-page__header">
         <div className="db-page__heading">
-          <div className="db-page__title">Workspace</div>
-          <nav aria-label="Folder path" className="db-breadcrumb db-workspace__path">
+          <div className="db-page__title">工作区文件</div>
+          <nav aria-label="目录路径" className="db-breadcrumb db-workspace__path">
             <button
               type="button"
               className={cx('db-breadcrumb__item', 'db-breadcrumb__item--link')}
               onClick={() => setNavParam('folder', undefined)}
             >
               <Icon name="folder" size={14} />
-              Workspace
+              根目录
             </button>
             {trail.map((folder) => (
               <React.Fragment key={folder.id}>
@@ -217,11 +216,14 @@ export const WorkspacePage: React.FC = () => {
           </nav>
         </div>
         <div className="db-page__actions">
+          <Button icon="refresh" onClick={() => void refreshQueries()}>
+            刷新查询
+          </Button>
           <Button icon="folder-plus" onClick={() => setNewFolderOpen(true)}>
-            New folder
+            新建文件夹
           </Button>
           <Button variant="primary" icon="plus" onClick={() => newTab()}>
-            Create query
+            新建查询
           </Button>
         </div>
       </header>
@@ -231,8 +233,8 @@ export const WorkspacePage: React.FC = () => {
           <SearchInput
             value={query}
             onChange={setQuery}
-            placeholder={navFolder ? 'Search this folder' : 'Search all files'}
-            aria-label="Search workspace files"
+            placeholder={navFolder ? '搜索当前目录…' : '搜索工作区全部文件…'}
+            aria-label="搜索工作区文件"
           />
         </div>
       </div>
@@ -241,19 +243,19 @@ export const WorkspacePage: React.FC = () => {
         {isEmpty ? (
           <EmptyState
             icon="folder"
-            title={query ? 'No matches' : 'This folder is empty'}
+            title={query ? '没有匹配项' : '当前目录为空'}
             description={
               query
-                ? `No file in the workspace matches “${query.trim()}”.`
-                : 'Create a folder or a query to get started.'
+                ? `工作区中未找到包含「${query.trim()}」的文件或文件夹。`
+                : '可以新建文件夹或 SQL 查询来组织本租户的数据分析资产。'
             }
             actions={
               <div className="db-rowactions">
                 <Button icon="folder-plus" onClick={() => setNewFolderOpen(true)}>
-                  New folder
+                  新建文件夹
                 </Button>
                 <Button variant="primary" icon="plus" onClick={() => newTab()}>
-                  Create query
+                  新建查询
                 </Button>
               </div>
             }
@@ -263,13 +265,13 @@ export const WorkspacePage: React.FC = () => {
             <table className="db-table">
               <thead>
                 <tr>
-                  <th scope="col">Name</th>
-                  <th scope="col">Type</th>
-                  <th scope="col">Owner</th>
-                  <th scope="col">Last modified</th>
-                  <th scope="col">Size</th>
+                  <th scope="col">名称</th>
+                  <th scope="col">类型</th>
+                  <th scope="col">负责人</th>
+                  <th scope="col">更新时间</th>
+                  <th scope="col">大小</th>
                   <th scope="col">
-                    <span className="sr-only">Actions</span>
+                    <span className="sr-only">操作</span>
                   </th>
                 </tr>
               </thead>
@@ -288,7 +290,7 @@ export const WorkspacePage: React.FC = () => {
                         {file.name}
                       </span>
                     </td>
-                    <td>{TYPE_LABEL[file.type]}</td>
+                    <td>{file.source === 'bd-cli' ? 'SQL 查询 · bd-cli' : TYPE_LABEL[file.type]}</td>
                     <td>{file.owner}</td>
                     <td title={formatDateTime(file.updatedAt)}>{formatRelativeTime(file.updatedAt)}</td>
                     <td>{file.type === 'folder' ? '—' : formatBytes(file.size)}</td>
@@ -298,17 +300,17 @@ export const WorkspacePage: React.FC = () => {
                         trigger={({ 'aria-expanded': open, 'aria-haspopup': hasPopup }) => (
                           <IconButton
                             icon="more-vertical"
-                            label={`Actions for ${file.name}`}
+                            label={`${file.name} 的操作菜单`}
                             aria-expanded={open}
                             aria-haspopup={hasPopup}
                           />
                         )}
                       >
                         <Menu>
-                          <MenuItem icon="external-link" label="Open" onSelect={() => openFile(file)} />
+                          <MenuItem icon="external-link" label="打开" onSelect={() => openFile(file)} />
                           <MenuItem
                             icon="edit"
-                            label="Rename"
+                            label="重命名"
                             onSelect={() => {
                               setRenameTarget(file);
                               setRenameValue(file.name);
@@ -316,7 +318,7 @@ export const WorkspacePage: React.FC = () => {
                           />
                           <MenuItem
                             icon="folder"
-                            label="Move to…"
+                            label="移动到…"
                             onSelect={() => {
                               setMoveTarget(file);
                               setMoveParentId(file.parentId);
@@ -325,7 +327,7 @@ export const WorkspacePage: React.FC = () => {
                           <MenuSeparator />
                           <MenuItem
                             icon="trash"
-                            label="Delete"
+                            label="删除"
                             danger
                             onSelect={() => setDeleteTarget(file)}
                           />
@@ -344,22 +346,22 @@ export const WorkspacePage: React.FC = () => {
       <Modal
         open={newFolderOpen}
         onClose={() => setNewFolderOpen(false)}
-        title="New folder"
+        title="新建文件夹"
         footer={
           <>
-            <Button onClick={() => setNewFolderOpen(false)}>Cancel</Button>
+            <Button onClick={() => setNewFolderOpen(false)}>取消</Button>
             <Button variant="primary" onClick={submitNewFolder} disabled={!newFolderName.trim()}>
-              Create
+              创建
             </Button>
           </>
         }
       >
-        <Field label="Folder name" required>
+        <Field label="文件夹名称" required>
           <Input
             value={newFolderName}
             onChange={(event) => setNewFolderName(event.target.value)}
-            placeholder="My folder"
-            aria-label="Folder name"
+            placeholder="例如：月度营收分析"
+            aria-label="文件夹名称"
           />
         </Field>
       </Modal>
@@ -368,21 +370,21 @@ export const WorkspacePage: React.FC = () => {
       <Modal
         open={Boolean(renameTarget)}
         onClose={() => setRenameTarget(null)}
-        title="Rename"
+        title="重命名"
         footer={
           <>
-            <Button onClick={() => setRenameTarget(null)}>Cancel</Button>
+            <Button onClick={() => setRenameTarget(null)}>取消</Button>
             <Button variant="primary" onClick={submitRename} disabled={!renameValue.trim()}>
-              Rename
+              确定
             </Button>
           </>
         }
       >
-        <Field label="New name" required>
+        <Field label="新名称" required>
           <Input
             value={renameValue}
             onChange={(event) => setRenameValue(event.target.value)}
-            aria-label="New name"
+            aria-label="新名称"
           />
         </Field>
       </Modal>
@@ -391,22 +393,22 @@ export const WorkspacePage: React.FC = () => {
       <Modal
         open={Boolean(moveTarget)}
         onClose={() => setMoveTarget(null)}
-        title={moveTarget ? `Move “${moveTarget.name}”` : 'Move'}
+        title={moveTarget ? `移动「${moveTarget.name}」` : '移动'}
         footer={
           <>
-            <Button onClick={() => setMoveTarget(null)}>Cancel</Button>
+            <Button onClick={() => setMoveTarget(null)}>取消</Button>
             <Button variant="primary" onClick={submitMove} disabled={!moveTarget}>
-              Move
+              确定移动
             </Button>
           </>
         }
       >
-        <div className="db-folderpicker" role="radiogroup" aria-label="Destination folder">
+        <div className="db-folderpicker" role="radiogroup" aria-label="目标文件夹">
           <div className="db-folderpicker__item">
             <Radio
               checked={moveParentId === null}
               onChange={() => setMoveParentId(null)}
-              label="Workspace root"
+              label="工作区根目录"
             />
           </div>
           {folderOptions.map(({ file, depth }) => (
@@ -424,7 +426,7 @@ export const WorkspacePage: React.FC = () => {
           ))}
         </div>
         {folderOptions.length === 0 ? (
-          <div className="db-page__hint">There is no other folder to move this item into.</div>
+          <div className="db-page__hint">当前没有其他可移入的目标文件夹。</div>
         ) : null}
       </Modal>
 
@@ -432,20 +434,20 @@ export const WorkspacePage: React.FC = () => {
       <Modal
         open={Boolean(deleteTarget)}
         onClose={() => setDeleteTarget(null)}
-        title="Delete"
+        title="删除确认"
         footer={
           <>
-            <Button onClick={() => setDeleteTarget(null)}>Cancel</Button>
+            <Button onClick={() => setDeleteTarget(null)}>取消</Button>
             <Button variant="danger" onClick={submitDelete}>
-              Delete
+              确认删除
             </Button>
           </>
         }
       >
-        <Alert tone="warning" title={`Delete “${deleteTarget?.name ?? ''}”?`}>
+        <Alert tone="warning" title={`确定删除「${deleteTarget?.name ?? ''}」吗？`}>
           {deleteTarget?.type === 'folder'
-            ? 'Everything inside this folder is deleted as well, including saved queries. This cannot be undone.'
-            : 'This item is removed from the workspace. This cannot be undone.'}
+            ? '删除文件夹将同时删除其下的所有子目录与已保存查询，此操作无法撤销。'
+            : '该文件将从工作区永久移除，此操作无法撤销。'}
         </Alert>
       </Modal>
     </div>

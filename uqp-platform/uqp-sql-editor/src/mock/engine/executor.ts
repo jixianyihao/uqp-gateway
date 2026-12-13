@@ -94,6 +94,7 @@ interface SelectOutput {
   columns: OutputColumn[];
   rows: unknown[][];
   baseRows: unknown[][];
+  rowAggregates?: Map<number, unknown>[];
   sortKeys: SortKey[];
 }
 
@@ -549,6 +550,7 @@ function resolveSource(source: TableSource, ctx: ExecutionContext): Relation {
   }
 
   if (source.kind === 'range') {
+    const MAX_RANGE_ROWS = 100_000;
     const args = (source.args ?? []).map((arg) => evalExpr(arg, scope([])));
     const numbers = args.map((value) => toNumber(value) ?? 0);
     let start = 0;
@@ -560,6 +562,22 @@ function resolveSource(source: TableSource, ctx: ExecutionContext): Relation {
       start = numbers[0];
       end = numbers[1];
       step = numbers[2] ?? 1;
+    }
+    if (step === 0) {
+      throw new SqlError('INVALID_ARGUMENT', 'range() 步长不能为 0。', source.pos);
+    }
+    const estimated =
+      step > 0 && end > start
+        ? Math.ceil((end - start) / step)
+        : step < 0 && start > end
+          ? Math.ceil((start - end) / -step)
+          : 0;
+    if (estimated > MAX_RANGE_ROWS) {
+      throw new SqlError(
+        'RANGE_TOO_LARGE',
+        `range() 最多允许生成 ${MAX_RANGE_ROWS} 行，当前请求约 ${estimated} 行。`,
+        source.pos,
+      );
     }
     const rows: unknown[][] = [];
     if (step > 0) {
@@ -972,6 +990,8 @@ function executeSelectBody(
 
   const outputColumns = expandOutputColumns(statement.items, relation);
 
+  const sortKeys = resolveSortKeys(statement.orderBy, outputColumns, relation, allowBaseOrder);
+
   const calls: AggregateCall[] = [];
   const counter = { value: 0 };
   outputColumns.forEach((column) => {
@@ -980,6 +1000,11 @@ function executeSelectBody(
   if (statement.having) {
     collectAggregates(statement.having, calls, counter);
     resolveColumn(relation.columns, statement.having);
+  }
+  for (const key of sortKeys) {
+    if (key.kind === 'base' && key.expr) {
+      collectAggregates(key.expr, calls, counter);
+    }
   }
 
   const groupExpressions = resolveGroupBy(
@@ -991,14 +1016,20 @@ function executeSelectBody(
 
   const rows: unknown[][] = [];
   const resultBaseRows: unknown[][] = [];
+  const resultAggregates: Map<number, unknown>[] = [];
+  const isGrouped = calls.length > 0 || groupExpressions.length > 0 || Boolean(statement.having);
 
-  if (calls.length) {
+  if (isGrouped) {
     const groups = new Map<string, unknown[][]>();
     for (const row of baseRows) {
       const key = serializeKey(groupExpressions.map((expr) => evalExpr(expr, scope(row))));
       const bucket = groups.get(key);
       if (bucket) bucket.push(row);
       else groups.set(key, [row]);
+    }
+    // 无 GROUP BY 的全局聚合在 0 行输入时仍需返回 1 行（如 SELECT count(*) WHERE 1=0 -> 0）
+    if (groups.size === 0 && groupExpressions.length === 0 && calls.length > 0) {
+      groups.set('__global__', []);
     }
     for (const group of groups.values()) {
       const aggregates = computeAggregates(calls, group);
@@ -1012,6 +1043,7 @@ function executeSelectBody(
         ),
       );
       resultBaseRows.push(first);
+      resultAggregates.push(aggregates);
     }
   } else {
     for (const row of baseRows) {
@@ -1021,29 +1053,42 @@ function executeSelectBody(
         ),
       );
       resultBaseRows.push(row);
+      resultAggregates.push(EMPTY_AGGREGATES);
     }
   }
 
   let finalRows = rows;
+  let finalBaseRows = resultBaseRows;
+  let finalAggregates = resultAggregates;
   if (statement.distinct) {
     const seen = new Set<string>();
-    finalRows = rows.filter((row) => {
+    finalRows = [];
+    finalBaseRows = [];
+    finalAggregates = [];
+    rows.forEach((row, index) => {
       const key = serializeKey(row);
-      if (seen.has(key)) return false;
+      if (seen.has(key)) return;
       seen.add(key);
-      return true;
+      finalRows.push(row);
+      finalBaseRows.push(resultBaseRows[index]);
+      finalAggregates.push(resultAggregates[index]);
     });
   }
 
-  const sortKeys = resolveSortKeys(statement.orderBy, outputColumns, relation, allowBaseOrder);
-
-  return { columns: outputColumns, rows: finalRows, baseRows: resultBaseRows, sortKeys };
+  return {
+    columns: outputColumns,
+    rows: finalRows,
+    baseRows: finalBaseRows,
+    rowAggregates: finalAggregates,
+    sortKeys,
+  };
 }
 
 function sortValue(output: SelectOutput, rowIndex: number, key: SortKey): unknown {
   if (key.kind === 'ordinal' || key.kind === 'output') return output.rows[rowIndex][key.index];
   const baseRow = output.baseRows[rowIndex] ?? [];
-  return key.expr ? evalExpr(key.expr, scope(baseRow)) : null;
+  const aggregates = output.rowAggregates?.[rowIndex] ?? EMPTY_AGGREGATES;
+  return key.expr ? evalExpr(key.expr, scope(baseRow, aggregates)) : null;
 }
 
 function compareForSort(left: unknown, right: unknown, asc: boolean, nullsFirst: boolean): number {
@@ -1122,7 +1167,7 @@ function executeSelectStatement(
 
   if (chain.selects.length === 1) {
     const output = executeSelectBody(statement, ctx, true);
-    let rows = sortRows(output, output.sortKeys);
+    const rows = sortRows(output, output.sortKeys);
     const limitExpr = statement.limit;
     const offsetExpr = statement.offset;
     return finishSelect(output.columns, rows, limitExpr, offsetExpr, injectedLimit, Boolean(statement.limit));

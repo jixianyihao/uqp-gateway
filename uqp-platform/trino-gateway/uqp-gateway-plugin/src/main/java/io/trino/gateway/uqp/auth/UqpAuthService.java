@@ -31,15 +31,10 @@ import com.github.benmanes.caffeine.cache.Caffeine;
 import io.airlift.log.Logger;
 import io.trino.gateway.uqp.config.UqpAnalyticConfigStore;
 import io.trino.gateway.uqp.config.UqpConfig;
-import io.trino.gateway.uqp.config.UqpConfig.Mode;
 import io.trino.gateway.uqp.config.UqpModels.AccountType;
 import io.trino.gateway.uqp.config.UqpModels.AnalyticSnapshot;
 import io.trino.gateway.uqp.config.UqpModels.AuthenticatedIdentity;
 import io.trino.gateway.uqp.config.UqpModels.ServiceAccountMeta;
-import io.trino.gateway.uqp.config.UqpModels.ServingAccount;
-import io.trino.gateway.uqp.config.UqpModels.ServingSnapshot;
-import io.trino.gateway.uqp.config.UqpModels.TenantGatewayMeta;
-import io.trino.gateway.uqp.config.UqpServingSnapshotStore;
 import io.trino.gateway.uqp.spi.UqpSpis.AuditPublisher;
 import io.trino.gateway.uqp.spi.UqpSpis.PersonTokenValidation;
 import io.trino.gateway.uqp.spi.UqpSpis.TokenAuthenticator;
@@ -190,8 +185,6 @@ public class UqpAuthService
     @Nullable
     private final UqpAnalyticConfigStore analyticStore;
     @Nullable
-    private final UqpServingSnapshotStore servingStore;
-    @Nullable
     private final TokenAuthenticator tokenAuthenticator;
     private final AuditPublisher auditPublisher;
 
@@ -207,13 +200,11 @@ public class UqpAuthService
     public UqpAuthService(
             UqpConfig config,
             @Nullable UqpAnalyticConfigStore analyticStore,
-            @Nullable UqpServingSnapshotStore servingStore,
             @Nullable TokenAuthenticator tokenAuthenticator,
             AuditPublisher auditPublisher)
     {
         this.config = requireNonNull(config, "config is null");
         this.analyticStore = analyticStore;
-        this.servingStore = servingStore;
         this.tokenAuthenticator = tokenAuthenticator;
         this.auditPublisher = requireNonNull(auditPublisher, "auditPublisher is null");
         this.verifiedServiceJwtCache = Caffeine.newBuilder()
@@ -345,8 +336,8 @@ public class UqpAuthService
 
     public Map<String, Object> registerPersonToken(HttpServletRequest request)
     {
-        if (config.mode() != Mode.ANALYTIC || analyticStore == null || tokenAuthenticator == null) {
-            throw new AuthFailureException(403, "WRONG_ENTRY", "只有分析入口可以登记个人 token", extractClientIp(request));
+        if (analyticStore == null || tokenAuthenticator == null) {
+            throw new AuthFailureException(503, "IDENTITY_UNAVAILABLE", "身份服务暂时不可用", extractClientIp(request));
         }
         AuthenticatedIdentity identity = authenticateRequest(request);
         if (identity.accountType() != AccountType.PERSON) {
@@ -369,9 +360,6 @@ public class UqpAuthService
         boolean consoleToken = decodedConsoleJwt != null;
         AuthenticatedIdentity identity;
         if (purpose == Purpose.ADMIN) {
-            if (config.mode() != Mode.ANALYTIC) {
-                throw new AuthFailureException(403, "WRONG_ENTRY", "网站入口没有管理接口", clientIp);
-            }
             if (!consoleToken) {
                 throw new AuthFailureException(403, "ADMIN_ONLY", ADMIN_ONLY_MESSAGE, clientIp);
             }
@@ -468,9 +456,6 @@ public class UqpAuthService
             // Without a jti the token could never be revoked on its own
             throw new AuthFailureException(401, "BAD_TOKEN", "token 缺少字段 jti", clientIp);
         }
-        if (config.mode() == Mode.SERVING) {
-            return servingServiceIdentity(verified, account, jti, clientIp);
-        }
         return analyticServiceIdentity(account, jti, clientIp);
     }
 
@@ -520,52 +505,6 @@ public class UqpAuthService
         };
     }
 
-    private AuthenticatedIdentity servingServiceIdentity(DecodedJWT verified, String account, String jti, String clientIp)
-    {
-        ServingSnapshot snap = servingStore != null ? servingStore.getSnapshot() : ServingSnapshot.EMPTY;
-        if (snap.revokedJtis().contains(jti)) {
-            throw new AuthFailureException(401, "REVOKED", "服务账号 token 已被吊销", clientIp);
-        }
-        // LLD 2.2: the website entry takes only SERVING accounts; the console writes the workload as "workload" and "wl"
-        Claim workloadClaim = verified.getClaim("workload");
-        Claim wlClaim = verified.getClaim("wl");
-        boolean hasWorkload = !workloadClaim.isMissing() && !workloadClaim.isNull();
-        boolean hasWl = !wlClaim.isMissing() && !wlClaim.isNull();
-        if ((!hasWorkload && !hasWl)
-                || (hasWorkload && !"SERVING".equalsIgnoreCase(workloadClaim.asString()))
-                || (hasWl && !"SERVING".equalsIgnoreCase(wlClaim.asString()))) {
-            throw new AuthFailureException(403, "WRONG_ENTRY", "网站入口只接受负载类型为 SERVING 的服务账号", clientIp);
-        }
-        // The snapshot lists only ACTIVE SERVING accounts, so a disabled or deleted account stops at once
-        ServingAccount registered = snap.serviceAccounts().get(account);
-        if (registered == null || !registered.isActiveServing()) {
-            throw new AuthFailureException(401, "REVOKED", "服务账号 " + account + " 不是在用的网站账号（没有登记、已停用或已改成其他负载类型）", clientIp);
-        }
-        String tenant = registered.tenant();
-        if (config.isDedicated()) {
-            if (!config.ownerTenant().equals(tenant)) {
-                throw new AuthFailureException(
-                        403,
-                        "TENANT_GATEWAY_MISMATCH",
-                        "当前为租户 " + config.ownerTenant() + " 的独占在线网关，租户 " + tenant + " 无权访问，请改连对应入口",
-                        clientIp,
-                        Map.of("ownerTenant", config.ownerTenant(), "tenant", tenant));
-            }
-        }
-        else {
-            TenantGatewayMeta dedicated = snap.dedicatedGateways().get(tenant);
-            if (dedicated != null) {
-                throw new AuthFailureException(
-                        403,
-                        "USE_DEDICATED_GATEWAY",
-                        "租户 " + tenant + " 已启用独占在线网关，请改连 " + dedicated.endpointUrl(),
-                        clientIp,
-                        Map.of("dedicatedUrl", dedicated.endpointUrl(), "tenant", tenant));
-            }
-        }
-        return new AuthenticatedIdentity(account, AccountType.SERVICE, "SERVING", "standard", jti, clientIp);
-    }
-
     private AuthenticatedIdentity analyticServiceIdentity(String account, String jti, String clientIp)
     {
         AnalyticSnapshot snap = analyticStore != null ? analyticStore.getSnapshot() : AnalyticSnapshot.EMPTY;
@@ -587,10 +526,9 @@ public class UqpAuthService
         return new AuthenticatedIdentity(account, AccountType.SERVICE, sa.workload(), level, jti, clientIp);
     }
 
-    // LLD 2.2: the analytic entry takes ETL and AGENT service accounts; SERVING and CONSOLE accounts have their own entries
     private void checkQueryWorkload(AuthenticatedIdentity identity)
     {
-        if (config.mode() == Mode.SERVING || identity.accountType() == AccountType.PERSON) {
+        if (identity.accountType() == AccountType.PERSON) {
             return;
         }
         String workload = identity.workload() == null ? "" : identity.workload();
@@ -598,7 +536,6 @@ public class UqpAuthService
             return;
         }
         String message = switch (workload) {
-            case "SERVING" -> "网站用的服务账号请走网站入口";
             case "CONSOLE" -> "控制台账号只能调用管理接口";
             default -> "负载类型为 " + workload + " 的服务账号不能用分析入口，只接受 ETL 或 AGENT";
         };
@@ -607,9 +544,6 @@ public class UqpAuthService
 
     private AuthenticatedIdentity authenticatePersonToken(String rawToken, String clientIp)
     {
-        if (config.mode() == Mode.SERVING) {
-            throw new AuthFailureException(403, "WRONG_ENTRY", "网站入口只接受 SERVING 服务账号的 JWT", clientIp);
-        }
         if (analyticStore == null || tokenAuthenticator == null) {
             throw new AuthFailureException(503, "IDENTITY_UNAVAILABLE", "身份服务暂时不可用", clientIp);
         }
@@ -731,9 +665,7 @@ public class UqpAuthService
             publishTrustedAccess(identity, request);
             return;
         }
-        List<String> allowed = config.mode() == Mode.SERVING
-                ? (servingStore != null ? servingStore.getSnapshot().allowedNetworks() : List.of())
-                : (analyticStore != null ? analyticStore.getSnapshot().allowedNetworksAnalytic() : List.of());
+        List<String> allowed = analyticStore != null ? analyticStore.getSnapshot().allowedNetworksAnalytic() : List.of();
         // No implicit allow-all: an empty list admits nobody, so 0.0.0.0/0 must be listed to open an entry
         if (!CidrMatcher.matchesAny(identity.clientIp(), allowed)) {
             throw new AuthFailureException(403, "SOURCE_NOT_ALLOWED", "来源 IP 不在这个入口允许的网段内：" + identity.clientIp(), identity.clientIp());

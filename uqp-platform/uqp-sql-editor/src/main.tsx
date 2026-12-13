@@ -7,7 +7,6 @@ import './styles/app.css';
 import './styles/pages-lakehouse.css';
 import './styles/pages-catalog.css';
 import './styles/pages-misc.css';
-import './styles/pages-shared.css';
 import { App } from './App';
 
 const container = document.getElementById('root');

@@ -8,7 +8,7 @@ import { MonacoEditor, disposeEditorModel, type MonacoEditorHandle } from './Mon
 import { OutputPanel } from './OutputPanel';
 import { TabBar } from './TabBar';
 import { CatalogPanel } from './panels/CatalogPanel';
-import { GeniePanel } from './panels/GeniePanel';
+import { SqlAssistantPanel } from './panels/SqlAssistantPanel';
 import { ParametersPanel } from './panels/ParametersPanel';
 import { QueryDetailsPanel } from './panels/QueryDetailsPanel';
 import { VersionHistoryPanel } from './panels/VersionHistoryPanel';
@@ -52,7 +52,7 @@ const OutputResizer: React.FC<OutputResizerProps> = ({ height, onChange }) => {
     <div
       role="separator"
       aria-orientation="horizontal"
-      aria-label="Resize output"
+      aria-label="调整结果区高度"
       tabIndex={-1}
       className={cx('db-splitter__handle', dragging && 'db-splitter__handle--dragging')}
       style={{ flex: 'none', height: 1 }}
@@ -101,8 +101,10 @@ export const SqlEditorPage: React.FC = () => {
   const primaryTab = tabs.find((tab) => tab.id === activeTabId) ?? null;
   const splitTab = splitTabId ? (tabs.find((tab) => tab.id === splitTabId) ?? null) : null;
   const focusedTab: EditorTab | null = focusedPane === 'secondary' && splitTab ? splitTab : primaryTab;
-  const handleFor = (tab: EditorTab | null) =>
-    tab && tab.id === splitTab?.id ? secondaryRef.current : primaryRef.current;
+  const handleFor = useCallback(
+    (tab: EditorTab | null) => (tab && tab.id === splitTabId ? secondaryRef.current : primaryRef.current),
+    [splitTabId],
+  );
 
   // 标签关闭后释放 Monaco model
   const knownIds = useRef<Set<string>>(new Set(tabs.map((tab) => tab.id)));
@@ -127,7 +129,7 @@ export const SqlEditorPage: React.FC = () => {
       const sql = selection || statementAt(handle.getText(), handle.getCursorOffset());
       void runTab(tab.id, { sql, ...runOptions() });
     },
-    [runTab, runOptions],
+    [handleFor, runTab, runOptions],
   );
 
   const runEverything = useCallback(
@@ -136,7 +138,7 @@ export const SqlEditorPage: React.FC = () => {
       if (!handle) return;
       void runTab(tab.id, { sql: handle.getText(), ...runOptions() });
     },
-    [runTab, runOptions],
+    [handleFor, runTab, runOptions],
   );
 
   const runAndDownload = useCallback(
@@ -147,17 +149,17 @@ export const SqlEditorPage: React.FC = () => {
       const latest = useAppStore.getState().tabs.find((item) => item.id === tab.id);
       const result = latest?.run.results[latest.run.activeResult];
       if (!result) {
-        toast.error('Nothing to download', latest?.run.error?.message ?? 'The query did not produce a result.');
+        toast.error('没有可下载的结果', latest?.run.error?.message ?? '本次查询未返回结果集。');
         return;
       }
       const names = result.columns.map((column) => column.name);
-      const base = tab.title.replace(/[^\w.-]+/g, '_') || 'results';
+      const base = tab.title.replace(/[^\u4e00-\u9fa5\w.-]+/g, '_') || '查询结果';
       if (format === 'csv') downloadText(`${base}.csv`, toCsv(names, result.rows), 'text/csv;charset=utf-8');
       if (format === 'json') downloadText(`${base}.json`, toJson(names, result.rows), 'application/json;charset=utf-8');
       if (format === 'tsv') downloadText(`${base}.tsv`, toTsv(names, result.rows), 'text/tab-separated-values;charset=utf-8');
-      toast.success('Download started', `${base}.${format} · ${result.rowCount} rows`);
+      toast.success('开始下载', `${base}.${format} · 共 ${result.rowCount} 行`);
     },
-    [runTab, runOptions],
+    [handleFor, runTab, runOptions],
   );
 
   const format = useCallback(
@@ -166,19 +168,19 @@ export const SqlEditorPage: React.FC = () => {
       if (!handle) return;
       const formatted = formatSql(handle.getText());
       if (formatted === handle.getText()) {
-        toast.info('Already formatted');
+        toast.info('当前 SQL 排版已规范');
         return;
       }
       handle.setText(formatted);
-      toast.success('Query formatted');
+      toast.success('已格式化 SQL');
     },
-    [],
+    [handleFor],
   );
 
   const exportSql = useCallback((tab: EditorTab) => {
-    const base = tab.title.replace(/[^\w.-]+/g, '_') || 'query';
+    const base = tab.title.replace(/[^\u4e00-\u9fa5\w.-]+/g, '_') || '查询脚本';
     downloadText(`${base}.sql`, tab.sql, 'text/sql;charset=utf-8');
-    toast.success('Download started', `${base}.sql`);
+    toast.success('开始下载 SQL 文件', `${base}.sql`);
   }, []);
 
   const renderEditor = (tab: EditorTab, pane: 'primary' | 'secondary') => (
@@ -189,34 +191,35 @@ export const SqlEditorPage: React.FC = () => {
       catalog={tab.catalog}
       schema={tab.schema}
       focused={focusedPane === pane}
+      errorMarker={tab.run.error}
       onChange={(value) => updateTab(tab.id, { sql: value })}
       onFocus={() => setFocusedPane(pane)}
       onRun={() => (runAll ? runEverything(tab) : runCurrent(tab))}
       onSave={() => saveTab(tab.id)}
-      onGenerate={() => setRightPanel('genie')}
+      onGenerate={() => setRightPanel('assistant')}
     />
   );
 
   return (
     <div className="db-editor">
-      <div className="db-rail" role="toolbar" aria-orientation="vertical" aria-label="Left panels">
+      <div className="db-rail" role="toolbar" aria-orientation="vertical" aria-label="左侧工具栏">
         <IconButton
           icon="folder"
-          label="Workspace"
+          label="工作区文件"
           shortcut="Ctrl+Alt+E"
           active={leftPanel === 'workspace'}
           onClick={() => toggleLeftPanel('workspace')}
         />
         <IconButton
           icon="catalog"
-          label="Catalog"
+          label="数据目录"
           shortcut="Ctrl+Alt+C"
           active={leftPanel === 'catalog'}
           onClick={() => toggleLeftPanel('catalog')}
         />
         <IconButton
           icon="sliders"
-          label="Parameters"
+          label="查询参数"
           shortcut="Ctrl+Alt+R"
           active={leftPanel === 'parameters'}
           onClick={() => toggleLeftPanel('parameters')}
@@ -240,7 +243,7 @@ export const SqlEditorPage: React.FC = () => {
             onRunAll={() => runEverything(focusedTab)}
             onCancel={() => cancelRun(focusedTab.id)}
             onRunAndDownload={(format) => void runAndDownload(focusedTab, format)}
-            onGenerate={() => setRightPanel('genie')}
+            onGenerate={() => setRightPanel('assistant')}
             onFormat={() => format(focusedTab)}
             onEditorAction={(action) => handleFor(focusedTab)?.execute(action)}
             onExportSql={() => exportSql(focusedTab)}
@@ -255,11 +258,11 @@ export const SqlEditorPage: React.FC = () => {
               <div className="db-editor-empty">
                 <EmptyState
                   icon="terminal"
-                  title="No query open"
-                  description="Create a new query or pick one from the Workspace panel to get started."
+                  title="暂未打开任何查询"
+                  description="新建 SQL 查询，或从左侧工作区/数据目录中选择已有查询开始分析。"
                   actions={
                     <Button variant="primary" icon="plus" onClick={() => newTab()}>
-                      New query
+                      新建查询
                     </Button>
                   }
                 />
@@ -294,8 +297,8 @@ export const SqlEditorPage: React.FC = () => {
 
       {rightPanel === 'version-history' ? <VersionHistoryPanel tab={focusedTab} /> : null}
       {rightPanel === 'info' ? <QueryDetailsPanel tab={focusedTab} /> : null}
-      {rightPanel === 'genie' ? (
-        <GeniePanel
+      {rightPanel === 'assistant' ? (
+        <SqlAssistantPanel
           tab={focusedTab}
           onInsert={(sql) => handleFor(focusedTab)?.insertText(sql)}
           onRun={(sql) => {
@@ -307,25 +310,25 @@ export const SqlEditorPage: React.FC = () => {
         />
       ) : null}
 
-      <div className="db-rail db-rail--right" role="toolbar" aria-orientation="vertical" aria-label="Right panels">
+      <div className="db-rail db-rail--right" role="toolbar" aria-orientation="vertical" aria-label="右侧工具栏">
         <IconButton
           icon="panel-top"
-          label={topNavHidden ? 'Show top navigation bar' : 'Hide top navigation bar'}
+          label={topNavHidden ? '显示顶部导航栏' : '隐藏顶部导航栏'}
           active={topNavHidden}
           onClick={toggleTopNav}
         />
         <IconButton
           icon="history"
-          label="Version history"
+          label="版本历史"
           active={rightPanel === 'version-history'}
           onClick={() => toggleRightPanel('version-history')}
         />
-        <IconButton icon="info" label="Query details" active={rightPanel === 'info'} onClick={() => toggleRightPanel('info')} />
-        <IconButton icon="sparkles" label="Genie Code" active={rightPanel === 'genie'} onClick={() => toggleRightPanel('genie')} />
+        <IconButton icon="info" label="查询详情" active={rightPanel === 'info'} onClick={() => toggleRightPanel('info')} />
+        <IconButton icon="sparkles" label="SQL 助手" active={rightPanel === 'assistant'} onClick={() => toggleRightPanel('assistant')} />
         <div className="db-rail__spacer" />
         <IconButton
           icon="command"
-          label="Command palette"
+          label="命令面板"
           shortcut="Ctrl+Shift+P"
           onClick={() => setCommandPaletteOpen(true)}
         />

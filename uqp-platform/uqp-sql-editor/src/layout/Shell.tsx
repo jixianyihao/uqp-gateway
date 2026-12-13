@@ -1,45 +1,45 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { Avatar, Button, Dropdown, IconButton, Kbd, Menu, MenuItem, MenuSection, MenuSeparator, toast } from '../components';
-import { Icon, type IconName } from '../icons/Icon';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { getWorkspaceBackend } from '../api/backend';
+import { Avatar, Button, Dropdown, Kbd, Menu, MenuItem, MenuSection, MenuSeparator, Tag, toast } from '../components';
+import { Icon } from '../icons/Icon';
+import { buildRouteHash } from '../lib/router';
 import { useAppStore } from '../store/appStore';
-import { CURRENT_USER } from '../store/seed';
-import type { RouteId } from '../store/types';
-import { NAV_GROUPS } from './nav';
+import type { UserRole } from '../store/types';
+import { getNavGroups } from './nav';
 
 const cx = (...parts: Array<string | false | null | undefined>) => parts.filter(Boolean).join(' ');
 
-/** 自有标识：堆叠的查询层。不使用 Databricks 商标。 */
+const ROLE_LABEL: Record<UserRole, string> = {
+  member: '数据分析师',
+  tenant_admin: '租户管理员',
+  platform_admin: '平台管理员',
+};
+
+/** UQP 自有标识：多引擎统一查询层。 */
 export const Logo: React.FC<{ size?: number }> = ({ size = 20 }) => (
   <svg width={size} height={size} viewBox="0 0 24 24" aria-hidden="true" style={{ flex: 'none' }}>
     <rect width="24" height="24" rx="5" fill="#2272b4" />
     <path d="M12 4.8 18.4 8.4 12 12 5.6 8.4z" fill="#ffffff" />
-    <path d="M5.6 12.2 12 15.8l6.4-3.6" stroke="#ffffff" strokeWidth="1.7" fill="none" strokeLinecap="round" strokeLinejoin="round" />
-    <path d="M5.6 15.9 12 19.5l6.4-3.6" stroke="#ffffff" strokeOpacity="0.7" strokeWidth="1.7" fill="none" strokeLinecap="round" strokeLinejoin="round" />
+    <path
+      d="M5.6 12.2 12 15.8l6.4-3.6"
+      stroke="#ffffff"
+      strokeWidth="1.7"
+      fill="none"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+    />
+    <path
+      d="M5.6 15.9 12 19.5l6.4-3.6"
+      stroke="#ffffff"
+      strokeOpacity="0.7"
+      strokeWidth="1.7"
+      fill="none"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+    />
   </svg>
 );
 
-interface AppEntry {
-  id: RouteId;
-  label: string;
-  icon: IconName;
-}
-
-const APPS: AppEntry[] = [
-  { id: 'sql-editor', label: 'SQL Editor', icon: 'terminal' },
-  { id: 'dashboards', label: 'Dashboards', icon: 'dashboard' },
-  { id: 'genie-agents', label: 'Genie', icon: 'genie' },
-  { id: 'workspace', label: 'Notebooks', icon: 'notebook' },
-  { id: 'catalog', label: 'Catalog', icon: 'catalog' },
-  { id: 'compute', label: 'Compute', icon: 'cpu' },
-  { id: 'jobs', label: 'Jobs & Pipelines', icon: 'workflow' },
-  { id: 'marketplace', label: 'Marketplace', icon: 'store' },
-  { id: 'playground', label: 'Playground', icon: 'playground' },
-];
-
-/**
- * 顶栏的导航开关图标：外框 + 一根竖条。固定（展开）时竖条拉满高度并右移 1px，
- * 折叠时缩短，用来表达「侧栏是否占位」。
- */
 const SideNavToggleIcon: React.FC<{ pinned: boolean }> = ({ pinned }) => (
   <svg width={16} height={16} viewBox="0 0 16 16" fill="none" aria-hidden="true" focusable="false" className="db-icon">
     <rect x="0.5" y="2.5" width="15" height="11" rx="1.5" stroke="currentColor" />
@@ -60,12 +60,28 @@ const SideNavToggleIcon: React.FC<{ pinned: boolean }> = ({ pinned }) => (
 );
 
 export const TopNav: React.FC = () => {
-  const route = useAppStore((s) => s.route);
   const navigate = useAppStore((s) => s.navigate);
   const collapsed = useAppStore((s) => s.sidebarCollapsed);
   const setGlobalSearchOpen = useAppStore((s) => s.setGlobalSearchOpen);
   const setRightPanel = useAppStore((s) => s.setRightPanel);
   const setModal = useAppStore((s) => s.setModal);
+  const userAccount = useAppStore((s) => s.userAccount);
+  const userDisplayName = useAppStore((s) => s.userDisplayName);
+  const logoutSession = useAppStore((s) => s.logoutSession);
+  const tenantId = useAppStore((s) => s.tenantId);
+  const tenants = useAppStore((s) => s.tenants);
+  const setTenantId = useAppStore((s) => s.setTenantId);
+  const userRole = useAppStore((s) => s.userRole);
+  const setUserRole = useAppStore((s) => s.setUserRole);
+  const capabilities = useAppStore((s) => s.capabilities);
+  const consolePublicUrl = useAppStore((s) => s.consolePublicUrl);
+  const workspaceEnabled = capabilities.workspace ?? true;
+  const isMock = getWorkspaceBackend().mode === 'mock';
+
+  const currentTenant = useMemo(
+    () => tenants.find((item) => item.id === tenantId) ?? tenants[0],
+    [tenants, tenantId],
+  );
 
   return (
     <header className="db-topnav">
@@ -73,71 +89,47 @@ export const TopNav: React.FC = () => {
         <button
           type="button"
           className="db-topnav__sidenav-toggle"
-          aria-label="Toggle navigation"
-          title="Toggle navigation"
+          aria-label="展开或折叠侧边栏"
+          title="展开或折叠侧边栏"
           aria-expanded={!collapsed}
-          data-testid="side-nav-menu"
           onClick={() => window.dispatchEvent(new Event('toggleSideNav'))}
           onMouseEnter={() => window.dispatchEvent(new Event('enterSideNavMenu'))}
           onMouseLeave={() => window.dispatchEvent(new Event('leaveSideNavMenu'))}
         >
           <SideNavToggleIcon pinned={!collapsed} />
         </button>
-        <button type="button" className="db-topnav__logo" onClick={() => navigate('sql-editor')}>
+        <button
+          type="button"
+          className="db-topnav__logo"
+          onClick={() => navigate(workspaceEnabled ? 'sql-editor' : 'gov-overview')}
+        >
           <Logo />
-          <span>UQP</span>
+          <span>{workspaceEnabled ? 'UQP 湖仓工作台' : 'UQP 管理控制台'}</span>
         </button>
       </div>
 
-      <button type="button" className="db-topnav__search" onClick={() => setGlobalSearchOpen(true)} aria-label="Search">
-        <Icon name="search" />
-        <span className="db-topnav__search-text">Search</span>
-        <Kbd>Ctrl+P</Kbd>
-      </button>
+      {workspaceEnabled ? (
+        <button
+          type="button"
+          className="db-topnav__search"
+          onClick={() => setGlobalSearchOpen(true)}
+          aria-label="全局搜索"
+        >
+          <Icon name="search" />
+          <span className="db-topnav__search-text">搜索查询、数据表与文件…</span>
+          <Kbd>Ctrl+P</Kbd>
+        </button>
+      ) : null}
 
       <div className="db-topnav__spacer" />
 
-      <Dropdown
-        align="end"
-        trigger={({ 'aria-expanded': expanded, 'aria-haspopup': haspopup }) => (
-          <button type="button" className="db-topnav__trial" aria-expanded={expanded} aria-haspopup={haspopup}>
-            <Icon name="sparkles" size={14} />
-            Manage trial
-          </button>
-        )}
-      >
-        <Menu style={{ minWidth: 300 }}>
-          <div className="db-workspace-menu">
-            <div className="db-workspace-menu__current">
-              <Logo size={28} />
-              <div>
-                <div className="db-workspace-menu__name">UQP Workspace</div>
-                <div className="db-workspace-menu__meta">14 days left in your trial</div>
-              </div>
-            </div>
-          </div>
-          <MenuSection>Trial</MenuSection>
-          <MenuItem
-            icon="bolt"
-            label="Upgrade to Standard"
-            description="Remove the trial banner and raise the warehouse limits."
-            onSelect={() => toast.info('Upgrade', 'Billing is not part of this front-end mock.')}
-          />
-          <MenuItem
-            icon="users"
-            label="Invite teammates"
-            onSelect={() => toast.info('Invite', 'Workspace membership is mocked.')}
-          />
-          <MenuSeparator />
-          <MenuItem icon="info" label="Trial details" onSelect={() => setModal({ type: 'feedback' })} />
-        </Menu>
-      </Dropdown>
-
-      <Dropdown
+      {workspaceEnabled ? (
+        <Dropdown
         align="end"
         trigger={({ 'aria-expanded': expanded, 'aria-haspopup': haspopup }) => (
           <Button variant="ghost" icon="globe" aria-expanded={expanded} aria-haspopup={haspopup}>
-            {CURRENT_USER.workspace}
+            <span>租户：{currentTenant?.name ?? tenantId}</span>
+            {currentTenant?.dedicatedGateway ? <Tag tone="accent">独占网关</Tag> : null}
           </Button>
         )}
       >
@@ -145,80 +137,129 @@ export const TopNav: React.FC = () => {
           <div className="db-workspace-menu__current">
             <Logo size={28} />
             <div>
-              <div className="db-workspace-menu__name">{CURRENT_USER.workspace}</div>
+              <div className="db-workspace-menu__name">
+                {currentTenant?.name}（{currentTenant?.id}）
+              </div>
               <div className="db-workspace-menu__meta">
-                {CURRENT_USER.cloud} · {CURRENT_USER.region}
+                默认资源组：{currentTenant?.defaultResourceGroup} · Trino 配额 {currentTenant?.trinoQuota} / Spark 配额{' '}
+                {currentTenant?.sparkQuota}
               </div>
             </div>
           </div>
-          <MenuSection>Workspaces</MenuSection>
-          <MenuItem icon="check" label={CURRENT_USER.workspace} selected onSelect={() => undefined} />
-          <MenuItem
-            icon="plus"
-            label="Create workspace"
-            onSelect={() => toast.info('Create workspace', 'Only one workspace exists in this mock.')}
-          />
-          <MenuSeparator />
-          <MenuItem icon="settings" label="Workspace settings" onSelect={() => navigate('compute')} />
+          {isMock ? (
+            <>
+              <MenuSection>切换租户上下文（离线预览）</MenuSection>
+              {tenants.map((tenant) => (
+                <MenuItem
+                  key={tenant.id}
+                  icon={tenant.id === tenantId ? 'check' : 'globe'}
+                  label={`${tenant.name}（${tenant.id}）`}
+                  description={
+                    tenant.dedicatedGateway
+                      ? `独占网关 · Trino ${tenant.trinoQuota} / Spark ${tenant.sparkQuota}`
+                      : `共享网关 · Trino ${tenant.trinoQuota} / Spark ${tenant.sparkQuota}`
+                  }
+                  selected={tenant.id === tenantId}
+                  onSelect={() => {
+                    setTenantId(tenant.id);
+                    toast.info('已切换租户视角', `当前租户：${tenant.name}（${tenant.id}）`);
+                  }}
+                />
+              ))}
+            </>
+          ) : (
+            <div style={{ padding: '8px 12px', fontSize: 12, color: 'var(--db-text-secondary)' }}>
+              查询归属租户由企业 HR 部门与租户映射自动裁定，所有工作区查询、历史与共享均在当前租户内严格隔离。
+            </div>
+          )}
+          {userRole === 'platform_admin' && capabilities.governance ? (
+            <>
+              <MenuSeparator />
+              <MenuItem icon="settings" label="管理全平台租户" onSelect={() => navigate('gov-tenants')} />
+            </>
+          ) : null}
         </Menu>
       </Dropdown>
+      ) : null}
 
-      <Button
-        variant="ghost"
-        icon="sparkles"
-        onClick={() => {
-          navigate('sql-editor');
-          setRightPanel('genie');
-        }}
-      >
-        <span className="db-editor-toolbar__label">Genie Code</span>
-      </Button>
+      {workspaceEnabled && consolePublicUrl && (userRole === 'platform_admin' || userRole === 'tenant_admin') ? (
+        <a
+          href={consolePublicUrl}
+          target="_blank"
+          rel="noopener noreferrer"
+          className="db-btn db-btn--ghost"
+          style={{ textDecoration: 'none' }}
+          title="前往独立部署的 UQP 管理控制台"
+        >
+          <Icon name="external-link" />
+          <span className="db-editor-toolbar__label">管理控制台</span>
+        </a>
+      ) : null}
 
-      <Dropdown
-        align="end"
-        trigger={({ 'aria-expanded': expanded, 'aria-haspopup': haspopup }) => (
-          <IconButton icon="apps" label="Apps" aria-expanded={expanded} aria-haspopup={haspopup} />
-        )}
-      >
-        <div className="db-apps-grid">
-          {APPS.map((app) => (
-            <button
-              key={app.id}
-              type="button"
-              className={cx('db-apps-grid__item', route === app.id && 'db-apps-grid__item--selected')}
-              onClick={() => navigate(app.id)}
-            >
-              <Icon name={app.icon} size={20} />
-              {app.label}
-            </button>
-          ))}
-        </div>
-      </Dropdown>
+      {workspaceEnabled ? (
+        <Button
+          variant="ghost"
+          icon="sparkles"
+          onClick={() => {
+            navigate('sql-editor');
+            setRightPanel('assistant');
+          }}
+        >
+          <span className="db-editor-toolbar__label">SQL 助手</span>
+        </Button>
+      ) : null}
 
       <Dropdown
         align="end"
         trigger={({ 'aria-expanded': expanded, 'aria-haspopup': haspopup }) => (
-          <button type="button" aria-label="Account" aria-expanded={expanded} aria-haspopup={haspopup} style={{ display: 'inline-flex', borderRadius: '50%' }}>
-            <Avatar name={CURRENT_USER.email} />
+          <button
+            type="button"
+            aria-label="当前账号与角色"
+            aria-expanded={expanded}
+            aria-haspopup={haspopup}
+            style={{ display: 'inline-flex', alignItems: 'center', gap: 6, borderRadius: 20, padding: '2px 8px 2px 2px' }}
+          >
+            <Avatar name={userDisplayName || userAccount} />
+            <span style={{ fontSize: 12.5, fontWeight: 500, color: 'var(--db-text-base)' }}>{userAccount}</span>
           </button>
         )}
       >
-        <Menu className="db-user-menu">
+        <Menu className="db-user-menu" style={{ minWidth: 260 }}>
           <div className="db-user-menu__header">
-            <div className="db-workspace-menu__name">{CURRENT_USER.email}</div>
+            <div className="db-workspace-menu__name">
+              {userDisplayName || userAccount}（{userAccount}）
+            </div>
             <div className="db-workspace-menu__meta">
-              {CURRENT_USER.workspace} · {CURRENT_USER.cloud}
+              {ROLE_LABEL[userRole]} · 租户 {currentTenant?.name ?? tenantId}
             </div>
           </div>
-          <MenuItem icon="user" label="Profile" onSelect={() => toast.info('Profile', 'Account settings are mocked.')} />
-          <MenuItem icon="settings" label="Settings" onSelect={() => navigate('compute')} />
-          <MenuItem icon="keyboard" label="Keyboard shortcuts" onSelect={() => setModal({ type: 'keyboard-shortcuts' })} />
-          <MenuItem icon="feedback" label="Send feedback" onSelect={() => setModal({ type: 'feedback' })} />
+          {isMock ? (
+            <>
+              <MenuSection>预览角色视角（离线模式）</MenuSection>
+              {(['platform_admin', 'tenant_admin', 'member'] as UserRole[]).map((role) => (
+                <MenuItem
+                  key={role}
+                  icon={userRole === role ? 'check' : 'user'}
+                  label={ROLE_LABEL[role]}
+                  selected={userRole === role}
+                  onSelect={() => {
+                    setUserRole(role);
+                    toast.info('已切换角色视角', `当前视角：${ROLE_LABEL[role]}`);
+                  }}
+                />
+              ))}
+              <MenuSeparator />
+            </>
+          ) : null}
+          <MenuItem icon="keyboard" label="快捷键说明" onSelect={() => setModal({ type: 'keyboard-shortcuts' })} />
           <MenuSeparator />
           <MenuItem
             icon="external-link"
-            label="Sign out"
-            onSelect={() => toast.info('Sign out', 'There is no session to end in this mock.')}
+            label="退出登录"
+            onSelect={() => {
+              if (isMock) toast.info('当前为离线演示模式');
+              else void logoutSession();
+            }}
           />
         </Menu>
       </Dropdown>
@@ -228,7 +269,6 @@ export const TopNav: React.FC = () => {
 
 type SideNavState = 'expanded' | 'collapsed' | 'flyout' | 'flyoutClosing';
 
-/* 折叠态浮层的三个常量：左缘触发区宽度、悬停防抖、收起动画时长。 */
 const EDGE_THRESHOLD = 8;
 const EDGE_DELAY = 150;
 const CLOSE_DELAY = 350;
@@ -240,10 +280,12 @@ export const SideNav: React.FC = () => {
   const groupCollapsed = useAppStore((s) => s.navGroupCollapsed);
   const toggleNavGroup = useAppStore((s) => s.toggleNavGroup);
   const newTab = useAppStore((s) => s.newTab);
+  const userRole = useAppStore((s) => s.userRole);
+  const capabilities = useAppStore((s) => s.capabilities);
 
-  /** 折叠态下是否以浮层展开。 */
+  const navGroups = useMemo(() => getNavGroups(userRole, capabilities), [userRole, capabilities]);
+
   const [flyout, setFlyout] = useState(false);
-  /** 浮层正在收起（350ms 动画中）。 */
   const [closing, setClosing] = useState(false);
   const [newOpen, setNewOpen] = useState(false);
   const navRef = useRef<HTMLElement | null>(null);
@@ -263,7 +305,6 @@ export const SideNav: React.FC = () => {
     closeTimer.current = null;
   }, []);
 
-  /** 以浮层展开（鼠标贴近左缘、悬停顶栏开关或打开导航菜单时）。 */
   const openFlyout = useCallback(() => {
     clearEdgeTimer();
     clearCloseTimer();
@@ -271,7 +312,6 @@ export const SideNav: React.FC = () => {
     setFlyout(true);
   }, [clearEdgeTimer, clearCloseTimer]);
 
-  /** 收起浮层：外框宽度收拢 350ms 后回到完全折叠。浮层没展开时什么都不做。 */
   const startClosing = useCallback(() => {
     if (!flyoutRef.current) return;
     clearEdgeTimer();
@@ -286,7 +326,6 @@ export const SideNav: React.FC = () => {
 
   const scheduleClose = useCallback(
     (delay: number) => {
-      // 浮层尚未展开时不能打断左缘悬停的待触发定时器。
       if (!flyoutRef.current) return;
       clearEdgeTimer();
       clearCloseTimer();
@@ -302,7 +341,6 @@ export const SideNav: React.FC = () => {
     [clearEdgeTimer, clearCloseTimer, startClosing],
   );
 
-  // 固定（展开）时不需要浮层状态。
   useEffect(() => {
     if (!collapsed) {
       clearEdgeTimer();
@@ -312,7 +350,6 @@ export const SideNav: React.FC = () => {
     }
   }, [collapsed, clearEdgeTimer, clearCloseTimer]);
 
-  // 固定状态变化时通知外部。
   const pinnedRef = useRef(!collapsed);
   useEffect(() => {
     if (pinnedRef.current === !collapsed) return;
@@ -320,7 +357,6 @@ export const SideNav: React.FC = () => {
     window.dispatchEvent(new Event('sideNavPinnedStateChanged'));
   }, [collapsed]);
 
-  // 窗口事件：开关、进入、离开、打开导航菜单。
   useEffect(() => {
     const onToggle = () => useAppStore.getState().toggleSidebar();
     const onEnter = () => {
@@ -346,7 +382,6 @@ export const SideNav: React.FC = () => {
     };
   }, [openFlyout, scheduleClose]);
 
-  // 折叠态下鼠标停在窗口左缘 8px 内 150ms 展开浮层。
   useEffect(() => {
     if (!collapsed) return;
     const onMove = (event: MouseEvent) => {
@@ -381,14 +416,25 @@ export const SideNav: React.FC = () => {
 
   const newMenu = (
     <Menu style={{ minWidth: 220 }}>
-      <MenuItem icon="terminal" label="Query" shortcut="Ctrl+Alt+N" onSelect={() => newTab()} />
-      <MenuItem icon="notebook" label="Notebook" onSelect={() => navigate('workspace')} />
-      <MenuItem icon="dashboard" label="Dashboard" onSelect={() => navigate('dashboards')} />
-      <MenuItem icon="genie" label="Genie space" onSelect={() => navigate('genie-agents')} />
+      <MenuItem icon="terminal" label="新建 SQL 查询" shortcut="Ctrl+Alt+N" onSelect={() => newTab()} />
+      <MenuItem icon="notebook" label="新建交互式笔记本" onSelect={() => navigate('notebooks', { filter: 'create' })} />
+      <MenuItem icon="nav-dashboards" label="新建 BI 仪表板" onSelect={() => navigate('dashboards', { filter: 'create' })} />
+      <MenuItem icon="nav-alerts" label="新建 SQL 告警" onSelect={() => navigate('alerts', { filter: 'create' })} />
+      <MenuItem icon="nav-jobs" label="新建定时作业" onSelect={() => navigate('jobs', { filter: 'create' })} />
+      <MenuItem
+        icon="nav-visual-data-prep"
+        label="新建可视化数据准备"
+        onSelect={() => navigate('visual-data-prep', { filter: 'create' })}
+      />
       <MenuSeparator />
-      <MenuItem icon="workflow" label="Job" onSelect={() => navigate('jobs')} />
-      <MenuItem icon="data-ingestion" label="Ingestion pipeline" onSelect={() => navigate('data-ingestion')} />
-      <MenuItem icon="folder-plus" label="Folder" onSelect={() => navigate('workspace')} />
+      <MenuItem
+        icon="folder-plus"
+        label="新建工作区文件夹"
+        onSelect={() => {
+          navigate('workspace');
+          useAppStore.getState().setModal({ type: 'new-folder', parentId: null });
+        }}
+      />
     </Menu>
   );
 
@@ -397,8 +443,7 @@ export const SideNav: React.FC = () => {
       <nav
         ref={navRef}
         className={cx('db-sidenav', hidden && 'db-sidenav--hidden')}
-        aria-label="Side Navigation"
-        data-testid="UnifiedSideNav"
+        aria-label="主导航"
         data-mode={collapsed ? 'collapsed' : 'expanded'}
         data-expanded={collapsed ? 'false' : 'true'}
         data-overlay={overlay ? 'true' : 'false'}
@@ -411,7 +456,7 @@ export const SideNav: React.FC = () => {
       >
         <div className="db-sidenav__content">
           <div className="db-sidenav__list">
-            {NAV_GROUPS.map((group) => {
+            {navGroups.map((group) => {
               const label = group.label;
               const closed = label ? Boolean(groupCollapsed[label]) : false;
               return (
@@ -451,7 +496,6 @@ export const SideNav: React.FC = () => {
                                 <button
                                   type="button"
                                   className="db-sidenav__item db-sidenav__item--new"
-                                  data-testid="NewDropdown"
                                   aria-expanded={expanded}
                                   aria-haspopup={haspopup}
                                 >
@@ -470,7 +514,7 @@ export const SideNav: React.FC = () => {
                         return (
                           <a
                             key={item.id}
-                            href={`#/${item.id}`}
+                            href={buildRouteHash(item.id)}
                             aria-current={selected ? 'true' : 'false'}
                             className="db-sidenav__item"
                             onClick={(event) => {

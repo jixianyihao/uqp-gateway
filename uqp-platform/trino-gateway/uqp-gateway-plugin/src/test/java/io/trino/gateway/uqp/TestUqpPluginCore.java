@@ -14,7 +14,6 @@
 package io.trino.gateway.uqp;
 
 import io.trino.gateway.uqp.auth.CidrMatcher;
-import io.trino.gateway.uqp.policy.LexicalReadOnlyGuard;
 import io.trino.gateway.uqp.policy.TrinoSqlAnalyzer;
 import io.trino.gateway.uqp.policy.TrinoSqlAnalyzer.AnalysisResult;
 import org.junit.jupiter.api.Test;
@@ -25,19 +24,6 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 class TestUqpPluginCore
 {
-    @Test
-    void testLexicalReadOnlyGuard()
-    {
-        assertThat(LexicalReadOnlyGuard.checkReadOnly("SELECT * FROM daily_sales WHERE dt = '2026-11-30'").allowed()).isTrue();
-        assertThat(LexicalReadOnlyGuard.checkReadOnly("/* comment */ WITH t AS (SELECT 1) SELECT * FROM t;").allowed()).isTrue();
-        assertThat(LexicalReadOnlyGuard.checkReadOnly("-- comment\nSELECT ';' AS semi FROM t").allowed()).isTrue();
-
-        assertThat(LexicalReadOnlyGuard.checkReadOnly("DELETE FROM daily_sales").allowed()).isFalse();
-        assertThat(LexicalReadOnlyGuard.checkReadOnly("DROP TABLE orders").allowed()).isFalse();
-        assertThat(LexicalReadOnlyGuard.checkReadOnly("SELECT 1; DROP TABLE orders").allowed()).isFalse();
-        assertThat(LexicalReadOnlyGuard.checkReadOnly("SELECT * FROM orders INTO OUTFILE '/tmp/x'").allowed()).isFalse();
-    }
-
     @Test
     void testTrinoSqlAnalyzerCteScopeAndSecurityGuards()
     {

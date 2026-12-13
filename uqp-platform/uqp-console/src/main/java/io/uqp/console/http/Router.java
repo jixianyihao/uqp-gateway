@@ -27,7 +27,9 @@ public final class Router
         /** Only the serving gateway's internal token. */
         SERVING_TOKEN,
         /** Only the db-adapters' internal token. */
-        ADAPTER_TOKEN
+        ADAPTER_TOKEN,
+        /** Only the workspace service's internal token. */
+        WORKSPACE_TOKEN
     }
 
     @FunctionalInterface

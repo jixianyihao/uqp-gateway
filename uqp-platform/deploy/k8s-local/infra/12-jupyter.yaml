@@ -1,0 +1,158 @@
+# Real JupyterLab 4 + PySpark 4.0.5 + Trino client instance managed by uqp-workspace.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: uqp-jupyter-seed
+  namespace: uqp
+data:
+  welcome.ipynb: |
+    {
+      "cells": [
+        {
+          "cell_type": "markdown",
+          "metadata": {},
+          "source": [
+            "# UQP 湖仓工作台 · 真实 JupyterLab 实例\n",
+            "- **分析师 SQL 场景**：经 `uqp-gateway` 连接 Trino 多集群（唯一 Trino ANSI SQL）\n",
+            "- **数据工程 / ETL 场景**：通过 PySpark 直连 `uqp-spark-connect` 吃零散 `8C32G` 算力写 Iceberg"
+          ]
+        },
+        {
+          "cell_type": "code",
+          "execution_count": null,
+          "metadata": {},
+          "outputs": [],
+          "source": [
+            "import os\n",
+            "from pyspark.sql.connect.session import SparkSession\n",
+            "from pyspark.sql.connect.client import DefaultChannelBuilder\n",
+            "token = open('/etc/uqp/scs-token/token').read().strip()\n",
+            "cb = DefaultChannelBuilder(os.environ.get('UQP_SPARK_CONNECT_URL', 'sc://uqp-spark-connect.uqp.svc.cluster.local:15002'))\n",
+            "cb.metadata = lambda: [('authorization', f'Bearer {token}')]\n",
+            "spark = SparkSession.builder.channelBuilder(cb).getOrCreate()\n",
+            "spark.sql('SELECT region, SUM(revenue) AS total_rev FROM default.spark_sales GROUP BY region ORDER BY total_rev DESC').show()"
+          ]
+        }
+      ],
+      "metadata": {
+        "kernelspec": {"display_name": "Python 3 (ipykernel)", "language": "python", "name": "python3"},
+        "language_info": {"name": "python"}
+      },
+      "nbformat": 4,
+      "nbformat_minor": 5
+    }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: uqp-jupyter
+  namespace: uqp
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: uqp-jupyter
+  template:
+    metadata:
+      labels:
+        app: uqp-jupyter
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 185
+        runAsGroup: 185
+        fsGroup: 185
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: jupyter
+          image: localhost:30500/uqp-jupyter:4.0.5
+          imagePullPolicy: Always
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          command: ["bash", "-lc"]
+          args:
+            - |
+              cp -n /seed/welcome.ipynb /home/spark/work/01_UQP_湖仓快速上手.ipynb 2>/dev/null || true
+              exec python3 -m jupyterlab \
+                --ip=0.0.0.0 --port=8888 --no-browser \
+                --IdentityProvider.token="$JUPYTER_TOKEN" \
+                --ServerApp.allow_origin='*' \
+                --ServerApp.disable_check_xsrf=True \
+                --ServerApp.root_dir=/home/spark/work
+          env:
+            - name: JUPYTER_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: uqp-jupyter-secret
+                  key: token
+            - name: UQP_GATEWAY_ANALYTIC_URL
+              value: "https://uqp-gateway.uqp.svc.cluster.local:8443"
+            - name: UQP_SPARK_CONNECT_URL
+              value: "sc://uqp-spark-connect.uqp.svc.cluster.local:15002"
+            - name: UQP_CA_CERT_FILE
+              value: "/etc/uqp/ca/ca.crt"
+          ports:
+            - containerPort: 8888
+              name: http
+          volumeMounts:
+            - name: seed
+              mountPath: /seed
+              readOnly: true
+            - name: work
+              mountPath: /home/spark/work
+            - name: scs-token
+              mountPath: /etc/uqp/scs-token
+              readOnly: true
+            - name: ca-bundle
+              mountPath: /etc/uqp/ca
+              readOnly: true
+          readinessProbe:
+            httpGet:
+              path: /api
+              port: 8888
+            initialDelaySeconds: 10
+            periodSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /api
+              port: 8888
+            initialDelaySeconds: 30
+            periodSeconds: 15
+          resources:
+            requests:
+              cpu: 150m
+              memory: 384Mi
+            limits:
+              cpu: "1"
+              memory: 1Gi
+      volumes:
+        - name: seed
+          configMap:
+            name: uqp-jupyter-seed
+        - name: work
+          emptyDir:
+            sizeLimit: 512Mi
+        - name: scs-token
+          secret:
+            secretName: uqp-scs-token
+            defaultMode: 0440
+        - name: ca-bundle
+          configMap:
+            name: uqp-ca-bundle
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: uqp-jupyter
+  namespace: uqp
+spec:
+  selector:
+    app: uqp-jupyter
+  ports:
+    - port: 8888
+      targetPort: 8888
+      name: http

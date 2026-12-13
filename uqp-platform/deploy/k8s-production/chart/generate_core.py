@@ -31,7 +31,7 @@ def generate():
         "images": images,
         "redisRequireReplicaAck": True,
         "redisSentinel": {"masterName": "mymaster", "nodes": [f"sentinel-{i}.invalid:26379" for i in range(3)]},
-        "trustedProxyCidrs": {mode: ["198.51.100.0/28"] for mode in ("analytic", "serving")},
+        "trustedProxyCidrs": {"analytic": ["198.51.100.0/28"]},
     })
     image_keys = {digest: key for key, digest in images.items()}
     for obj in resources:

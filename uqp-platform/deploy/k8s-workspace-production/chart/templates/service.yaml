@@ -1,0 +1,19 @@
+{{- include "uqp-workspace.validateNamespace" . -}}
+{{- $svc := .Values.service | default dict -}}
+apiVersion: v1
+kind: Service
+metadata:
+  name: uqp-workspace
+  namespace: {{ .Release.Namespace | quote }}
+  labels:
+    app: uqp-workspace
+    app.kubernetes.io/name: uqp-workspace
+    app.kubernetes.io/instance: {{ .Release.Name | quote }}
+spec:
+  type: {{ ($svc.type | default "ClusterIP") | quote }}
+  selector:
+    app: uqp-workspace
+  ports:
+    - port: {{ int ($svc.port | default 8443) }}
+      targetPort: 8443
+      name: https

@@ -410,8 +410,8 @@ export function resetSession(): void {
 }
 
 const CATALOG_GROUPS: { label: string; path: string; members: string[] }[] = [
-  { label: 'My organization', path: 'organization', members: ['workspace', 'system'] },
-  { label: 'Shares received', path: 'shares', members: ['samples'] },
+  { label: '本组织目录', path: 'organization', members: ['workspace', 'system'] },
+  { label: '共享数据目录', path: 'shares', members: ['samples'] },
 ];
 
 /** The tree rendered by the schema browser. */
@@ -439,7 +439,7 @@ export function getCatalogTree(): CatalogTreeNode[] {
   if (rest.length) {
     const shares = groups.find((group) => group.path === 'shares');
     if (shares) shares.children = [...(shares.children ?? []), ...rest];
-    else groups.push({ id: 'root/shares', label: 'Shares received', kind: 'root', path: 'shares', children: rest });
+    else groups.push({ id: 'root/shares', label: '共享数据目录', kind: 'root', path: 'shares', children: rest });
   }
 
   return groups;
@@ -464,7 +464,7 @@ function buildSchemaNode(schema: SchemaMeta): CatalogTreeNode {
   if (tables.length) {
     children.push({
       id: `${schema.catalog}/${schema.name}/tables`,
-      label: `Tables (${tables.length})`,
+      label: `数据表 (${tables.length})`,
       kind: 'tableGroup',
       path: `${schema.catalog}.${schema.name}.tables`,
       children: tables.map((table) => buildTableNode(table)),
@@ -474,7 +474,7 @@ function buildSchemaNode(schema: SchemaMeta): CatalogTreeNode {
   if (views.length) {
     children.push({
       id: `${schema.catalog}/${schema.name}/views`,
-      label: `Views (${views.length})`,
+      label: `视图 (${views.length})`,
       kind: 'tableGroup',
       path: `${schema.catalog}.${schema.name}.views`,
       children: views.map((table) => buildTableNode(table)),
@@ -484,7 +484,7 @@ function buildSchemaNode(schema: SchemaMeta): CatalogTreeNode {
   if (!children.length) {
     children.push({
       id: `${schema.catalog}/${schema.name}/empty`,
-      label: 'No data',
+      label: '暂无数据',
       kind: 'empty',
       path: `${schema.catalog}.${schema.name}`,
       meta: { catalog: schema.catalog, schema: schema.name },

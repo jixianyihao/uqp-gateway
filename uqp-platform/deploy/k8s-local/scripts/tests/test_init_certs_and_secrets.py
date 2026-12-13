@@ -20,10 +20,10 @@ OLD_LITERALS = [b"uqp-local-internal-api-token-2026", b"uqp-local-scs-shared-tok
                 b"uqp_admin_pass_2026", b"uqp-local-trino-internal-shared-secret-2026", b"biz_root_pass_2026"]
 
 EXPECTED_SECRETS = {
-    "uqp-gateway-tls", "uqp-console-tls", "uqp-relay-a-mtls", "uqp-relay-b-mtls", "uqp-forward-sign-private",
+    "uqp-gateway-tls", "uqp-console-tls", "uqp-workspace-tls", "uqp-relay-a-mtls", "uqp-relay-b-mtls", "uqp-forward-sign-private",
     "uqp-forward-sign-public", "uqp-console-sign-private", "uqp-console-sign-public", "uqp-console-master-key",
-    "uqp-serving-hmac", "uqp-scs-token", "uqp-internal-tokens", "uqp-redis-secret", "uqp-postgres-secret",
-    "uqp-trino-secret", "uqp-console-trino-rg", "uqp-biz-mysql-secret",
+    "uqp-session-secret", "uqp-serving-hmac", "uqp-scs-token", "uqp-internal-tokens", "uqp-redis-secret", "uqp-postgres-secret",
+    "uqp-trino-secret", "uqp-console-trino-rg", "uqp-workspace-db-secret", "uqp-biz-mysql-secret",
 }
 # The console certificate answers to these names.
 CONSOLE_NAMES = ["DNS:uqp-console", "DNS:uqp-console.uqp", "DNS:uqp-console.uqp.svc",
@@ -77,8 +77,8 @@ def test_first_run_creates_every_secret_with_random_values(tmp_path):
     for name in mod.VALUES:
         assert mod.SAFE_VALUE.match((tmp_path / "values" / name).read_text(encoding="ascii"))
     tokens = b["uqp-internal-tokens"]
-    assert set(tokens) == {"serving", "adapter"}
-    assert len({tokens["serving"], tokens["adapter"], b["uqp-scs-token"]["token"]}) == 3
+    assert set(tokens) == {"serving", "adapter", "workspace"}
+    assert len({tokens["serving"], tokens["adapter"], tokens["workspace"], b["uqp-scs-token"]["token"]}) == 4
     assert set(b["uqp-redis-secret"]) == {"password"}
     assert len(base64.b64decode(b["uqp-console-master-key"]["v1.key"])) == 32
     assert b["uqp-console-master-key"]["active-version"] == b"1"

@@ -47,15 +47,15 @@ export type StatusTone =
   | 'cancelled';
 
 const STATUS_LABEL: Record<StatusTone, string> = {
-  running: 'Running',
-  starting: 'Starting',
-  stopping: 'Stopping',
-  stopped: 'Stopped',
-  error: 'Error',
-  pending: 'Pending',
-  success: 'Succeeded',
-  failed: 'Failed',
-  cancelled: 'Cancelled',
+  running: '运行中',
+  starting: '启动中',
+  stopping: '停止中',
+  stopped: '已停止',
+  error: '异常',
+  pending: '等待中',
+  success: '成功',
+  failed: '失败',
+  cancelled: '已取消',
 };
 
 export interface StatusIndicatorProps {
@@ -73,7 +73,7 @@ export const StatusIndicator: React.FC<StatusIndicatorProps> = ({ status, label,
 
 export const Spinner: React.FC<{ size?: number; label?: string; className?: string }> = ({
   size = 16,
-  label = 'Loading',
+  label = '加载中',
   className,
 }) => <Icon name="loader" size={size} className={cx('db-spinner', className)} aria-label={label} role="img" />;
 
@@ -138,7 +138,7 @@ export interface BreadcrumbItem {
 }
 
 export const Breadcrumb: React.FC<{ items: BreadcrumbItem[]; className?: string }> = ({ items, className }) => (
-  <nav aria-label="Breadcrumb" className={cx('db-breadcrumb', className)}>
+  <nav aria-label="面包屑导航" className={cx('db-breadcrumb', className)}>
     {items.map((item, i) => {
       const last = i === items.length - 1;
       return (
@@ -176,11 +176,11 @@ export const Pagination: React.FC<PaginationProps> = ({ page, pageCount, onChang
     else if (pages[pages.length - 1] !== 'gap') pages.push('gap');
   }
   return (
-    <nav aria-label="Pagination" className={cx('db-pagination', className)}>
+    <nav aria-label="分页导航" className={cx('db-pagination', className)}>
       <button
         type="button"
         className="db-pagination__item"
-        aria-label="Previous page"
+        aria-label="上一页"
         disabled={page <= 1}
         onClick={() => onChange(page - 1)}
       >
@@ -206,7 +206,7 @@ export const Pagination: React.FC<PaginationProps> = ({ page, pageCount, onChang
       <button
         type="button"
         className="db-pagination__item"
-        aria-label="Next page"
+        aria-label="下一页"
         disabled={page >= pageCount}
         onClick={() => onChange(page + 1)}
       >

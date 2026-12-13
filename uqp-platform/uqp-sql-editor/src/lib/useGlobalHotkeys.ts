@@ -2,8 +2,8 @@ import { useHotkeys } from './useHotkeys';
 import { useAppStore } from '../store/appStore';
 
 /**
- * 全局快捷键。与 Databricks SQL Editor 的键位一致。
- * 编辑器内部的 Ctrl+Enter / Ctrl+I 由 Monaco 命令处理，这里只在焦点不在编辑器时兜底。
+ * 全局快捷键配置。
+ * 编辑器内部的 Ctrl+Enter / Ctrl+I 由 Monaco 动作处理，这里只在焦点不在编辑器时兜底。
  */
 export function useGlobalHotkeys(): void {
   useHotkeys([
@@ -102,7 +102,7 @@ export function useGlobalHotkeys(): void {
       combo: 'mod+i',
       handler: () => {
         const state = useAppStore.getState();
-        if (state.route === 'sql-editor') state.setRightPanel('genie');
+        if (state.route === 'sql-editor') state.setRightPanel('assistant');
       },
     },
   ]);

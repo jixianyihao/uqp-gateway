@@ -127,7 +127,8 @@ GENERATED="$K8S/.generated"
 BUNDLE="$GENERATED/00-secrets.yaml"
 TAG_FILE="$GENERATED/image-tags.json"
 
-PLATFORM_IMAGES=(uqp-gateway uqp-adapter uqp-console uqp-usage-meter uqp-client uqp-sql-parser)
+PLATFORM_IMAGES=(uqp-gateway uqp-console uqp-workspace uqp-usage-meter uqp-client)
+RETIRED_WORKLOADS=(uqp-gateway-serving uqp-db-adapter-analytic uqp-db-adapter-serving uqp-spark-adapter uqp-sql-parser)
 # Secrets no workload mounts any more
 RETIRED_SECRETS=(uqp-internal-api-token uqp-mysql-secret)
 
@@ -208,26 +209,6 @@ PY
 # ---- 0. 检查上下文与镜像 ------------------------------------------------------------------------------
 kubectl config get-contexts "$CONTEXT" >/dev/null 2>&1 || die "kubectl 里没有上下文 $CONTEXT"
 
-ADAPTER_GROUPS=(uqp-db-adapter-analytic uqp-db-adapter-serving uqp-spark-adapter)
-for group in "${ADAPTER_GROUPS[@]}"; do
-  count="$(kube get "statefulset/$group" --ignore-not-found -o 'jsonpath={.spec.replicas}')"
-  if [[ -n "$count" && "$count" =~ ^[0-9]+$ ]] && ((count > 0)); then
-    die "请先停止新 Adapter 查询并排空旧查询，将 StatefulSet $group 缩到零，等待旧 Pod 退出后再部署。"
-  fi
-done
-
-legacy_selector="app in ($(join_by ',' "${ADAPTER_GROUPS[@]}")),statefulset.kubernetes.io/pod-name"
-legacy_pods_raw="$(kube get pods -l "$legacy_selector" -o name)"
-if [[ -n "$legacy_pods_raw" ]]; then
-  legacy_pods=()
-  while IFS= read -r line; do
-    [[ -n "$line" ]] && legacy_pods+=("$line")
-  done <<< "$legacy_pods_raw"
-  if ((${#legacy_pods[@]} > 0)); then
-    die "请先等待旧 Adapter Pod 退出后再部署：$(join_by ', ' "${legacy_pods[@]}")"
-  fi
-fi
-
 declare -A IMAGE_TAGS=()
 if [[ -n "$TAG" ]]; then
   for img in "${PLATFORM_IMAGES[@]}"; do
@@ -303,12 +284,18 @@ if [[ -n "$trino_cfg_before" && "$trino_cfg_before" != "$trino_cfg_after" ]]; th
   kube rollout restart deployment/uqp-trino
 fi
 wait_setup_job uqp-postgres-setup 15
+write_step '部署真实 Apache Airflow 调度器与真实 JupyterLab 实例'
+kube apply \
+  -f "$INFRA/11-airflow.yaml" \
+  -f "$INFRA/12-jupyter.yaml"
 wait_rollout 10m \
   deployment/uqp-trino \
   statefulset/uqp-redis \
   deployment/uqp-mock-enterprise \
   deployment/uqp-biz-mysql \
-  deployment/uqp-spark-connect
+  deployment/uqp-spark-connect \
+  deployment/uqp-airflow \
+  deployment/uqp-jupyter
 
 # ---- 5. 平台服务（kustomize 覆盖层写入镜像标签） ------------------------------------------------------------
 write_step '部署平台服务'
@@ -327,16 +314,16 @@ mkdir -p "$release_dir"
 } > "$release_dir/kustomization.yaml"
 
 kube apply -k "$release_dir"
+for retired in "${RETIRED_WORKLOADS[@]}"; do
+  kube delete "deployment/$retired" "service/$retired" "networkpolicy/$retired" --ignore-not-found
+done
+kube delete configmap/uqp-gateway-serving-config --ignore-not-found
 wait_rollout 10m \
   deployment/uqp-console \
-  deployment/uqp-sql-parser \
+  deployment/uqp-workspace \
   deployment/uqp-gateway \
-  deployment/uqp-gateway-serving \
-  deployment/uqp-db-adapter-analytic \
-  deployment/uqp-db-adapter-serving \
   deployment/uqp-usage-meter \
   deployment/uqp-client
-wait_rollout 40m deployment/uqp-spark-adapter
 
 # ---- 6. 删除已退役的 Secret（还有 Pod 挂载时保留并提示） -------------------------------------------------------
 for s in "${RETIRED_SECRETS[@]}"; do

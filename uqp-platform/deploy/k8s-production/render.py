@@ -1,4 +1,4 @@
-"""Render the UQP application workloads locally. Requires Python 3.10+ and PyYAML 6."""
+"""Render the UQP core analytic platform workloads (Pure Trino Gateway + Console + Usage Meter). Requires Python 3.10+ and PyYAML 6."""
 
 import argparse
 from copy import deepcopy
@@ -14,64 +14,33 @@ import yaml
 HERE = Path(__file__).resolve().parent
 BASE = HERE.parent / "k8s-local" / "apps"
 APPLICATIONS = (
-    "01-gateway-analytic", "02-gateway-serving", "03-console",
-    "04-db-adapters", "05-spark-adapter", "06-sql-parser", "07-usage-meter",
+    "01-gateway-analytic", "03-console", "07-usage-meter",
 )
-IMAGES = {"uqp-gateway", "uqp-console", "uqp-adapter", "uqp-sql-parser", "uqp-usage-meter"}
+IMAGES = {"uqp-gateway", "uqp-console", "uqp-usage-meter"}
 GATEWAY = "uqp-gateway"
-SERVING = "uqp-gateway-serving"
 CONSOLE = "uqp-console"
-PARSER = "uqp-sql-parser"
-SPARK = "uqp-spark-adapter"
-DB_ANALYTIC = "uqp-db-adapter-analytic"
-DB_SERVING = "uqp-db-adapter-serving"
 METER = "uqp-usage-meter"
-ADAPTER_METRICS_PORT = 8090
-WORKLOADS = {GATEWAY, SERVING, CONSOLE, PARSER, SPARK, DB_ANALYTIC, DB_SERVING, METER}
-JVM_WORKLOADS = WORKLOADS - {PARSER}
+WORKLOADS = {GATEWAY, CONSOLE, METER}
+JVM_WORKLOADS = WORKLOADS
 KAFKA_FILE = "/etc/uqp/kafka/client.properties"
 SETTINGS = "uqp-production-settings"
-SKIP = {("ConfigMap", "uqp-gateway-serving-seed"), ("PersistentVolumeClaim", "uqp-gateway-serving-cache")}
+SKIP = set()
 
 PRODUCTION_RESOURCES = {
     GATEWAY: {"requests": {"cpu": "2", "memory": "4Gi"}, "limits": {"cpu": "4", "memory": "4Gi"}},
-    SERVING: {"requests": {"cpu": "1", "memory": "2Gi"}, "limits": {"cpu": "2", "memory": "2Gi"}},
     CONSOLE: {"requests": {"cpu": "500m", "memory": "1Gi"}, "limits": {"cpu": "2", "memory": "1Gi"}},
-    DB_ANALYTIC: {"requests": {"cpu": "1", "memory": "2Gi"}, "limits": {"cpu": "2", "memory": "2Gi"}},
-    DB_SERVING: {"requests": {"cpu": "1", "memory": "2Gi"}, "limits": {"cpu": "2", "memory": "2Gi"}},
-    SPARK: {"requests": {"cpu": "1", "memory": "3Gi"}, "limits": {"cpu": "2", "memory": "3Gi"}},
     METER: {"requests": {"cpu": "500m", "memory": "1Gi"}, "limits": {"cpu": "1", "memory": "1Gi"}},
-    PARSER: {"requests": {"cpu": "2", "memory": "1Gi"}, "limits": {"cpu": "2", "memory": "1Gi"}},
 }
 
 PRODUCTION_ENV = {
     GATEWAY: {
         "JAVA_TOOL_OPTIONS": "-XX:InitialRAMPercentage=55.0 -XX:MaxRAMPercentage=55.0 -XX:MaxGCPauseMillis=100 -XX:MaxDirectMemorySize=384m",
     },
-    SERVING: {
-        "JAVA_TOOL_OPTIONS": "-XX:InitialRAMPercentage=55.0 -XX:MaxRAMPercentage=55.0 -XX:MaxGCPauseMillis=50 -XX:MaxDirectMemorySize=256m",
-    },
     CONSOLE: {
         "JAVA_TOOL_OPTIONS": "-XX:InitialRAMPercentage=55.0 -XX:MaxRAMPercentage=55.0 -XX:MaxGCPauseMillis=100 -XX:MaxDirectMemorySize=128m",
     },
-    DB_ANALYTIC: {
-        "JAVA_TOOL_OPTIONS": "-XX:InitialRAMPercentage=55.0 -XX:MaxRAMPercentage=55.0 -XX:MaxGCPauseMillis=100 -XX:MaxDirectMemorySize=256m",
-        "UQP_MAX_CONCURRENCY": "24",
-    },
-    DB_SERVING: {
-        "JAVA_TOOL_OPTIONS": "-XX:InitialRAMPercentage=55.0 -XX:MaxRAMPercentage=55.0 -XX:MaxGCPauseMillis=50 -XX:MaxDirectMemorySize=256m",
-        "UQP_MAX_CONCURRENCY": "24",
-    },
-    SPARK: {
-        "JAVA_TOOL_OPTIONS": "-XX:InitialRAMPercentage=45.0 -XX:MaxRAMPercentage=45.0 -XX:MaxGCPauseMillis=100 -XX:MaxDirectMemorySize=256m",
-        "UQP_ARROW_MEMORY_MB": "384",
-        "UQP_MAX_CONCURRENCY": "16",
-    },
     METER: {
         "JAVA_TOOL_OPTIONS": "-XX:InitialRAMPercentage=55.0 -XX:MaxRAMPercentage=55.0 -XX:MaxGCPauseMillis=100 -XX:MaxDirectMemorySize=128m",
-    },
-    PARSER: {
-        "WEB_CONCURRENCY": "2",
     },
 }
 
@@ -81,7 +50,6 @@ class GatewayDumper(yaml.SafeDumper):
 
 
 def gateway_string(dumper, value):
-    # A block scalar preserves single-line passwords, URLs and names containing YAML punctuation.
     style = "|" if value.startswith("${ENV:") else None
     return dumper.represent_scalar("tag:yaml.org,2002:str", value, style=style)
 
@@ -96,15 +64,14 @@ def release_inputs(release):
     images = release["images"]
     if not isinstance(images, dict) or set(images) != IMAGES:
         raise ValueError(f"images must contain exactly {', '.join(sorted(IMAGES))}")
-    # Require an explicit registry and immutable release digest. Reject tags and schemes.
     registry = r"(?:[a-z0-9-]+(?:\.[a-z0-9-]+)+(?::[0-9]+)?|[a-z0-9-]+:[0-9]+)"
     image_ref = registry + r"/[a-z0-9]+(?:[._/-][a-z0-9]+)*@sha256:[0-9a-f]{64}"
     for name, ref in images.items():
         if not isinstance(ref, str) or not re.fullmatch(image_ref, ref):
             raise ValueError(f"{name} requires a registry/repository@sha256 digest")
     proxies = release.get("trustedProxyCidrs", {})
-    if not isinstance(proxies, dict) or set(proxies) - {"analytic", "serving"}:
-        raise ValueError("trustedProxyCidrs accepts analytic and serving")
+    if not isinstance(proxies, dict) or set(proxies) - {"analytic"}:
+        raise ValueError("trustedProxyCidrs accepts analytic")
     if set(release) - {"namespace", "images", "trustedProxyCidrs", "replicas", "redisRequireReplicaAck", "redisSentinel", "jvmOptions"}:
         raise ValueError("unknown release configuration key")
     jvm_options = release.get("jvmOptions", {})
@@ -164,31 +131,24 @@ def env(name):
 def gateway_config(resource, proxies, namespace, require_ack):
     config = yaml.safe_load(resource["data"]["config.yaml"])
     server = config["serverConfig"]
-    mode = server["uqp.mode"]
     server["uqp.kafka.bootstrap-servers"] = env("UQP_KAFKA_BOOTSTRAP_SERVERS")
     server["uqp.kafka.client-config-file"] = KAFKA_FILE
     server["uqp.forward-sign.active-kid"] = env("UQP_FORWARD_SIGN_KID")
-    if proxies.get(mode):
-        server["uqp.access.trusted-proxy-cidrs"] = ",".join(proxies[mode])
-    if mode == "analytic":
-        if require_ack:
-            server["uqp.redis.require-replica-ack"] = "true"
-        server.update({
-            "proxy.http-client.max-connections-per-server": "512",
-            "uqp.auth.sso.introspection-url": env("UQP_SSO_INTROSPECT_URL"),
-            "uqp.auth.sso.audience": env("UQP_SSO_AUDIENCE"),
-            "uqp.identity.hr.url": env("UQP_HR_URL"),
-            "uqp.authz.url": env("UQP_AUTHZ_URL"),
-            "uqp.usage.day-offset": env("UQP_USAGE_DAY_OFFSET"),
-            "uqp.default-trino-datasource": env("UQP_DEFAULT_TRINO_DATASOURCE"),
-            "uqp.parser.url": f"http://{PARSER}.{namespace}.svc:8090",
-        })
-        config["dataStore"].update(jdbcUrl=env("UQP_DB_URL"), user=env("UQP_DB_USER"))
-    else:
-        server["proxy.http-client.max-connections-per-server"] = "256"
-        server["uqp.serving.snapshot-url"] = f"https://{CONSOLE}.{namespace}.svc:8443/internal/v1/serving/snapshot"
-        server["uqp.serving.trino-protocol.require-single-coordinator"] = "true"
-        del server["uqp.serving.snapshot-fallback-file"]
+    if proxies.get("analytic"):
+        server["uqp.access.trusted-proxy-cidrs"] = ",".join(proxies["analytic"])
+    if require_ack:
+        server["uqp.redis.require-replica-ack"] = "true"
+    server.pop("uqp.parser.url", None)
+    server.update({
+        "proxy.http-client.max-connections-per-server": "512",
+        "uqp.auth.sso.introspection-url": env("UQP_SSO_INTROSPECT_URL"),
+        "uqp.auth.sso.audience": env("UQP_SSO_AUDIENCE"),
+        "uqp.identity.hr.url": env("UQP_HR_URL"),
+        "uqp.authz.url": env("UQP_AUTHZ_URL"),
+        "uqp.usage.day-offset": env("UQP_USAGE_DAY_OFFSET"),
+        "uqp.default-trino-datasource": env("UQP_DEFAULT_TRINO_DATASOURCE"),
+    })
+    config["dataStore"].update(jdbcUrl=env("UQP_DB_URL"), user=env("UQP_DB_USER"))
     resource["data"]["config.yaml"] = yaml.dump(config, Dumper=GatewayDumper, sort_keys=False)
 
 
@@ -220,16 +180,17 @@ def configure_workload(resource, images, namespace, replicas, sentinel, require_
     def value(var, literal):
         entries[var] = {"name": var, "value": literal}
 
-    if name in {GATEWAY, SERVING, DB_ANALYTIC, DB_SERVING, SPARK, METER}:
+    if name in {GATEWAY, METER}:
         setting("UQP_KAFKA_BOOTSTRAP_SERVERS")
-        credential = "meter" if name == METER else "adapter" if image == "uqp-adapter" else "gateway"
+        credential = "meter" if name == METER else "gateway"
         volume = {"name": "kafka-client", "secret": {"secretName": f"uqp-kafka-{credential}", "defaultMode": 0o440}}
         pod["volumes"].append(volume)
         container["volumeMounts"].append({"name": "kafka-client", "mountPath": "/etc/uqp/kafka", "readOnly": True})
         if image != GATEWAY:
             value("UQP_KAFKA_CLIENT_CONFIG_FILE", KAFKA_FILE)
-    if name in {GATEWAY, SERVING}:
+    if name == GATEWAY:
         setting("UQP_FORWARD_SIGN_KID")
+        setting("UQP_DEFAULT_TRINO_DATASOURCE")
     if name in {GATEWAY, CONSOLE}:
         for var in ("UQP_DB_URL", "UQP_DB_USER", "UQP_SSO_INTROSPECT_URL", "UQP_SSO_AUDIENCE", "UQP_HR_URL", "UQP_AUTHZ_URL"):
             setting(var)
@@ -245,14 +206,6 @@ def configure_workload(resource, images, namespace, replicas, sentinel, require_
             for var, key in (("UQP_REDIS_SENTINEL_USER", "sentinel-user"),
                              ("UQP_REDIS_SENTINEL_PASSWORD", "sentinel-password")):
                 entries[var] = {"name": var, "valueFrom": {"secretKeyRef": {"name": "uqp-redis-secret", "key": key}}}
-    if name == GATEWAY:
-        setting("UQP_DEFAULT_TRINO_DATASOURCE")
-    if name == SERVING:
-        pod["volumes"] = [v for v in pod["volumes"] if v["name"] != "seed"]
-        container["volumeMounts"] = [v for v in container["volumeMounts"] if v["name"] != "seed"]
-        cache = next(v for v in pod["volumes"] if v["name"] == "snapshot-cache")
-        del cache["persistentVolumeClaim"]
-        cache["emptyDir"] = {"sizeLimit": "64Mi"}
     if name == CONSOLE:
         setting("UQP_CONSOLE_ADMINS")
         setting("UQP_CONSOLE_SIGN_KID")
@@ -264,34 +217,6 @@ def configure_workload(resource, images, namespace, replicas, sentinel, require_
             "prometheus.io/port": "8443",
             "prometheus.io/scheme": "https",
         })
-    if image == "uqp-adapter":
-        value("UQP_METRICS_PORT", str(ADAPTER_METRICS_PORT))
-        container["ports"].append({"name": "metrics", "containerPort": ADAPTER_METRICS_PORT})
-        spec["template"]["metadata"].setdefault("annotations", {}).update({
-            "prometheus.io/scrape": "true",
-            "prometheus.io/path": "/metrics",
-            "prometheus.io/port": str(ADAPTER_METRICS_PORT),
-        })
-        group = {DB_ANALYTIC: "DB_ANALYTIC", DB_SERVING: "DB_SERVING", SPARK: "SPARK"}[name]
-        setting("UQP_GROUP_SLUG", group + "_GROUP_SLUG")
-        setting("UQP_ADAPTER_GROUP", group + "_GROUP_NAME")
-        for var in ("UQP_USAGE_RECEIPT_URL", "UQP_USAGE_RECEIPT_CA_FILE"):
-            setting(var)
-            entries[var]["valueFrom"]["configMapKeyRef"]["optional"] = True
-        value("UQP_USAGE_RECEIPT_TOKEN_FILE", "/etc/uqp/usage-receipt/token")
-        pod["volumes"].append({"name": "usage-receipt-token", "secret": {
-            "secretName": "uqp-usage-receipt-adapter", "optional": True, "defaultMode": 0o440}})
-        container["volumeMounts"].append({"name": "usage-receipt-token", "mountPath": "/etc/uqp/usage-receipt", "readOnly": True})
-        if name == SPARK:
-            setting("UQP_SPARK_CONNECT_URL")
-            setting("UQP_SPARK_CA_FILE")
-            entries["UQP_SPARK_CA_FILE"]["valueFrom"]["configMapKeyRef"]["optional"] = True
-            pod["volumes"].append({"name": "spark-ca", "configMap": {"name": "uqp-ca-bundle", "optional": True}})
-            container["volumeMounts"].append({"name": "spark-ca", "mountPath": "/etc/uqp/ca", "readOnly": True})
-        else:
-            value("UQP_CONSOLE_URL", f"https://{CONSOLE}.{namespace}.svc:8443")
-            setting("UQP_JDBC_RESOURCE_TRACE_ENABLED")
-            entries["UQP_JDBC_RESOURCE_TRACE_ENABLED"]["valueFrom"]["configMapKeyRef"]["optional"] = True
     if name == METER:
         if require_ack:
             value("UQP_REDIS_REQUIRE_REPLICA_ACK", "true")
@@ -321,7 +246,6 @@ def redis_ca_mount(config_map):
 
 
 def policies(namespace):
-    # Pod selectors without a namespace selector are scoped to this application namespace.
     def peer(app):
         return {"podSelector": {"matchLabels": {"app": app}}}
 
@@ -334,12 +258,7 @@ def policies(namespace):
     monitoring = clients("monitoring")
     ingress = {
         GATEWAY: [rule(8443, peer(CONSOLE), clients("analytic")), rule(9404, monitoring)],
-        SERVING: [rule(8443, clients("serving")), rule(9404, monitoring)],
-        CONSOLE: [rule(8443, peer(SERVING), peer(DB_ANALYTIC), peer(DB_SERVING), clients("console"), monitoring)],
-        PARSER: [rule(8090, peer(GATEWAY))],
-        DB_ANALYTIC: [rule(8080, peer(GATEWAY)), rule(ADAPTER_METRICS_PORT, monitoring)],
-        DB_SERVING: [rule(8080, peer(SERVING)), rule(ADAPTER_METRICS_PORT, monitoring)],
-        SPARK: [rule(8080, peer(GATEWAY)), rule(ADAPTER_METRICS_PORT, monitoring)],
+        CONSOLE: [rule(8443, clients("console"), monitoring)],
         METER: [rule(8081, monitoring)],
     }
     for app, rules in ingress.items():

@@ -25,10 +25,6 @@ import io.trino.gateway.uqp.config.UqpModels.AccountType;
 import io.trino.gateway.uqp.config.UqpModels.AnalyticSnapshot;
 import io.trino.gateway.uqp.config.UqpModels.AuthenticatedIdentity;
 import io.trino.gateway.uqp.config.UqpModels.ServiceAccountMeta;
-import io.trino.gateway.uqp.config.UqpModels.ServingAccount;
-import io.trino.gateway.uqp.config.UqpModels.ServingSnapshot;
-import io.trino.gateway.uqp.config.UqpModels.TenantGatewayMeta;
-import io.trino.gateway.uqp.config.UqpServingSnapshotStore;
 import io.trino.gateway.uqp.spi.UqpSpis.PersonTokenValidation;
 import io.trino.gateway.uqp.spi.UqpSpis.TokenAuthenticator;
 import jakarta.servlet.http.HttpServletRequest;
@@ -180,13 +176,6 @@ class TestUqpAuthService
     }
 
     @Test
-    void servingModeHasNoManagementIdentity()
-    {
-        UqpAuthService auth = serving(servingSnapshot(Set.of(), List.of("0.0.0.0/0")));
-        assertFailure(() -> auth.authenticateConsoleAdmin(admin(keys.consoleAdminToken())), 403, "WRONG_ENTRY");
-    }
-
-    @Test
     void rejectsRevokedExpiredAndForeignTokens()
     {
         UqpAuthService auth = analytic(defaultSnapshot());
@@ -255,7 +244,7 @@ class TestUqpAuthService
         Jdbi jdbi = mock(Jdbi.class);
         when(jdbi.withHandle(any())).thenReturn(Optional.empty());
         when(store.getJdbi()).thenReturn(jdbi);
-        UqpAuthService auth = new UqpAuthService(analyticConfig(), store, null, inactiveSso(), audit);
+        UqpAuthService auth = new UqpAuthService(analyticConfig(), store, inactiveSso(), audit);
 
         // A JWT-format SSO token goes to introspection instead of failing with an unknown key id
         String ssoJwt = JWT.create().withIssuer("https://sso.example").withSubject("alice").sign(Algorithm.HMAC256("sso-secret"));
@@ -274,7 +263,7 @@ class TestUqpAuthService
         Jdbi jdbi = mock(Jdbi.class);
         when(jdbi.withHandle(any())).thenReturn(Optional.empty(), window);
         when(store.getJdbi()).thenReturn(jdbi);
-        UqpAuthService auth = new UqpAuthService(analyticConfig(), store, null, activeSso("alice"), audit);
+        UqpAuthService auth = new UqpAuthService(analyticConfig(), store, activeSso("alice"), audit);
 
         AuthenticatedIdentity alice = auth.authenticateRequest(query("person-alice"));
         assertThat(alice.account()).isEqualTo("alice");
@@ -298,7 +287,7 @@ class TestUqpAuthService
 
         // Already-expired token from SSO introspection is rejected without writing uqp_token_map
         TokenAuthenticator expiredSso = rawToken -> new PersonTokenValidation(true, "alice", Instant.now().minusSeconds(5));
-        UqpAuthService expiredAuth = new UqpAuthService(analyticConfig(), store, null, expiredSso, audit);
+        UqpAuthService expiredAuth = new UqpAuthService(analyticConfig(), store, expiredSso, audit);
         assertFailure(() -> expiredAuth.authenticateRequest(query("expired-sso-token")), 401, "TOKEN_EXPIRED");
 
         // Active token with an SSO expiry earlier than personTokenTtl binds :tokenExp with LEAST(...)
@@ -334,7 +323,7 @@ class TestUqpAuthService
         when(store.getJdbi()).thenReturn(capJdbi);
 
         TokenAuthenticator shortLivedSso = rawToken -> new PersonTokenValidation(true, "alice", ssoExp);
-        UqpAuthService shortAuth = new UqpAuthService(analyticConfig(), store, null, shortLivedSso, audit);
+        UqpAuthService shortAuth = new UqpAuthService(analyticConfig(), store, shortLivedSso, audit);
         assertThat(shortAuth.authenticateRequest(query("short-lived-sso-token")).account()).isEqualTo("alice");
         assertThat(executedSql.get()).contains("LEAST(");
         assertThat(boundTokenExp.get()).isEqualTo(LocalDateTime.ofInstant(ssoExp, ZoneOffset.UTC));
@@ -407,7 +396,7 @@ class TestUqpAuthService
                 "uqp.mode", "analytic",
                 "uqp.auth.service-token.key-dir", keyDir.toString(),
                 "uqp.forward-sign.key-dir", keys.signKeyDir().toString()));
-        UqpAuthService auth = new UqpAuthService(config, store(defaultSnapshot()), null, inactiveSso(), audit);
+        UqpAuthService auth = new UqpAuthService(config, store(defaultSnapshot()), inactiveSso(), audit);
 
         String token = keys.consoleToken("svc_etl").sign(Algorithm.RSA256(null, (RSAPrivateKey) console.getPrivate()));
         assertThat(auth.authenticateRequest(query(token)).account()).isEqualTo("svc_etl");
@@ -488,119 +477,6 @@ class TestUqpAuthService
                 .containsEntry("path", "/uqp/v1/usage");
     }
 
-    @Test
-    void servingEntryAcceptsOnlyServingWorkloadClaims()
-    {
-        UqpAuthService auth = serving(servingSnapshot(Set.of(), List.of("0.0.0.0/0")));
-
-        assertThat(auth.authenticateRequest(query(keys.sign(keys.consoleToken("svc_web").withClaim("workload", "SERVING").withClaim("wl", "SERVING"))))
-                .workload()).isEqualTo("SERVING");
-        // Tokens from before the console wrote "wl" carry only "workload"
-        assertThat(auth.authenticateRequest(query(keys.sign(keys.consoleToken("svc_web").withClaim("workload", "SERVING")))).account())
-                .isEqualTo("svc_web");
-
-        assertFailure(() -> auth.authenticateRequest(query(keys.sign(keys.consoleToken("svc_etl").withClaim("workload", "ETL").withClaim("wl", "ETL")))), 403, "WRONG_ENTRY");
-        assertFailure(() -> auth.authenticateRequest(query(keys.sign(keys.consoleToken("svc_etl").withClaim("workload", "ETL")))), 403, "WRONG_ENTRY");
-        assertFailure(() -> auth.authenticateRequest(query(keys.sign(keys.consoleToken("svc_web")))), 403, "WRONG_ENTRY");
-        assertFailure(() -> auth.authenticateRequest(query(keys.sign(keys.consoleToken("svc_web").withClaim("workload", "SERVING").withClaim("wl", "ETL")))), 403, "WRONG_ENTRY");
-    }
-
-    @Test
-    void servingEntryRejectsRevokedTokensAndPersonTokens()
-    {
-        UqpAuthService auth = serving(servingSnapshot(Set.of("jti-gone"), List.of("0.0.0.0/0")));
-
-        assertFailure(() -> auth.authenticateRequest(query(keys.sign(keys.consoleToken("svc_web").withJWTId("jti-gone").withClaim("workload", "SERVING")))), 401, "REVOKED");
-        assertFailure(() -> auth.authenticateRequest(query("person-alice")), 403, "WRONG_ENTRY");
-    }
-
-    @Test
-    void servingEntryTakesOnlyAccountsTheSnapshotListsAsActiveServing()
-    {
-        // Disabling an account in the console stops its tokens on the website entry with the next snapshot
-        UqpAuthService auth = serving(servingSnapshot(Set.of(), List.of("0.0.0.0/0")));
-        assertThat(auth.authenticateRequest(query(servingToken("svc_web"))).account()).isEqualTo("svc_web");
-        assertFailure(() -> auth.authenticateRequest(query(servingToken("svc_web_disabled"))), 401, "REVOKED");
-        assertFailure(() -> auth.authenticateRequest(query(servingToken("svc_web_moved"))), 401, "REVOKED");
-        assertFailure(() -> auth.authenticateRequest(query(servingToken("svc_deleted"))), 401, "REVOKED");
-
-        // Before any snapshot (not ready) nobody is admitted
-        assertFailure(() -> serving(ServingSnapshot.EMPTY).authenticateRequest(query(servingToken("svc_web"))), 401, "REVOKED");
-    }
-
-    @Test
-    void servingEntryChecksTheWebsiteNetworks()
-    {
-        UqpAuthService auth = serving(servingSnapshot(Set.of(), List.of("192.168.0.0/16")));
-        assertFailure(() -> auth.authenticateRequest(query(servingToken("svc_web"))), 403, "SOURCE_NOT_ALLOWED");
-    }
-
-    @Test
-    void dedicatedServingGatewayAdmitsOwnerTenantAndRejectsOtherTenants()
-    {
-        ServingSnapshot snap = new ServingSnapshot("v1", List.of("0.0.0.0/0"),
-                Map.of(
-                        "svc_bi_web", new ServingAccount("ACTIVE", "SERVING", "bi"),
-                        "svc_ops_web", new ServingAccount("ACTIVE", "SERVING", "ops"),
-                        "svc_pub_web", new ServingAccount("ACTIVE", "SERVING")),
-                Set.of(), Map.of(), Map.of(), Map.of(), Map.of(), Map.of(), Map.of());
-        UqpAuthService auth = serving(snap, "bi");
-
-        assertThat(auth.authenticateRequest(query(servingToken("svc_bi_web"))).account()).isEqualTo("svc_bi_web");
-
-        AuthFailureException opsMismatch = assertFailure(
-                () -> auth.authenticateRequest(query(servingToken("svc_ops_web"))), 403, "TENANT_GATEWAY_MISMATCH");
-        @SuppressWarnings("unchecked")
-        Map<String, Object> opsBody = (Map<String, Object>) opsMismatch.toResponse().getEntity();
-        assertThat(opsBody)
-                .containsEntry("code", "TENANT_GATEWAY_MISMATCH")
-                .containsEntry("clientIp", CLIENT_IP)
-                .containsEntry("ownerTenant", "bi")
-                .containsEntry("tenant", "ops");
-
-        AuthFailureException pubMismatch = assertFailure(
-                () -> auth.authenticateRequest(query(servingToken("svc_pub_web"))), 403, "TENANT_GATEWAY_MISMATCH");
-        @SuppressWarnings("unchecked")
-        Map<String, Object> pubBody = (Map<String, Object>) pubMismatch.toResponse().getEntity();
-        assertThat(pubBody)
-                .containsEntry("ownerTenant", "bi")
-                .containsEntry("tenant", "public");
-    }
-
-    @Test
-    void sharedServingGatewayRedirectsTenantsWithDedicatedGatewayAndAdmitsOthers()
-    {
-        String biServingUrl = "https://serving-bi.uqp.local:8443";
-        ServingSnapshot snap = new ServingSnapshot("v1", List.of("0.0.0.0/0"),
-                Map.of(
-                        "svc_bi_web", new ServingAccount("ACTIVE", "SERVING", "bi"),
-                        "svc_ops_web", new ServingAccount("ACTIVE", "SERVING", "ops"),
-                        "svc_pub_web", new ServingAccount("ACTIVE", "SERVING")),
-                Set.of(), Map.of(), Map.of(), Map.of(), Map.of(), Map.of(),
-                Map.of("bi", new TenantGatewayMeta("bi", "serving", "uqp-gw-serving-bi", biServingUrl)));
-        UqpAuthService auth = serving(snap);
-
-        AuthFailureException redirected = assertFailure(
-                () -> auth.authenticateRequest(query(servingToken("svc_bi_web"))), 403, "USE_DEDICATED_GATEWAY");
-        @SuppressWarnings("unchecked")
-        Map<String, Object> body = (Map<String, Object>) redirected.toResponse().getEntity();
-        assertThat(body)
-                .containsEntry("code", "USE_DEDICATED_GATEWAY")
-                .containsEntry("clientIp", CLIENT_IP)
-                .containsEntry("dedicatedUrl", biServingUrl)
-                .containsEntry("tenant", "bi");
-        assertThat(redirected.getMessage()).contains(biServingUrl);
-
-        // Other tenants remain admitted on the shared serving gateway
-        assertThat(auth.authenticateRequest(query(servingToken("svc_ops_web"))).account()).isEqualTo("svc_ops_web");
-        assertThat(auth.authenticateRequest(query(servingToken("svc_pub_web"))).account()).isEqualTo("svc_pub_web");
-    }
-
-    private static String servingToken(String account)
-    {
-        return keys.sign(keys.consoleToken(account).withClaim("workload", "SERVING").withClaim("wl", "SERVING"));
-    }
-
     private static AuthFailureException assertFailure(Runnable call, int status, String reason)
     {
         Throwable thrown = catchThrowable(call::run);
@@ -665,37 +541,7 @@ class TestUqpAuthService
 
     private UqpAuthService analytic(AnalyticSnapshot snapshot)
     {
-        return new UqpAuthService(analyticConfig(), store(snapshot), null, inactiveSso(), audit);
-    }
-
-    private UqpAuthService serving(ServingSnapshot snapshot)
-    {
-        return serving(snapshot, "");
-    }
-
-    private UqpAuthService serving(ServingSnapshot snapshot, String ownerTenant)
-    {
-        Map<String, String> props = new HashMap<>(Map.of(
-                "uqp.mode", "serving",
-                "uqp.auth.service-token.key-dir", keys.consoleKeyDir().toString(),
-                "uqp.forward-sign.key-dir", keys.signKeyDir().toString()));
-        if (ownerTenant != null && !ownerTenant.isEmpty()) {
-            props.put("uqp.owner-tenant", ownerTenant);
-        }
-        UqpConfig config = UqpConfig.fromProperties(props);
-        UqpServingSnapshotStore store = mock(UqpServingSnapshotStore.class);
-        when(store.getSnapshot()).thenReturn(snapshot);
-        return new UqpAuthService(config, null, store, null, audit);
-    }
-
-    // The console lists only ACTIVE SERVING accounts; a hand-written seed might still list others
-    private static ServingSnapshot servingSnapshot(Set<String> revokedJtis, List<String> allowedNetworks)
-    {
-        return new ServingSnapshot("v1", allowedNetworks,
-                Map.of("svc_web", new ServingAccount("ACTIVE", "SERVING"),
-                        "svc_web_disabled", new ServingAccount("DISABLED", "SERVING"),
-                        "svc_web_moved", new ServingAccount("ACTIVE", "ETL")),
-                revokedJtis, Map.of(), Map.of(), Map.of(), Map.of(), Map.of());
+        return new UqpAuthService(analyticConfig(), store(snapshot), inactiveSso(), audit);
     }
 
     private TokenAuthenticator inactiveSso()

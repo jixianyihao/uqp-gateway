@@ -1,5 +1,5 @@
-/* Databricks 设计 token（从 SQL Editor 页面导出的 --db-* 变量，按 4px 网格换算成 px）。
-   复刻时所有组件都只引用这里的变量，不再写死颜色和尺寸。 */
+/* UQP 统一湖仓工作台设计变量（基于 4px 网格体系）。
+   所有组件统一引用这里的变量，便于主题一致与后续演进。 */
 
 :root {
   /* ---------- 文字 ---------- */
@@ -33,7 +33,7 @@
   --db-border-active: #a3a3a3;
   --db-border-disabled: #d8d8d8;
 
-  /* ---------- 强调色（Databricks 蓝） ---------- */
+  /* ---------- 强调色（品牌蓝） ---------- */
   --db-accent-surface: #2272b4;
   --db-accent-surface-strong: #2272b4;
   --db-accent-surface-hover: #0e538b;
@@ -66,7 +66,7 @@
   --db-info-surface-subtle: #f7f4fa;
   --db-caution-surface-strong: #de7921;
 
-  /* AI / Genie 渐变 */
+  /* 智能助手渐变 */
   --db-ai-gradient-start: #4299e0;
   --db-ai-gradient-mid: #ca42e0;
   --db-ai-gradient-end: #ff5f46;

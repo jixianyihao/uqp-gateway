@@ -1,0 +1,268 @@
+import { enc, lhRequest } from './http';
+
+export interface JobTaskDef {
+  name: string;
+  queryId?: string;
+  sql: string;
+  cid: string;
+  engine: string;
+  catalog?: string;
+  schema?: string;
+  readOnly?: boolean;
+}
+
+export interface JobItem {
+  id: string;
+  tenantId: string;
+  name: string;
+  description: string;
+  owner: string;
+  projectId?: string | null;
+  canEdit: boolean;
+  canRun: boolean;
+  canDelete: boolean;
+  canManageAcl: boolean;
+  canBindProject: boolean;
+  canViewLogs: boolean;
+  scheduleCron: string;
+  timezone: string;
+  enabled: boolean;
+  favorite: boolean;
+  maxRetries: number;
+  timeoutSec: number;
+  tags: string[];
+  tasks: JobTaskDef[];
+  lastRunStatus?: string | null;
+  lastRunAt?: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface JobGrant {
+  granteeKind: 'USER' | 'TENANT';
+  granteeId: string;
+  permission: 'VIEWER' | 'EDITOR' | 'OWNER';
+  actions: ('RUN' | 'LOG')[];
+}
+
+export interface JobAcl {
+  projectId: string | null;
+  entries: JobGrant[];
+  revision?: string;
+}
+
+export interface JobProjectMembers {
+  projectId: string;
+  members: string[];
+  revision?: string;
+}
+
+export const JOB_PROJECT_ID = /^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}$/;
+
+async function projectMembers(projectId: string, members?: string[], revision?: string): Promise<JobProjectMembers> {
+  if (!JOB_PROJECT_ID.test(projectId)) throw new Error('项目 ID 格式无效');
+  const path = `/ws/api/v1/job-projects/${enc(projectId)}/members`;
+  const data = members === undefined
+    ? await lhRequest<JobProjectMembers>('GET', path)
+    : await lhRequest<JobProjectMembers>('PUT', path, { projectId, members, revision });
+  if (data.projectId !== projectId || !Array.isArray(data.members) || data.members.some((id) => typeof id !== 'string')) {
+    throw new Error('无法核对项目成员，请重新加载');
+  }
+  return data;
+}
+
+export interface JobTaskRunResult {
+  taskName: string;
+  engine?: string;
+  scheduler?: string;
+  channel?: string;
+  status: string;
+  attempts?: number;
+  durationMs: number;
+  rowCount: number;
+  airflowState?: string;
+}
+
+export interface AirflowStatus {
+  enabled: boolean;
+  healthy: boolean;
+  defaultDagId?: string;
+  publicUrl?: string;
+  metadatabase?: string;
+  scheduler?: string;
+  dagCount?: number;
+  message?: string;
+  error?: string;
+}
+
+export interface AirflowDagItem {
+  dagId: string;
+  description: string;
+  isPaused: boolean;
+  isActive: boolean;
+  schedule: string;
+}
+
+export interface AirflowTaskLogItem {
+  taskId: string;
+  state: string;
+  tryNumber: number;
+  durationSec: number;
+  startDate?: string;
+  endDate?: string;
+  log?: string;
+}
+
+export interface AirflowLogsResp {
+  runId: string;
+  enabled: boolean;
+  state?: string;
+  taskInstances: AirflowTaskLogItem[];
+  cachedLog?: string;
+}
+
+export interface SparkStatus {
+  enabled: boolean;
+  healthy: boolean;
+  url?: string;
+  tenantSparkQuota: number;
+  maxPoolConcurrency?: number;
+  activeSlots?: number;
+}
+
+export interface SparkExecResult {
+  id: string;
+  engine: string;
+  channel: string;
+  status: string;
+  columns: Array<{ name: string; type: string }>;
+  rows: unknown[][];
+  rowCount: number;
+  truncated: boolean;
+  durationMs: number;
+  authorizedTables?: string[];
+}
+
+export interface JobRunItem {
+  id: string;
+  jobId: string;
+  jobName: string;
+  tenantId: string;
+  triggerType: string;
+  triggeredBy: string;
+  status: 'RUNNING' | 'SUCCEEDED' | 'FAILED';
+  startedAt: string;
+  finishedAt?: string | null;
+  durationMs: number;
+  taskResults: JobTaskRunResult[];
+  canRun: boolean;
+  canViewLogs: boolean;
+  hasAirflowLogs: boolean;
+}
+
+export interface PrepStep {
+  id?: string;
+  type: 'SELECT_COLS' | 'FILTER' | 'DERIVE' | 'AGGREGATE' | 'SORT' | 'LIMIT';
+  columns?: string[];
+  column?: string;
+  operator?: string;
+  value?: string;
+  alias?: string;
+  expression?: string;
+  groupBy?: string[];
+  metrics?: Array<{ func: string; column: string; alias: string }>;
+  direction?: 'ASC' | 'DESC';
+  limit?: number;
+}
+
+export interface PrepFlowItem {
+  id: string;
+  tenantId: string;
+  name: string;
+  description: string;
+  owner: string;
+  domain: string;
+  certified: boolean;
+  deprecated: boolean;
+  favorite: boolean;
+  sourceCid: string;
+  sourceEngine: string;
+  sourceCatalog: string;
+  sourceSchema: string;
+  sourceTable: string;
+  steps: PrepStep[];
+  compiledSql: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface IngestionPipelineItem {
+  canEdit: boolean;
+  canDelete: boolean;
+  id: string;
+  tenantId: string;
+  name: string;
+  description: string;
+  owner: string;
+  connectorType: string;
+  sourceConfig: Record<string, unknown>;
+  targetCid: string;
+  targetEngine: string;
+  targetCatalog: string;
+  targetSchema: string;
+  targetTable: string;
+  scheduleCron: string;
+  status: string;
+  lastRunAt?: string | null;
+  lastRows: number | null;
+  lastMessage: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export const engineeringApi = {
+  getProjectMembers: (projectId: string) => projectMembers(projectId),
+  replaceProjectMembers: ({ projectId, members, revision }: JobProjectMembers) => projectMembers(projectId, members, revision),
+  listJobs: async () => (await lhRequest<{ jobs?: JobItem[] }>('GET', '/ws/api/v1/jobs')).jobs ?? [],
+  getJob: (id: string) => lhRequest<JobItem>('GET', `/ws/api/v1/jobs/${enc(id)}`),
+  getJobAcl: (id: string) => lhRequest<JobAcl>('GET', `/ws/api/v1/acl/job/${enc(id)}`),
+  replaceJobAcl: (id: string, { projectId, entries, revision }: JobAcl) =>
+    lhRequest<JobAcl>('PUT', `/ws/api/v1/acl/job/${enc(id)}`, {
+      projectId,
+      revision,
+      entries: entries.map(({ granteeKind, granteeId, permission, actions }) => ({ granteeKind, granteeId, permission, actions })),
+    }),
+  createJob: (body: Record<string, unknown>) => lhRequest<JobItem>('POST', '/ws/api/v1/jobs', body),
+  updateJob: (id: string, body: Record<string, unknown>) => lhRequest<JobItem>('PUT', `/ws/api/v1/jobs/${enc(id)}`, body),
+  deleteJob: (id: string) => lhRequest<void>('DELETE', `/ws/api/v1/jobs/${enc(id)}`),
+  runJob: (id: string, triggerType = 'MANUAL') => lhRequest<JobRunItem>('POST', `/ws/api/v1/jobs/${enc(id)}/run`, { triggerType }),
+  listRuns: async (jobId?: string, limit = 100) => {
+    const qs = jobId ? `?jobId=${enc(jobId)}&limit=${limit}` : `?limit=${limit}`;
+    return (await lhRequest<{ runs?: JobRunItem[] }>('GET', `/ws/api/v1/runs${qs}`)).runs ?? [];
+  },
+  getRun: (id: string) => lhRequest<JobRunItem>('GET', `/ws/api/v1/runs/${enc(id)}`),
+  getRunAirflowLogs: (runId: string) => lhRequest<AirflowLogsResp>('GET', `/ws/api/v1/runs/${enc(runId)}/airflow-logs`),
+  airflowStatus: () => lhRequest<AirflowStatus>('GET', '/ws/api/v1/airflow/status'),
+  listAirflowDags: async () => (await lhRequest<{ dags?: AirflowDagItem[] }>('GET', '/ws/api/v1/airflow/dags')).dags ?? [],
+  pauseAirflowDag: (dagId: string, paused: boolean) =>
+    lhRequest<{ dagId: string; isPaused: boolean }>('POST', `/ws/api/v1/airflow/dags/${enc(dagId)}/pause`, { paused }),
+  sparkStatus: () => lhRequest<SparkStatus>('GET', '/ws/api/v1/spark/status'),
+  executeSparkSql: (body: { sql: string; schema?: string; readOnly?: boolean; limit?: number }) =>
+    lhRequest<SparkExecResult>('POST', '/ws/api/v1/spark/execute', body),
+
+  listPrepFlows: async () => (await lhRequest<{ flows?: PrepFlowItem[] }>('GET', '/ws/api/v1/prep-flows')).flows ?? [],
+  createPrepFlow: (body: Record<string, unknown>) => lhRequest<PrepFlowItem>('POST', '/ws/api/v1/prep-flows', body),
+  updatePrepFlow: (id: string, body: Record<string, unknown>) => lhRequest<PrepFlowItem>('PUT', `/ws/api/v1/prep-flows/${enc(id)}`, body),
+  deletePrepFlow: (id: string) => lhRequest<void>('DELETE', `/ws/api/v1/prep-flows/${enc(id)}`),
+  compilePrepFlow: (body: Record<string, unknown>) => lhRequest<{ compiledSql: string }>('POST', '/ws/api/v1/prep-flows/compile', body),
+  previewPrepFlow: (body: Record<string, unknown>) =>
+    lhRequest<{ compiledSql: string; execution: Record<string, unknown> }>('POST', '/ws/api/v1/prep-flows/preview', body),
+
+  listIngestionPipelines: async () =>
+    (await lhRequest<{ pipelines?: IngestionPipelineItem[] }>('GET', '/ws/api/v1/ingestion/pipelines')).pipelines ?? [],
+  createIngestionPipeline: (body: Record<string, unknown>) =>
+    lhRequest<IngestionPipelineItem>('POST', '/ws/api/v1/ingestion/pipelines', body),
+  probeIngestionPipeline: (id: string) =>
+    lhRequest<IngestionPipelineItem>('POST', `/ws/api/v1/ingestion/pipelines/${enc(id)}/probe`, {}),
+  deleteIngestionPipeline: (id: string) => lhRequest<void>('DELETE', `/ws/api/v1/ingestion/pipelines/${enc(id)}`),
+};

@@ -47,6 +47,8 @@ jobs:
         working-directory: uqp-platform
         env:
           UQP_TEST_PG_URL: jdbc:postgresql://127.0.0.1:5432/
+          UQP_WORKSPACE_TEST_PG_URL: jdbc:postgresql://127.0.0.1:5432/gateway_test
+          UQP_WORKSPACE_TEST_REDIS_URI: redis://127.0.0.1:6379/1
           UQP_TEST_PG_USER: postgres
           UQP_TEST_PG_PASSWORD: uqp_ci
           UQP_TEST_METER_REDIS_URI: redis://127.0.0.1:6379/0
@@ -68,6 +70,15 @@ jobs:
           -Dair.check.skip-all=true -Dair.check.skip-dependency=false -Dair.check.fail-dependency=false
           '-Dtest=io/trino/gateway/uqp/**,io/trino/gateway/proxyserver/extension/**,io/trino/gateway/ha/handler/TestQueryIdCachingProxyHandler'
           -Dsurefire.failIfNoSpecifiedTests=false
+      - name: Verify both runtimes ship the same table authorizer
+        working-directory: uqp-platform
+        run: |
+          auth_class=io/uqp/authorization/TableAuthorizer.class
+          workspace=uqp-workspace/target/uqp-workspace-1.0.0-SNAPSHOT.jar
+          gateway=trino-gateway/uqp-gateway-plugin/target/plugin-libs/uqp-authorization-1.0.0-SNAPSHOT.jar
+          unzip -p "$workspace" "$auth_class" > "$RUNNER_TEMP/workspace-authorizer.class"
+          unzip -p "$gateway" "$auth_class" > "$RUNNER_TEMP/gateway-authorizer.class"
+          cmp "$RUNNER_TEMP/workspace-authorizer.class" "$RUNNER_TEMP/gateway-authorizer.class"
 
   python:
     runs-on: ubuntu-24.04
@@ -79,18 +90,43 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - name: Test SQL parser
-        working-directory: uqp-platform/uqp-sql-parser
-        run: |
-          python -m pip install --require-hashes -r requirements-test.txt
-          python -m pytest -q
-      - name: Validate production manifests and release tooling
+      - name: Validate core production Helm chart and release tooling
         working-directory: uqp-platform/deploy/k8s-production
         run: |
           helm version --short
           python -m pip install 'PyYAML>=6,<7'
           python chart/generate_core.py --check
           python -m unittest discover -p 'test_*.py'
+      - name: Validate standalone workspace production Helm chart
+        working-directory: uqp-platform/deploy/k8s-workspace-production
+        run: |
+          helm version --short
+          python -m unittest discover -p 'test_*.py' -v
       - name: Verify local deployment and initialization
         working-directory: uqp-platform/deploy/k8s-local
         run: python -m pytest -q scripts/tests
+
+  frontend:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'pnpm'
+          cache-dependency-path: uqp-platform/uqp-sql-editor/pnpm-lock.yaml
+      - name: Install, lint, typecheck, test and build unified frontend
+        working-directory: uqp-platform/uqp-sql-editor
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm lint
+          pnpm typecheck
+          pnpm test
+          VITE_PLANE="workspace" VITE_BASE="./" VITE_OUT_DIR="../uqp-workspace/src/main/resources/ui" pnpm build
+          VITE_PLANE="console" VITE_BASE="/ui/" VITE_OUT_DIR="../uqp-console/src/main/resources/ui" pnpm build

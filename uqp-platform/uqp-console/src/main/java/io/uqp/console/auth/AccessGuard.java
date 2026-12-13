@@ -72,6 +72,7 @@ public final class AccessGuard
             case PUBLIC -> {}
             case SERVING_TOKEN -> internal(ctx, Caller.SERVING);
             case ADAPTER_TOKEN -> internal(ctx, Caller.ADAPTER);
+            case WORKSPACE_TOKEN -> internal(ctx, Caller.WORKSPACE);
             case ADMIN, PLATFORM_ADMIN -> session(ctx, access);
         }
     }

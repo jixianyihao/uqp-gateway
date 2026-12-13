@@ -1,44 +1,27 @@
-# Empty uses the Helm release namespace. Set namespace when reusing release.json.
+# Pure Trino Analytic Core Platform Helm Chart (uqp-gateway + uqp-console + uqp-usage-meter).
+# Lakehouse Workbench (uqp-workspace) deploys separately via deploy/k8s-workspace-production/chart.
 namespace: ""
 
-# Supply immutable registry/repository@sha256 references from your release.
 images:
   uqp-gateway: ""
   uqp-console: ""
-  uqp-adapter: ""
-  uqp-sql-parser: ""
   uqp-usage-meter: ""
 
 replicas:
   uqp-gateway: 2
-  uqp-gateway-serving: 2
   uqp-console: 2
-  uqp-db-adapter-analytic: 2
-  uqp-db-adapter-serving: 2
-  uqp-spark-adapter: 2
-  uqp-sql-parser: 2
   uqp-usage-meter: 2
 
-# Override individual requests or limits by workload. Other defaults stay in effect.
 resources: {}
-# Override JAVA_TOOL_OPTIONS for individual JVM workloads when sizing custom heaps or GC flags.
 jvmOptions: {}
 imagePullSecrets: []
-# The redis-sentinel.example.yaml production overlay enables replica acknowledgements and discovery.
-# These base defaults also support existing fixed-URI deployments.
 redisRequireReplicaAck: false
-# Supply masterName and three stable host:port addresses to use Sentinel discovery.
 redisSentinel: {}
-# Optional PVC for uqp-gateway-serving snapshot cache so restarts survive Console outages.
-# Supply existingClaim, or set enabled: true (optionally storageClassName, accessModes, size) to create a PVC.
-servingSnapshotCache: {}
+
 trustedProxyCidrs:
   analytic: []
-  serving: []
 
-# Dedicated per-tenant gateway deployments isolated from the shared gateways.
-# Item fields: name, tenant, mode (analytic|serving), replicas, resources, jvmOptions,
-# nodeSelector, tolerations, affinity, tlsSecret, trustedProxyCidrs, clientNamespaceLabels.
+# Dedicated per-tenant Trino analytic gateway deployments isolated from the shared gateway.
 dedicatedGateways: []
 
 archive:
@@ -55,9 +38,6 @@ archive:
 monitoring:
   podMonitor:
     enabled: false
-    # Default to insecureSkipVerify: true when no CA ConfigMap is configured so internal Prometheus instances
-    # can scrape uqp-console without mirroring uqp-ca-bundle into the monitoring namespace.
-    # Supply caConfigMap (and optional caConfigMapKey / serverName) to enable TLS CA verification.
     consoleTls: {}
   prometheusRule:
     enabled: false

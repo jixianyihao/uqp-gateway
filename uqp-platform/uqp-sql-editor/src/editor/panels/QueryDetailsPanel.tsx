@@ -25,9 +25,9 @@ export const QueryDetailsPanel: React.FC<{ tab: EditorTab | null }> = ({ tab }) 
 
   if (!tab) {
     return (
-      <SidePanel title="Query details" icon="info" right onClose={() => setRightPanel(null)}>
+      <SidePanel title="查询详情" icon="info" right onClose={() => setRightPanel(null)}>
         <div className="muted" style={{ padding: 8 }}>
-          Open a query to see its details.
+          请先打开一个查询以查看详情。
         </div>
       </SidePanel>
     );
@@ -45,13 +45,15 @@ export const QueryDetailsPanel: React.FC<{ tab: EditorTab | null }> = ({ tab }) 
     updateQuery(query.id, { description });
   };
 
+  const CADENCE_TEXT = { hourly: '每小时', daily: '每天', weekly: '每周' } as const;
+
   return (
-    <SidePanel title="Query details" icon="info" right onClose={() => setRightPanel(null)}>
+    <SidePanel title="查询详情" icon="info" right onClose={() => setRightPanel(null)}>
       <div className="db-panel-section">
-        <Field label="Name">
+        <Field label="名称">
           <Input
             value={name}
-            aria-label="Query name"
+            aria-label="查询名称"
             onChange={(e) => setName(e.target.value)}
             onBlur={commitName}
             onKeyDown={(e) => {
@@ -62,12 +64,12 @@ export const QueryDetailsPanel: React.FC<{ tab: EditorTab | null }> = ({ tab }) 
       </div>
 
       <div className="db-panel-section">
-        <Field label="Description" hint={query ? undefined : 'Save the query to keep a description.'}>
+        <Field label="说明" hint={query ? undefined : '保存查询后可维护业务说明。'}>
           <Textarea
             value={description}
             disabled={!query}
-            placeholder="What does this query answer?"
-            aria-label="Query description"
+            placeholder="补充该查询的业务口径与用途说明"
+            aria-label="查询说明"
             onChange={(e) => setDescription(e.target.value)}
             onBlur={commitDescription}
           />
@@ -75,13 +77,13 @@ export const QueryDetailsPanel: React.FC<{ tab: EditorTab | null }> = ({ tab }) 
       </div>
 
       <div className="db-panel-section">
-        <Field label="SQL warehouse">
+        <Field label="数据源引擎">
           <Select
-            aria-label="SQL warehouse"
+            aria-label="数据源引擎"
             value={tab.warehouseId ?? ''}
             options={[
-              { value: '', label: 'None' },
-              ...warehouses.map((warehouse) => ({ value: warehouse.id, label: warehouse.name })),
+              { value: '', label: '未选择' },
+              ...warehouses.map((warehouse) => ({ value: warehouse.id, label: `[${warehouse.engine}] ${warehouse.name}` })),
             ]}
             onChange={(value) => updateTab(tab.id, { warehouseId: value || null })}
           />
@@ -91,41 +93,42 @@ export const QueryDetailsPanel: React.FC<{ tab: EditorTab | null }> = ({ tab }) 
       <div className="db-panel-section">
         <KeyValueList
           items={[
-            { label: 'Owner', value: query?.owner ?? CURRENT_USER.email },
-            { label: 'Catalog', value: tab.catalog },
-            { label: 'Schema', value: tab.schema },
-            { label: 'Default limit', value: tab.limit.toLocaleString('en-US') },
-            { label: 'Created', value: query ? formatDateTime(query.createdAt) : formatDateTime(tab.createdAt) },
+            { label: '负责人', value: query?.owner ?? CURRENT_USER.account },
+            { label: '数据目录', value: tab.catalog },
+            { label: '默认库（Schema）', value: tab.schema },
+            { label: '默认行数上限', value: tab.limit.toLocaleString('zh-CN') },
+            { label: '执行保护', value: tab.readOnly ? '仅允许只读（X-Uqp-Read-Only）' : '标准分析模式' },
+            { label: '创建时间', value: query ? formatDateTime(query.createdAt) : formatDateTime(tab.createdAt) },
             {
-              label: 'Updated',
+              label: '最近修改',
               value: query ? formatRelativeTime(query.updatedAt) : formatRelativeTime(tab.createdAt),
             },
-            { label: 'Runs', value: query ? String(query.runCount) : '—' },
-            { label: 'Last run', value: query?.lastRunAt ? formatRelativeTime(query.lastRunAt) : '—' },
-            { label: 'Versions', value: String(tab.versions.length) },
-            { label: 'Query ID', value: query?.id ?? 'Not saved' },
+            { label: '累计运行', value: query ? `${query.runCount} 次` : '—' },
+            { label: '最近运行', value: query?.lastRunAt ? formatRelativeTime(query.lastRunAt) : '—' },
+            { label: '历史版本', value: `${tab.versions.length} 个` },
+            { label: '查询编号', value: query?.id ?? '尚未保存' },
           ]}
         />
       </div>
 
       <div className="db-panel-section">
-        <div className="db-panel-section__title">Schedule</div>
+        <div className="db-panel-section__title">定时调度</div>
         {query?.schedule ? (
           <div className="col gap-1">
             <div>
               <Tag tone="teal" icon="calendar">
-                {query.schedule.paused ? 'Paused' : `Runs ${query.schedule.cadence}`}
+                {query.schedule.paused ? '已暂停' : `${CADENCE_TEXT[query.schedule.cadence]}运行`}
               </Tag>
             </div>
             <div className="muted" style={{ fontSize: 12 }}>
               {query.schedule.paused
-                ? 'The schedule is paused.'
-                : `Next run ${formatRelativeTime(query.schedule.nextRunAt)} at ${query.schedule.time} (${query.schedule.timezone})`}
+                ? '当前调度已暂停。'
+                : `下次执行：${formatRelativeTime(query.schedule.nextRunAt)}（${query.schedule.time} ${query.schedule.timezone}）`}
             </div>
           </div>
         ) : (
           <div className="muted" style={{ fontSize: 12 }}>
-            Not scheduled.
+            暂未配置定时调度。
           </div>
         )}
         <div style={{ marginTop: 8 }}>
@@ -135,14 +138,14 @@ export const QueryDetailsPanel: React.FC<{ tab: EditorTab | null }> = ({ tab }) 
             disabled={!query}
             onClick={() => setModal({ type: 'schedule', tabId: tab.id })}
           >
-            {query?.schedule ? 'Edit schedule' : 'Add schedule'}
+            {query?.schedule ? '编辑调度' : '配置调度'}
           </Button>
         </div>
       </div>
 
       {query && query.tags.length ? (
         <div className="db-panel-section">
-          <div className="db-panel-section__title">Tags</div>
+          <div className="db-panel-section__title">标签</div>
           <div className="row gap-1" style={{ flexWrap: 'wrap' }}>
             {query.tags.map((tag) => (
               <Tag key={tag} tone="indigo">
@@ -160,10 +163,10 @@ export const QueryDetailsPanel: React.FC<{ tab: EditorTab | null }> = ({ tab }) 
             icon="star"
             onClick={() => {
               updateQuery(query.id, { favorite: !query.favorite });
-              toast.info(query.favorite ? 'Removed from favorites' : 'Added to favorites', query.name);
+              toast.info(query.favorite ? '已取消收藏' : '已加入收藏', query.name);
             }}
           >
-            {query.favorite ? 'Remove from favorites' : 'Add to favorites'}
+            {query.favorite ? '取消收藏' : '收藏查询'}
           </Button>
         </div>
       ) : null}
