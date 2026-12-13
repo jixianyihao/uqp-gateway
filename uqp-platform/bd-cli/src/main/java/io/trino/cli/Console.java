@@ -80,7 +80,7 @@ import static org.jline.utils.AttributedStyle.DEFAULT;
 
 @Command(
         name = "bd-cli", // bd-cli
-        header = "统一查询平台命令行（基于 Trino CLI 484）", // bd-cli
+        header = "UQP 企业级湖仓数据平台命令行（基于 Trino CLI 484）", // bd-cli
         synopsisHeading = "%nUSAGE:%n%n",
         optionListHeading = "%nOPTIONS:%n",
         usageHelpAutoWidth = true,

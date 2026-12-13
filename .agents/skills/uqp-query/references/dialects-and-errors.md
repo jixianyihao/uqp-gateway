@@ -1,23 +1,18 @@
-# UQP `bd-cli` 方言规则、选项与错误恢复参考
+# UQP `bd-cli` 查询、选项与错误恢复参考
 
----
+## 1. Trino 目录与只读查询
 
-## 1. 各引擎方言与安全限制矩阵
+`bd-cli catalogs --output-format JSON` 列出分析网关登记的活跃 Trino 目录。每行包含数据源编号 `cid`、目录名 `catalog`、引擎 `TRINO` 和方言 `trino`。外部数据库通过 Trino Catalog 接入时，仍需使用 Trino SQL。
 
-依据 `TrinoSqlAnalyzer`（Trino）与 `uqp-sql-parser`（Spark / MySQL / Doris / ClickHouse）：
+| 操作 | 具体规则 |
+| --- | --- |
+| 确认目标 | 一条查询只能使用同一 `cid` 下的目录。一个 `cid` 对应多个目录时，用 `--catalog` 指定具体目录。 |
+| 探查结构 | 使用 `SHOW SCHEMAS FROM tpch`、`SHOW TABLES FROM tpch.tiny` 或 `DESCRIBE tpch.tiny.region`。将示例名替换为实际目录、schema 和表名。 |
+| 读取数据 | 建议使用 `catalog.schema.table` 全名。使用短表名时明确指定 `--catalog` 和 `--schema`。每张源表都需要当前用户的 `READ` 权限。 |
+| 只读执行 | `--agent` 强制只读。每次提交一条 SQL。即使账号持有 `WRITE`，智能体也不能在此入口写表。 |
+| 工作台复用 | 通过 Workspace 保存或获取查询定义，按调用者身份在分析网关只读运行。不能覆盖已保存查询的 `cid`、`catalog` 和 `schema`。共享定义不会共享结果或授予表权限。 |
 
-| 引擎（`dialect`） | 元数据探索（不占并发槽） | 业务查询表名要求 | 明确拒绝的写法 / 限制 |
-| --- | --- | --- | --- |
-| **Trino**（`trino`） | `SHOW CATALOGS`、`SHOW SCHEMAS FROM <cat>`、`SHOW TABLES FROM <cat>.<sch>`、`DESCRIBE <cat>.<sch>.<tbl>`、`system.jdbc` / `system.metadata` | `catalog.schema.table` 或配合 `--cid`/`--schema` | `--agent`/`--read-only` 拒一切写语句；不支持跨数据源（不同 `cid`）联查（`CROSS_DATASOURCE`）；客户端不可调高网关下发的 `X-Trino-Session` 上限 |
-| **MySQL / Doris**（`mysql` / `doris`） | `SHOW DATABASES`、`SHOW SCHEMAS`、`SHOW TABLES FROM <db>`、`SHOW COLUMNS FROM <db>.<tbl>`、`SHOW CREATE TABLE <db>.<tbl>`、`DESCRIBE <db>.<tbl>`、`SELECT ... FROM information_schema.tables/columns` | **必须**写 `<db>.<table>` 或传 `--schema <db>` | 拒绝 `SHOW TABLES IN <db>`（改用 `FROM`）；拒绝 `USE`、`SET`、`TABLE t`；拒绝访问系统库 `mysql`/`performance_schema`/`sys`/`__internal_schema`；拒绝查 `information_schema.processlist`、`user_privileges` 等敏感视图 |
-| **Spark**（`spark`） | `SHOW DATABASES`、`SHOW TABLES`、`DESCRIBE <db>.<table>` | **必须**写 `<db>.<table>` 或传 `--schema <db>` | 拒绝 `EXPLAIN SELECT ...`（`UNSUPPORTED_STATEMENT`）、`USE`、`SET`、`TABLE t`、会话级临时表/临时视图 |
-| **ClickHouse**（`clickhouse`） | `DESCRIBE <db>.<table>`、`SELECT ... FROM information_schema.tables` | **必须**写 `<db>.<table>` 或传 `--schema <db>` | 拒绝访问 `system` 库；拒绝 `x IN t` / `x IN f(...)`（需改写为 `x IN (SELECT ... FROM db.t)`）；拒绝 `USE`、`SET` |
-
-**所有非 Trino 引擎通用限制**：
-- 单次仅允许 1 条 SQL（`MULTI_STATEMENT`）；
-- SQL 长度上限 `512KB`，AST 节点上限 `10,000`；
-- 禁止方言歧义注释：`/*! ... */`、嵌套注释、不带空格的 `--`、反斜杠结尾的 `--`、`//`；
-- 禁止 `SELECT ... INTO`、嵌套 DDL/DML。
+Spark Connect 是 Workspace 的交互式开发通道。企业 Airflow 在 Kubernetes 上调度 Spark 批处理。两者都不能通过切换 `bd-cli` 方言来调用。
 
 ---
 
@@ -30,7 +25,7 @@
 | `BD_CLI_CONFIG` | 指定配置文件路径（优先于 `$BD_CLI_HOME/config` 与 `~/.trino_config`） |
 | `BD_CLI_SERVER` | UQP 分析网关 HTTPS 地址 |
 | `BD_CLI_WORKSPACE_URL` | 工作台 HTTPS 根地址。配置后 `save` 和 `run` 默认使用工作台，显式 `--local` 选择本地书签。工作台要求个人 SSO Token |
-| `BD_CLI_TOKEN` | 访问 Token（个人 SSO Token 或服务账号 Token） |
+| `BD_CLI_TOKEN` | 智能体使用当前用户的个人凭证。网关支持的服务账号不能用于个人工作台查询接口。 |
 | `BD_CLI_CA_FILE` | 指向现场 PEM CA 文件，与 JVM 默认信任库合用。省略时会读取已存在的 `/etc/uqp/ca/ca.crt`。生产发布的 JAR 不内置平台 CA，本地构建可以嵌入开发 CA。显式传入 `--truststore-path` 或 `--use-system-truststore` 时使用所选信任库。 |
 | `BD_CLI_MAX_SPILL_BYTES` | `--agent` 结果溢写文件上限（默认 `16 MiB`，超限时自动取消查询并置 `rowCount: null`） |
 
@@ -69,19 +64,20 @@ Trino `ARRAY` 和 `ROW` 按位置写成 JSON 数组。`MAP` 的键全是标量�
 
 ## 3. 错误码与恢复策略
 
-| 错误码 / HTTP 状态 | 含义 | Agent 正确处理方式 |
+执行 SQL 时以进程退出状态、末行摘要中的 `error.code` 和 `error.message` 为准。Trino 协议可以在 HTTP 200 的响应体里返回失败状态。下表的查询错误码与 HTTP 状态并非一一对应。工作台保存、列举和读取查询是单独的请求，成功时 `--agent` 输出单个 JSON 对象。
+
+| 错误码或状态 | 含义 | 智能体处理方式 |
 | --- | --- | --- |
-| `TABLE_DENIED`（403） | 账号缺少目标表的读/写数据角色权限 | **不要重试**；向用户明确列出被拒表名，提示到权限中心申请对应数据角色 |
-| `READ_ONLY_MODE`（400） | `--agent` / `--read-only` 下提交了写语句 | 改写为只读 `SELECT` / `DESCRIBE`；若用户明确要写数，先向用户确认权限与风险 |
-| `PARSE_INCOMPLETE`（400） | 表未写库名且无 `--schema`，或语句无法完整解析 | 补全 `<db>.<table>` 或加 `--schema <db>` 后重试 |
-| `PARSE_ERROR`（400） | SQL 语法不符合目标引擎方言 | 对照 `bd-cli catalogs` 里的 `dialect` 修正语法（如 MySQL 用 `SHOW TABLES FROM <db>`） |
-| `MULTI_STATEMENT`（400） | 一次提交了多条 SQL | 拆分成多次单独 `--execute` 调用 |
-| `UNSUPPORTED_STATEMENT`（400） | 语句类型被网关安全策略拒绝（如 Spark `EXPLAIN SELECT`、非 Trino `USE`/`SET`） | 改用允许的只读/元数据查询或 `--cid`/`--schema` 参数 |
-| `SYSTEM_TABLE_DENIED`（400） | 访问了被禁系统库或敏感 `information_schema` 视图 | 改查业务表或允许的 `information_schema.tables` / `columns` |
-| `CROSS_DATASOURCE`（400） | 一条 SQL 跨了不同 `cid` 的 catalog | 拆分到各自 `cid` 分别查询，在本地/应用层关联 |
-| `CATALOG_NOT_FOUND`（400） | `cid` 或 catalog 未登记/已停用 | 重跑 `bd-cli catalogs --output-format JSON` 核对有效 `cid` |
-| `SESSION_PROPERTY_DENIED`（400） | 客户端试图调高网关限制的会话属性 | 移除非法 `--session` 参数 |
-| `CONCURRENCY_GROUP` / `CONCURRENCY_ACCOUNT` / `TENANT_QUOTA_FULL` / `POOL_FULL`（429） | 并发占位满（可重试，响应带 `Retry-After: 5`） | 退避等待 5–10 秒后重试（最多 2–3 次），不要并发轰炸 |
-| `CPU_1D` / `CPU_7D` / `SPARK_1D` / `SPARK_7D` / `ACCOUNT_*`（429） | 1 天或 7 天累计用量用尽（响应含 `resetAt`） | **不要重试**；直接把当前用量、上限与 `resetAt` 报告给用户（如需继续，由管理员在控制台做临时提额或清零） |
-| `TOKEN_INVALID` / `TOKEN_REVOKED`（401） | Token 无效、过期或已吊销 | 停止重试，提示用户刷新 `BD_CLI_TOKEN` |
-| `TLS_ERROR` / `CONNECT_ERROR` | CA 不受信任或网关不可达 | 检查 `BD_CLI_SERVER` 与 `BD_CLI_CA_FILE`，必要时上报环境故障 |
+| `TABLE_DENIED` / `PERMISSION_DENIED` | 当前身份无权访问所需的表 | 停止重试，按返回信息说明缺少的权限。需要时向企业权限中心申请对应表的读权限。 |
+| `AUTHZ_UNAVAILABLE` | 无法确认表授权 | 暂停查询并报告服务异常，不能当成用户缺权或尝试其他入口。 |
+| `READ_ONLY_MODE` | 只读入口收到写语句 | 保持只读。若目标是分析，改用只读查询。如果需要写表，说明应通过有权限的数据开发流程处理。 |
+| `TRINO_ONLY` | 选中了非 Trino 数据源 | 重新获取网关目录。外部数据使用已登记的 Trino Catalog，Spark 任务使用工作台对应入口。 |
+| `SYNTAX_ERROR` / `PARSE_INCOMPLETE` | Trino SQL 语法有误或网关无法完整解析 | 检查完整表名、默认目录与 schema，必要时简化 SQL。 |
+| `UNSUPPORTED_STATEMENT` / `SQL_TOO_LONG` | 语句类型不受支持或请求超长 | 使用支持的只读语句并简化查询，每次提交一条。 |
+| `CROSS_DATASOURCE` | 语句涉及不同 `cid` 的目录 | 核实各表的归属和授权，按数据源分别查询。 |
+| `CATALOG_NOT_FOUND` / `CATALOG_MISSING` | 目录不存在、未指定或已停用 | 用 `bd-cli catalogs --output-format JSON` 核对可用目录。 |
+| `SESSION_PROPERTY_DENIED` | 试图覆盖受管的会话属性 | 移除受限的 `--session` 参数或 SQL 中的设置。 |
+| `CONCURRENCY_GROUP` / `CONCURRENCY_ACCOUNT` / `TENANT_QUOTA_FULL`（429） | 并发占位已满 | 根据 `Retry-After` 等待后有限重试，避免并发重提。 |
+| 累计用量超限（429） | 账号或资源组的用量达到上限 | 停止重试，根据响应告知当前用量、上限和可用的 `resetAt`。 |
+| 身份验证失败（401） | 凭证失效或身份不可确认 | 停止重试，通过原登录流程更新本人凭证。 |
+| `TLS_ERROR` / `CONNECT_ERROR` | 证书不受信任或服务不可达 | 按失败操作核对 `BD_CLI_SERVER` 或 `BD_CLI_WORKSPACE_URL` 及 `BD_CLI_CA_FILE`。 |
