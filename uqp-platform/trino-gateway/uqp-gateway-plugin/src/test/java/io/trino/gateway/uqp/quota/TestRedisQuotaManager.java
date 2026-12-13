@@ -42,6 +42,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -163,18 +164,28 @@ class TestRedisQuotaManager
     void pendingSlotRequiresAnAcknowledgmentOnItsWritingConnection()
             throws IOException
     {
-        AtomicReference<OperationExecutorState> writer = new AtomicReference<>();
+        record PendingWrite(String key, OperationExecutorState connection) {}
+        record ReplicaWait(PendingWrite write, OperationExecutorState connection, List<Slice> arguments) {}
+
+        AtomicReference<PendingWrite> writer = new AtomicReference<>();
         AtomicReference<Slice> waitReply = new AtomicReference<>(Response.integer(0));
-        AtomicLong waits = new AtomicLong();
+        var waits = new ConcurrentLinkedQueue<ReplicaWait>();
+        // A failure before WAIT returns the same rejection as a negative acknowledgement.
+        // Check each request on the test thread, including the two expected rejections.
+        Consumer<String> assertWait = pendingId -> {
+            assertThat(waits).as("WAIT for pending slot %s", pendingId).hasSize(1);
+            ReplicaWait call = waits.remove();
+            assertThat(call.write()).as("pending write for %s", pendingId).isNotNull();
+            assertThat(call.write().key()).isEqualTo(slotKey(pendingId, true));
+            assertThat(call.connection()).as("WAIT connection for %s", pendingId).isSameAs(call.write().connection());
+            assertThat(call.arguments()).containsExactly(Slice.create("1"), Slice.create("750"));
+        };
         RedisServer server = RedisServer.newRedisServer().setOptions(ServiceOptions.withInterceptor((connection, command, arguments) -> {
             if ((command.equalsIgnoreCase("EVAL") || command.equalsIgnoreCase("EVALSHA")) && arguments.get(2).toString().startsWith("uqp:slot:p:")) {
-                writer.set(connection);
+                writer.set(new PendingWrite(arguments.get(2).toString(), connection));
             }
             if (command.equalsIgnoreCase("WAIT")) {
-                waits.incrementAndGet();
-                if (connection != writer.get() || !arguments.equals(List.of(Slice.create("1"), Slice.create("100")))) {
-                    return Response.error("ERR expected WAIT 1 100 on the pending slot's connection");
-                }
+                waits.add(new ReplicaWait(writer.getAndSet(null), connection, List.copyOf(arguments)));
                 return waitReply.get();
             }
             return MockExecutor.proceed(connection, command, arguments);
@@ -183,11 +194,13 @@ class TestRedisQuotaManager
         try (Jedis redis = new Jedis("127.0.0.1", server.getBindPort())) {
             manager = new RedisQuotaManager(UqpConfig.fromProperties(Map.of(
                     "uqp.redis.uri", "redis://127.0.0.1:" + server.getBindPort(),
-                    "uqp.redis.timeout", "200ms",
+                    // Allow for the mock's first Lua evaluation while exercising the uncapped half-timeout.
+                    "uqp.redis.timeout", "1500ms",
                     "uqp.redis.require-replica-ack", "true")));
             manager.start();
             var group = group(1, 1, null);
             assertThat(manager.acquireSlot("unconfirmed", group, "alice", null, null, 0, "none").reason()).isEqualTo(QUOTA_UNAVAILABLE);
+            assertWait.accept("unconfirmed");
             assertThat(redis.exists(slotKey("unconfirmed", true))).isFalse();
             assertThat(redis.zcard(rgSetKey(group.name(), "db"))).isZero();
             assertThat(redis.zcard(accountSetKey(group.name(), "db", "alice"))).isZero();
@@ -195,13 +208,15 @@ class TestRedisQuotaManager
             waitReply.set(Response.error("NOPERM WAIT is not authorized"));
             var tenant = new TenantQuota("bi", "trino", 1, 0, 0, true);
             assertThat(manager.acquireSlot("unavailable", group, "bob", tenant, null, 0, "cpu").reason()).isEqualTo(TENANT_QUOTA_UNAVAILABLE);
+            assertWait.accept("unavailable");
             assertThat(redis.zcard(tenantSetKey("bi", "trino"))).isZero();
             assertThat(manager.getSlotBypassed()).isZero();
 
             waitReply.set(Response.integer(1));
             assertThat(manager.acquireSlot("confirmed", group, "alice", null, null, 0, "none").admitted()).isTrue();
+            assertWait.accept("confirmed");
             assertThat(manager.acquireSlot("overflow", group, "alice", null, null, 0, "none").reason()).isEqualTo("CONCURRENCY_GROUP");
-            assertThat(waits.get()).isEqualTo(3);
+            assertThat(waits).as("no WAIT for an over-limit request").isEmpty();
         }
         finally {
             server.stop();
