@@ -1,31 +1,19 @@
-# UQP 湖仓工作台与治理控制面 — 端到端落地跟踪总表
+# UQP 湖仓数据平台本机联调记录
 
-> **定位**：基于 **All-in-Trino 3 服务极简分析核心**（`uqp-gateway` + `uqp-console` + `uqp-usage-meter`）与独立无状态多副本 **UQP 统一湖仓工作台**（`uqp-workspace`），外挂真实专业执行引擎（**Trino 联邦多集群 + 原生 MySQL Catalog**、**Apache Airflow 2.10.5 调度器**、**真实 JupyterLab 4 / PySpark 4.0.5 实例**、**直连 Spark Connect 4.0.5 ETL（三层零绕过鉴权）**），构建**纯中文、全链路多租户隔离、零裁剪 25 大模块、双 Helm Chart 独立部署、3 库双向硬隔离、生产级 HA 与安全加固**的企业级开源湖仓平台。
+本文保存 2026-12-11 的本机验证记录。以下通过数与当时的镜像、样例数据和演示配置对应。新版本请按[当前架构](unified-query-gateway-design.md#architecture-overview)、[表授权手册](table-authorization.md)和[企业 Airflow 接入设计](architecture/airflow-integration.md)分别验收。
 
----
+## 环境和验证边界
 
-## 0. 已锁定架构与安全隔离基线（大道至简 + 生产级）
+| 范围 | 当时验证的内容 | 在生产环境还要核实 |
+| --- | --- | --- |
+| [分析核心](../uqp-platform/deploy/k8s-production/chart) | 网关、Console、用量计量服务。通过 Trino Catalog 访问本地 MySQL 样例库。 | 本企业的 Catalog、账号、表权限标识、路由和计量事件。 |
+| [Workspace](../uqp-platform/deploy/k8s-workspace-production/chart) | 工作台独立部署，接入本地 Airflow 2.10.5、JupyterLab 4 和 Spark Connect 4.0.5。 | 企业已有 DAG、调度执行身份、原生 Kubernetes Spark 的资源分配和运行关联。 |
+| 数据库 | 分开使用 `uqp_gateway`、`uqp_workspace` 和 `uqp_airflow`，交叉连接测试均遭拒。 | 部署环境的数据库账号和访问范围。数据库隔离不能证明同一租户下的作业授权正确。 |
+| 工作台多副本 | 验证部分跨副本操作、Redis 缓存、结果导出、取消和权限拒绝。 | 用真实负载测试容量和故障处理。注册用户数不能直接用作并发测试数。 |
 
-| 决策项 | 锁定结论 |
-| --- | --- |
-| **Chart #1 极简 3 服务分析核心** | [`deploy/k8s-production/chart`](uqp-platform/deploy/k8s-production/chart)（`name: uqp`）：仅部署 `uqp-gateway`（纯 Trino 联邦网关 + 原生 Java AST）、`uqp-console`（独立中文治理控制面）、`uqp-usage-meter`。彻底下线并删除 `uqp-gateway-serving`、`uqp-db-adapter-*`、`uqp-spark-adapter`、`uqp-sql-parser`；外部业务库 `uqp-biz-mysql` 作为原生 Trino Catalog（`mysql`）挂载。 |
-| **Chart #2 独立工作台与专业执行引擎** | [`deploy/k8s-workspace-production/chart`](uqp-platform/deploy/k8s-workspace-production/chart)（`name: uqp-workspace`）：无状态 2 副本管理面（`replicas >= 2`），零裁剪保留全部 25 大湖仓模块，原生编排 **Apache Airflow 2.10.5**（调度与任务日志）、**JupyterLab 4 + PySpark 4.0.5**（交互式容器实例）与 **直连 Spark Connect 4.0.5**（ETL 通道，零绕过三层鉴权：SSO 会话 + Redis 租户并发槽位 + 同源企业表级 AuthZ）。 |
-| **3 库严格双向库隔离** | `uqp_gateway`（`uqp_admin`）、`uqp_workspace`（`uqp_workspace_app`）、`uqp_airflow`（`uqp_airflow_app`）三库物理/逻辑隔离 + PostgreSQL 双向 `REVOKE ALL`（实测 6/6 跨库连接均 `FATAL: permission denied for database`）；Chart #2 硬拦截全部控制面 Secret。 |
-| **Phase 2 生产级 HA 与安全加固** | Redis 跨副本执行态（`ws:exec:{id}`）+ Redis Pub/Sub 跨 Pod 取消（`ws:exec:cancel`）+ 可插拔 `SpillStorage`（本地+Redis 跨副本镜像 / S3 SigV4）；标准 OIDC Authorization Code + PKCE (`S256`)；显式 CSRF `Origin/Referer` 守卫（403）；Redis 登录滑窗限流（429）；DNS 解析型 RFC1918/元数据 SSRF 防护（400）；V2 统一资源级 RBAC（`ws_acl`）；权限感知 Redis 结果缓存；Prometheus `/metrics` 全量暴露；Advisory Lock 定时 TTL 表清理。 |
+本机演示 DAG 可以使用个人会话回调，生产按企业调度约定处理。页面可访问、界面有计划配置和单次触发成功，都不足以证明周期作业已在企业 Airflow 生效。
 
----
-
-## 1. 端到端进度总览
-
-| 阶段 | 目标 | 当前状态 | 实测出口结果 |
-| --- | --- | --- | --- |
-| **M0 – M2** | 前端去品牌纯中文化、双面独立构建、双 Helm Chart 解耦与 CI 闭环 | `已完成` | 外部品牌词 0 命中；76/76 前端单测全绿；独立控制台纯治理模式通过 |
-| **V2 全功能湖仓** | 补齐 25 大湖仓模块 + 5 域垂直高内聚重构 | `已完成` | Flyway V1+V2 34 表迁移；全部模块实库持久化与真实执行 |
-| **All-in-Trino 瘦身 + 专业引擎 + Phase 2 生产加固** | 物理删除 5 个冗余组件；原生 Trino `mysql` 联邦；接入真实 Apache Airflow 2.10.5 / JupyterLab 4 / Direct Spark Connect；2 副本 HA + OIDC PKCE + CSRF/SSRF/限流/RBAC/缓存/Prometheus | `已完成` | `uqp-gateway-plugin` **189/189**、`uqp-console` **317/317**、`uqp-workspace` **15/15**、`uqp-redis-client` **5/5**；双 Helm Chart **27/27 + 4/4**；K8s 实机 **26/26 E2E + 6/6 3库隔离全通过** |
-
----
-
-## 2. 最新全链路实测快照（2026-12-11）
+## 历史验证结果（2026-12-11）
 
 | 验证维度 | 命令 / 入口 | 实测结果 |
 | --- | --- | --- |

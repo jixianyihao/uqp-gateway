@@ -1,6 +1,6 @@
 apiVersion: v2
 name: uqp
-description: Unified Query Platform gateways, adapters, console, parser, and usage meter
+description: UQP lakehouse analytics core with the Trino gateway, governance console and usage meter
 type: application
 version: 0.3.0
 kubeVersion: ">=1.23.0-0"

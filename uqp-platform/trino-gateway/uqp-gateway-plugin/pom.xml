@@ -12,7 +12,7 @@
     <artifactId>uqp-gateway-plugin</artifactId>
     <packaging>jar</packaging>
     <name>uqp-gateway-plugin</name>
-    <description>Unified Query Platform plugin for Trino Gateway (analytic and stateless serving modes)</description>
+    <description>UQP Trino Gateway plugin for analytical queries, table authorization and tenant resource controls</description>
 
     <dependencies>
         <dependency>

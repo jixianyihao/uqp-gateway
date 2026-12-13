@@ -1,12 +1,14 @@
 # 持久化查询用量
 
-五种引擎通过平台执行的查询，均可按查询 ID 记录输入、输出和计算资源。从可信完成事件生成的 Iceberg 明细同时保存入口、租户和数据源。在线 Meter 继续按分析 Trino 的 CPU 毫秒、分析 Spark 的占用毫秒把近期配额用量写入 Redis。历史记录的保留期由表和对象存储决定。
+归档作业根据已接入的完成事件生成 Iceberg 明细，记录查询、租户、入口和资源消耗。当前分析网关执行 Trino SQL，外部数据库通过 Trino Catalog 访问时按 Trino 查询计量。在线 Meter 按完成事件更新 Redis 用量，归档保留期由表和对象存储决定。
+
+**先确认事件来源。** 下表和后文保留旧版 Adapter、在线入口和跨版本补录的字段说明，用于解释存量数据。当前核心部署不包含这些代理。Workspace 直连 Spark Connect 与企业 Airflow 调度的 Kubernetes Spark 有各自的执行记录。核实实际投递和运行标识关联后，才能统计其用量，不能从旧代理的占用时长推算。详见[平台架构](../../../docs/unified-query-gateway-design.md#architecture-overview)。
 
 | 来源 | 用量含义 | 恢复途径 |
 | --- | --- | --- |
 | Trino coordinator 的完成事件 | 引擎统计的 CPU 毫秒，包含实际消耗了 CPU 的失败查询 | 原有 Kafka listener；再启用独立 HTTP listener 向 S3 留存收据 |
-| 分析入口 Spark Proxy（`uqp-spark-adapter`）的完成事件 | Adapter 记录的占用毫秒，可包含等待或拉取结果的时间 | 原有 Kafka 审计；独立 HTTPS 收据可在 Kafka 故障时送达 |
-| MySQL、Doris、ClickHouse 和在线服务流量 | 保存实际可观察的资源指标，`meter`、`usage_ms` 留空 | 对应引擎的 Kafka 完成事件和独立 HTTPS 收据 |
+| 历史 Spark Proxy（`uqp-spark-adapter`）的完成事件 | Adapter 记录的占用毫秒，可包含等待或拉取结果的时间 | 历史 Kafka 审计或已留存的独立 HTTPS 收据 |
+| 历史直连 MySQL、Doris、ClickHouse 和在线服务流量 | 保存实际可观察的资源指标，`meter`、`usage_ms` 留空 | 对应引擎的 Kafka 完成事件和独立 HTTPS 收据 |
 
 多次收到同一 `(source_id, engine, query_id)` 只记一笔。老事件缺少的租户、资源指标等可由同一查询的可信记录补齐。两个非空值有分歧会中止该批，保留原值和可重试进度。旧记录的租户保持 NULL，直到有当时的凭据可以确定归属。
 

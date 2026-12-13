@@ -1,69 +1,71 @@
-# UQP 产品边界、概念与治理流程
-
-## 0. 本文定位
+# UQP 湖仓平台的租户、资源与权限
 
 <a id="product-scope"></a>
 
-人工查询、调度作业和智能体通过分析入口使用标准 Trino 协议，以数据源编号 `cid` 或 catalog 选择 Trino、Spark、MySQL、Doris 或 ClickHouse。数据产品和看板可接入独立的在线只读入口。两类调用方均由网关转发，客户端无需持有业务数据库凭据。
+## 0. 谁在用什么
 
-平台团队通过 Helm 或 GitOps 发布工作负载、Secret 和网络策略。Console 负责数据源、租户、配额、审批、路由与凭据管理，Pod 使用 `automountServiceAccountToken: false`，无 Kubernetes RBAC 权限。引擎提供方负责交付 Trino 和 Spark 计算容量。各项隔离设置在运行时的作用见[第 9 节](#9-已生效-vs-仅声明诚实现状)。
+UQP 为企业内部团队提供自助分析、数据开发和统一治理。Workspace 管理分析资产和作业，Console 管理租户、资源和审批。用户还可以通过接入 bd-cli 的智能体提问，把查询保存到本人工作台。各入口按实际访问者的身份检查权限。
 
-一次查询使用一个引擎，执行调用方提交的 SQL，权限检查以表为粒度。跨引擎 JOIN、透明 SQL 改写、行列级授权、10 毫秒级核心 OLTP 点查和 PySpark 作业提交均超出平台范围。
+| 要解决的问题 | 谁来管理 | 如何判定 |
+| --- | --- | --- |
+| 我能看到哪条查询、能编辑哪个作业 | Workspace 的资产所有者和获授权的管理者 | 当前租户、项目成员资格和资产授权。作业编辑、运行、日志访问分别检查。 |
+| 我能读订单表、写日报表吗 | 企业权限中心 | 个人账号可有多个数据角色。每张源表须命中 READ，每张写入目标表须命中 WRITE，读和写可以由不同角色满足。只读入口始终拒绝写入。 |
+| 查询用哪个集群、占多少额度 | Console 中的平台和租户管理员 | Trino 按租户匹配资源组和路由，Workspace 的 Spark Connect 通道单独检查 Spark 配额。 |
+| 作业什么时候运行、使用什么算力 | Workspace 提交作业，企业 Airflow 调度 | 生产沿用企业已有 DAG 和 Kubernetes 原生 Spark。任务交接前的表授权与交接后的执行责任见[交接设计](architecture/airflow-integration.md)。 |
+
+[平台架构与执行路径](unified-query-gateway-design.md#architecture-overview) · [分析与作业的实际表权限](table-authorization.md) · [作业访问手册](workspace-job-access.md) · [租户角色与数据权限规格书](architecture/workspace-permissions.md)
 
 ## 1. 一条查询的完整流程
 
-分析入口先确认请求身份和租户，按该租户的分组规则确定资源组。网关按数据源检查权限和适用的限额，通过准入后才向引擎提交查询。完成事件到达 Kafka 后，Meter 更新相应的在线用量。[查询链路时序图](unified-query-gateway-design.md#query-sequence)
+团队共享“各渠道客单价”查询时，分享的是查询定义。接收人在 Workspace 打开后，工作台先核对查看资格。点击只读运行后，分析网关按执行人检查查询涉及的表，再按租户资源组和路由选择 Trino 集群。获准查看定义不会继承作者的表权限、执行结果或计算额度。
 
-- 查询属于哪个租户、使用哪份配额，见[定租户与定资源组](#3-定租户与定资源组)。
-- 各引擎的执行目标和限额，见[引擎选择](#4-按数据源引擎选目标)和[分层限额](#5-分层限额分析入口)。
-- 面向服务账号的独立只读通路见[在线入口流程](#6-高级扩展在线入口流程可选)。
+同一账号也可以从 bd-cli 读取和运行该查询。智能体以个人身份只读分析，个人资产接口拒绝共享服务账号。详见[跨端分析](workspace-cli.md)和[执行链路](unified-query-gateway-design.md#query-sequence)。
+
+---
 
 ## 2. 术语表
 
 | 标准名称 | 代码 / 表字段 | 一句话定义 | 在控制台哪里配 | 谁能改 |
 | --- | --- | --- | --- | --- |
-| **分析入口** | `entry=analytic` | 面向人工查询、调度作业与智能体的查询流量入口，由分析网关承接 | 系统运维 → 入口允许网段 | 平台管理员 |
-| **在线入口** | `entry=serving` | 面向在线服务（报表/大屏/数据产品）的查询流量入口，由在线网关承接 | 系统运维 → 入口允许网段 | 平台管理员 |
-| **分析网关** | `uqp-gateway`（`uqp.mode=analytic`） | 承接分析入口的网关组件，负责认证、权限、定租户/资源组、Redis 占位与转发 | Helm / GitOps（运行状态页只读） | 运维 / 平台管理员 |
-| **在线网关** | `uqp-gateway-serving`（`uqp.mode=serving`） | 承接在线入口的网关组件，零 PG 零 Redis，约每 30 秒拉取 Console 快照运行 | Helm / GitOps（运行状态页只读） | 运维 / 平台管理员 |
-| **独占网关** | `uqp_tenant_gateway` / `uqp.owner-tenant` / Helm `dedicatedGateways` | 按租户独立部署的分析网关或在线网关实例，通过双向门禁与共享网关隔离（非本租户报 `403 TENANT_GATEWAY_MISMATCH`，共享侧拒单 `403 USE_DEDICATED_GATEWAY` 并提示独占入口） | Helm `dedicatedGateways`；租户管理 → 资源与隔离；审批与变更 | 运维 / 平台管理员 |
-| **负载类型** | `workload`：`ADHOC` / `ETL` / `AGENT` / `SERVING` / `CONSOLE` | 请求的工作负载分类：人工查询（`ADHOC`）、调度作业（`ETL`）、智能体（`AGENT`）、在线服务（`SERVING`）、控制台（`CONSOLE`） | 账号管理 → 服务账号；路由与分组 → 分组规则 | 平台管理员 / 租户管理员 |
-| **资源池** | 统称四类计算/代理资源 | Trino Engine、Spark Engine、Spark Proxy、DB Proxy 的总称 | 资源池管理 | 平台管理员 |
+| **分析入口** | `entry=analytic` | 通过分析网关执行 Trino SQL | 系统运维 → 入口允许网段 | 平台管理员 |
+| **工作台** | `uqp-workspace` | 管理当前租户中的分析资产、作业、运行记录和日志访问 | Workspace | 按资产和动作授权 |
+| **分析网关** | `uqp-gateway` | 负责 Trino 身份和授权检查、资源组匹配、并发占位与路由 | Helm 或 GitOps | 运维与平台管理员 |
+| **企业数据角色** | `dataRoles` | 由企业权限中心授予，用于表读写判定。资源组也可用其匹配规则，匹配本身不授予表权限 | 企业权限中心 | 企业数据授权负责人 |
+| **独占网关** | `uqp_tenant_gateway` / `uqp.owner-tenant` | 特定租户按需使用的独立分析网关。新增部门可继续共用现有部署 | 租户管理与 Helm | 平台管理员与运维 |
+| **负载类型** | `workload` | 区分人工查询、调度、智能体等来源，用于规则匹配。存量 `SERVING` 字段不代表有在线网关 | 账号管理 | 按账号范围授权 |
+| **资源池** | 计算资源登记 | Console 可登记 Trino 计算集群和 Spark Connect 资源。实际使用哪条路径见第 4 节 | 资源池管理 | 平台管理员 |
 | **Trino Engine** | `gateway_backend`（单行） | 一个 Trino 计算引擎实例（对应一套 Trino 计算节点） | 资源池管理 → Trino Engine | 平台管理员 |
 | **Trino 路由组** | `routing_group` / `trino_group` | 将一组 Trino Engine 归并的逻辑路由标识，资源组与租户允许清单按此引用 | 资源池管理 → Trino Engine | 平台管理员 |
 | **Spark Engine** | `uqp_spark_pool` | 一个 Spark Connect 计算池登记项及其总并发上限 | 资源池管理 → Spark Engine | 平台管理员 |
-| **Proxy 组** | `uqp_adapter_group`（审计类型 `adapter-group`） | Spark Proxy 与 DB Proxy 的统称，对应 K8s Deployment + Headless Service，可在控制台直接登记（`POST /api/v1/adapter-groups`）、配置与删除 | 资源池管理 → Spark Engine / DB Proxy | 平台管理员 |
-| **Spark Proxy** | `uqp_adapter_group`（`kind=SPARK`，`uqp-spark-adapter`） | 承接分析入口 Spark 查询并转译至 Spark Connect 的无 Redis 代理组 | 资源池管理 → Spark Engine | 平台管理员 |
-| **DB Proxy** | `uqp_adapter_group`（`kind=DB`，`uqp-db-adapter`） | 直连 MySQL / Doris / ClickHouse 的无 Redis 代理组，分分析入口与在线入口实例 | 资源池管理 → DB Proxy | 平台管理员 |
+| **历史代理配置** | `uqp_adapter_group` | 对应旧版 Spark Proxy 与 DB Proxy。当前部署没有这些执行服务 | 资源池管理中的兼容项 | 平台管理员 |
 | **租户** | `uqp_tenant` | 业务线治理主体，拥有引擎配额、允许清单、归属成员与资源组 | 租户管理 | 平台管理员 |
 | **公共租户** | `uqp_tenant.id='public'` | 平台内置兜底租户，未配置部门或个人归属的人员默认归入此租户 | 租户管理 | 平台管理员 |
 | **租户归属** | `uqp_tenant_member`（`DEPT` / `PERSON`） | 将部门（自动覆盖下级部门）或个人账号映射到指定租户的规则 | 租户管理 → 成员与归属 | 平台管理员 |
-| **允许清单** | `uqp_tenant_allow`（`TRINO` / `SPARK`） | 租户可使用的 Trino 路由组与 Spark Engine 白名单 | 租户管理 → 资源与隔离 | 平台管理员 |
-| **租户配额** | `trino_quota` / `spark_quota` | 租户在 Trino Engine 与 Spark Engine 上各自允许同时运行的总查询并发上限 | 租户管理 → 配额与资源组 | 平台管理员（租户管理员可申请调整） |
-| **资源组** | `uqp_resource_group` | 租户内的分析查询治理单元，配置按引擎并发、累计用量、单查询上限与目标计算引擎 | 资源池管理 → 全平台资源组；租户管理 / 我的资源 | 平台管理员 / 租户管理员（仅自定义资源组） |
+| **允许清单** | `uqp_tenant_allow` | 限制租户可配置的 Trino 路由组和 Spark 资源。分析网关校验 Trino 路由范围 | 租户管理 → 资源与隔离 | 平台管理员 |
+| **租户配额** | `trino_quota` / `spark_quota` | Trino 分析与 Workspace 直连 Spark 分别执行配额检查，见第 5 节 | 租户管理 | 平台管理员，租户管理员可申请调整 |
+| **资源组** | `uqp_resource_group` | 按租户配置分析查询的并发、用量、单查询上限和 Trino 路由目标 | 资源池管理或我的资源 | 平台管理员及有权管理自定义组的租户管理员 |
 | **默认资源组** | `uqp_resource_group.is_default=1` | 每个租户唯一的兜底资源组，未命中任何分组规则的查询进入此组 | 资源池管理 → 全平台资源组；租户管理 | 仅平台管理员可改与切换 |
 | **自定义资源组** | `uqp_resource_group.is_default=0` | 租户在默认资源组之外按场景（如 ETL、Agent）拆分的子资源组，额度受租户配额与默认组约束 | 资源池管理 → 全平台资源组；租户管理 / 我的资源 | 平台管理员 / 租户管理员 |
-| **分组规则** | `uqp_rg_rule` | 决定分析入口的 Trino / Spark / 直连 DB 查询落入本租户哪个资源组的优先级匹配规则 | 路由与分组 → 分组规则；租户管理 | 平台管理员 / 租户管理员 |
+| **分组规则** | `uqp_rg_rule` | 按优先级决定 Trino 查询使用租户内的哪个资源组 | 路由与分组 | 平台管理员或租户管理员 |
 | **Trino 路由策略** | `uqp_trino_routing_policy` | 控制 Trino 动态路由模式的平台策略：关闭（`OFF`）、影子对比（`SHADOW`）、灰度切流（`CANARY`）、全量启用（`ACTIVE`） | 路由与分组 → 路由策略 | 平台管理员 |
 | **Trino Engine 保护上限** | `uqp_trino_backstop` | 写入单个 Trino Engine 自身兜底队列的总并发、排队与内存上限（底层通过 Trino 原生资源组 `global/analytic/serving/other` 实现） | 资源池管理 → Trino Engine | 平台管理员 |
 | **临时提额** | `uqp_quota_override`（`resource_group` 不为空） | 针对资源组（或组内单账号）临时提高并发或用量上限的有时效覆盖 | 租户管理 / 我的资源 | 平台管理员 / 租户管理员（不越界） |
 | **临时额外并发** | `uqp_quota_override`（`tenant` 级） | 经审批签发的租户级临时额外 Trino/Spark 并发名额（可全租户共享或指定单账号） | 审批与变更 / 我的资源 | 租户管理员申请，平台管理员审批 |
 | **租户配额调整** | `uqp_approval_request`（`kind=TENANT_QUOTA`） | 申请调整租户 Trino/Spark 并发总配额、VIP 等级或默认资源组上限的审批单 | 审批与变更 / 我的资源 | 租户管理员申请，平台管理员审批 |
-| **查询安全红线** | `uqp_query_ceiling` + `uqp_tenant_query_ceiling` + `uqp_guard_rule` | 平台单查询最长运行上限（全局默认 / 租户覆盖）与直连库保护规则的合称 | 查询安全红线 | 仅平台管理员 |
-| **直连库保护规则** | `uqp_guard_rule` | 保护直连数据库（MySQL / Doris / ClickHouse）的单查询最长运行、最多返回行数、最多返回数据量与单实例并发上限 | 查询安全红线 | 仅平台管理员 |
-| **单实例并发上限** | `uqp_adapter_cap` / `max_concurrency_per_instance` | 单个 Spark Proxy 或 DB Proxy 实例针对特定数据源（或 `*`）允许同时执行的查询上限 | 资源池管理 → Spark Engine / DB Proxy；查询安全红线 | 仅平台管理员 |
+| **查询安全红线** | `uqp_query_ceiling` / `uqp_tenant_query_ceiling` | 分析查询最长运行时间的全局与租户限制 | 查询安全红线 | 平台管理员 |
+| **历史直连保护** | `uqp_guard_rule` / `uqp_adapter_cap` | 旧版代理的直连保护规则和实例并发。不会改变 Trino Catalog 或 Workspace 的运行限制 | 存量配置 | 平台管理员 |
 | **Trino 累计 CPU 时长** | `cpu_1d_sec` / `cpu_7d_sec`（Redis `cpu`） | 资源组或单账号在今日 / 近 7 天累计消耗的 Trino CPU 时长 | 资源组编辑；用量审计 | 平台管理员 / 租户管理员 |
-| **Spark 累计占池时长** | `spark_1d_sec` / `spark_7d_sec`（Redis `spark`） | 资源组或单账号在今日 / 近 7 天累计占用 Spark Engine 的时长 | 资源组编辑；用量审计 | 平台管理员 / 租户管理员 |
+| **历史 Spark 占池时长** | `spark_1d_sec` / `spark_7d_sec` | 来自旧代理完成事件，不能据此推算 Workspace 直连用量或 Kubernetes Spark 的执行器 CPU | 用量审计 | 管理员按范围查看 |
 | **占位** | Redis `uqp:slot:p:{id}` / `uqp:slot:q:{id}` 及对应 ZSET | 分析网关在 Redis 中为运行中业务查询登记的并发槽位记录 | 用量审计（查看与强制释放） | 网关自动管理，管理员可强制释放 |
 | **用量清零** | `POST /api/v1/usage/reset` | 清除指定资源组（或单账号）今日或近 7 天的 Trino CPU / Spark 累计用量计数 | 用量审计；概览 | 平台管理员 / 租户管理员（本租户） |
 | **强制释放并发** | `POST /api/v1/slots/release` | 手动释放异常滞留的已绑定查询占位（仅限已绑定 `queryId`，`p_` 开头 60 秒自动过期） | 用量审计 | 平台管理员 |
 | **平台管理员** | `platformAdmin=true` | 拥有全平台资源池、租户、数据源、查询安全红线、审批与系统运维全部权限的管理员 | Console 配置 | 平台运维 |
 | **租户管理员** | `uqp_tenant_admin` | 管理所属租户的自定义资源组、分组规则、服务账号、用量审计与提交审批申请的管理员 | 租户管理 → 成员与归属 | 平台管理员指定 |
-| **服务账号** | `uqp_service_account` | 面向调度作业、智能体或在线服务的非个人身份账号（`svc_` 开头），绑定固定租户与负载类型 | 账号管理 → 服务账号 | 平台管理员 / 租户管理员 |
+| **服务账号** | `uqp_service_account` | 绑定租户与负载类型的非个人身份。不能代个人调用 Workspace 查询资产接口 | 账号管理 | 平台管理员或租户管理员 |
 | **Token** | `uqp_sa_token`（`standard` / `trusted`） | 签发给服务账号的三段式 JWT 凭证；`standard` 为常规长期凭据，`trusted` 为受限短期凭据（上限 7 天） | 账号管理 → 服务账号 | 平台管理员 / 租户管理员 |
 | **个人 Token 吊销** | `uqp_person_revocation` | 按个人账号设定吊销时间点，早于该时间点签发且未过期的个人 Token 全部失效 | 账号管理 → 按人吊销 | 仅平台管理员 |
-| **在线服务数据源授权** | `uqp_serving_grant` | 授予 `SERVING` 负载类型服务账号可经在线入口查询指定数据源（`cid`）的白名单 | 账号管理 → 服务账号 | 仅平台管理员 |
-| **入口允许网段** | `uqp_allowed_network`（`analytic` / `serving`） | 分别控制分析入口与在线入口允许接入的客户端 CIDR 白名单 | 系统运维 → 入口允许网段 | 仅平台管理员 |
+| **在线服务数据源授权** | `uqp_serving_grant` | 保留历史在线服务授权记录，当前部署不提供该独立执行入口 | 账号管理 | 平台管理员 |
+| **入口允许网段** | `uqp_allowed_network` | 分析入口的客户端网段限制。在线入口的存量字段见第 6 节 | 系统运维 | 平台管理员 |
 
 ---
 
@@ -78,7 +80,7 @@
 3. **个人账号（部门归属次之）**：沿企业身份 `deptPath`（从根部门到本人直属部门）**从最深（直属）向上遍历**，命中 `kind='DEPT'` 的首条映射即确定租户（因此绑定上级部门会自动覆盖其所有下级部门，且子部门映射优先于上级部门）。
 4. **兜底**：以上均未命中时，归入「公共租户」（`public`）。
 
-公共租户为系统内置，禁止删除或指派租户管理员。新建业务租户时，可从功耗热领域（`power_thermal`）、旗舰（`flagship`）、IOT（`iot`）、Nova（`nova`）、穿戴（`wearable`）、音频（`audio`）、平板 PC（`tablet_pc`）七个模板中选择，预填并调整配额、VIP 等级和隔离声明。子资源组始终由所属租户管理，控制台不提供跨租户迁移入口。
+公共租户为系统内置，禁止删除或指派租户管理员。租户用于管理成员和配额，部门用于确定成员归属。多个部门可以映射到同一租户。项目协作还要单独设置成员和作业授权。
 
 ### 3.2 定资源组与临时提额
 
@@ -98,31 +100,25 @@
 
 ## 4. 按数据源引擎选目标
 
-分析入口根据数据源的 `engine` 类型采用不同的目标解析路径：
+| 请求 | 目标与限制 |
+| --- | --- |
+| Workspace、bd-cli、智能体提交 Trino SQL | 分析网关根据数据源和路由选择 Trino。外部数据库应先挂载为 Trino Catalog。使用对应的 Trino SQL 语法。 |
+| Workspace 直接执行 Spark SQL | 通过已配置的 Spark Connect 服务，使用独立的连接、表标识映射和租户并发限制。 |
+| 企业批处理 | 由企业 Airflow 调用现有执行环境。原生 Kubernetes Spark 作业的资源由企业侧配置。 |
 
-| 数据源引擎 | 目标解析链路 | 决定位置 |
-| --- | --- | --- |
-| **Trino** | 数据源（`cid`）→ 当前「资源组」的 `trino_group`（Trino 路由组）→（可选叠加「Trino 路由策略」动态路由，受租户允许清单护栏约束）→ 组内健康的 **Trino Engine** | **按资源组决定** |
-| **Spark** | 数据源（`cid`）→ 当前「资源组」的 `spark_pool`（Spark Engine）→ 关联该 Spark Engine 的 **Spark Proxy**（经 Headless Service 发现实例）→ Spark Connect | **按资源组决定** |
-| **MySQL / Doris / ClickHouse** | 数据源（`cid`）→ 数据源自身绑定的 `adapterGroupAnalytic`（分析入口 **DB Proxy**，校验独占归属 `owner_tenant`）→ 业务数据库 | **按数据源决定** |
-
-只有 Trino 使用动态路由选择器。平台管理员可按账号、负载类型和 SQL 对比静态分组与 `FILE` 或 `EXTERNAL` 的试算结果，再按灰度比例切流。动态选择必须满足租户允许清单，会话上限只能收紧，调用方不能伪造保留标签。选择器超时时回退到静态路由组，组内健康节点由上游路由器选择。[路由与协议实现](unified-query-gateway-design.md)
-
-**为什么 Trino / Spark 按资源组选目标，而直连 DB 按数据源选目标？**
-- Trino 与 Spark 是**计算层与数据层分离**的多租户共享/弹性计算引擎：同一个湖仓数据源，不同租户或不同场景（例如 `ADHOC` 对比 `ETL`）需要路由到不同规格的 Trino 路由组或 Spark Engine 实现算力隔离，因此绑定在「资源组」上。
-- MySQL / Doris / ClickHouse 是**存算一体的业务数据库实例**：一个 `cid` 本身就对应确定的物理库地址与只读连接凭据，其网络可达性与凭据拉取权限绑定在具体 DB Proxy 上（共享 DB Proxy 或该租户的独占 DB Proxy），因此直接绑定在「数据源」上。
+[分析网关](../uqp-platform/trino-gateway/uqp-gateway-plugin/src/main/java/io/trino/gateway/uqp/api/UqpProxyInterceptor.java)拒绝直接指定非 Trino 类型执行，返回 `TRINO_ONLY`。在 Console 中登记 MySQL、Doris 或 ClickHouse 记录不会替 Trino 创建 Catalog。一个数据库通过 Trino Catalog 被访问时，执行 SQL 的引擎仍是 Trino。
 
 ---
 
 ## 5. 分层限额（分析入口）
 
-分析入口对不同引擎采用**独立的分层限额链**，任一层触发上限即拒绝或排队。
+分析网关限制 Trino 查询，Workspace 管理直连 Spark 的并发。两者的计数和限额不通用。
 
-> **免占位豁免语句**：对照 [UqpProxyInterceptor.java](../uqp-platform/trino-gateway/uqp-gateway-plugin/src/main/java/io/trino/gateway/uqp/api/UqpProxyInterceptor.java)（L849–855），`SHOW`、`DESCRIBE`、系统表 schema 探测，以及租户配额大于 0 时的平凡常量探测（如 `SELECT 1`）**不占用并发占位、不扣减并发配额**；业务表查询、非平凡计算（如 `UNNEST` / 递归 CTE / 函数 / JOIN）以及零配额租户的查询必须获取占位。
+元数据探测与业务查询的并发占位规则不同。容量验证要使用代表性的业务 SQL。仅执行 `SELECT 1` 无法证明业务表权限、路由和用量限制符合预期。
 
 ### 5.1 资源组按引擎独立并发机制（Flyway V8）
 
-从数据库迁移 **`V8__per_engine_rg_concurrency.sql`** 起，资源组并发按引擎独立拆分，避免轻量 DB 查询、Trino 分析与重型 Spark 作业互相挤占：
+迁移 `V8__per_engine_rg_concurrency.sql` 为不同引擎保留独立字段。当前网关按 Trino 维度执行准入。保留其他字段和旧键清理逻辑用于兼容历史记录。
 - **表字段**：`uqp_resource_group`（及 `uqp_quota_override`）新增 6 个可空字段：`trino_max_concurrency`、`trino_max_concurrency_per_account`、`spark_max_concurrency`、`spark_max_concurrency_per_account`、`db_max_concurrency`、`db_max_concurrency_per_account`（`0` 或 API 返回 `null` 表示本层不限）。
 - **兼容回退**：若某行某引擎字段为空（例如滚动升级期间的旧数据），`ResourceGroupMeta.maxConcurrencyFor(engine)` 与 `maxConcurrencyPerAccountFor(engine)` 自动回退到旧字段 `max_concurrency` / `max_concurrency_per_account`。
 - **Redis 键布局**（同属 `{rg}` Cluster 哈希槽，保持单脚本原子性）：
@@ -138,54 +134,22 @@
 | **2. 资源组用量** | 今日 / 近 7 天「Trino 累计 CPU 时长」（全组 / 每账号） | 同上 | 同上（自定义组不可突破默认组上限） | 网关拒单 `429`，错误码 `CPU_1D` / `CPU_7D` / `ACCOUNT_CPU_1D` / `ACCOUNT_CPU_7D`（返回 `resetAt`） |
 | **3. 租户配额** | 租户 Trino 并发总配额 + 生效中的「临时额外并发」 | 租户管理；审批与变更 | 平台管理员（租户管理员可走审批申请） | 网关拒单 `429`（`Retry-After: 5`），错误码 `TENANT_QUOTA_FULL` |
 | **4. Trino Engine 保护上限** | 单个 Trino Engine 的 `global` / `analytic` / `serving` / `other` 最大并发、排队数与内存（底层由 Trino 原生资源组执行） | 资源池管理 → Trino Engine | 仅平台管理员 | **网关不拒单**，由 Trino Engine 内部排队；超过排队上限时由 Trino 拒单 |
-| **5. 单查询上限** | 最长运行取 `min(资源组值, 租户覆盖, 全局默认)`；CPU 时长 / 扫描量 / 内存按资源组设置下发 Trino 会话属性 | 查询安全红线 + 资源组单查询上限 | 红线仅平台管理员；资源组单查询可由租户管理员收紧 | Trino Engine 在执行超过阈值时终止查询报错 |
+| **5. 单查询上限** | 运行时长优先使用租户上限，未配置时使用全局默认值，再与资源组上限取较小值。CPU 时长、扫描量和内存按资源组设置下发 Trino 会话属性 | 查询安全红线 + 资源组单查询上限 | 红线仅平台管理员；资源组单查询可由租户管理员收紧 | Trino Engine 在执行超过阈值时终止查询报错 |
 
-### 5.3 Spark 查询分层限额（分析入口）
+### 5.3 Workspace 直连 Spark 的限制
 
-| 层级顺序 | 配置项 | 在哪配 | 谁能改 | 超限表现（错误码 / 排队） |
-| --- | --- | --- | --- | --- |
-| **1. 资源组并发** | `sparkMaxConcurrency`（全组）、`sparkMaxConcurrencyPerAccount`（每账号） | 资源池管理 → 全平台资源组；租户管理 / 我的资源 | 平台管理员 / 租户管理员（仅自定义组，上限受租户 Spark 配额约束） | 网关拒单 `429`（`Retry-After: 5`），错误码 `CONCURRENCY_GROUP` / `CONCURRENCY_ACCOUNT` |
-| **2. 资源组用量** | 今日 / 近 7 天「Spark 累计占池时长」（全组 / 每账号） | 同上 | 同上 | 网关拒单 `429`，错误码 `SPARK_1D` / `SPARK_7D` / `ACCOUNT_SPARK_1D` / `ACCOUNT_SPARK_7D`（返回 `resetAt`） |
-| **3. 租户配额** | 租户 Spark 并发总配额 + 生效中的「临时额外并发」 | 租户管理；审批与变更 | 平台管理员（租户管理员可走审批申请） | 网关拒单 `429`（`Retry-After: 5`），错误码 `TENANT_QUOTA_FULL` |
-| **4. Spark Engine 并发上限** | `uqp_spark_pool.max_concurrency`（未登记时网关默认 `DEFAULT_SPARK_POOL_CAP = 20`） | 资源池管理 → Spark Engine | 仅平台管理员 | 网关拒单 `429`（`Retry-After: 5`），错误码 `POOL_FULL` |
-| **5. Spark Proxy 单实例并发上限** | `uqp_adapter_cap`（未配置时默认 `SPARK_DEFAULT_INSTANCE_CAP = 20`） | 资源池管理 → Spark Engine（Spark Proxy 单实例并发上限） | 仅平台管理员 | Spark Proxy 实例级限流拒绝 |
-| **6. 单查询最长运行** | `min(资源组 Spark 最长运行, 租户覆盖, 全局默认)` | 查询安全红线 + 资源组单查询上限 | 红线仅平台管理员；资源组可收紧 | Spark Proxy 超时取消作业 |
+[直连客户端](../uqp-platform/uqp-workspace/src/main/java/io/uqp/workspace/domain/engineering/SparkEtlClient.java)取租户 Spark 配额和工作台配置并发上限中的较小值。有效额度为零时拒绝执行。表授权通过后，工作台使用 Redis 记录租户运行槽位，已满时返回 `SPARK_ETL_CONCURRENCY_FULL`。
 
-### 5.4 直连 DB 查询分层限额（分析入口：MySQL / Doris / ClickHouse）
-
-| 层级顺序 | 配置项 | 在哪配 | 谁能改 | 超限表现（错误码 / 排队） |
-| --- | --- | --- | --- | --- |
-| **1. 资源组并发** | `dbMaxConcurrency`（全组）、`dbMaxConcurrencyPerAccount`（每账号）；**不计累计用量** | 资源池管理 → 全平台资源组；租户管理 / 我的资源 | 平台管理员 / 租户管理员（自定义组不可突破默认组 DB 上限） | 网关拒单 `429`（`Retry-After: 5`），错误码 `CONCURRENCY_GROUP` / `CONCURRENCY_ACCOUNT` |
-| **2. 租户配额** | **无租户配额**（DB 查询不占租户 Trino / Spark 配额） | — | — | 不适用 |
-| **3. DB Proxy 单实例并发上限** | `uqp_adapter_cap`（优先）或直连库保护规则 `maxConcurrencyPerInstance`（未配置时默认规则 `DEFAULT_GUARD_RULE` 为 `10`） | 资源池管理 → DB Proxy；查询安全红线 | 仅平台管理员 | DB Proxy 实例级限流拒绝 |
-| **4. 直连库保护规则** | 最长运行、最多返回行数、最多返回数据量（默认兜底：300 秒 / 100,000 行 / 64 MiB）；**租户规则优先于全局规则** | 查询安全红线 → 直连库保护规则 | 仅平台管理员 | DB Proxy 在超过时长/行数/字节数上限时中断查询 |
-
-> **超卖说明（承诺配额 vs 物理容量）**  
-> 平台允许各租户并发配额之和（`Σ 租户配额`）大于底层物理引擎容量，以支持错峰复用。以典型演示环境为例：概览中各租户承诺总配额可能高达 **Trino 233 / Spark 92**，而底层物理上限仅为 **Trino Engine 保护上限 16**、**Spark Engine `pool-a` 8**。当多租户同时打满时，底层保护上限 / Spark Engine 并发上限将作为最终物理护栏拦截或排队。
-
----
+注意实际边界。当前实现分开读取占用数和写入槽位，并发请求可能同时通过检查。未接入 Redis 或槽位操作异常时，跨副本计数也无法提供严格上限。该计数不代表企业 Airflow 中正在运行的 Kubernetes Spark 任务数。
 
 <a id="6-在线入口流程"></a>
-## 6. 高级扩展：在线入口流程（可选）
+<a id="6-高级扩展在线入口流程可选"></a>
 
-<details>
-<summary>展开查看独立在线只读入口模式（uqp-gateway-serving，默认收口于控制台高级选项）</summary>
+## 6. 旧版代理与在线入口
 
-在线入口由可选独立部署的在线网关 `uqp-gateway-serving` 承接，设计目标是**极低延迟、无配置库与 Redis 故障面**：
+历史版本曾将 Spark 和外部数据库请求转给独立代理，并为服务账号配置在线只读网关。当前核心 Chart 部署分析网关、Console 和用量计量服务。独立在线网关、Spark Proxy、DB Proxy 和外部 SQL Parser 已退出当前部署。
 
-1. **配置来源**：在线网关不连 PostgreSQL、不连 Redis，约每 **30 秒**从 Console 内部接口 `GET /internal/v1/serving/snapshot` 拉取只读快照并在本地缓存（含 `uqp_tenant_gateway` 独占在线网关映射，Console 短暂不可用时继续使用最近有效快照）。
-2. **准入校验顺序**（[ServingAdmission.java](../uqp-platform/trino-gateway/uqp-gateway-plugin/src/main/java/io/trino/gateway/uqp/serving/ServingAdmission.java)）：
-   - 校验客户端来源 IP 命中「入口允许网段（高级选项 → 在线入口）」。
-   - 校验服务账号 JWT，且账号负载类型**必须为 `SERVING`（在线服务）**（非 `SERVING` 账号被拒 `403 WRONG_ENTRY`）。
-   - 校验独占在线网关双向门禁：独占实例（注入 `uqp.owner-tenant`）拒绝非归属租户（`403 TENANT_GATEWAY_MISMATCH`）；共享在线网关根据快照中的 `uqp_tenant_gateway` 拒绝已交付独占在线网关的租户，并在错误信息中提示独占入口地址（`403 USE_DEDICATED_GATEWAY`）。
-   - 校验数据源已开放在线入口，且在「在线服务数据源授权」（`uqp_serving_grant`）白名单内（否则 `403 DATASOURCE_DENIED`）。
-   - 执行词法只读硬拦截（Trino 数据源额外执行 SQL 语法只读校验），拦截写操作（`400 READ_ONLY_MODE`）。
-3. **限额与转发**：
-   - **不走资源组、无租户配额、无 Redis 占位与 1d/7d 用量计量**。
-   - **仅读取全局（`tenant='*'`）的直连库保护规则**（若快照中未配规则则兜底 `60` 秒超时），不读取按租户配置的直连库保护规则。
-   - Trino 数据源转发至 `trinoClusterServing` 指定的 Trino Engine（携带 `uqp.wl=SERVING` 标签进入 Trino Engine 保护上限的 `serving` 层）；直连数据库转发至数据源绑定的在线入口 **DB Proxy**（`adapterGroupServing`）。
-
-</details>
+排查旧配置时，先确认请求实际经过的服务。旧凭据、代理组或快照表的存在只说明保留了配置结构。新接入按第 4 节选择计算路径，外部报表服务需要独立评估其入口和服务要求。
 
 ---
 
@@ -195,14 +159,14 @@
 
 ### 7.1 四类审批申请处理行为
 
-对照 [ApprovalHandler.java](../uqp-platform/uqp-console/src/main/java/io/uqp/console/api/ApprovalHandler.java)（L330–415）：
+[审批接口实现](../uqp-platform/uqp-console/src/main/java/io/uqp/console/api/ApprovalHandler.java)区分配置已变更与实际资源交付。
 
 | 申请类型（`kind`） | 中文名称 | 批准后控制台是否自动生效 | 批准后状态与后续动作 |
 | --- | --- | --- | --- |
 | `TENANT_QUOTA` | 租户配额调整 | **自动生效** | 自动更新租户 Trino/Spark 配额、VIP 等级与默认资源组并发上限 → 状态变为 `APPROVED`（已生效） |
 | `TENANT_EXTRA_CONCURRENCY` | 临时额外并发 | **自动生效** | 自动签发租户级临时额外并发记录（`uqp_quota_override`）→ 状态变为 `APPROVED`（已生效） |
-| `RESOURCE_ISOLATION` | 隔离等级调整 | **仅更新策略标签** | 更新 `uqp_tenant.isolation_json`；目标为 `DEDICATED` 时进入 `DELIVERY_PENDING`（已批准·待交付），由运维通过 Helm / GitOps 交付独占资源后在控制台标记已交付（当维度为 `gatewayAnalytic` / `gatewayServing` 时，确认交付须填写 `endpointUrl` 及可选 `gatewayName`，同步写入 `uqp_tenant_gateway` 启用独占网关双向门禁）；否则直接 `APPROVED` |
-| `RESOURCE_SCALE` | 资源池扩容 | **仅已登记 Spark Engine 自动改上限** | 若 `engine=SPARK` 且该 Spark Engine 已登记，自动更新 `uqp_spark_pool.max_concurrency` 并 `APPROVED`；其余情况（未登记 Spark Engine、Trino Engine、DB Proxy 等）进入 `DELIVERY_PENDING`，Trino、Spark 的资源容量由所属计算平台交付，UQP 运维通过 Helm / GitOps 调整自有 Proxy 的副本。经办人核实变更后在 Console 确认交付 |
+| `RESOURCE_ISOLATION` | 隔离等级调整 | 更新策略标签 | 需要专用资源时进入 `DELIVERY_PENDING`，由运维核实部署并登记交付。当前专用网关支持分析入口。 |
+| `RESOURCE_SCALE` | 资源池扩容 | 已登记 Spark 资源可更新配置上限 | 实际算力由计算平台提供。其他需要人工交付的申请保持 `DELIVERY_PENDING`，经办人核实后确认。 |
 
 ### 7.2 三种提额方式对比
 
@@ -216,68 +180,54 @@
 
 ## 8. 角色与权限矩阵
 
-验收权限时分别用平台管理员和租户管理员检查菜单及直接访问页面的权限。租户管理员越权访问其他租户、修改默认组或授予超过租户配额的临时提额时，应收到拒绝。清零只影响在线累计用量，保留历史审计记录。[控制台导航与操作](console-user-manual.md#目录)
+下表只描述 Console 管理职责。检查 Workspace 资产访问、企业数据角色和调度执行身份时，另见[角色与数据权限规格书](architecture/workspace-permissions.md)和[现行访问规则](workspace-job-access.md)。管理员身份不会自动授予业务表权限或作业内容访问权。
 
 | 能力 / 页面 | 平台管理员 | 租户管理员 |
 | --- | --- | --- |
-| **概览**（`#/overview`） | 全平台汇总、租户一览、资源组实时水位 | 仅所管租户配额、水位与待办 |
-| **租户管理**（`#/tenants`） | 全部租户增删改、配额、归属成员、租户管理员配置 | **不可访问**（重定向至概览） |
-| **我的资源**（`#/my-resources`） | 可访问，通常使用租户管理 | 查看所管租户的配额、隔离状态、独占入口地址，管理自定义资源组和组内临时提额，提交审批申请。公共租户 `public` 不向租户管理员开放。 |
-| **资源池管理**（`#/resources`） | 管理 Trino Engine + 保护上限、Spark Engine、登记/配置/删除 Spark Proxy 与 DB Proxy、全平台资源组 | **不可访问** |
+| **概览** | 全平台汇总、租户一览、资源组实时水位 | 仅所管租户配额、水位与待办 |
+| **租户管理** | 全部租户增删改、配额、归属成员、租户管理员配置 | **不可访问**（重定向至概览） |
+| **我的资源** | 可访问，通常使用租户管理 | 查看所管租户的配额、隔离状态、独占入口地址，管理自定义资源组和组内临时提额，提交审批申请。公共租户 `public` 不向租户管理员开放。 |
+| **资源池管理** | 管理 Trino 资源、保护上限、Spark 资源登记、资源组及存量代理记录 | 不可访问 |
 | **默认资源组** | 可编辑、可切换默认资源组 | 只读。直接改默认组配额或切换默认组返回 `403 PLATFORM_ADMIN_ONLY`，对默认组临时提额返回 `403 DEFAULT_RG_PROTECTED`。长期调整通过配额申请办理。 |
 | **自定义资源组** | 全平台任意租户增删改与跨租户迁移 | 仅本租户增删改（不得超过租户各引擎配额、不得超过默认组用量/DB 上限，最多受子队列上限约束） |
-| **路由与分组**（`#/trino-routing`） | 配置 Trino 路由策略（关闭/影子/灰度/全量）+ 试算 + 全平台分组规则 | 只读查看 Trino 路由策略，管理**本租户**的分组规则与试算 |
-| **数据源管理**（`#/datasources`） | 数据源目录、入口 Proxy 绑定、租户授权与直连库加密凭据托管 | 无页面管理权限。配置规则时可查看已授权数据源的 `cid`、名称和引擎。 |
-| **账号管理**（`#/accounts`） | 管理全平台服务账号、签发与吊销 `standard` / `trusted` Token、在线服务数据源授权、HR 归属查询及按人吊销 | 管理本租户服务账号，仅可签发 `standard` Token，可查本租户成员 HR 归属。在线服务授权与按人吊销由平台管理员办理。 |
-| **查询安全红线**（`#/query-guards`） | 配置全局/租户单查询最长运行上限与直连库保护规则 | **不可访问**（强校验 `PLATFORM_ADMIN`） |
-| **用量审计**（`#/usage`） | 查看全平台实时并发与 1d/7d 用量、用量清零、**强制释放并发** | 仅看本租户用量与本租户用量清零；**不可**强制释放并发、不可看 Spark Engine 全池在跑数 |
-| **审批与变更**（`#/changes`） | 审批申请、确认交付、查看并回滚可回滚的变更记录 | 查看本租户审批及变更记录、撤回待审申请。审批和确认交付由平台管理员办理。 |
-| **系统运维**（`#/system`） | 查看运行状态与管理入口允许网段（分析/在线） | **不可访问** |
+| **路由与分组** | 配置 Trino 路由策略（关闭/影子/灰度/全量）+ 试算 + 全平台分组规则 | 只读查看 Trino 路由策略，管理**本租户**的分组规则与试算 |
+| **数据源管理** | 登记数据源、权限标识和租户配置，维护存量绑定 | 无管理权限，配置规则时可查看获准的数据源信息 |
+| **账号管理** | 管理服务账号、个人凭据吊销及归属查询，维护存量在线授权 | 管理本租户服务账号与普通令牌，可查看本租户成员归属 |
+| **查询安全红线** | 配置全局和租户单查询时长上限，维护历史保护记录 | 不可访问 |
+| **用量审计** | 查看全平台实时并发与 1d/7d 用量、用量清零、**强制释放并发** | 仅看本租户用量与本租户用量清零；**不可**强制释放并发、不可看 Spark Engine 全池在跑数 |
+| **审批与变更** | 审批申请、确认交付、查看并回滚可回滚的变更记录 | 查看本租户审批及变更记录、撤回待审申请。审批和确认交付由平台管理员办理。 |
+| **系统运维** | 查看运行状态、配置分析入口允许网段 | 不可访问 |
 
 [资源组修改校验](../uqp-platform/uqp-console/src/main/java/io/uqp/console/api/ResourceGroupHandler.java) · [临时提额校验](../uqp-platform/uqp-console/src/main/java/io/uqp/console/api/QuotaOverrideHandler.java)
 
 ---
 
-## 9. 已生效 vs 仅声明（诚实现状）
+<a id="9-已生效-vs-仅声明诚实现状"></a>
 
-以下逐项如实列出当前版本中**真正生效的运行态机制**与**仅在控制台/数据库中声明、网关尚未强制执行**的配置项，附代码依据：
+## 9. 从配置到执行的边界
 
-| 配置项 | 当前状态 | 真实运行态机制与代码依据 |
+| 设置 | 当前生效范围 | 验证方法 |
 | --- | --- | --- |
-| **独占网关（分析 / 在线，`uqp_tenant_gateway` + `uqp.owner-tenant` + Helm `dedicatedGateways`）** | **已生效** | 完整闭环生效：隔离声明 / 审批 → 运维按 Helm `dedicatedGateways` 人工部署独立网关并注入 `uqp.owner-tenant` → 控制台确认交付（`POST /api/v1/approvals/{id}/deliver`）或直接登记入口地址（`PUT /api/v1/tenants/{id}/gateways/{mode}`）至 `uqp_tenant_gateway` → 独占网关拒绝非本租户（`403 TENANT_GATEWAY_MISMATCH`），共享网关拒绝已交付租户并提示独占入口地址（`403 USE_DEDICATED_GATEWAY`），同时覆盖分析入口与在线入口 |
-| **租户允许清单**（Trino 路由组 / Spark Engine） | **已生效** | Console 在保存资源组时强校验（[ResourceGroupHandler.java](../uqp-platform/uqp-console/src/main/java/io/uqp/console/api/ResourceGroupHandler.java) L300/306）；分析网关加载并强校验 `uqp_tenant_allow`（[UqpAnalyticConfigStore.java](../uqp-platform/trino-gateway/uqp-gateway-plugin/src/main/java/io/trino/gateway/uqp/config/UqpAnalyticConfigStore.java) L680–704、[UqpProxyInterceptor.java](../uqp-platform/trino-gateway/uqp-gateway-plugin/src/main/java/io/trino/gateway/uqp/api/UqpProxyInterceptor.java) L754–774）；Trino 动态路由护栏拦截不在允许清单内的候选路由组（[TrinoRoutingPolicyAdapter.java](../uqp-platform/trino-gateway/uqp-gateway-plugin/src/main/java/io/trino/gateway/uqp/routing/TrinoRoutingPolicyAdapter.java)） |
-| **独占 Proxy 组隔离**（DB Proxy / Spark Proxy 的 `owner_tenant`） | **仅分析入口生效；在线入口未校验** | 分析网关强校验 `adapterGroup.ownerTenant()`，非归属租户直接拒绝 `403 ADAPTER_POOL_FORBIDDEN`（[UqpProxyInterceptor.java](../uqp-platform/trino-gateway/uqp-gateway-plugin/src/main/java/io/trino/gateway/uqp/api/UqpProxyInterceptor.java) L782–786）；Console 内部凭据接口校验独占池专属 token（[InternalHandler.java](../uqp-platform/uqp-console/src/main/java/io/uqp/console/api/InternalHandler.java) L242–252）。**注意**：在线网关快照 [ServingSnapshot.java](../uqp-platform/uqp-console/src/main/java/io/uqp/console/api/ServingSnapshot.java) L69–72 未导出 `owner_tenant`，[ServingAdmission.java](../uqp-platform/trino-gateway/uqp-gateway-plugin/src/main/java/io/trino/gateway/uqp/serving/ServingAdmission.java) 仅靠「在线服务数据源授权」白名单控制访问 |
-| **数据源租户访问授权**（`uqp_datasource_tenant_grant` / `authorizedTenants`） | **仅限制独占 DB Proxy 拉取凭据，不拦截查询运行时** | 仅在独占 DB Proxy 使用池专属 token 调 Console `InternalHandler` 拉取凭据时校验（`403 POOL_DATASOURCE_DENIED`）；共享 DB Proxy、Trino 与 Spark（由 Spark Proxy 部署配置直接管理连接，不从 Console 拉取凭据）均不读取 `uqp_datasource_tenant_grant`，分析网关与在线网关亦未在查询路径检查此表 |
-| **隔离策略 6 维开关**（`uqp_tenant.isolation_json`：`gatewayAnalytic`、`gatewayServing`、`dbAnalytic`、`dbServing`、`spark`、`trino`） | **仅声明（网关不直接读取）** | 分析网关与在线网关均不直接读取 `isolation_json`。控制台隔离表单已收口为「共享 / 独占」两档（不再暴露无运行态语义的 `VIP 弹性` / `VIP_ELASTIC`，后端仅保留历史数据兼容）；未自动拆分的独占标签仅作为治理声明与审批触发依据，不直接触发自动调度；独占网关与独占 Proxy 组分别通过 `uqp_tenant_gateway`（配合 `uqp.owner-tenant`）和 `owner_tenant` 实际生效，计算池白名单通过「允许清单」（`uqp_tenant_allow`）生效 |
-| **VIP 等级**（`uqp_tenant.vip_tier`：`NONE` / `P0` / `P1` / `P2`） | **仅透传标签（本平台无内置优先保障）** | 网关仅将其作为客户端标签 `uqp.vip=<tier>` 透传给 Trino（[UqpProxyInterceptor.java](../uqp-platform/trino-gateway/uqp-gateway-plugin/src/main/java/io/trino/gateway/uqp/api/UqpProxyInterceptor.java) L800–807）以及请求头 `X-Uqp-Vip-Tier` 发给外部动态路由服务（[TrinoRoutingPolicyAdapter.java](../uqp-platform/trino-gateway/uqp-gateway-plugin/src/main/java/io/trino/gateway/uqp/routing/TrinoRoutingPolicyAdapter.java) L869–870）。Trino Engine 保护上限的选择器仅按 `uqp.wl` 分组（[TrinoBackstop.java](../uqp-platform/uqp-console/src/main/java/io/uqp/console/tenant/TrinoBackstop.java) L46–55），且 [TrinoBackstopWriter.java](../uqp-platform/uqp-console/src/main/java/io/uqp/console/tenant/TrinoBackstopWriter.java) 同步时会清理同 `environment` 下非 UQP 托管的其他 Trino 原生资源组，因此仅当自建外部动态路由服务消费 `X-Uqp-Vip-Tier` 时生效 |
-| **`trusted` 受信 Token 免网段校验**（`uqp_sa_token.level='trusted'`） | **仅分析入口生效；在线入口未生效** | 分析网关校验 `level='trusted'` 并记录 `TRUSTED_ACCESS` 审计；但在线网关快照未导出 `trusted` 列表（[ServingSnapshot.java](../uqp-platform/uqp-console/src/main/java/io/uqp/console/api/ServingSnapshot.java) L64–68），[UqpAuthService.java](../uqp-platform/trino-gateway/uqp-gateway-plugin/src/main/java/io/trino/gateway/uqp/auth/UqpAuthService.java) L446 在线入口固定按 `standard` 处理，仍受在线入口允许网段约束 |
-| **Trino 路由策略热切换 `OFF` 与灰度算法** | **存在已知边界** | 当网关静态配置非 `OFF` 时，数据库热更 `mode=OFF` 存在未覆盖静态配置的已知缺陷（[TrinoRoutingPolicyAdapter.java](../uqp-platform/trino-gateway/uqp-gateway-plugin/src/main/java/io/trino/gateway/uqp/routing/TrinoRoutingPolicyAdapter.java) L367）；`CANARY` 当前按随机百分比而非稳定哈希切流 |
-| **资源组按引擎并发**（`trino` / `spark` / `db`） | **已生效（V8 起）** | Console 校验 + 分析网关 `RedisQuotaManager` 按 `uqp:conc:rg_z:{rg}:<engine>` 独立限流 + `uqp-usage-meter` `UsageStore` 按引擎释放 |
-| **租户级单查询最长运行与直连库保护规则** | **已生效（V7 起）** | Console 托管于 `uqp_tenant_query_ceiling` 与 `uqp_guard_rule`（含 `tenant` 列），分析网关按 `min(资源组, 租户覆盖, 全局默认)` 与租户优先规则下发；在线入口固定仅用全局规则 |
+| 租户归属与资源组匹配 | Console 试算和 Trino 分析网关 | 比对账号、部门路径、数据角色、查询时段和实际命中资源组。 |
+| 数据角色 | 企业表授权。资源组规则也可引用角色标识 | 用同一表分别验证查询和写入。资源组命中不能替代表授权。 |
+| 独占分析网关 | 平台支持按需配置。需运维完成部署与入口绑定 | 核实共享和专用入口对目标租户的实际准入结果。仅有资源隔离审批记录不足以证明部署完成。 |
+| Trino 并发和用量 | 分析网关、Redis、计量服务和 Trino 集群 | 选择业务表查询，核对运行中的槽位及完成事件产生的用量。 |
+| Spark 资源 | 工作台读取租户 Spark 配额，直连端点与并发上限由工作台配置 | 分别核实 Spark Connect 的租户限制和 Airflow 作业实际申请的资源。 |
+| 旧代理、在线入口字段 | 保留配置和审计历史 | 当前部署不含这些执行组件。 |
 
----
+## 10. 控制台页面与概念映射
 
-## 10. 控制台页面 ↔ 概念映射
-
-平台与租户管理员各自看到的菜单、页面入口和操作示例见[控制台手册目录](console-user-manual.md#目录)。在「路由与分组」中，分组规则把分析查询映射到资源组，适用于 Trino、Spark 和直连 DB。Trino 路由策略只为 Trino 查询选择可用的路由组。
-
----
+[Console 操作手册](console-user-manual.md#目录)按管理员职责列出页面。「路由与分组」决定 Trino 分析查询匹配的资源组和路由条件。「我的资源」显示租户可用额度。作业和日志授权在 Workspace 中维护。
 
 ## 11. 旧称对照表
 
-下列旧称已在标准词汇中废弃，除本对照表外不得在文档、控制台 UI 与对外说明中继续使用：
-
-| 已废弃旧称 | 标准名称 | 说明 |
-| --- | --- | --- |
-| 网站入口 | **在线入口** | 流量入口概念，由在线网关承接 |
-| 网站网关 / 网站服务组 | **在线网关**（`uqp-gateway-serving`） | 承接在线入口的网关组件 |
-| 网站池 | **在线入口 DB Proxy** | 承接在线入口直连数据库查询的 DB Proxy |
-| 转发组 / Trino 转发组 | **Trino 路由组** | `routing_group` / `trino_group` |
-| Spark 池 | **Spark Engine** | `uqp_spark_pool` |
-| Trino 集群 | **Trino Engine** | `gateway_backend` 单条记录 |
-| Trino 集群兜底 | **Trino Engine 保护上限** | 底层由 Trino 原生资源组实现，避免简称为“资源组” |
-| 查询代理池 / Adapter 组 | **Proxy 组**（细分 **Spark Proxy** / **DB Proxy**） | `uqp_adapter_group` |
-| 直连代理 / DB Adapter | **DB Proxy** | `uqp_adapter_group`（`kind=DB`，进程 `uqp-db-adapter`） |
+| 存量名称 | 现行解释 |
+| --- | --- |
+| 转发组、Trino 转发组 | Trino 路由组，一组可选 Trino 后端。 |
+| 网站网关、在线网关、Serving | 旧版独立在线入口。当前分析网关不提供这条通路。 |
+| Spark Proxy、Spark Adapter | 旧版 Spark 代理。Workspace 使用 Spark Connect 直连。 |
+| DB Proxy、DB Adapter | 旧版数据库直连代理。当前外部数据库经 Trino Catalog 接入。 |
+| Spark 池 | Console 的 Spark 资源登记项。核对实际连接还要查看 Workspace 或调度环境设置。 |
 
 ---
 
@@ -291,6 +241,6 @@
 | Trino 路由策略护栏 | [TrinoRoutingPolicyAdapter.java](../uqp-platform/trino-gateway/uqp-gateway-plugin/src/main/java/io/trino/gateway/uqp/routing/TrinoRoutingPolicyAdapter.java)、[TrinoRoutingHandler.java](../uqp-platform/uqp-console/src/main/java/io/uqp/console/api/TrinoRoutingHandler.java) | `uqp_trino_routing_policy`、`uqp_tenant_allow`、`gateway_backend` |
 | Trino Engine 保护上限 | [TrinoBackstop.java](../uqp-platform/uqp-console/src/main/java/io/uqp/console/tenant/TrinoBackstop.java)、[TrinoBackstopWriter.java](../uqp-platform/uqp-console/src/main/java/io/uqp/console/tenant/TrinoBackstopWriter.java) | `uqp_trino_backstop`、Trino 原生资源组库 |
 | 查询安全红线 | [ProtectionHandler.java](../uqp-platform/uqp-console/src/main/java/io/uqp/console/api/ProtectionHandler.java)、[UqpProxyInterceptor.java](../uqp-platform/trino-gateway/uqp-gateway-plugin/src/main/java/io/trino/gateway/uqp/api/UqpProxyInterceptor.java) | `uqp_query_ceiling`、`uqp_tenant_query_ceiling`、`uqp_guard_rule`、`uqp_adapter_cap` |
-| 在线入口快照与准入 | [ServingSnapshot.java](../uqp-platform/uqp-console/src/main/java/io/uqp/console/api/ServingSnapshot.java)、[ServingAdmission.java](../uqp-platform/trino-gateway/uqp-gateway-plugin/src/main/java/io/trino/gateway/uqp/serving/ServingAdmission.java) | `uqp_serving_grant`、`uqp_allowed_network`、`uqp_datasource`、`uqp_guard_rule`（`tenant='*'`） |
+| 工作台直连 Spark | [SparkEtlClient.java](../uqp-platform/uqp-workspace/src/main/java/io/uqp/workspace/domain/engineering/SparkEtlClient.java) | 租户 Spark 配额与工作台并发配置 |
 | 审批流与交付跟踪 | [ApprovalHandler.java](../uqp-platform/uqp-console/src/main/java/io/uqp/console/api/ApprovalHandler.java) | `uqp_approval_request`（V5–V6） |
-| 控制台导航与权限边界 | [nav.ts](../uqp-platform/uqp-console/web/src/lib/nav.ts)、[AccessGuard.java](../uqp-platform/uqp-console/src/main/java/io/uqp/console/auth/AccessGuard.java) | 控制台 React 19 + TypeScript + Vite 7（`uqp-console/web/`） |
+| 控制台导航与权限边界 | [nav.ts](../uqp-platform/uqp-sql-editor/src/layout/nav.ts)、[AccessGuard.java](../uqp-platform/uqp-console/src/main/java/io/uqp/console/auth/AccessGuard.java) | 控制台 React 19 + TypeScript + Vite 7（`uqp-sql-editor/src/governance/`） |

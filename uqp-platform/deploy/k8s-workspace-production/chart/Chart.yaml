@@ -1,6 +1,6 @@
 apiVersion: v2
 name: uqp-workspace
-description: Standalone UQP Lakehouse Workbench (SQL Editor, Notebooks, Dashboards, Alerts, Jobs, Visual Prep, AI/ML) — strictly isolated from UQP Console and Gateway databases
+description: UQP lakehouse workspace for self-service analytics and data engineering with external scheduling and compute
 type: application
 version: 1.0.0
 appVersion: "1.0.0"
