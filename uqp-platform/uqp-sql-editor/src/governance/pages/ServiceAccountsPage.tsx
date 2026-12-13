@@ -472,8 +472,8 @@ const CreateAccountSheet: React.FC<{
           />
         </Field>
         <Field
-          label="独立在线入口（可选）"
-          hint="仅在对接独立在线只读入口（uqp-gateway-serving）时勾选；常规调度与智能体请保持关闭。"
+          label="旧版在线入口"
+          hint="当前部署不包含独立在线查询网关。常规作业和智能体请保持关闭。"
         >
           <label className="check-item">
             <input
@@ -1105,9 +1105,9 @@ const ManageAccountSheet: React.FC<{
             </Field>
             {!prot ? (
               <details className="more" open={servingMode}>
-                <summary>高级选项：独立在线入口模式（可选）</summary>
+                <summary>旧版在线入口模式</summary>
                 <p className="more-hint">
-                  仅在对接独立在线只读入口（uqp-gateway-serving）时使用。
+                  仅用于维护旧版在线查询配置。
                 </p>
                 <label className="check-item">
                   <input
@@ -1596,13 +1596,13 @@ export default function ServiceAccountsPage({ embedded = false }: { embedded?: b
       {servingList.length > 0 ? (
         <details className="adv-details" style={{ marginTop: '16px' }}>
           <summary>
-            {`高级选项：独立在线入口服务账号（可选${servingList.length ? ` · ${servingList.length} 个` : ''}）`}
+            {`旧版在线入口服务账号（兼容配置${servingList.length ? ` · ${servingList.length} 个` : ''}）`}
           </summary>
           <div className="adv-body stack">
             <div className="toolbar">
               <div className="toolbar-start">
                 <span className="muted">
-                  仅在对接独立在线只读入口（uqp-gateway-serving）时使用；点击编辑可管理在线服务数据源授权。
+                  保留旧版在线服务数据源授权记录。当前平台仅部署分析网关。
                 </span>
               </div>
               <div className="toolbar-end">

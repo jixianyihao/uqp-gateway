@@ -426,9 +426,9 @@ const BackstopFormBody: React.FC<{
 
       {servingPart ? (
         <details className="more" open={hasServingErr}>
-          <summary>高级选项：独立在线入口预留层（可选）</summary>
+          <summary>旧版在线入口预留层（兼容配置）</summary>
           <p className="more-hint">
-            仅在启用独立在线入口（uqp-gateway-serving）时需手动调整；留空保存时自动沿用建议比例。
+            这里保留旧版预留层配置，留空保存时沿用建议比例。此设置不会部署在线查询网关。
           </p>
           <div className="grid-form is-wide" style={{ '--cols': 4 } as React.CSSProperties}>
             <span className="gf-head" aria-hidden="true" />

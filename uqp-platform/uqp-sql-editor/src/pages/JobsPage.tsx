@@ -204,10 +204,10 @@ export const JobsPage: React.FC = () => {
     try {
       if (editingId) {
         await lakehouseApi.updateJob(editingId, body);
-        toast.success('已更新定时作业', name);
+        toast.success('已更新作业', name);
       } else {
         await lakehouseApi.createJob(body);
-        toast.success('已创建定时作业', name);
+        toast.success('已保存作业', name);
       }
       setModalOpen(false);
       await loadJobs();
@@ -240,9 +240,9 @@ export const JobsPage: React.FC = () => {
     <div className="db-page">
       <header className="db-page__header" style={{ flexWrap: 'wrap' }}>
         <div className="db-page__title-group">
-          <h1 className="db-page__title">作业调度中心（Apache Airflow + Spark ETL）</h1>
+          <h1 className="db-page__title">作业调度</h1>
           <p className="db-page__subtitle">
-            由真实 Apache Airflow 调度器编排执行，支持 Trino 联邦分析与直连 Spark Connect ETL（三层鉴权）双通道任务节点。
+            手动提交时会检查各任务的表权限。已接入 Airflow 时由调度器受理。保存 Cron 表达式只记录计划，周期运行需由调度方确认。
           </p>
         </div>
         <div className="db-page__actions" style={{ flexWrap: 'wrap' }}>
@@ -285,7 +285,7 @@ export const JobsPage: React.FC = () => {
               label: 'Apache Airflow 调度器',
               value: afStatus?.healthy ? '健康运行中' : afStatus?.enabled ? '状态异常' : '本地直跑',
               sub: afStatus?.enabled
-                ? `DAG 模板 ${afStatus.dagCount ?? 0} 个 · 独立元数据隔离库`
+                ? `DAG 模板 ${afStatus.dagCount ?? 0} 个`
                 : '未配置 Airflow',
             },
             {
@@ -293,7 +293,7 @@ export const JobsPage: React.FC = () => {
               value: spStatus?.healthy ? '已就绪' : '未启用',
               sub: spStatus
                 ? `租户配额 ${spStatus.tenantSparkQuota} · 当前占位 ${spStatus.activeSlots ?? 0}/${spStatus.maxPoolConcurrency ?? 4}`
-                : '三层零绕过表级鉴权',
+                : '暂无通道状态',
             },
             {
               label: '最近运行结果',
@@ -322,8 +322,8 @@ export const JobsPage: React.FC = () => {
         ) : filtered.length === 0 ? (
           <EmptyState
             icon="nav-jobs"
-            title="暂无定时作业"
-            description="点击「新建作业」编排一个或多个 SQL 任务节点，即可一键触发真实流水线运行并在「作业运行记录」追踪耗时分布。"
+            title="暂无可见作业"
+            description="在「新建作业」中编排 SQL 任务。成功提交后，可在「作业运行记录」查看进度和耗时。"
             actions={
               <Button variant="primary" icon="plus" onClick={openCreate}>
                 新建第一个作业
@@ -447,7 +447,7 @@ export const JobsPage: React.FC = () => {
       <Modal
         open={modalOpen}
         onClose={() => setModalOpen(false)}
-        title={editingId ? '编辑定时作业' : '新建多任务 SQL 作业'}
+        title={editingId ? '编辑作业' : '新建多任务 SQL 作业'}
         width={720}
         footer={
           <>
@@ -478,7 +478,7 @@ export const JobsPage: React.FC = () => {
               <Input type="number" value={maxRetries} onChange={(e) => setMaxRetries(e.target.value)} />
             </Field>
           </div>
-          <Switch checked={enabled} onChange={setEnabled} label="启用该作业调度" />
+          <Switch checked={enabled} onChange={setEnabled} label="启用该作业" />
 
           <div className="row" style={{ justifyContent: 'space-between', marginTop: 6 }}>
             <strong>SQL 任务节点列表（顺序执行）</strong>
@@ -523,7 +523,7 @@ export const JobsPage: React.FC = () => {
                     value={t.engine === 'SPARK' ? 'SPARK' : 'TRINO'}
                     options={[
                       { value: 'TRINO', label: 'Trino 分析（网关）' },
-                      { value: 'SPARK', label: 'Spark ETL（直连）' },
+                      { value: 'SPARK', label: 'Spark ETL' },
                     ]}
                     onChange={(val) =>
                       setTasks((prev) =>

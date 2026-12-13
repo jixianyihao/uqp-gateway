@@ -41,7 +41,7 @@ function toGovKey(routeId: RouteId): string {
 }
 
 const ROLE_TEXT = {
-  member: '数据分析师',
+  member: '租户成员',
   tenant_admin: '租户管理员',
   platform_admin: '平台管理员',
 } as const;

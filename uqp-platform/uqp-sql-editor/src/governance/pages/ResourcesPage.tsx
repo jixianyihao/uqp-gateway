@@ -754,7 +754,7 @@ const PoolMapCard: React.FC<{ data: PoolsData; refreshAll: () => void }> = ({ da
         subText: `并发上限 ${fmtConcLimit(p.maxConcurrency)} · ${adapters.length} 个 Spark Proxy`,
         tenants,
         groups,
-        foot: adapters.length ? `Spark Proxy：${adapters.map((a) => a.name).join(' · ')}` : '暂无 Spark Proxy 接入',
+        foot: adapters.length ? `Spark Proxy：${adapters.map((a) => a.name).join(' · ')}` : '无旧版 Spark 代理登记',
       });
     }
     for (const a of data.adapterGroups.filter(
@@ -889,7 +889,7 @@ const ResourcesPage: React.FC = () => {
   }, [data, selectTab]);
 
   return (
-    <PageLayout title="资源池管理" crumbs={crumbsFor('resources')}>
+    <PageLayout title="资源池管理" desc="这里展示已登记的计算资源。旧版代理记录不代表当前部署运行了代理服务。" crumbs={crumbsFor('resources')}>
       <div>
         {kpiError ? (
           <ErrorBlock err={kpiError} retry={() => void loadInitial()} what="资源池汇总" />

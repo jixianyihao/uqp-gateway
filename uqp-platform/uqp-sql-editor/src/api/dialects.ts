@@ -35,11 +35,11 @@ export const ENGINE_DIALECT_GUIDES: Record<EngineType, DialectRuleGuide> = {
     label: 'Spark Connect 直连 ETL 引擎',
     dialect: 'spark',
     metadataProbes: ['SHOW DATABASES', 'SHOW TABLES', 'DESCRIBE <db>.<table>'],
-    tableQualification: '面向数据工程师的 ETL / Iceberg / 大表加工通道（在「作业调度」或「真实 Jupyter 实例」中使用）。',
+    tableQualification: '适用于已配置 Spark Connect 的工作台直连查询。Airflow 受理的批处理使用企业调度配置。',
     restrictions: [
-      '工作台直连 Spark Connect，仍强制执行三层零绕过鉴权（统一 SSO 会话 + 租户 Redis 并发槽位 + 同源表级 AuthZ）',
+      '工作台直连 Spark Connect 时检查当前账号、租户配额与业务表读写权限',
       '禁止 reflect / java_method 等危险反射函数调用',
-      '所有 Spark ETL 执行与写入均自动写入审计日志',
+      '查看作业运行记录和日志需要相应授权',
     ],
   },
   MYSQL: {
@@ -47,7 +47,7 @@ export const ENGINE_DIALECT_GUIDES: Record<EngineType, DialectRuleGuide> = {
     label: 'MySQL（通过 Trino mysql Catalog 挂载）',
     dialect: 'trino',
     metadataProbes: ['SHOW SCHEMAS FROM mysql', 'SHOW TABLES FROM mysql.<db>', 'DESCRIBE mysql.<db>.<table>'],
-    tableQualification: '已作为 Trino 原生 Catalog（mysql）挂载，直接使用 Trino ANSI SQL 查询 mysql.<db>.<table>。',
+    tableQualification: '配置名为 mysql 的 Trino Catalog 后，使用 Trino SQL 查询 mysql.<db>.<table>。',
     restrictions: ['统一遵循 Trino ANSI SQL 语法与表级鉴权策略'],
   },
   DORIS: {
@@ -55,7 +55,7 @@ export const ENGINE_DIALECT_GUIDES: Record<EngineType, DialectRuleGuide> = {
     label: 'Apache Doris（通过 Trino Catalog 挂载）',
     dialect: 'trino',
     metadataProbes: ['SHOW SCHEMAS FROM doris', 'SHOW TABLES FROM doris.<db>'],
-    tableQualification: '通过 Trino Catalog 联邦挂载，统一使用 Trino ANSI SQL。',
+    tableQualification: '此处使用示例目录名。请先确认 Trino 已接入对应数据源，再按实际目录名编写 Trino SQL。',
     restrictions: ['统一遵循 Trino ANSI SQL 语法与表级鉴权策略'],
   },
   CLICKHOUSE: {
@@ -63,7 +63,7 @@ export const ENGINE_DIALECT_GUIDES: Record<EngineType, DialectRuleGuide> = {
     label: 'ClickHouse（通过 Trino Catalog 挂载）',
     dialect: 'trino',
     metadataProbes: ['SHOW SCHEMAS FROM clickhouse', 'SHOW TABLES FROM clickhouse.<db>'],
-    tableQualification: '通过 Trino Catalog 联邦挂载，统一使用 Trino ANSI SQL。',
+    tableQualification: '此处使用示例目录名。请先确认 Trino 已接入对应数据源，再按实际目录名编写 Trino SQL。',
     restrictions: ['统一遵循 Trino ANSI SQL 语法与表级鉴权策略'],
   },
 };

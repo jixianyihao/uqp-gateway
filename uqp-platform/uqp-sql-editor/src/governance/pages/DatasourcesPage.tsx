@@ -138,7 +138,7 @@ function catalogText(d: any): React.ReactNode {
 function secretText(d: any): React.ReactNode {
   const engine = String(d.engine || '').toUpperCase();
   if (engine === 'TRINO') return <span className="muted nowrap">网关透传鉴权（无需配置）</span>;
-  if (engine === 'SPARK') return <span className="muted">由 Spark Proxy 配置（无需在此填写）</span>;
+  if (engine === 'SPARK') return <span className="muted">由工作台部署配置管理</span>;
   const byUsage: Record<string, any> = Object.fromEntries((d.secrets || []).map((s: any) => [s.usage, s]));
   const primary = byUsage.analytic;
   return primary ? (
@@ -687,8 +687,8 @@ const DataSourcePanelForm: React.FC<{
             label="允许访问的租户"
             hint={
               engine === 'SPARK'
-                ? '全不勾选表示全平台共享；当前仅作为治理记录（Spark 连接凭据由 Spark Proxy 部署配置管理）'
-                : '全不勾选表示全平台共享；仅授权租户的独占 DB Proxy 可拉取连接凭据'
+                ? '这里只记录租户配置，连接凭据由工作台管理。'
+                : '仅用于旧版 DB Proxy 凭据访问，不授予业务表读写权限。'
             }
             error={errors.authorizedTenants}
           >
@@ -711,7 +711,7 @@ const DataSourcePanelForm: React.FC<{
         <>
           <FormSection title="连接凭据" tipKey="secret" />
           <Notice kind="info">
-            Spark 数据源按资源组路由到对应 Spark Engine，连接地址与认证 Token 由对应 Spark Proxy（uqp-spark-adapter）部署配置管理，无需在此填写连接凭据。
+            工作台直连 Spark Connect 时使用部署中配置的连接地址及认证凭据。这里的登记不会切换工作台连接。
           </Notice>
         </>
       ) : engine !== 'TRINO' ? (
@@ -742,12 +742,12 @@ const DataSourcePanelForm: React.FC<{
         open={Boolean(errors.adapterGroupServing || errors.trinoClusterServing || errors.servingSecret)}
       >
         <summary>
-          {`高级选项：独立在线入口（可选${
+          {`旧版在线入口（兼容配置${
             adapterGroupServing || trinoClusterServing || metaByUsage.serving ? ' · 已配置' : ''
           }）`}
         </summary>
         <p className="more-hint">
-          仅在使用独立在线只读入口（uqp-gateway-serving）时需要配置，不影响常规统一查询。
+          当前部署不包含独立在线查询网关。此处保留旧配置，不影响 Trino 分析查询。
         </p>
         {engine !== 'TRINO' ? (
           <Field name="adapterGroupServing" label="在线入口 Proxy" htmlFor={servingId} error={errors.adapterGroupServing}>
@@ -1038,6 +1038,7 @@ export default function DatasourcesPage(): React.ReactElement {
   return (
     <PageLayout
       title="数据源管理"
+      desc="分析网关仅接收 Trino 数据源。请先在 Trino 接入对应 Catalog，再登记目录与权限标识。其他引擎和代理字段保留用于兼容旧配置。"
       crumbs={crumbsFor('datasources')}
       actions={
         <Btn

@@ -1216,7 +1216,7 @@ const ResourceGroupForm: React.FC<{
         <section className="gcp-engine-card is-db" aria-label="DB Proxy 配置">
           <div className="gcp-engine-head">
             <div className="gcp-engine-title-wrap">
-              <h3 className="gcp-engine-title">DB Proxy（直连数据库）</h3>
+              <h3 className="gcp-engine-title">DB Proxy（旧版配置）</h3>
               <span className="gcp-engine-tag is-db">直连库</span>
             </div>
             <span className="gcp-engine-summary">
@@ -1225,7 +1225,7 @@ const ResourceGroupForm: React.FC<{
           </div>
           <div className="gcp-engine-body">
             <p className="gcp-engine-desc">
-              控制经 DB Proxy 直连 MySQL / Doris / ClickHouse 的分析查询并发，独立于 Trino / Spark；单查询行数与超时红线由「查询安全红线」统一约束。
+              该项保留旧版数据库代理的并发设置。当前通过 Trino Catalog 查询外部业务库，适用 Trino 限额。
             </p>
             <div className="gcp-engine-block">
               <div className="gcp-subhead">

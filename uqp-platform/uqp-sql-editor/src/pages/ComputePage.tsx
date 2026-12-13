@@ -40,7 +40,7 @@ export const ComputePage: React.FC = () => {
       <header className="db-page__header">
         <div className="db-page__title-group">
           <h1 className="db-page__title">计算资源中心</h1>
-          <p className="db-page__subtitle">统一查看当前租户绑定的多引擎计算目录、实时配额与并发、网关连接地址、AI 推理端点与作业运行负载。</p>
+          <p className="db-page__subtitle">查看当前租户的计算目录、配额、网关地址、已登记的推理端点和作业负载。</p>
         </div>
         <div className="db-page__actions">
           {isAdmin ? (
@@ -57,7 +57,7 @@ export const ComputePage: React.FC = () => {
       <div className="db-page__body">
         <KpiStrip
           items={[
-            { label: '授权数据源引擎', value: data?.catalogs.length ?? 0, sub: '来自 uqp-gateway 实时目录' },
+            { label: '数据目录', value: data?.catalogs.length ?? 0, sub: '查看数据前需取得表权限' },
             { label: 'Trino 并发配额', value: String(quota.trinoQuota ?? '-'), sub: `当前在途 ${String(live.trinoConcurrency ?? 0)}` },
             { label: 'Spark 并发配额', value: String(quota.sparkQuota ?? '-'), sub: `当前在途 ${String(live.sparkConcurrency ?? 0)}` },
             { label: 'AI / 推理端点', value: (data?.aiEndpoints.length ?? 0) + (data?.servingEndpoints.length ?? 0) },
@@ -88,7 +88,7 @@ export const ComputePage: React.FC = () => {
         ) : tab === 'overview' ? (
           <div className="db-form-stack" style={{ gap: 16 }}>
             <Alert tone="info" title="三面解耦生产架构说明">
-              UQP 湖仓工作台（工作台面）与查询网关（数据运行面）、治理控制台（管理面）完全通过标准 HTTPS 协议解耦部署，支持独立域名与多租户硬隔离。计算节点启停由运维管理面统一托管，工作台严格展示真实在线状态。
+              Workspace 和 Console 可独立部署。Trino 查询使用分析网关，交互式 Spark SQL 使用工作台配置的 Spark Connect。企业 Airflow 调度的 Kubernetes Spark 作业按需申请资源。
             </Alert>
             <KeyValueList
               items={[

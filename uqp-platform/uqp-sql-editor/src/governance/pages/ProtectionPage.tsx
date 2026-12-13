@@ -851,7 +851,7 @@ const GuardsTable: React.FC<{ data: GuardData; reload: () => void; scope?: strin
       {servingRows.length > 0 ? (
         <div style={{ padding: '12px 16px' }}>
           <details className="adv-details">
-            <summary>{`高级选项：独立在线入口保护规则（${servingRows.length} 条）`}</summary>
+            <summary>{`旧版在线入口保护规则（${servingRows.length} 条）`}</summary>
             <div className="adv-body">
               {renderTable(servingRows, '独立在线入口保护规则', '暂无独立在线入口保护规则。')}
             </div>
@@ -1063,7 +1063,7 @@ const GuardPanelForm: React.FC<{
           </Field>
           {(tenant || '*') === '*' ? (
             <details className="more" open={allowServingWl || workload === 'SERVING'}>
-              <summary>高级选项：独立在线入口规则（可选）</summary>
+              <summary>旧版在线入口规则（可选）</summary>
               <label className="check-item" style={{ marginTop: '4px' }}>
                 <input
                   type="checkbox"
@@ -1760,9 +1760,9 @@ const RegisterAdapterGroupModal: React.FC<{
 
       {!isSpark ? (
         <details className="more" open={entry === 'serving' || Boolean(errors.entry)}>
-          <summary>高级选项：独立在线入口（可选）</summary>
+          <summary>旧版在线入口（可选）</summary>
           <p className="more-hint">
-            默认登记为标准查询网关 DB Proxy；仅在部署独立在线只读入口（uqp-gateway-serving）时勾选。
+            此处仅维护旧版代理记录。当前分析网关通过 Trino Catalog 查询外部数据库。
           </p>
           <Field name="entry" error={errors.entry}>
             <label className="check-item">
@@ -2127,7 +2127,7 @@ export function AdapterPoolsPanel(props: {
       </Card>
       {kind === 'DB' && servingAdapters.length > 0 ? (
         <details className="adv-details">
-          <summary>{`高级选项：独立在线入口 DB Proxy（${servingAdapters.length} 个）`}</summary>
+          <summary>{`旧版在线入口 DB Proxy（${servingAdapters.length} 个）`}</summary>
           <div className="adv-body">
             <AdaptersTable list={servingAdapters} reload={handleAdaptersMutated} kind={kind} />
           </div>
@@ -2594,7 +2594,7 @@ export default function ProtectionPage(): React.ReactElement {
   return (
     <PageLayout
       title="保护上限"
-      desc="管理平台单查询超时、直连库保护规则及资源池保护上限。"
+      desc="管理平台单查询超时与资源池保护上限。直连库和代理页签保留旧配置。"
       crumbs={crumbsFor('protection')}
     >
       <div className="tab-bar">
@@ -2660,7 +2660,7 @@ export default function ProtectionPage(): React.ReactElement {
       </div>
 
       <div className="tab-panel" role="tabpanel" hidden={tab !== 'guards'}>
-        <p className="tab-intro">MySQL、ClickHouse、Doris 等直连数据库的单查询保护上限。</p>
+        <p className="tab-intro">旧版数据库代理的单查询保护上限，不影响通过 Trino Catalog 发起的查询。</p>
         <div style={{ marginBottom: '12px' }}>
           <Notice kind="info">
             未命中自定义规则时，系统兜底默认保护：最长运行 300 秒 · 最多返回 100,000 行 · 最多返回 64 MiB · 单实例并发 10 个。

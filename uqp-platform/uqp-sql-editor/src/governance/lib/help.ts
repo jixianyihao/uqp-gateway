@@ -18,10 +18,10 @@ export const HELP: Record<string, string | (() => string)> = {
 
   // 资源组、用量
   concurrency:
-    '按计算引擎（Trino Engine / Spark Engine / DB Proxy）分别设置并发上限，避免直连库轻量查询、Trino 交互分析与 Spark 重计算互相挤占；留空表示组内不限（仍受租户配额与资源池上限约束）。',
+    '网关按资源组控制 Trino 并发。工作台直连 Spark 时检查租户配额和工作台并发上限。DB Proxy 字段仅供旧版配置核对。',
   usageLimits: () => `Trino 按累计 CPU 时长统计，Spark 按累计占池时长统计；“今天”按${zone()}自然日切分。`,
   queryLimits: '超出后自动终止查询。运行时长留空沿用平台上限，其余留空表示不限。',
-  sparkPool: '所有使用该 Spark Engine 的资源组共享并发上限，达到上限后新 Spark 查询将被拒绝。',
+  sparkPool: '这里显示已登记的 Spark 计算池上限。工作台直连 Spark Connect 的并发上限在工作台部署时设置。',
   releaseSlot: '查询结束后并发计数会自动释放；仅在查询已结束但计数未回落时手动强制释放。',
   submitting: '查询正在提交中，60 秒内会自动转为运行中或自动释放。',
 
@@ -38,17 +38,17 @@ export const HELP: Record<string, string | (() => string)> = {
   trusted: '受信 Token 不校验来源网段，每次调用均记录审计日志。',
   personRevoke: '使该账号此前签发的 Token 立即失效；重新登录后获取的新 Token 仍可使用。如需长期禁用，请在统一登录系统停用账号。',
   analyticEntry: '允许接入统一查询网关的客户端来源网段（供 Trino 客户端、bd-cli、调度作业和智能体访问）。',
-  servingEntry: '（高级选项）供独立在线只读入口接入的服务端应用来源网段。',
+  servingEntry: '旧版在线查询入口的来源网段。当前平台未部署该入口。',
 
   // 平台
   queryCeiling: '包含平台全局默认上限和租户级覆盖（留空继承全局）；资源组配置的更长时限会被截断至生效上限。',
   guardPriority: '匹配优先级：租户 + 数据源 + 负载类型 → 租户 + 数据源 → 租户默认 → 全局规则。',
   other: '未单独配置规则的数据源或负载类型均归入“其余”。',
-  guardCap: '若在 DB Proxy 中为该数据源单独设置了单实例并发上限，则以该上限为准。',
-  adapterCap: '单个 Proxy 实例同时可运行的查询上限。未单独设置时，直连库按直连库保护规则，Spark 默认 20 个。',
+  guardCap: '旧版 DB Proxy 单实例并发上限不适用于 Trino Catalog 查询。',
+  adapterCap: '旧版代理实例的并发上限，不影响工作台直连 Spark Connect。',
   strategy: '同一 Proxy 组包含多个实例时，新查询的分发方式。',
-  catalog: 'Trino 填写实际的 catalog 名称；其他引擎可留空，默认按数据源编号自动生成。',
-  permissionName: '同一张表通过 Trino 和 Spark 查询时可填相同权限名，统一维护一份权限。留空则与 catalog 名一致。',
+  catalog: '填写已接入 Trino 的 Catalog 名称。在控制台登记数据源不会自动安装连接器。',
+  permissionName: 'Trino 和 Spark 访问同一张表时，须将目录映射到同一企业权限标识。',
   secret: '连接凭据加密存储，保存后不在页面显示。',
   backstop: '按单个 Trino Engine 生效（不分租户），控制整个 Trino Engine 总上限及业务查询、其他兜底层的最大并发、排队与内存保护上限。Trino 路由组总并发为各 Trino Engine“业务查询”层并发之和。',
   suggested: '按 Trino Engine 可用内存测算：整个 Trino Engine 80%、业务查询 60%、其他 10%。',

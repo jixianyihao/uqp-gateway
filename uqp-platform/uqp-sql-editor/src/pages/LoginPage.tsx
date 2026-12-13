@@ -104,8 +104,8 @@ export const LoginPage: React.FC = () => {
             </h1>
             <div className="muted" style={{ fontSize: 12 }}>
               {consolePlane
-                ? '多租户配额隔离 · 路由与查询护栏 · 平台统一治理'
-                : '统一 Trino 联邦分析 · Spark ETL · Airflow 调度 · Jupyter 实例'}
+                ? '管理租户与数据源，分配计算配额，查看用量和审批'
+                : '自助分析、复用查询、开发作业和跟踪运行'}
             </div>
           </div>
         </div>
@@ -190,8 +190,8 @@ export const LoginPage: React.FC = () => {
             />
             <div className="muted" style={{ fontSize: 12, marginTop: 8, lineHeight: 1.55 }}>
               {consolePlane
-                ? '仅限平台管理员与租户管理员登录；登录后可管理租户配额、路由分组、数据源凭证与查询安全红线。'
-                : '登录成功后系统将按企业 HR 部门路径与租户规则自动解析您的归属租户与数据权限，所有查询与资产均在租户内严格隔离。'}
+                ? '平台管理员与租户管理员可在各自授权范围内管理资源。业务表读写权限由企业权限中心授予。'
+                : '登录后可查看当前租户内获授权的分析和作业。运行查询时，系统会检查您对所用表的权限。'}
             </div>
             <div style={{ marginTop: 18, display: 'flex', justifyContent: 'flex-end' }}>
               <Button

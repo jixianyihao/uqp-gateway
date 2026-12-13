@@ -15,7 +15,7 @@ const ROLE_LABEL: Record<UserRole, string> = {
   platform_admin: '平台管理员',
 };
 
-/** UQP 自有标识：多引擎统一查询层。 */
+/** Workspace 和 Console 共用的 UQP 标识。 */
 export const Logo: React.FC<{ size?: number }> = ({ size = 20 }) => (
   <svg width={size} height={size} viewBox="0 0 24 24" aria-hidden="true" style={{ flex: 'none' }}>
     <rect width="24" height="24" rx="5" fill="#2272b4" />

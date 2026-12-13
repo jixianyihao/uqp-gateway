@@ -173,7 +173,7 @@ const ReadonlyIsoCard: React.FC<{ tenant: any; onSubmitted: () => void }> = ({ t
       {hasDedicatedServing ? (
         <div style={{ padding: '12px 16px' }}>
           <details className="adv-details">
-            <summary>高级选项：独立在线入口隔离状态</summary>
+            <summary>旧版在线入口隔离记录</summary>
             <div className="adv-body">
               <DataTable
                 caption="独立在线入口隔离状态"
@@ -596,7 +596,7 @@ const ApprovalPanelForm: React.FC<{
             </select>
           </Field>
           <details className="more">
-            <summary>高级选项：独立在线入口隔离（可选）</summary>
+            <summary>旧版在线入口隔离配置</summary>
             <label className="check-item" style={{ marginTop: '4px' }}>
               <input
                 type="checkbox"

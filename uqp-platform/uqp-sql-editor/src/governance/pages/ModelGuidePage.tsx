@@ -139,7 +139,7 @@ export default function ModelGuidePage(): React.ReactElement {
   return (
     <PageLayout
       title="平台模型说明"
-      desc="平台概念、查询链路、分层限额与权限的统一说明；完整版见仓库 docs/concepts.md。"
+      desc="Workspace 用于自助分析和数据开发，Console 管理租户、数据源和配额。企业权限中心维护账号的数据角色及表级授权。"
       crumbs={crumbsFor('guide')}
     >
       <nav className="guide-toc" aria-label="章节目录">
@@ -160,14 +160,14 @@ export default function ModelGuidePage(): React.ReactElement {
 
       {/* 1. 一条查询怎么走 */}
       <section id="guide-flow" className={sectionClass('flow')}>
-        <Card title="1. 一条查询怎么走" sub="所有客户端统一使用标准 Trino 协议接入统一查询网关，按 8 步治理链路由至底层计算引擎">
+        <Card title="1. 一条查询怎么走" sub="以下步骤适用于经分析网关提交的 Trino SQL。工作台直连 Spark Connect 和企业批处理见第 4 节。">
           <div className="guide-lanes is-single">
             <div className="guide-lane is-analytic">
               <div className="guide-lane-head">
-                <span className="guide-lane-title">统一查询主链路</span>
+                <span className="guide-lane-title">Trino 分析查询</span>
                 <Tag>查询网关 uqp-gateway</Tag>
               </div>
-              <p className="guide-lane-sub">面向人工查询（ADHOC）、调度作业（ETL）、智能体（AGENT）</p>
+              <p className="guide-lane-sub">Workspace、bd-cli 和智能体的交互式 Trino 查询按调用者身份检查表权限。</p>
               <ol className="guide-steps">
                 <li className="guide-step">
                   <span className="guide-step-num">1</span>
@@ -200,42 +200,29 @@ export default function ModelGuidePage(): React.ReactElement {
                 <li className="guide-step">
                   <span className="guide-step-num">5</span>
                   <div className="guide-step-body">
-                    <strong>按数据源引擎选目标</strong>
-                    <div className="guide-split">
-                      <div className="guide-engine-box is-trino">
-                        <div className="guide-engine-name">Trino 数据源</div>
-                        <div className="guide-engine-path">资源组的 Trino 路由组（可选 Trino 路由策略）→ Trino Engine</div>
-                      </div>
-                      <div className="guide-engine-box is-spark">
-                        <div className="guide-engine-name">Spark 数据源</div>
-                        <div className="guide-engine-path">资源组的 Spark Engine → Spark Proxy</div>
-                      </div>
-                      <div className="guide-engine-box is-db">
-                        <div className="guide-engine-name">MySQL / Doris / ClickHouse</div>
-                        <div className="guide-engine-path">数据源绑定的 DB Proxy</div>
-                      </div>
-                    </div>
+                    <strong>路由到 Trino 集群</strong>
+                    <p>根据资源组、租户允许清单和 Trino 路由策略选择可用集群。访问已接入的外部数据库时，由 Trino 使用对应的 Catalog。</p>
                   </div>
                 </li>
                 <li className="guide-step">
                   <span className="guide-step-num">6</span>
                   <div className="guide-step-body">
                     <strong>逐层限额与 Redis 占位</strong>
-                    <p>按 &#123;rg&#125; → &#123;tenant&#125; → &#123;pool&#125; 原子检查分引擎并发与 1 天 / 7 天用量并写占位（元数据 / 探测语句免占位）。</p>
+                    <p>网关检查资源组、账号与租户的适用限额，为需要计入并发的查询登记占位。</p>
                   </div>
                 </li>
                 <li className="guide-step">
                   <span className="guide-step-num">7</span>
                   <div className="guide-step-body">
-                    <strong>零拷贝流式执行与翻页</strong>
-                    <p>流式透传结果页，窥探流头 ≤ 4KB 识别终态即刻释放占位。</p>
+                    <strong>执行与翻页</strong>
+                    <p>网关流式转发 Trino 返回的结果页，识别查询终态后释放占位。</p>
                   </div>
                 </li>
                 <li className="guide-step">
                   <span className="guide-step-num">8</span>
                   <div className="guide-step-body">
                     <strong>Kafka 异步计量与兜底释放</strong>
-                    <p>Trino 与 Proxy 写入完成事件，uqp-usage-meter 幂等累加今日 / 近 7 天用量并兜底释放占位。</p>
+                    <p>用量计量服务处理 Trino 完成事件，累计 CPU 用量并清理遗留占位。</p>
                   </div>
                 </li>
               </ol>
@@ -243,12 +230,11 @@ export default function ModelGuidePage(): React.ReactElement {
           </div>
 
           <details className="adv-details" style={{ marginTop: '14px' }}>
-            <summary>高级扩展：独立在线只读入口模式（可选）</summary>
+            <summary>历史配置与当前部署的区别</summary>
             <div className="adv-body">
               <p className="muted" style={{ marginTop: 0 }}>
-                当部分服务端应用需要与主查询网关物理隔离、且零 PostgreSQL / 零 Redis 依赖的轻量只读链路时，可通过同一镜像以{' '}
-                <code>uqp.mode=serving</code> 额外部署 <code>uqp-gateway-serving</code>，仅接受 <code>SERVING</code>{' '}
-                负载类型服务账号，按约 30 秒同步的 Console 只读快照执行数据源白名单与只读拦截；各配置页均已将该模式收口在「高级选项」折叠区内，不影响默认主架构使用。
+                当前部署不包含独立在线只读网关、Spark Proxy 或 DB Proxy。控制台保留旧版资源登记和审批记录。
+                配置 <code>serving</code> 字段不会启用在线查询服务。工作台的模型推理端点另行配置。
               </p>
             </div>
           </details>
@@ -277,7 +263,7 @@ export default function ModelGuidePage(): React.ReactElement {
 
       {/* 3. 定资源组与分组规则 */}
       <section id="guide-rg" className={sectionClass('rg')}>
-        <Card title="3. 定资源组与分组规则" sub="分组规则决定 Trino / Spark / 直连 DB 三类查询归属哪个资源组">
+        <Card title="3. 定资源组与分组规则" sub="分组规则决定网关接收的 Trino 查询归属哪个资源组。">
           <ul className="guide-list">
             <li>
               <strong>租户隔离匹配</strong>：仅所属资源组属于当前租户的分组规则参与匹配，其他租户的规则与默认资源组绝不生效。
@@ -299,43 +285,43 @@ export default function ModelGuidePage(): React.ReactElement {
             </li>
           </ul>
           <Notice kind="info">
-            注意：控制台里「分组规则」位于「路由与分组」页下方，覆盖 <strong>Trino、Spark 与直连 DB</strong> 全部三类查询；同页的「Trino 路由策略」仅作用于 Trino 查询的动态路由。
+            「路由与分组」可以用数据角色匹配资源组。命中资源组只确定计算资源和限额，读取或写入业务表还要分别取得 READ 或 WRITE。
           </Notice>
         </Card>
       </section>
 
-      {/* 4. 按数据源引擎选目标 */}
+      {/* 4. 分析、开发与批处理 */}
       <section id="guide-target" className={sectionClass('target')}>
-        <Card title="4. 按数据源引擎选目标" sub="Trino / Spark 按资源组决定算力池，直连 DB 按数据源绑定物理代理">
+        <Card title="4. 分析、开发与批处理" sub="多个租户可以共享 Trino 集群和企业 Airflow，按工作负载使用计算资源。">
           <div className="guide-split">
             <div className="guide-engine-box is-trino">
-              <div className="guide-engine-name">Trino 数据源（按资源组）</div>
+              <div className="guide-engine-name">交互式 SQL 分析</div>
               <p className="guide-engine-path">
-                取当前资源组的 <strong>Trino 路由组</strong>（可选叠加 Trino 路由策略，受租户允许清单护栏约束）→ 路由组内健康的 <strong>Trino Engine</strong>。
+                分析网关将 SQL 路由至 Trino 集群。访问 MySQL 等业务库时，使用实际接入的 Trino Catalog。
               </p>
             </div>
             <div className="guide-engine-box is-spark">
-              <div className="guide-engine-name">Spark 数据源（按资源组）</div>
+              <div className="guide-engine-name">交互式 Spark 开发</div>
               <p className="guide-engine-path">
-                取当前资源组的 <strong>Spark Engine</strong>（来自租户允许清单）→ 关联的 <strong>Spark Proxy</strong> → Spark Connect。
+                Workspace 直连已配置的 Spark Connect，与 Trino 分析网关使用相同的表级授权规则。
               </p>
             </div>
             <div className="guide-engine-box is-db">
-              <div className="guide-engine-name">MySQL / Doris / ClickHouse（按数据源）</div>
+              <div className="guide-engine-name">企业批处理</div>
               <p className="guide-engine-path">
-                取数据源自身绑定的 <strong>DB Proxy</strong>（<code>adapterGroupAnalytic</code>）直连业务库。
+                启用调度对接后，Workspace 在提交前逐节点检查表权限。企业 Airflow 调度原生 Kubernetes Spark 作业，按需申请算力。
               </p>
             </div>
           </div>
           <p className="guide-explain">
-            <strong>为什么划分方式不同？</strong> Trino 与 Spark 是存算分离的多租户计算引擎，同一个湖仓数据源需要按租户和负载场景（如人工查询 vs 调度作业）路由到不同规格的计算池，因此绑定在「资源组」上；而 MySQL / Doris / ClickHouse 是存算一体的确定数据库实例，其网络可达性与凭据拉取权限绑定在具体 DB Proxy 上，因此直接绑定在「数据源」上。
+            智能体通过 bd-cli 保存的查询可以在 Workspace 中复用。获准查看查询的成员重新运行时，服务端按当前账号核对表权限。查看作业日志需要另行授权。
           </p>
         </Card>
       </section>
 
       {/* 5. 分层限额 */}
       <section id="guide-limits" className={sectionClass('limits')}>
-        <Card title="5. 分层限额" sub="资源组并发按 Trino / Spark / DB 三引擎独立配置（V8），逐层校验，任一层触顶即拦截或排队">
+        <Card title="5. 分层限额" sub="Trino 查询由分析网关和集群分别控制。Spark Connect 直连查询由工作台检查租户配额及工作台的并发上限。">
           <Notice kind="info">
             <strong>免占位豁免语句：</strong>
             <code>SHOW</code>、<code>DESCRIBE</code>、系统表 schema 探测，以及租户配额大于 0 时的平凡常量探测（如 <code>SELECT 1</code>）不占用并发占位；业务表查询、非平凡计算（如 <code>UNNEST</code> / 递归 CTE / 函数 / JOIN）以及零配额租户查询必须获取占位。
@@ -349,7 +335,7 @@ export default function ModelGuidePage(): React.ReactElement {
             columns={LIMIT_COLUMNS}
           />
 
-          <h3 className="guide-h3">Spark Engine 查询分层限额</h3>
+          <h3 className="guide-h3">Spark Connect 直连限额</h3>
           <DataTable
             caption="Spark 查询分层限额"
             rows={[...LIMITS_SPARK]}
@@ -357,21 +343,20 @@ export default function ModelGuidePage(): React.ReactElement {
             columns={LIMIT_COLUMNS}
           />
 
-          <h3 className="guide-h3">直连 DB（MySQL / Doris / ClickHouse）分层限额</h3>
+          <h3 className="guide-h3">外部数据库访问与旧版直连库配置</h3>
           <DataTable
-            caption="直连 DB 查询分层限额"
+            caption="外部数据库访问限制"
             rows={[...LIMITS_DB]}
             rowKey={(r) => r.layer}
             columns={LIMIT_COLUMNS}
           />
 
           <div className="guide-callout">
-            <strong>超卖说明（承诺配额 vs 物理容量）：</strong>
-            平台允许各租户并发配额之和（Σ 租户配额）高于底层物理引擎容量，以支持多业务线错峰复用。当多租户同时打满时，底层的 Trino Engine 保护上限（排队/拒单）与 Spark Engine 并发上限（<code>429 POOL_FULL</code>）将作为最终物理护栏生效。
+            <strong>配额与容量</strong> 租户配额之和可以高于共享集群容量。控制台展示已登记的配置，实际并发还受引擎和工作台限制。企业批处理的可用资源以调度器和 Kubernetes 为准。
             {platformAdmin && liveCap ? (
               <div className="guide-live-cap">
-                当前环境实时对照：承诺总配额 <strong>Trino {fmtNum(liveCap.trinoPromised)}</strong> /{' '}
-                <strong>Spark {fmtNum(liveCap.sparkPromised)}</strong>；底层物理上限{' '}
+                租户配额合计 <strong>Trino {fmtNum(liveCap.trinoPromised)}</strong> /{' '}
+                <strong>Spark {fmtNum(liveCap.sparkPromised)}</strong>，已登记上限{' '}
                 <strong>
                   Trino Engine 业务查询层 {liveCap.trinoPhysical !== null ? fmtNum(liveCap.trinoPhysical) : '未配置'}
                 </strong>{' '}
@@ -446,7 +431,7 @@ export default function ModelGuidePage(): React.ReactElement {
 
       {/* 8. 已生效 vs 仅声明 */}
       <section id="guide-status" className={sectionClass('status')}>
-        <Card title="8. 已生效 vs 仅声明（诚实现状）" sub="逐项对照网关与控制台真实运行态行为，不把未闭环配置包装为已生效能力">
+        <Card title="8. 配置生效范围" sub="下表说明各项配置由哪些组件执行。实际接入状态请核对当前部署。">
           <DataTable
             caption="功能生效状态对照"
             rows={[...STATUS_ROWS]}

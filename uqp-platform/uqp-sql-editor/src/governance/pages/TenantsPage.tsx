@@ -711,9 +711,9 @@ const TenantFormBody: React.FC<{
         className="more"
         open={SERVING_ISO_DIMS.some((d) => normalizeSelectableIsoMode(isolation[d.key]) === 'DEDICATED')}
       >
-        <summary>高级选项：独立在线入口隔离（可选）</summary>
+        <summary>旧版在线入口隔离（兼容配置）</summary>
         <p className="more-hint">
-          仅在使用独立在线只读入口（uqp-gateway-serving）时需要配置隔离等级。
+          这里保留旧版配置。当前部署不包含独立在线查询网关。
         </p>
         <div className="iso-grid">
           {SERVING_ISO_DIMS.map((dim) => {
@@ -1574,7 +1574,7 @@ const TenantWorkbenchView: React.FC<{ id: string }> = ({ id }) => {
 
           <details className="adv-details" open={servingDedicatedCount > 0}>
             <summary>
-              {`高级选项：独立在线入口隔离（可选${servingDedicatedCount ? ` · ${servingDedicatedCount} 项独占` : ''}）`}
+              {`旧版在线入口隔离（兼容配置${servingDedicatedCount ? ` · ${servingDedicatedCount} 项独占` : ''}）`}
             </summary>
             <div className="adv-body">
               <DataTable
