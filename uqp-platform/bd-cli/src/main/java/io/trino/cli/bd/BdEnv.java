@@ -14,6 +14,8 @@ public final class BdEnv
     public static final String CONFIG = "BD_CLI_CONFIG";
     /** Gateway URL when neither the command line nor the config file names one */
     public static final String SERVER = "BD_CLI_SERVER";
+    /** Explicit HTTPS origin of Workspace. Its presence selects shared queries for save and run. */
+    public static final String WORKSPACE_URL = "BD_CLI_WORKSPACE_URL";
     /** Access token when neither the command line nor the config file has one */
     public static final String TOKEN = "BD_CLI_TOKEN";
     /** Extra CA bundle (PEM) trusted next to the built-in CA; default /etc/uqp/ca/ca.crt when present */

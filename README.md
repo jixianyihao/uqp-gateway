@@ -1,6 +1,12 @@
 # 统一多引擎查询平台（UQP / Unified Query Platform）
 
-UQP 让个人、调度作业和智能体通过 `bd-cli`、JDBC 或其他 Trino 客户端，经统一查询网关（`uqp-gateway`）访问 Trino、Spark Connect、MySQL、ClickHouse 和 Doris，一站式完成身份认证、表级权限、租户与资源组治理、并发/用量限流和路由转发（独立在线只读入口作为可选高级扩展按需启用）。
+UQP 通过 Workspace、bd-cli 和智能体提供数据分析。Trino SQL 经分析网关路由，Workspace 直连 Spark Connect，两条路径复用企业权限中心和公共表级授权模块。Console 管理租户和资源。批处理沿用共享 Airflow 和原生 Kubernetes Spark。
+
+**[租户角色、数据权限与验收规格](docs/architecture/workspace-permissions.md)** · [表级读写权限与发布手册](docs/table-authorization.md) · [智能体与工作台共享分析](docs/workspace-cli.md)
+
+## 企业调度
+
+[作业授权、运行记录与日志手册](docs/workspace-job-access.md) · [Airflow 与原生 Kubernetes Spark 接入设计](docs/architecture/airflow-integration.md) · [实施顺序、验收与回退](docs/superpowers/plans/2026-12-12-airflow-governance.md)
 
 ## Kubernetes 生产部署
 
@@ -32,6 +38,8 @@ UQP 让个人、调度作业和智能体通过 `bd-cli`、JDBC 或其他 Trino �
 | 归档查询用量、对账补录、接入收据或采集 Spark CPU | [用量归档手册](uqp-platform/deploy/usage-archive/README.md) |
 | 开发、运行单测或搭建本机环境 | [本机开发与运行](uqp-platform/deploy/k8s-local/README.md) |
 | 用 Agent 执行只读查询、处理结果与错误 | [Agent 查询指南](.agents/skills/uqp-query/SKILL.md) |
+| 在智能体创建分析，回到 Workspace 查看、运行和编辑 | [跨端分析使用与部署手册](docs/workspace-cli.md) |
+| 按一个修改点提交代码、说明方案变化和验证结果 | [贡献与提交规范](CONTRIBUTING.md) |
 
 ## 本机快速启动（Docker Desktop Kubernetes）
 

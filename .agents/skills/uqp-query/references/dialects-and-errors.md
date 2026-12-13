@@ -29,6 +29,7 @@
 | `BD_CLI_HOME` | 本地状态目录（默认 `~/.bd-cli`），存放 `config`、`history.db`、`catalogs-<网关来源的 SHA-256>.json`、`tmp/*.jsonl` |
 | `BD_CLI_CONFIG` | 指定配置文件路径（优先于 `$BD_CLI_HOME/config` 与 `~/.trino_config`） |
 | `BD_CLI_SERVER` | UQP 分析网关 HTTPS 地址 |
+| `BD_CLI_WORKSPACE_URL` | 工作台 HTTPS 根地址。配置后 `save` 和 `run` 默认使用工作台，显式 `--local` 选择本地书签。工作台要求个人 SSO Token |
 | `BD_CLI_TOKEN` | 访问 Token（个人 SSO Token 或服务账号 Token） |
 | `BD_CLI_CA_FILE` | 指向现场 PEM CA 文件，与 JVM 默认信任库合用。省略时会读取已存在的 `/etc/uqp/ca/ca.crt`。生产发布的 JAR 不内置平台 CA，本地构建可以嵌入开发 CA。显式传入 `--truststore-path` 或 `--use-system-truststore` 时使用所选信任库。 |
 | `BD_CLI_MAX_SPILL_BYTES` | `--agent` 结果溢写文件上限（默认 `16 MiB`，超限时自动取消查询并置 `rowCount: null`） |
@@ -58,7 +59,10 @@ Trino `ARRAY` 和 `ROW` 按位置写成 JSON 数组。`MAP` 的键全是标量�
 - `bd-cli history top --output-format JSON [--cid <cid>] [--table <table>] [--days 30] [--limit 10]`
 - `bd-cli history export <file>` / `bd-cli history import <file>`
 - `bd-cli save <name> --from <id>` 或 `bd-cli save <name> --sql '<SQL>' [--cid <cid> | --catalog <cat>] [--schema <db>] [--desc "..."] [--tags "..."]`
-- `bd-cli run <name> [--cid <cid> | --catalog <cat>] [--var k=v ...] [--dry-run] --agent`
+- `bd-cli save <name> --workspace --from <历史ID> [--request-id <key>] --agent`
+- `bd-cli workspace list --agent` 和 `bd-cli workspace get <查询ID> [--sql] --agent`
+- `bd-cli run <查询ID或唯一名称> --workspace [--var k=v ...] [--dry-run] --agent` 固定使用已保存的数据源和目录
+- `bd-cli run <name> --local [--cid <cid> | --catalog <cat>] [--var k=v ...] [--dry-run] --agent`
 - `bd-cli rerun <id> [--cid <cid> | --catalog <cat>] [--dry-run] --agent`
 
 ---

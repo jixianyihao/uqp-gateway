@@ -10,6 +10,7 @@ import io.trino.cli.Trino.VersionProvider;
 import io.trino.client.ClientTypeSignature;
 import io.trino.client.Column;
 import picocli.CommandLine.Command;
+import picocli.CommandLine.Mixin;
 import picocli.CommandLine.Model.CommandSpec;
 import picocli.CommandLine.Option;
 import picocli.CommandLine.ParameterException;
@@ -202,7 +203,7 @@ public class BdHistoryCommand
         }
     }
 
-    @Command(name = "save", description = "把一条历史或一段 SQL 存成书签（书签不会被自动清理）",
+    @Command(name = "save", description = "把历史或 SQL 保存到工作台，未配置 BD_CLI_WORKSPACE_URL 时存成本地书签",
             mixinStandardHelpOptions = true, versionProvider = VersionProvider.class)
     public static class Save
             implements Callable<Integer>
@@ -234,12 +235,28 @@ public class BdHistoryCommand
         @Option(names = "--tags", paramLabel = "<tags>", description = "标签，逗号分隔")
         Optional<String> tags = Optional.empty();
 
+        @Mixin
+        BdWorkspaceCommand.Target target = new BdWorkspaceCommand.Target();
+
+        @Option(names = "--request-id", paramLabel = "<key>", description = "工作台保存请求的幂等标识，重试时复用")
+        Optional<String> requestId = Optional.empty();
+
+        @Option(names = "--agent", description = "输出单行 JSON，包含实际保存位置")
+        boolean agent;
+
+        @Unmatched
+        List<String> connectionOptions = new ArrayList<>();
+
         @Override
         public Integer call()
                 throws Exception
         {
             BdCli.requireOptionsAfterSubcommand(spec);
-            if (!name.matches("[\\p{L}\\p{N}_.-]+")) {
+            boolean remote = target.remote(spec);
+            if (!remote && (requestId.isPresent() || !connectionOptions.isEmpty())) {
+                throw new ParameterException(spec.commandLine(), "本地书签不接受 --request-id 或连接参数，请确认工作台配置");
+            }
+            if (!remote && !name.matches("[\\p{L}\\p{N}_.-]+")) {
                 throw new ParameterException(spec.commandLine(), "书签名只能用字母、数字、汉字和 _ . -：" + name);
             }
             if (from.isPresent() == sql.isPresent()) {
@@ -255,8 +272,8 @@ public class BdHistoryCommand
             query.name = name;
             query.description = description.orElse(null);
             query.tags = tags.orElse(null);
-            try (BdHistoryStore store = openStore()) {
-                if (from.isPresent()) {
+            if (from.isPresent()) {
+                try (BdHistoryStore store = openStore()) {
                     BdHistoryStore.Entry entry = store.get(from.get())
                             .orElseThrow(() -> new ParameterException(spec.commandLine(), "找不到这条历史：" + from.get()));
                     if (entry.sqlTruncated) {
@@ -268,20 +285,43 @@ public class BdHistoryCommand
                     query.engine = entry.engine;
                     query.sql = entry.sql;
                 }
-                else {
-                    String text = stripTrailingSemicolons(sql.get());
-                    if (text.isEmpty()) {
-                        throw new ParameterException(spec.commandLine(), "--sql 不能为空");
-                    }
-                    query.catalog = catalog.orElse(null);
-                    URI server = BdCli.configuredCatalogServer();
-                    query.cid = catalog.isPresent() ? BdCatalogClient.cidOf(server, catalog).orElse(catalog.get())
-                            : cid.map(BdHistoryStore::normalizeCid).orElse("");
-                    query.schema = schema.orElse(null);
-                    query.engine = BdCatalogClient.engineOf(server, query.cid).orElse(null);
-                    query.sql = text;
+            }
+            else {
+                query.sql = stripTrailingSemicolons(sql.get());
+                if (query.sql.isEmpty()) {
+                    throw new ParameterException(spec.commandLine(), "--sql 不能为空");
                 }
+                query.catalog = catalog.orElse(null);
+                query.cid = cid.map(BdHistoryStore::normalizeCid).orElse("");
+                query.schema = schema.orElse(null);
+                if (!remote) {
+                    URI server = BdCli.configuredCatalogServer();
+                    if (catalog.isPresent()) {
+                        query.cid = BdCatalogClient.cidOf(server, catalog).orElse(catalog.get());
+                    }
+                    query.engine = BdCatalogClient.engineOf(server, query.cid).orElse(null);
+                }
+            }
+            if (remote) {
+                try (BdWorkspaceClient client = new BdWorkspaceClient(connectionOptions)) {
+                    ObjectNode saved = client.save(query, requestId);
+                    if (agent) {
+                        System.out.println(saved);
+                    }
+                    else {
+                        System.out.println("已保存工作台查询 " + saved.path("name").asText() + "（"
+                                + saved.path("id").asText() + "，所有者 " + saved.path("owner").asText() + "） "
+                                + saved.path("url").asText());
+                    }
+                    return 0;
+                }
+            }
+            try (BdHistoryStore store = openStore()) {
                 store.save(query, System.currentTimeMillis() / 1000);
+            }
+            if (agent) {
+                System.out.println(MAPPER.createObjectNode().put("target", "local").put("name", name).put("cid", query.cid));
+                return 0;
             }
             System.out.println("已保存书签 " + name + "（cid=" + (query.cid.isEmpty() ? "默认" : query.cid)
                     + (query.schema == null ? "" : "，schema=" + query.schema) + "）");
@@ -289,7 +329,7 @@ public class BdHistoryCommand
         }
     }
 
-    @Command(name = "run", description = "运行书签：替换 $${变量}、累加使用次数，在书签的数据源和 schema 上执行；其他查询选项写在后面",
+    @Command(name = "run", description = "按 ID 或唯一名称只读运行工作台最新查询，未配置工作台时运行本地书签",
             mixinStandardHelpOptions = true, versionProvider = VersionProvider.class)
     public static class Run
             implements Callable<Integer>
@@ -297,8 +337,11 @@ public class BdHistoryCommand
         @Spec
         CommandSpec spec;
 
-        @Parameters(index = "0", paramLabel = "<name>", description = "书签名")
+        @Parameters(index = "0", paramLabel = "<name-or-id>", description = "工作台查询 ID、查询名或本地书签名")
         String name;
+
+        @Mixin
+        BdWorkspaceCommand.Target target = new BdWorkspaceCommand.Target();
 
         @Option(names = "--var", paramLabel = "<名称=值>", description = "给 $${名称} 占位赋值，可重复")
         Map<String, String> variables = new LinkedHashMap<>();
@@ -315,20 +358,30 @@ public class BdHistoryCommand
         {
             BdCli.requireOptionsAfterSubcommand(spec);
             BdHistoryStore.SavedQuery query;
+            boolean remote = target.remote(spec);
+            if (remote) {
+                try (BdWorkspaceClient client = new BdWorkspaceClient(queryOptions)) {
+                    query = client.latest(name);
+                }
+            }
+            else {
+                try (BdHistoryStore store = openStore()) {
+                    query = store.saved(name).orElseThrow(() -> new ParameterException(spec.commandLine(), "找不到书签：" + name));
+                }
+            }
             String sql;
-            try (BdHistoryStore store = openStore()) {
-                query = store.saved(name).orElseThrow(() -> new ParameterException(spec.commandLine(), "找不到书签：" + name));
-                try {
-                    sql = BdSqlText.substitute(query.sql, variables);
-                }
-                catch (IllegalArgumentException e) {
-                    throw new ParameterException(spec.commandLine(), e.getMessage());
-                }
-                if (!dryRun) {
+            try {
+                sql = remote ? BdSqlText.bindWorkspace(query.sql, variables) : BdSqlText.substitute(query.sql, variables);
+            }
+            catch (IllegalArgumentException e) {
+                throw new ParameterException(spec.commandLine(), e.getMessage());
+            }
+            if (!remote && !dryRun) {
+                try (BdHistoryStore store = openStore()) {
                     store.markUsed(name, System.currentTimeMillis() / 1000);
                 }
             }
-            return BdCli.runStatement(sql, query.cid, query.catalog, query.schema, queryOptions, dryRun);
+            return BdCli.runStatement(sql, query.cid, query.catalog, query.schema, queryOptions, dryRun, remote);
         }
     }
 

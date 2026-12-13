@@ -35,6 +35,10 @@ import static org.assertj.core.api.Assertions.assertThat;
 class TestBdSubcommands
 {
     private static final ObjectMapper MAPPER = new ObjectMapper();
+    private static final String WORKSPACE_QUERY = """
+            {"id":"qry-0123456789ab","name":"日报","owner":"alice","tenantId":"a","source":"bd-cli",
+             "cid":"10","catalog":"memory","schema":"tiny","sql":"SELECT 88","versions":[{"sql":"SELECT 77"}]}
+            """;
 
     @TempDir
     Path temp;
@@ -75,6 +79,215 @@ class TestBdSubcommands
             throws Exception
     {
         return BdHistoryStore.open(temp.resolve("home").resolve("history.db"));
+    }
+
+    @Test
+    void workspaceSaveUsesTheExplicitOriginAndOnlyReturnsMetadata()
+            throws Exception
+    {
+        try (FakeGateway workspace = new FakeGateway()) {
+            env.put(BdEnv.WORKSPACE_URL, workspace.url() + "/");
+            workspace.workspaceQuery = WORKSPACE_QUERY;
+            workspace.workspaceStatus = 201;
+            Path config = temp.resolve("config");
+            Files.writeString(config, "access-token=from-config\n");
+            env.put(BdEnv.CONFIG, config.toString());
+            CliRun save = run("save", "日报", "--sql", "SELECT 88;", "--catalog", "memory", "--schema", "tiny",
+                    "--desc", "每日统计", "--tags", "one, two", "--request-id", "abc-1", "--agent");
+            assertThat(save.code).as(save.toString()).isZero();
+            assertThat(save.lines()).hasSize(1);
+            JsonNode result = MAPPER.readTree(save.stdout);
+            assertThat(result.path("url").asText()).isEqualTo(workspace.url() + "/#/queries?id=qry-0123456789ab");
+            assertThat(result.path("target").asText()).isEqualTo("workspace");
+            assertThat(result.path("owner").asText()).isEqualTo("alice");
+            assertThat(save.stdout + save.stderr).doesNotContain("SELECT", "versions", "from-config", "person-alice");
+            FakeGateway.Call call = workspace.submitted();
+            assertThat(call.path()).isEqualTo("/ws/api/v1/cli/queries");
+            assertThat(call.headers()).containsEntry("authorization", "Bearer from-config").containsEntry("idempotency-key", "abc-1");
+            assertThat(MAPPER.readTree(call.body())).isEqualTo(MAPPER.readTree("""
+                    {"name":"日报","sql":"SELECT 88","catalog":"memory","schema":"tiny","description":"每日统计","tags":["one","two"]}
+                    """));
+            workspace.workspaceStatus = 200;
+            assertThat(run("save", "日报", "--workspace", "--sql", "SELECT 88", "--cid", "c10").code).isZero();
+            assertThat(MAPPER.readTree(workspace.calls.getLast().body()).path("cid").asText()).isEqualTo("10");
+            assertThat(workspace.calls.getLast().headers()).doesNotContainKey("idempotency-key");
+            assertThat(gateway.calls).isEmpty();
+            assertThat(temp.resolve("home/history.db")).doesNotExist();
+        }
+    }
+
+    @Test
+    void workspaceSaveFromHistoryPreservesCatalogAndDoesNotWriteABookmark()
+            throws Exception
+    {
+        env.put(BdEnv.WORKSPACE_URL, gateway.url());
+        gateway.workspaceQuery = WORKSPACE_QUERY;
+        assertThat(run("catalogs").code).isZero();
+        assertThat(run("--agent", "--catalog", "memory", "--schema", "tiny", "--execute", "SELECT 88").code).isZero();
+        String id;
+        try (BdHistoryStore store = store()) {
+            id = store.latest().orElseThrow().id.toString();
+        }
+        gateway.calls.clear();
+        CliRun save = run("save", "日报", "--from", id, "--agent");
+        assertThat(save.code).as(save.toString()).isZero();
+        JsonNode body = MAPPER.readTree(gateway.submitted().body());
+        assertThat(body.path("cid").asText()).isEqualTo("10");
+        assertThat(body.path("catalog").asText()).isEqualTo("memory");
+        assertThat(body.path("schema").asText()).isEqualTo("tiny");
+        assertThat(body.path("sql").asText()).isEqualTo("SELECT 88");
+        try (BdHistoryStore store = store()) {
+            assertThat(store.savedQueries()).isEmpty();
+        }
+    }
+
+    @Test
+    void workspaceListAndGetOnlyExposeSqlOnExplicitRequest()
+            throws Exception
+    {
+        env.put(BdEnv.WORKSPACE_URL, gateway.url());
+        gateway.workspaceQuery = WORKSPACE_QUERY;
+        gateway.workspaceList = "{\"queries\":[" + WORKSPACE_QUERY + "]}";
+        CliRun list = run("workspace", "list", "--agent");
+        assertThat(list.code).as(list.toString()).isZero();
+        assertThat(MAPPER.readTree(list.stdout).path("queries").get(0).path("id").asText()).isEqualTo("qry-0123456789ab");
+        assertThat(list.stdout).doesNotContain("SELECT", "versions");
+        CliRun get = run("workspace", "get", "qry-0123456789ab");
+        assertThat(get.code).as(get.toString()).isZero();
+        assertThat(get.stdout).contains("日报").doesNotContain("SELECT", "versions");
+        CliRun inspect = run("workspace", "get", "qry-0123456789ab", "--sql", "--agent");
+        assertThat(MAPPER.readTree(inspect.stdout).path("sql").asText()).isEqualTo("SELECT 88");
+        assertThat(inspect.stdout).doesNotContain("SELECT 77", "versions");
+        assertThat(gateway.calls("POST")).isEmpty();
+        assertThat(gateway.calls("GET")).allSatisfy(c -> assertThat(c.headers()).containsEntry("authorization", "Bearer person-alice"));
+    }
+
+    @Test
+    void workspaceRunLoadsLatestDefinitionAndForcesReadOnlyOnTheGateway()
+            throws Exception
+    {
+        try (FakeGateway workspace = new FakeGateway()) {
+            env.put(BdEnv.WORKSPACE_URL, workspace.url());
+            workspace.workspaceList = "{\"queries\":[" + WORKSPACE_QUERY + "]}";
+            workspace.workspaceQuery = WORKSPACE_QUERY.replace("SELECT 88", "SELECT 99");
+            CliRun byName = run("run", "日报");
+            assertThat(byName.code).as(byName.toString()).isZero();
+            assertThat(gateway.submitted().body()).isEqualTo("SELECT 99");
+            assertThat(gateway.submitted().headers()).containsEntry("x-uqp-read-only", "true")
+                    .containsEntry("x-uqp-data-source", "10").containsEntry("x-trino-catalog", "memory")
+                    .containsEntry("x-trino-schema", "tiny");
+            assertThat(workspace.calls).extracting(FakeGateway.Call::path)
+                    .containsExactly("/ws/api/v1/cli/queries", "/ws/api/v1/cli/queries/qry-0123456789ab");
+            workspace.workspaceList = "{\"queries\":[" + WORKSPACE_QUERY + "," + WORKSPACE_QUERY.replace("0123456789ab", "ffffffffffff") + "]}";
+            assertThat(run("run", "日报", "--agent").stderr).contains("同名");
+            assertThat(gateway.calls("POST")).hasSize(1);
+            CliRun byId = run("run", "qry-0123456789ab", "--agent");
+            assertThat(byId.code).as(byId.toString()).isZero();
+            assertThat(gateway.calls("POST").getLast().headers()).containsEntry("x-uqp-read-only", "true")
+                    .containsEntry("x-trino-source", "bd-cli-agent");
+            assertThat(workspace.calls("POST")).isEmpty();
+            try (BdHistoryStore store = store()) {
+                assertThat(store.savedQueries()).isEmpty();
+            }
+        }
+    }
+
+    @Test
+    void workspaceRunBindsValuesAndRejectsTargetOverridesBeforeSubmitting()
+            throws Exception
+    {
+        env.put(BdEnv.WORKSPACE_URL, gateway.url());
+        String id = "qry-0123456789ab";
+        gateway.workspaceQuery = WORKSPACE_QUERY.replace("SELECT 88", "SELECT 5-${n}, '${region}'");
+        CliRun ok = run("run", id, "--agent", "--var", "n=-2", "--var", "region=O'Reilly");
+        assertThat(ok.code).as(ok.toString()).isZero();
+        assertThat(gateway.submitted().body()).isEqualTo("SELECT 5- -2 , 'O''Reilly'");
+        assertThat(gateway.submitted().headers()).containsEntry("x-uqp-data-source", "10")
+                .containsEntry("x-trino-catalog", "memory").containsEntry("x-uqp-read-only", "true");
+        assertThat(run("run", id, "--var", "n=text", "--var", "region=a").code).isNotZero();
+        assertThat(run("run", id, "--var", "n=2").code).isNotZero();
+        gateway.workspaceQuery = WORKSPACE_QUERY;
+        assertThat(run("run", id, "--var", "unused=x").code).isNotZero();
+        for (String option : new String[] {"--cid=11", "--catalog=tpch", "--schema=other",
+                "--extra-header=x-uqp-DATA-source=11", "--extra-header=X-TRINO-CATALOG=tpch", "--extra-header=X-Trino-Schema=other"}) {
+            CliRun blocked = run("run", id, "--agent", option);
+            assertThat(blocked.code).as(option).isNotZero();
+            // The upstream Trino converter already rejects protocol headers before our target guard runs.
+            assertThat(blocked.stderr).as(option + ": " + blocked).containsAnyOf("不能覆盖", "cannot be set as an extra header");
+        }
+        gateway.workspaceQuery = WORKSPACE_QUERY.replace("\"cid\":\"10\",", "");
+        assertThat(run("run", id).stderr).contains("缺少");
+        gateway.workspaceQuery = WORKSPACE_QUERY.replace("\"catalog\":\"memory\",", "");
+        assertThat(run("run", id).stderr).contains("缺少");
+        assertThat(gateway.calls("POST")).hasSize(1);
+    }
+
+    @Test
+    void workspaceAcceptsNamesWithQueryPrefixAndAnEmptySchema()
+            throws Exception
+    {
+        env.put(BdEnv.WORKSPACE_URL, gateway.url());
+        gateway.workspaceQuery = WORKSPACE_QUERY.replace("日报", "qry-daily").replace("tiny", "");
+        gateway.workspaceList = "{\"queries\":[" + gateway.workspaceQuery + "]}";
+        CliRun result = run("run", "qry-daily", "--agent");
+        assertThat(result.code).as(result.toString()).isZero();
+        assertThat(gateway.submitted().headers()).doesNotContainKey("x-trino-schema")
+                .containsEntry("x-trino-catalog", "memory").containsEntry("x-uqp-read-only", "true");
+    }
+
+    @Test
+    void workspaceFailuresNeverBecomeLocalSavesOrLocalRuns()
+            throws Exception
+    {
+        assertThat(run("save", "local", "--agent", "--sql", "SELECT 1").stdout).contains("\"target\":\"local\"");
+        assertThat(run("save", "explicit", "--workspace", "--sql", "SELECT 1", "--cid", "10").code).isNotZero();
+        assertThat(run("run", "local", "--workspace").code).isNotZero();
+        env.put(BdEnv.WORKSPACE_URL, gateway.url());
+        assertThat(run("save", "both", "--workspace", "--local", "--sql", "SELECT 1").code).isEqualTo(2);
+        assertThat(run("save", "missing", "--sql", "SELECT 1").code).isNotZero();
+        assertThat(run("save", "invalid", "--sql", "SELECT 1", "--cid", "10", "--request-id", "bad key").code).isNotZero();
+        assertThat(run("save", "keep", "--local", "--sql", "SELECT 2").code).isZero();
+        assertThat(run("run", "keep", "--local", "--dry-run").stdout).contains("SELECT 2");
+        assertThat(gateway.calls).isEmpty();
+        gateway.workspaceQuery = "SELECT 42 person-alice";
+        for (int status : new int[] {401, 403, 409, 503}) {
+            gateway.workspaceStatus = status;
+            CliRun save = run("save", "remote", "--agent", "--sql", "SELECT 42", "--cid", "10");
+            assertThat(save.code).isNotZero();
+            assertThat(save.stdout).isEmpty();
+            assertThat(save.stderr).contains("HTTP " + status).doesNotContain("SELECT 42", "person-alice");
+        }
+        assertThat(run("run", "local").code).isNotZero();
+        assertThat(gateway.calls).noneMatch(c -> c.path().equals("/v1/statement"));
+        try (BdHistoryStore store = store()) {
+            assertThat(store.savedQueries()).extracting(q -> q.name).containsExactlyInAnyOrder("local", "keep");
+        }
+    }
+
+    @Test
+    void workspaceRequiresVerifiedHttpsAndNeverFollowsRedirects()
+            throws Exception
+    {
+        for (String url : new String[] {"http://localhost", "https://user@localhost", "https://localhost/path", "https://localhost?x=token"}) {
+            env.put(BdEnv.WORKSPACE_URL, url);
+            CliRun result = run("workspace", "list");
+            assertThat(result.code).isNotZero();
+            assertThat(result.stderr).contains("BD_CLI_WORKSPACE_URL").doesNotContain("person-alice", "user@", "x=token");
+        }
+        env.put(BdEnv.WORKSPACE_URL, gateway.url());
+        assertThat(run("workspace", "list", "--insecure").code).isNotZero();
+        assertThat(gateway.calls).isEmpty();
+        try (FakeGateway other = new FakeGateway()) {
+            gateway.workspaceStatus = 307;
+            gateway.workspaceRedirect = other.url() + "/ws/api/v1/cli/queries";
+            assertThat(run("save", "test", "--sql", "SELECT 1", "--catalog", "memory").code).isNotZero();
+            assertThat(run("workspace", "list").code).isNotZero();
+            assertThat(gateway.calls).hasSize(2);
+            assertThat(other.calls).isEmpty();
+        }
+        env.remove(BdEnv.TOKEN);
+        assertThat(run("workspace", "list").stderr).contains("BD_CLI_TOKEN");
+        assertThat(gateway.calls).hasSize(2);
     }
 
     @Test

@@ -101,6 +101,7 @@ public final class BdCli
         add(root, "save", new BdHistoryCommand.Save());
         add(root, "run", new BdHistoryCommand.Run());
         add(root, "rerun", new BdHistoryCommand.Rerun());
+        add(root, "workspace", new BdWorkspaceCommand());
     }
 
     private static void add(CommandLine root, String name, Object command)
@@ -324,6 +325,11 @@ public final class BdCli
     /** run / rerun: runs one statement through the normal query path, on its datasource and schema unless overridden. */
     static int runStatement(String sql, String cid, String catalog, String schema, List<String> clientArgs, boolean dryRun)
     {
+        return runStatement(sql, cid, catalog, schema, clientArgs, dryRun, false);
+    }
+
+    static int runStatement(String sql, String cid, String catalog, String schema, List<String> clientArgs, boolean dryRun, boolean workspace)
+    {
         Console console = new Console();
         CommandLine command = Trino.createCommandLine(console);
         CommandLine.IExecutionStrategy execute = command.getExecutionStrategy();
@@ -331,6 +337,17 @@ public final class BdCli
             ClientOptions options = console.clientOptions;
             boolean explicitCid = parsed.hasMatchedOption("--cid");
             boolean explicitCatalog = parsed.hasMatchedOption("--catalog");
+            if (workspace) {
+                boolean targetHeader = options.extraHeaders.stream().map(ExtraHeader::getHeader).anyMatch(header ->
+                        "X-Uqp-Data-Source".equalsIgnoreCase(header) || "X-Trino-Catalog".equalsIgnoreCase(header)
+                                || "X-Trino-Schema".equalsIgnoreCase(header));
+                if (explicitCid || explicitCatalog || parsed.hasMatchedOption("--schema") || targetHeader) {
+                    throw new ParameterException(command, "工作台查询不能覆盖已保存的 cid、catalog 或 schema");
+                }
+                // Send both so that moving a catalog to a different datasource cannot silently change the target.
+                options.extraHeaders.add(new ExtraHeader("X-Uqp-Data-Source", cid));
+                options.bd.readOnly = true;
+            }
             // Repeating the old CID still leaves its original catalog unknown.
             boolean sameLegacyCid = catalog == null && explicitCid
                     && options.bd.cid.map(BdHistoryStore::normalizeCid).orElse("").equals(BdHistoryStore.normalizeCid(cid));

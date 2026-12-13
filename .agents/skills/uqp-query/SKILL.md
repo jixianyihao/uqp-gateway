@@ -3,7 +3,7 @@ name: uqp-query
 description: >-
   Query Trino, Spark, MySQL, Doris, and ClickHouse data sources through the Unified Query Platform (UQP)
   gateway using bd-cli in --agent mode. Use when exploring catalogs/schemas/tables, running read-only
-  analytical SQL across engines, reusing local query history or parameterized bookmarks, reading spilled
+  analytical SQL across engines, creating or opening shared Workspace saved queries, reusing local query history or parameterized bookmarks, reading spilled
   JSONL result files, or troubleshooting UQP gateway errors (429 quota/concurrency, 403 table permission,
   SQL dialect/parser rejections).
 ---
@@ -71,14 +71,27 @@ bd-cli --agent --cid <cid> [--schema <db>] [--session-id <id>] --execute "<SQL>"
   - 优先把聚合（`COUNT` / `SUM` / `GROUP BY` / `TOP N`）下推到 SQL 重查；
   - 若确实需要逐行分析，先确认摘要的 `rowCount` 已知，`warning` 也未报告溢写上限或保存失败，再读取 `outputFile`。否则缩小查询范围或将聚合下推到 SQL。
 
-### 第 6 步：将高频参数化查询存成书签复用
+### 第 6 步　在 Workspace 交付可复用的分析
+
+用户要求创建分析、保存查询或在工作台查看时，使用当前用户的个人凭证和已配置的 `BD_CLI_WORKSPACE_URL`。先验证指标口径和结果完整性。把最终的只读查询、标题和统计口径存入工作台。日常试探、失败的查询、原始对话和结果文件不自动上传。
+
+```bash
+bd-cli save 订单状态分布 --workspace --agent --catalog tpch --schema tiny --sql 'SELECT orderstatus, count(*) AS orders FROM tpch.tiny.orders GROUP BY orderstatus' --desc '按订单状态计数，每行一笔订单'
+bd-cli workspace list --agent
+bd-cli workspace get <查询ID> --sql --agent
+bd-cli run <查询ID> --workspace --agent
+```
+
+确认保存命令成功并且 JSON 的 `target` 为 `workspace` 后，把返回的 `url` 和业务结论一起交给用户。优先按 ID 追问和复用，运行前按需获取最新定义。命令行操作不代替数据授权。遇到地址缺失、拒绝访问或写入失败时，说明查数和保存各自的结果，不要改用其他账号或悄悄退回本地。重试保持同一组参数和 `--request-id`。用户只要求临时查数时无需创建资产。
+
+### 仅保留本地书签
 ```bash
 # 从历史保存，或直接写参数化 SQL（用单引号包裹，占位符为 ${变量}，避免 shell 展开）
-bd-cli save daily_region --cid 10 --sql 'SELECT regionkey, name FROM tpch.tiny.region WHERE regionkey = ${rk}' --desc "按区域查名称"
+bd-cli save daily_region --local --cid 10 --sql 'SELECT regionkey, name FROM tpch.tiny.region WHERE regionkey = ${rk}' --desc "按区域查名称"
 
 # 先 dry-run 检查变量替换结果，再执行
-bd-cli run daily_region --var rk=1 --dry-run
-bd-cli run daily_region --var rk=1 --agent
+bd-cli run daily_region --local --var rk=1 --dry-run
+bd-cli run daily_region --local --var rk=1 --agent
 ```
 
 ---

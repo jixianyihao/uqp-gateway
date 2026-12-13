@@ -66,6 +66,31 @@ class TestBdSqlText
     }
 
     @Test
+    void workspaceParametersAreValuesOnlyWhileLocalBookmarksKeepTheirSyntax()
+    {
+        String sql = "SELECT 5-${n}, '${region}', ${n}, '${region}'";
+        assertThat(BdSqlText.bindWorkspace(sql, Map.of("n", "-2", "region", "O'Reilly")))
+                .isEqualTo("SELECT 5- -2 , 'O''Reilly',  -2 , 'O''Reilly'");
+        assertThat(BdSqlText.bindWorkspace("SELECT ${n}", Map.of("n", "+0.5"))).isEqualTo("SELECT  +0.5 ");
+        assertThat(BdSqlText.bindWorkspace("SELECT '${text}'", Map.of("text", "x".repeat(1024))))
+                .isEqualTo("SELECT '" + "x".repeat(1024) + "'");
+        for (String invalid : new String[] {"x".repeat(1025), "tab\t", "\u007f", "a;b", "--", "/*", "*/"}) {
+            assertThatThrownBy(() -> BdSqlText.bindWorkspace("SELECT '${text}'", Map.of("text", invalid)))
+                    .isInstanceOf(IllegalArgumentException.class);
+        }
+        for (String invalid : new String[] {"'text'", "part", "1e4", "2.", ".3", "1 + 2", " 1"}) {
+            assertThatThrownBy(() -> BdSqlText.bindWorkspace("SELECT ${n}", Map.of("n", invalid)))
+                    .hasMessageContaining("只允许数字");
+        }
+        assertThatThrownBy(() -> BdSqlText.bindWorkspace(sql, Map.of("n", "1"))).hasMessageContaining("region");
+        assertThatThrownBy(() -> BdSqlText.bindWorkspace("SELECT 1", Map.of("n", "1"))).hasMessageContaining("未使用");
+        assertThatThrownBy(() -> BdSqlText.bindWorkspace("SELECT ${n}" + " ".repeat(262144), Map.of("n", "1")))
+                .hasMessageContaining("过长");
+        assertThat(BdSqlText.substitute("SELECT * FROM ${table}", Map.of("table", "orders", "extra", "ignored")))
+                .isEqualTo("SELECT * FROM orders");
+    }
+
+    @Test
     void hashIgnoresWhitespaceAndTrailingSemicolons()
     {
         assertThat(BdSqlText.hash("SELECT  1\n FROM t;")).isEqualTo(BdSqlText.hash("SELECT 1 FROM t"));

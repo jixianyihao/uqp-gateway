@@ -49,6 +49,10 @@ final class FakeGateway
     volatile String errorName;
     volatile String errorMessage = "line 1:1: mismatched input";
     volatile String catalogsBody = CATALOGS;
+    volatile int workspaceStatus = 200;
+    volatile String workspaceQuery = "{}";
+    volatile String workspaceList = "{\"queries\":[]}";
+    volatile String workspaceRedirect;
     /** Pages from this one on are answered only after a DELETE arrived (or 10 s passed), like a slow backend. */
     volatile int slowFromPage = Integer.MAX_VALUE;
     final CountDownLatch deleted = new CountDownLatch(1);
@@ -105,7 +109,14 @@ final class FakeGateway
         String method = exchange.getRequestMethod();
         String path = exchange.getRequestURI().getPath();
         calls.add(new Call(method, path, headers, body));
-        if (method.equals("POST") && path.equals("/v1/statement")) {
+        if (path.startsWith("/ws/api/v1/cli/queries")) {
+            if (workspaceRedirect != null) {
+                exchange.getResponseHeaders().set("Location", workspaceRedirect);
+            }
+            boolean list = method.equals("GET") && path.equals("/ws/api/v1/cli/queries");
+            send(exchange, workspaceStatus, list ? workspaceList : workspaceQuery);
+        }
+        else if (method.equals("POST") && path.equals("/v1/statement")) {
             if (submitStatus != 200) {
                 send(exchange, submitStatus, submitBody);
             }
