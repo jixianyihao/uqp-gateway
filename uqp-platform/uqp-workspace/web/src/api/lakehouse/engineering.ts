@@ -181,6 +181,8 @@ export interface PrepStep {
 }
 
 export interface PrepFlowItem {
+  canEdit?: boolean;
+  canDelete?: boolean;
   id: string;
   tenantId: string;
   name: string;
@@ -262,7 +264,7 @@ export const engineeringApi = {
   createPrepFlow: (body: Record<string, unknown>) => lhRequest<PrepFlowItem>('POST', '/ws/api/v1/prep-flows', body),
   updatePrepFlow: (id: string, body: Record<string, unknown>) => lhRequest<PrepFlowItem>('PUT', `/ws/api/v1/prep-flows/${enc(id)}`, body),
   deletePrepFlow: (id: string) => lhRequest<void>('DELETE', `/ws/api/v1/prep-flows/${enc(id)}`),
-  compilePrepFlow: (body: Record<string, unknown>) => lhRequest<{ compiledSql: string }>('POST', '/ws/api/v1/prep-flows/compile', body),
+  compilePrepFlow: (body: Record<string, unknown>) => lhRequest<{ compiledSql: string; purpose?: 'PREVIEW' | 'JOB' }>('POST', '/ws/api/v1/prep-flows/compile', body),
   previewPrepFlow: (body: Record<string, unknown>) =>
     lhRequest<{ compiledSql: string; execution: Record<string, unknown> }>('POST', '/ws/api/v1/prep-flows/preview', body),
 

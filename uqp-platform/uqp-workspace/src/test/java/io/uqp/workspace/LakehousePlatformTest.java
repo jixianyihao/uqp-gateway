@@ -5,6 +5,7 @@ import io.uqp.workspace.auth.WorkspaceAuth;
 import io.uqp.workspace.domain.analytics.AnalyticsService;
 import io.uqp.workspace.support.OutboundUrlGuard;
 import io.uqp.workspace.support.PrepSqlCompiler;
+import io.uqp.workspace.support.PrepSqlCompiler.Purpose;
 import io.uqp.workspace.support.SqlSafetyGuard;
 import org.junit.jupiter.api.Test;
 
@@ -42,6 +43,55 @@ class LakehousePlatformTest
         assertTrue(sql.contains("ORDER BY sum_k DESC"));
         assertTrue(sql.contains("LIMIT 10"));
         assertTrue(SqlSafetyGuard.isReadOnlySql(sql));
+    }
+
+    @Test
+    void prepJobRetainsUserLimitsWhilePreviewCapsTheFinalResult() throws Exception
+    {
+        var flow = WorkspaceJson.MAPPER.readTree("""
+                {"sourceEngine":"TRINO","sourceCatalog":"datalake","sourceSchema":"device","sourceTable":"activation",
+                 "steps":[{"type":"SORT","column":"devices","direction":"DESC"},{"type":"LIMIT","limit":1000},
+                          {"type":"FILTER","column":"devices","operator":">","value":"5"}]}
+                """);
+        String job = PrepSqlCompiler.compile(flow, Purpose.JOB);
+        String preview = PrepSqlCompiler.compile(flow, Purpose.PREVIEW);
+        assertEquals(job + "\nLIMIT 200", preview);
+        assertTrue(job.contains("ORDER BY devices DESC\n  LIMIT 1000"), job);
+        assertTrue(job.indexOf("LIMIT 1000") < job.indexOf("WHERE devices > 5"));
+        assertTrue(job.endsWith("ORDER BY devices DESC"));
+        assertTrue(SqlSafetyGuard.isReadOnlySql(job));
+        for (int explicit : new int[] {10, 200, 1000, 25000}) {
+            var steps = WorkspaceJson.MAPPER.createArrayNode();
+            steps.addObject().put("type", "LIMIT").put("limit", explicit);
+            var sql = PrepSqlCompiler.compile("TRINO", "datalake", "device", "activation", steps, Purpose.JOB);
+            assertTrue(sql.contains("LIMIT " + explicit + "\n"), sql);
+            assertEquals(sql + "\nLIMIT 200", PrepSqlCompiler.compile("TRINO", "datalake", "device", "activation", steps));
+        }
+        assertEquals("SELECT *\nFROM datalake.device.activation",
+                PrepSqlCompiler.compile("SPARK", "datalake", "device", "activation", null, Purpose.JOB));
+        assertEquals("SELECT *\nFROM datalake.device.activation\nLIMIT 200",
+                PrepSqlCompiler.compile("TRINO", "datalake", "device", "activation", null));
+    }
+
+    @Test
+    void prepJobRejectsInvalidStepsAndDerivedQueries() throws Exception
+    {
+        for (String step : new String[] {
+                "{\"type\":\"DERIVE\",\"alias\":\"x\",\"expression\":\"(SELECT 1)\"}",
+                "{\"type\":\"DERIVE\",\"alias\":\"x\",\"expression\":\"1) AS other, (2\"}",
+                "{\"type\":\"DERIVE\",\"alias\":\"x\",\"expression\":\"?\"}",
+                "{\"type\":\"SELECT_COLS\",\"columns\":[]}",
+                "{\"type\":\"LIMIT\",\"limit\":-1}", "{\"type\":\"LIMIT\",\"limit\":1.5}",
+                "{\"type\":\"SORT\",\"column\":\"id\",\"direction\":\"invalid\"}"}) {
+            JsonNode steps = WorkspaceJson.MAPPER.readTree("[" + step + "]");
+            assertThrows(WorkspaceApiException.class, () ->
+                    PrepSqlCompiler.compile("TRINO", "datalake", "device", "activation", steps, Purpose.JOB), step);
+        }
+        var filter = WorkspaceJson.MAPPER.readTree("""
+                [{"type":"FILTER","column":"channel","operator":"CONTAINS","value":"AA_10%'"}]
+                """);
+        assertTrue(PrepSqlCompiler.compile("TRINO", "datalake", "device", "activation", filter, Purpose.JOB)
+                .contains("LIKE '%AA!_10!%''%' ESCAPE '!'"));
     }
 
     @Test

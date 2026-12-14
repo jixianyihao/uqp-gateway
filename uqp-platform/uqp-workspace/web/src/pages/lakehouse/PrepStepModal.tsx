@@ -14,109 +14,135 @@ export const PREP_STEP_LABELS: Record<PrepStep['type'], string> = {
 export interface PrepStepModalProps {
   open: boolean;
   columns: string[];
+  initialStep?: PrepStep;
   onClose: () => void;
   onAdd: (step: PrepStep) => void;
 }
 
-export const PrepStepModal: React.FC<PrepStepModalProps> = ({ open, columns, onClose, onAdd }) => {
-  const [stepType, setStepType] = useState<PrepStep['type']>('FILTER');
-  const [stepCol, setStepCol] = useState('');
-  const [stepOp, setStepOp] = useState('>');
-  const [stepVal, setStepVal] = useState('0');
-  const [stepAlias, setStepAlias] = useState('derived_col');
-  const [stepExpr, setStepExpr] = useState('');
-  const [stepGroupBy, setStepGroupBy] = useState('');
-  const [stepAggFunc, setStepAggFunc] = useState('COUNT');
-  const [stepAggCol, setStepAggCol] = useState('*');
-  const [stepAggAlias, setStepAggAlias] = useState('cnt');
-  const [stepDir, setStepDir] = useState<'ASC' | 'DESC'>('DESC');
-  const [stepLimit, setStepLimit] = useState('50');
-  const [stepSelectCols, setStepSelectCols] = useState('');
+export function prepStepForm(step: PrepStep = { type: 'FILTER' }) {
+  return {
+    id: step.id,
+    type: step.type,
+    columns: (step.columns ?? []).join(', '),
+    column: step.column ?? '',
+    operator: step.operator ?? '=',
+    value: step.value ?? '',
+    alias: step.alias ?? '',
+    expression: step.expression ?? '',
+    groupBy: (step.groupBy ?? []).join(', '),
+    metrics: step.metrics?.length ? step.metrics.map((metric) => ({ ...metric }))
+      : [{ func: 'COUNT', column: '*', alias: 'row_count' }],
+    direction: step.direction ?? 'DESC' as const,
+    limit: String(step.limit ?? ''),
+  };
+}
 
+type StepForm = ReturnType<typeof prepStepForm>;
+const names = (text: string) => text.split(/[,，]/).map((s) => s.trim()).filter(Boolean);
+const unary = (operator: string) => operator === 'IS_NULL' || operator === 'NOT_NULL';
+
+export function prepStepValue(form: StepForm): PrepStep {
+  const { type, operator } = form;
+  const identity = form.id ? { id: form.id } : {};
+  switch (type) {
+    case 'SELECT_COLS':
+      return { ...identity, type, columns: names(form.columns) };
+    case 'FILTER':
+      return { ...identity, type, column: form.column.trim(), operator, ...(unary(operator) ? {} : { value: form.value }) };
+    case 'DERIVE':
+      return { ...identity, type, alias: form.alias.trim(), expression: form.expression.trim() };
+    case 'AGGREGATE':
+      return {
+        ...identity, type, groupBy: names(form.groupBy),
+        metrics: form.metrics.map(({ func, column, alias }) => ({ func, column: column.trim(), alias: alias.trim() })),
+      };
+    case 'SORT':
+      return { ...identity, type, column: form.column.trim(), direction: form.direction };
+    case 'LIMIT':
+      return { ...identity, type, limit: Number(form.limit) };
+  }
+}
+
+export function prepStepError(step: PrepStep): string | null {
+  switch (step.type) {
+    case 'SELECT_COLS':
+      return step.columns?.length ? null : '请至少填写一个保留字段';
+    case 'FILTER':
+    case 'SORT':
+      return step.column ? null : '请填写字段名';
+    case 'DERIVE':
+      return step.alias && step.expression ? null : '请填写新列别名和计算表达式';
+    case 'AGGREGATE':
+      if (step.metrics?.some((m) => !m.column || (m.func !== 'COUNT' && m.column === '*'))) {
+        return '请填写聚合字段，仅 COUNT 支持 *';
+      }
+      return step.metrics?.every((m) => m.alias) ? null : '请填写输出指标别名';
+    case 'LIMIT':
+      return step.limit && Number.isInteger(step.limit) && step.limit >= 1 && step.limit <= 2147483647
+        ? null : '请输入 1 到 2147483647 之间的整数';
+  }
+}
+
+export const PrepStepModal: React.FC<PrepStepModalProps> = (props) =>
+  props.open ? <StepEditor {...props} /> : null;
+
+function StepEditor({ columns, initialStep, onClose, onAdd }: PrepStepModalProps) {
+  const [form, setForm] = useState(() => prepStepForm(initialStep));
+  const change = (patch: Partial<StepForm>) => setForm((prev) => ({ ...prev, ...patch }));
+  const metricChange = (index: number, patch: Partial<StepForm['metrics'][number]>) =>
+    change({ metrics: form.metrics.map((m, i) => i === index ? { ...m, ...patch } : m) });
+  const step = prepStepValue(form);
+  const error = prepStepError(step);
   const submit = () => {
-    let step: PrepStep;
-    switch (stepType) {
-      case 'SELECT_COLS':
-        step = {
-          type: 'SELECT_COLS',
-          columns: stepSelectCols
-            .split(/[,，]/)
-            .map((s) => s.trim())
-            .filter(Boolean),
-        };
-        break;
-      case 'FILTER':
-        step = { type: 'FILTER', column: stepCol.trim() || columns[0] || '', operator: stepOp, value: stepVal };
-        break;
-      case 'DERIVE':
-        step = { type: 'DERIVE', alias: stepAlias.trim(), expression: stepExpr.trim() };
-        break;
-      case 'AGGREGATE':
-        step = {
-          type: 'AGGREGATE',
-          groupBy: stepGroupBy
-            .split(/[,，]/)
-            .map((s) => s.trim())
-            .filter(Boolean),
-          metrics: [{ func: stepAggFunc, column: stepAggCol.trim() || '*', alias: stepAggAlias.trim() || 'metric_val' }],
-        };
-        break;
-      case 'SORT':
-        step = { type: 'SORT', column: stepCol.trim() || columns[0] || '', direction: stepDir };
-        break;
-      case 'LIMIT':
-        step = { type: 'LIMIT', limit: Number(stepLimit) || 50 };
-        break;
-    }
+    if (error) return;
     onAdd(step);
     onClose();
   };
 
   return (
     <Modal
-      open={open}
+      open
       onClose={onClose}
-      title="添加数据准备步骤"
+      title={initialStep ? '编辑数据准备步骤' : '添加数据准备步骤'}
       footer={
         <>
           <Button onClick={onClose}>取消</Button>
-          <Button variant="primary" onClick={submit}>
-            添加步骤
+          <Button variant="primary" disabled={!!error} onClick={submit}>
+            {initialStep ? '更新步骤' : '添加步骤'}
           </Button>
         </>
       }
     >
       <div className="db-form-stack">
-        <Field label="步骤类型">
+        <Field label="步骤类型" hint={columns.length && form.type !== 'LIMIT' ? `可用列：${columns.join(', ')}` : undefined}>
           <Select
             aria-label="步骤类型"
-            value={stepType}
-            options={(Object.keys(PREP_STEP_LABELS) as PrepStep['type'][]).map((k) => ({
-              value: k,
-              label: PREP_STEP_LABELS[k],
+            value={form.type}
+            options={(Object.keys(PREP_STEP_LABELS) as PrepStep['type'][]).map((value) => ({
+              value, label: PREP_STEP_LABELS[value],
             }))}
-            onChange={(v) => setStepType(v as PrepStep['type'])}
+            onChange={(value) => setForm(prepStepForm(initialStep?.type === value
+              ? initialStep
+              : { id: initialStep?.id, type: value as PrepStep['type'] }))}
           />
         </Field>
-        {stepType === 'SELECT_COLS' ? (
-          <Field label="保留字段列表（逗号分隔）" hint={columns.length ? `可用列：${columns.join(', ')}` : undefined}>
-            <Input
-              value={stepSelectCols}
-              placeholder="orderkey, orderpriority, totalprice"
-              onChange={(e) => setStepSelectCols(e.target.value)}
-            />
+        {form.type === 'SELECT_COLS' && (
+          <Field label="保留字段列表（逗号分隔）" required>
+            <Input aria-label="保留字段" value={form.columns} placeholder="model, os_version, unlock_success"
+              onChange={(e) => change({ columns: e.target.value })} />
           </Field>
-        ) : null}
-        {stepType === 'FILTER' ? (
+        )}
+        {form.type === 'FILTER' && (
           <>
-            <Field label="筛选字段" hint={columns.length ? `可用列：${columns.join(', ')}` : undefined}>
-              <Input value={stepCol} placeholder={columns[0] || 'totalprice'} onChange={(e) => setStepCol(e.target.value)} />
+            <Field label="筛选字段" required>
+              <Input aria-label="筛选字段" value={form.column} placeholder={columns[0] || 'model'}
+                onChange={(e) => change({ column: e.target.value })} />
             </Field>
             <div className="db-form-grid">
               <Field label="运算符">
                 <Select
                   aria-label="筛选运算符"
-                  value={stepOp}
+                  value={form.operator}
                   options={[
                     { value: '=', label: '等于 (=)' },
                     { value: '!=', label: '不等于 (!=)' },
@@ -128,76 +154,87 @@ export const PrepStepModal: React.FC<PrepStepModalProps> = ({ open, columns, onC
                     { value: 'NOT_NULL', label: '非空 (IS NOT NULL)' },
                     { value: 'IS_NULL', label: '为空 (IS NULL)' },
                   ]}
-                  onChange={setStepOp}
+                  onChange={(operator) => change({ operator })}
                 />
               </Field>
-              <Field label="比较值">
-                <Input value={stepVal} onChange={(e) => setStepVal(e.target.value)} />
-              </Field>
+              {!unary(form.operator) && (
+                <Field label="比较值">
+                  <Input aria-label="比较值" value={form.value} onChange={(e) => change({ value: e.target.value })} />
+                </Field>
+              )}
             </div>
           </>
-        ) : null}
-        {stepType === 'DERIVE' ? (
+        )}
+        {form.type === 'DERIVE' && (
           <>
-            <Field label="新列别名">
-              <Input value={stepAlias} placeholder="price_k" onChange={(e) => setStepAlias(e.target.value)} />
+            <Field label="新列别名" required>
+              <Input aria-label="新列别名" value={form.alias} placeholder="unlock_rate"
+                onChange={(e) => change({ alias: e.target.value })} />
             </Field>
-            <Field label="SQL 计算表达式">
-              <Input
-                value={stepExpr}
-                placeholder="ROUND(totalprice / 1000.0, 2)"
-                onChange={(e) => setStepExpr(e.target.value)}
-              />
+            <Field label="SQL 计算表达式" required>
+              <Input aria-label="SQL 计算表达式" value={form.expression}
+                placeholder="100.0 * successes / NULLIF(attempts, 0)"
+                onChange={(e) => change({ expression: e.target.value })} />
             </Field>
           </>
-        ) : null}
-        {stepType === 'AGGREGATE' ? (
+        )}
+        {form.type === 'AGGREGATE' && (
           <>
             <Field label="分组字段（逗号分隔，可留空）">
-              <Input value={stepGroupBy} placeholder="orderpriority" onChange={(e) => setStepGroupBy(e.target.value)} />
+              <Input aria-label="分组字段" value={form.groupBy} placeholder="model, os_version"
+                onChange={(e) => change({ groupBy: e.target.value })} />
             </Field>
-            <div className="db-form-grid">
-              <Field label="聚合函数">
-                <Select
-                  aria-label="聚合函数"
-                  value={stepAggFunc}
-                  options={['COUNT', 'SUM', 'AVG', 'MIN', 'MAX', 'COUNT_DISTINCT'].map((f) => ({ value: f, label: f }))}
-                  onChange={setStepAggFunc}
-                />
-              </Field>
-              <Field label="聚合字段（COUNT 可填 *）">
-                <Input value={stepAggCol} onChange={(e) => setStepAggCol(e.target.value)} />
-              </Field>
-            </div>
-            <Field label="输出指标别名">
-              <Input value={stepAggAlias} onChange={(e) => setStepAggAlias(e.target.value)} />
-            </Field>
+            {form.metrics.map((metric, index) => (
+              <React.Fragment key={index}>
+                <div className="db-form-grid">
+                  <Field label="聚合函数">
+                    <Select
+                      aria-label="聚合函数"
+                      value={metric.func}
+                      options={['COUNT', 'SUM', 'AVG', 'MIN', 'MAX', 'COUNT_DISTINCT'].map((f) => ({ value: f, label: f }))}
+                      onChange={(func) => metricChange(index, { func })}
+                    />
+                  </Field>
+                  <Field label="聚合字段（COUNT 可填 *）" required>
+                    <Input aria-label="聚合字段" value={metric.column}
+                      onChange={(e) => metricChange(index, { column: e.target.value })} />
+                  </Field>
+                </div>
+                <Field label="输出指标别名" required>
+                  <Input aria-label="输出指标别名" value={metric.alias}
+                    onChange={(e) => metricChange(index, { alias: e.target.value })} />
+                </Field>
+              </React.Fragment>
+            ))}
           </>
-        ) : null}
-        {stepType === 'SORT' ? (
+        )}
+        {form.type === 'SORT' && (
           <div className="db-form-grid">
-            <Field label="排序字段">
-              <Input value={stepCol} placeholder="totalprice" onChange={(e) => setStepCol(e.target.value)} />
+            <Field label="排序字段" required>
+              <Input aria-label="排序字段" value={form.column} placeholder={columns[0] || 'unlock_rate'}
+                onChange={(e) => change({ column: e.target.value })} />
             </Field>
             <Field label="排序方向">
               <Select
                 aria-label="排序方向"
-                value={stepDir}
+                value={form.direction}
                 options={[
                   { value: 'DESC', label: '降序 (DESC)' },
                   { value: 'ASC', label: '升序 (ASC)' },
                 ]}
-                onChange={(v) => setStepDir(v as 'ASC' | 'DESC')}
+                onChange={(direction) => change({ direction: direction as 'ASC' | 'DESC' })}
               />
             </Field>
           </div>
-        ) : null}
-        {stepType === 'LIMIT' ? (
-          <Field label="最大返回行数">
-            <Input type="number" value={stepLimit} onChange={(e) => setStepLimit(e.target.value)} />
+        )}
+        {form.type === 'LIMIT' && (
+          <Field label="最大返回行数" required hint="显式行数限制会影响后续步骤和正式作业。">
+            <Input aria-label="最大返回行数" type="number" min={1} max={2147483647} step={1} value={form.limit}
+              onChange={(e) => change({ limit: e.target.value })} />
           </Field>
-        ) : null}
+        )}
+        {error && <div className="db-field__error" aria-live="polite">{error}</div>}
       </div>
     </Modal>
   );
-};
+}

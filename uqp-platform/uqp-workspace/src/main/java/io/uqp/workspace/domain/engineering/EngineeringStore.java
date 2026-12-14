@@ -9,6 +9,7 @@ import io.uqp.workspace.domain.governance.EtlRelease;
 import io.uqp.workspace.store.WorkspaceStore;
 import io.uqp.workspace.support.JobAccess;
 import io.uqp.workspace.support.JobAccess.Action;
+import io.uqp.workspace.support.PrepSqlCompiler;
 import io.uqp.workspace.support.ResourceAclService;
 import io.uqp.workspace.support.RouteSupport;
 import org.jdbi.v3.core.Handle;
@@ -17,6 +18,7 @@ import org.jdbi.v3.core.Jdbi;
 import java.time.Instant;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.function.ToIntFunction;
@@ -398,8 +400,15 @@ public final class EngineeringStore
     public Map<String, Object> requirePrepFlow(AuthenticatedUser user, String id, String permission)
     {
         Map<String, Object> flow = getPrepFlow(user.tenant(), id);
+        if ("VIEWER".equals(permission)) return visiblePrepFlow(user, flow);
         acl.requireAccess(user, "prep_flow", id, permission);
         return flow;
+    }
+
+    private Map<String, Object> visiblePrepFlow(AuthenticatedUser user, Map<String, Object> flow)
+    {
+        return acl.visible(user, "prep_flow", List.of(flow)).stream().findFirst()
+                .orElseThrow(() -> WorkspaceApiException.notFound("数据准备流不存在或不可见"));
     }
 
     public Map<String, Object> getPrepFlow(String tenant, String id)
@@ -409,9 +418,31 @@ public final class EngineeringStore
                 .orElseThrow(() -> WorkspaceApiException.notFound("数据准备流不存在或不属于当前租户")));
     }
 
-    public Map<String, Object> createPrepFlow(String tenant, String owner, JsonNode body, String compiledSql)
+    private static String savedPrepSql(JsonNode patch, Map<String, Object> previous)
     {
+        var fields = List.of("sourceCid", "sourceEngine", "sourceCatalog", "sourceSchema", "sourceTable", "steps");
+        // null leaves the previous preview alone for metadata-only patches. Empty clears it.
+        if (!previous.isEmpty() && fields.stream().noneMatch(patch::has)) return null;
+        var merged = WorkspaceJson.MAPPER.createObjectNode();
+        for (String field : fields) {
+            merged.set(field, patch.has(field) ? patch.get(field) : WorkspaceJson.MAPPER.valueToTree(previous.get(field)));
+        }
+        if (merged.hasNonNull("steps") && !merged.get("steps").isArray()) {
+            throw WorkspaceApiException.badRequest("INVALID_PREP_STEP", "数据准备步骤必须是数组");
+        }
+        if (merged.path("sourceTable").asText("").isBlank() || merged.path("sourceCid").asText("").isBlank()
+                || (!merged.path("sourceCatalog").asText("").isBlank() && merged.path("sourceSchema").asText("").isBlank())) {
+            return "";
+        }
+        return PrepSqlCompiler.compile(merged, PrepSqlCompiler.Purpose.PREVIEW);
+    }
+
+    public Map<String, Object> createPrepFlow(AuthenticatedUser user, JsonNode body)
+    {
+        String tenant = user.tenant();
+        String owner = user.account();
         String name = requireName(body.path("name").asText(""), "数据准备流名称");
+        String compiledSql = savedPrepSql(body, Map.of());
         String id = newId("prep");
         Instant now = Instant.now();
         jdbi.useHandle(h -> h.createUpdate("""
@@ -426,27 +457,27 @@ public final class EngineeringStore
                 .bind("dep", body.path("deprecated").asBoolean(false))
                 .bind("fav", body.path("favorite").asBoolean(false))
                 .bind("cid", body.path("sourceCid").asText(""))
-                .bind("eng", nonBlank(body.path("sourceEngine").asText(""), "TRINO").toUpperCase())
+                .bind("eng", nonBlank(body.path("sourceEngine").asText(""), "TRINO").toUpperCase(Locale.ROOT))
                 .bind("cat", body.path("sourceCatalog").asText(""))
                 .bind("sch", body.path("sourceSchema").asText(""))
                 .bind("tbl", body.path("sourceTable").asText(""))
                 .bind("steps", toJsonArray(body.get("steps")))
                 .bind("sql", nonNull(compiledSql)).bind("now", ts(now)).execute());
-        return getPrepFlow(tenant, id);
+        return visiblePrepFlow(user, getPrepFlow(tenant, id));
     }
 
-    public Map<String, Object> updatePrepFlow(AuthenticatedUser user, String id, JsonNode body, String compiledSql)
+    public Map<String, Object> updatePrepFlow(AuthenticatedUser user, String id, JsonNode body)
     {
-        requirePrepFlow(user, id, "EDITOR");
-        return updatePrepFlow(user.tenant(), id, body, compiledSql);
-    }
-
-    public Map<String, Object> updatePrepFlow(String tenant, String id, JsonNode body, String compiledSql)
-    {
-        Instant now = Instant.now();
-        jdbi.useHandle(h -> {
-            requireExists(h, "ws_prep_flow", id, tenant, "数据准备流不存在或不属于当前租户");
-            h.createUpdate("""
+        acl.requireAccess(user, "prep_flow", id, "EDITOR");
+        String tenant = user.tenant();
+        return jdbi.inTransaction(h -> {
+            // Merge a partial source/step edit against the locked definition. A concurrent
+            // update cannot leave the persisted SQL describing a different source or pipeline.
+            var current = h.createQuery("SELECT * FROM ws_prep_flow WHERE id=:id AND tenant=:t FOR UPDATE")
+                    .bind("id", id).bind("t", tenant).mapToMap().findOne().map(EngineeringStore::prepFlowRow)
+                    .orElseThrow(() -> WorkspaceApiException.notFound("数据准备流不存在或不属于当前租户"));
+            String compiledSql = savedPrepSql(body, current);
+            var updated = h.createQuery("""
                             UPDATE ws_prep_flow SET
                               name = COALESCE(:name, name),
                               description = COALESCE(:desc, description),
@@ -463,6 +494,7 @@ public final class EngineeringStore
                               compiled_sql = COALESCE(:sql, compiled_sql),
                               updated_at = :now
                             WHERE id = :id AND tenant = :t
+                            RETURNING *
                             """)
                     .bind("name", body.has("name") ? requireName(body.path("name").asText(""), "数据准备流名称") : null)
                     .bind("desc", body.has("description") ? body.path("description").asText("") : null)
@@ -471,15 +503,16 @@ public final class EngineeringStore
                     .bind("dep", body.has("deprecated") ? body.path("deprecated").asBoolean() : null)
                     .bind("fav", body.has("favorite") ? body.path("favorite").asBoolean() : null)
                     .bind("cid", body.has("sourceCid") ? body.path("sourceCid").asText("") : null)
-                    .bind("eng", body.has("sourceEngine") ? body.path("sourceEngine").asText("TRINO").toUpperCase() : null)
+                    .bind("eng", body.has("sourceEngine") ? nonBlank(body.path("sourceEngine").asText(""), "TRINO").toUpperCase(Locale.ROOT) : null)
                     .bind("cat", body.has("sourceCatalog") ? body.path("sourceCatalog").asText("") : null)
                     .bind("sch", body.has("sourceSchema") ? body.path("sourceSchema").asText("") : null)
                     .bind("tbl", body.has("sourceTable") ? body.path("sourceTable").asText("") : null)
                     .bind("steps", body.has("steps") ? toJsonArray(body.get("steps")) : null)
                     .bind("sql", compiledSql)
-                    .bind("now", ts(now)).bind("id", id).bind("t", tenant).execute();
+                    .bind("now", ts(Instant.now())).bind("id", id).bind("t", tenant)
+                    .mapToMap().map(EngineeringStore::prepFlowRow).one();
+            return visiblePrepFlow(user, updated);
         });
-        return getPrepFlow(tenant, id);
     }
 
     public void deletePrepFlow(AuthenticatedUser user, String id)

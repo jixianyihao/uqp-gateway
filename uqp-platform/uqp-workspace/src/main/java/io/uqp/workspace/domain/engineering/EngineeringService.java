@@ -501,11 +501,13 @@ public final class EngineeringService
         if (cid.isEmpty() || table.isEmpty()) {
             throw WorkspaceApiException.badRequest("INVALID_PREP_SOURCE", "请选择真实数据源与目标数据表");
         }
-        String compiledSql = PrepSqlCompiler.compile(engine, catalog, schema, table, body.get("steps"));
+        // The preview endpoint never executes caller SQL or opts into unbounded job compilation.
+        PrepSqlCompiler.purpose(body);
+        String compiledSql = PrepSqlCompiler.compile(body, PrepSqlCompiler.Purpose.PREVIEW);
         String ssoToken = auth.requireUserSsoToken(user);
         ExecutionSession exec = bridge.executeSync(
                 user.tenant(), user.account(), ssoToken, clientIp, user.identity().dedicatedEndpoint(),
-                null, "可视化数据准备预览:" + table, cid, engine, catalog, schema, compiledSql, true, 200, 30_000L);
+                null, "可视化数据准备预览:" + table, cid, engine, catalog, schema, compiledSql, true, PrepSqlCompiler.PREVIEW_ROWS, 30_000L);
         return Map.of("compiledSql", compiledSql, "execution", exec.toView());
     }
 

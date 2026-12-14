@@ -1,23 +1,130 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { engineeringApi, type PrepFlowItem } from '../api/lakehouse/engineering';
-import { Button, EmptyState, Field, Input, Modal, SearchInput, Spinner, Tag, toast } from '../components';
+import type { DatasourceEntry } from '../api/WorkspaceBackend';
+import { Button, EmptyState, Field, Input, Modal, SearchInput, Select, Spinner, Tag, toast } from '../components';
 import { formatDateTime } from '../lib/format';
 import { useAppStore } from '../store/appStore';
 import { PrepWorkbench } from './lakehouse/PrepWorkbench';
 import {
   CertificationBadges,
-  DatasourcePicker,
   FavoriteStarButton,
   FilterChip,
   KpiStrip,
   safeErrMsg,
-  useDefaultDatasource,
 } from './lakehouse/shared';
 
+const sourceKey = (ds: DatasourceEntry) => JSON.stringify([ds.cid, ds.engine, ds.catalog]);
+
+export function newPrepForm(sources: DatasourceEntry[]) {
+  const lakes = sources.filter((ds) => ds.catalog.toLowerCase() === 'datalake');
+  const preferred = lakes.find((ds) => ds.engine === 'TRINO') ?? lakes[0] ?? sources[0];
+  return { name: '', description: '', sourceKey: preferred ? sourceKey(preferred) : '', schema: '', table: '' };
+}
+
+type PrepForm = ReturnType<typeof newPrepForm>;
+
+export function selectPrepSource(form: PrepForm, key: string): PrepForm {
+  return key === form.sourceKey ? form : { ...form, sourceKey: key, schema: '', table: '' };
+}
+
+export function prepFlowBody(form: PrepForm, sources: DatasourceEntry[]) {
+  const source = sources.find((ds) => sourceKey(ds) === form.sourceKey);
+  const name = form.name.trim();
+  const sourceSchema = form.schema.trim();
+  const sourceTable = form.table.trim();
+  if (!source?.cid || !name || !sourceSchema || !sourceTable || sourceSchema.includes('.') || sourceTable.includes('.')) {
+    return null;
+  }
+  return {
+    name, description: form.description.trim(),
+    sourceCid: source.cid, sourceEngine: source.engine, sourceCatalog: source.catalog,
+    sourceSchema, sourceTable, steps: [],
+  };
+}
+
+function CreatePrepModal({ onClose, onCreated }: {
+  onClose: () => void;
+  onCreated: (flow: PrepFlowItem) => void;
+}) {
+  const sources = useAppStore((s) => s.datasources);
+  const [form, setForm] = useState(() => newPrepForm(sources));
+  const [creating, setCreating] = useState(false);
+  const source = sources.find((ds) => sourceKey(ds) === form.sourceKey);
+  const body = prepFlowBody(form, sources);
+  const path = [source?.catalog, form.schema.trim() || 'ods', form.table.trim() || 'device_activation'].filter(Boolean).join('.');
+  const create = async () => {
+    if (!body || creating) return;
+    setCreating(true);
+    try {
+      const created = await engineeringApi.createPrepFlow(body);
+      toast.success('已创建可视化数据准备流', created.name);
+      onCreated(created);
+    } catch (err) {
+      toast.error('创建失败', safeErrMsg(err));
+      setCreating(false);
+    }
+  };
+
+  return (
+    <Modal
+      open
+      onClose={() => { if (!creating) onClose(); }}
+      title="新建可视化数据准备流"
+      footer={
+        <>
+          <Button disabled={creating} onClick={onClose}>取消</Button>
+          <Button variant="primary" disabled={!body} loading={creating} onClick={() => void create()}>
+            创建并编排
+          </Button>
+        </>
+      }
+    >
+      <div className="db-form-stack">
+        <Field label="流程名称" required>
+          <Input aria-label="流程名称" disabled={creating} value={form.name} placeholder="终端每日激活量"
+            onChange={(e) => setForm({ ...form, name: e.target.value })} />
+        </Field>
+        <Field label="描述">
+          <Input aria-label="流程描述" disabled={creating} value={form.description} placeholder="清洗目标与输出说明"
+            onChange={(e) => setForm({ ...form, description: e.target.value })} />
+        </Field>
+        <Field label="数据源" required error={!source && (sources.length ? '请重新选择可用的数据源' : '当前租户暂无可用数据源')}>
+          <Select
+            aria-label="数据源"
+            disabled={creating || !sources.length}
+            value={source ? form.sourceKey : ''}
+            placeholder="选择数据源"
+            options={sources.map((ds) => ({
+              value: sourceKey(ds), label: `[${ds.engine}] ${ds.name} · ${ds.catalog} · ${ds.cid}`,
+            }))}
+            onChange={(key) => setForm(selectPrepSource(form, key))}
+          />
+        </Field>
+        <div className="db-form-grid">
+          <Field label="源 Schema" required error={form.schema.includes('.') && '请单独填写 Schema 名称'}>
+            <Input aria-label="源 Schema" disabled={creating || !source} value={form.schema} placeholder="ods"
+              onChange={(e) => setForm({ ...form, schema: e.target.value })} />
+          </Field>
+          <Field label="源表名" required error={form.table.includes('.') && '请单独填写表名'}>
+            <Input aria-label="源表名" disabled={creating || !source} value={form.table} placeholder="device_activation"
+              onChange={(e) => setForm({ ...form, table: e.target.value })} />
+          </Field>
+        </div>
+        {source && <div className="db-field__hint">{body ? '源表' : '表名示例'} <code>{path}</code></div>}
+      </div>
+    </Modal>
+  );
+}
+
 export const VisualDataPrepPage: React.FC = () => {
+  const tenant = useAppStore((s) => s.tenantId);
+  const account = useAppStore((s) => s.userAccount);
+  return <PrepFlowList key={JSON.stringify([tenant, account])} />;
+};
+
+function PrepFlowList() {
   const navParams = useAppStore((s) => s.navParams);
   const setNavParam = useAppStore((s) => s.setNavParam);
-  const defaultDs = useDefaultDatasource();
 
   const [flows, setFlows] = useState<PrepFlowItem[]>([]);
   const [loading, setLoading] = useState(true);
@@ -26,58 +133,35 @@ export const VisualDataPrepPage: React.FC = () => {
   const [editing, setEditing] = useState<PrepFlowItem | null>(null);
 
   const [createOpen, setCreateOpen] = useState(false);
-  const [newName, setNewName] = useState('');
-  const [newDesc, setNewDesc] = useState('');
-  const [newDs, setNewDs] = useState(defaultDs);
-  const [newSchema, setNewSchema] = useState('tiny');
-  const [newTable, setNewTable] = useState('orders');
 
+  const latestRequest = useRef<symbol | null>(null);
   const loadList = useCallback(async () => {
+    const request = Symbol();
+    latestRequest.current = request;
     setLoading(true);
     try {
-      setFlows(await engineeringApi.listPrepFlows());
+      const items = await engineeringApi.listPrepFlows();
+      if (request === latestRequest.current) setFlows(items);
     } catch (err) {
+      if (request !== latestRequest.current) return;
+      setFlows([]);
       toast.error('加载数据准备流失败', safeErrMsg(err));
     } finally {
-      setLoading(false);
+      if (request === latestRequest.current) setLoading(false);
     }
   }, []);
 
   useEffect(() => {
     void loadList();
+    return () => { latestRequest.current = null; };
   }, [loadList]);
 
   useEffect(() => {
     if (navParams.filter === 'create') {
-      setNewDs(defaultDs);
       setCreateOpen(true);
       setNavParam('filter', undefined);
     }
-  }, [navParams.filter, defaultDs, setNavParam]);
-
-  const createFlow = async () => {
-    if (!newName.trim()) return;
-    try {
-      const created = await engineeringApi.createPrepFlow({
-        name: newName.trim(),
-        description: newDesc.trim(),
-        sourceCid: newDs.cid,
-        sourceEngine: newDs.engine,
-        sourceCatalog: newDs.catalog,
-        sourceSchema: newSchema.trim(),
-        sourceTable: newTable.trim(),
-        steps: [{ type: 'LIMIT', limit: 50 }],
-      });
-      setCreateOpen(false);
-      setNewName('');
-      setNewDesc('');
-      toast.success('已创建可视化数据准备流', created.name);
-      await loadList();
-      setEditing(created);
-    } catch (err) {
-      toast.error('创建失败', safeErrMsg(err));
-    }
-  };
+  }, [navParams.filter, setNavParam]);
 
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -88,15 +172,29 @@ export const VisualDataPrepPage: React.FC = () => {
     });
   }, [flows, search, onlyFavorite]);
 
+  const createModal = createOpen && (
+    <CreatePrepModal
+      onClose={() => setCreateOpen(false)}
+      onCreated={(flow) => {
+        setCreateOpen(false);
+        setEditing(flow);
+      }}
+    />
+  );
+
   if (editing) {
     return (
-      <PrepWorkbench
-        initialFlow={editing}
-        onBack={() => {
-          setEditing(null);
-          void loadList();
-        }}
-      />
+      <>
+        <PrepWorkbench
+          key={editing.id}
+          initialFlow={editing}
+          onBack={() => {
+            setEditing(null);
+            void loadList();
+          }}
+        />
+        {createModal}
+      </>
     );
   }
 
@@ -105,20 +203,13 @@ export const VisualDataPrepPage: React.FC = () => {
       <header className="db-page__header">
         <div className="db-page__title-group">
           <h1 className="db-page__title">可视化数据准备</h1>
-          <p className="db-page__subtitle">无需手写复杂嵌套 SQL，通过可视化步骤编排数据清洗、过滤与聚合，自动编译为只读 SQL 并一键预览或转定时作业。</p>
+          <p className="db-page__subtitle">逐步筛选、派生和聚合数据，对照每一步的输入与输出。确认完整流程后，可创建只读 SQL 作业。</p>
         </div>
         <div className="db-page__actions">
           <Button icon="refresh" onClick={() => void loadList()}>
             刷新
           </Button>
-          <Button
-            variant="primary"
-            icon="plus"
-            onClick={() => {
-              setNewDs(defaultDs);
-              setCreateOpen(true);
-            }}
-          >
+          <Button variant="primary" icon="plus" onClick={() => setCreateOpen(true)}>
             新建数据准备流
           </Button>
         </div>
@@ -172,48 +263,8 @@ export const VisualDataPrepPage: React.FC = () => {
                 </tr>
               </thead>
               <tbody>
-                {filtered.map((f) => (
-                  <tr key={f.id}>
-                    <td>
-                      <div className="db-namecell">
-                        <FavoriteStarButton
-                          active={f.favorite}
-                          onClick={async () => {
-                            await engineeringApi.updatePrepFlow(f.id, { favorite: !f.favorite });
-                            await loadList();
-                          }}
-                        />
-                        <button type="button" className="db-namecell__link" onClick={() => setEditing(f)}>
-                          {f.name}
-                        </button>
-                      </div>
-                    </td>
-                    <td className="db-nowrap">
-                      <Tag>{f.sourceEngine}</Tag>{' '}
-                      <code>{[f.sourceCatalog, f.sourceSchema, f.sourceTable].filter(Boolean).join('.')}</code>
-                    </td>
-                    <td>{f.steps?.length ?? 0} 步</td>
-                    <td>
-                      <CertificationBadges domain={f.domain} certified={f.certified} deprecated={f.deprecated} />
-                    </td>
-                    <td>{f.owner}</td>
-                    <td className="db-nowrap">{formatDateTime(f.updatedAt)}</td>
-                    <td style={{ textAlign: 'right' }} className="db-nowrap">
-                      <Button size="small" variant="primary" onClick={() => setEditing(f)}>
-                        进入编排
-                      </Button>{' '}
-                      <Button
-                        size="small"
-                        variant="ghost"
-                        icon="trash"
-                        onClick={async () => {
-                          await engineeringApi.deletePrepFlow(f.id);
-                          toast.success('已删除准备流', f.name);
-                          await loadList();
-                        }}
-                      />
-                    </td>
-                  </tr>
+                {filtered.map((flow) => (
+                  <PrepFlowRow key={flow.id} flow={flow} onOpen={setEditing} onReload={loadList} />
                 ))}
               </tbody>
             </table>
@@ -221,39 +272,62 @@ export const VisualDataPrepPage: React.FC = () => {
         )}
       </div>
 
-      <Modal
-        open={createOpen}
-        onClose={() => setCreateOpen(false)}
-        title="新建可视化数据准备流"
-        footer={
-          <>
-            <Button onClick={() => setCreateOpen(false)}>取消</Button>
-            <Button variant="primary" disabled={!newName.trim() || !newTable.trim()} onClick={() => void createFlow()}>
-              创建并编排
-            </Button>
-          </>
-        }
-      >
-        <div className="db-form-stack">
-          <Field label="流程名称" required>
-            <Input value={newName} placeholder="例如：高价值订单清洗聚合流" onChange={(e) => setNewName(e.target.value)} />
-          </Field>
-          <Field label="描述">
-            <Input value={newDesc} placeholder="清洗目标与输出说明" onChange={(e) => setNewDesc(e.target.value)} />
-          </Field>
-          <Field label="源数据源">
-            <DatasourcePicker value={`${newDs.cid}::${newDs.catalog}`} onChange={setNewDs} />
-          </Field>
-          <div className="db-form-grid">
-            <Field label="源 Schema" required>
-              <Input value={newSchema} placeholder="例如：tiny" onChange={(e) => setNewSchema(e.target.value)} />
-            </Field>
-            <Field label="源表名" required>
-              <Input value={newTable} placeholder="例如：orders" onChange={(e) => setNewTable(e.target.value)} />
-            </Field>
-          </div>
-        </div>
-      </Modal>
+      {createModal}
     </div>
   );
-};
+}
+
+export function PrepFlowRow({ flow, onOpen, onReload }: {
+  flow: PrepFlowItem;
+  onOpen: (flow: PrepFlowItem) => void;
+  onReload: () => Promise<void>;
+}) {
+  const canEdit = flow.canEdit === true;
+  const canDelete = flow.canDelete === true;
+  const mutate = async (action: 'favorite' | 'delete') => {
+    if (action === 'favorite' ? !canEdit : !canDelete) return;
+    try {
+      if (action === 'favorite') {
+        await engineeringApi.updatePrepFlow(flow.id, { favorite: !flow.favorite });
+      } else {
+        await engineeringApi.deletePrepFlow(flow.id);
+        toast.success('已删除准备流', flow.name);
+      }
+    } catch (err) {
+      toast.error(action === 'favorite' ? '修改收藏失败' : '删除准备流失败', safeErrMsg(err));
+    }
+    await onReload();
+  };
+  return (
+    <tr>
+      <td>
+        <div className="db-namecell">
+          {canEdit && <FavoriteStarButton active={flow.favorite} onClick={() => void mutate('favorite')} />}
+          <button type="button" className="db-namecell__link" onClick={() => onOpen(flow)}>
+            {flow.name}
+          </button>
+          {!canEdit && !canDelete && <Tag>只读</Tag>}
+        </div>
+      </td>
+      <td className="db-nowrap">
+        <Tag>{flow.sourceEngine}</Tag>{' '}
+        <code>{[flow.sourceCatalog, flow.sourceSchema, flow.sourceTable].filter(Boolean).join('.')}</code>
+      </td>
+      <td>{flow.steps?.length ?? 0} 步</td>
+      <td>
+        <CertificationBadges domain={flow.domain} certified={flow.certified} deprecated={flow.deprecated} />
+      </td>
+      <td>{flow.owner}</td>
+      <td className="db-nowrap">{formatDateTime(flow.updatedAt)}</td>
+      <td style={{ textAlign: 'right' }} className="db-nowrap">
+        <Button size="small" variant={canEdit ? 'primary' : 'default'} onClick={() => onOpen(flow)}>
+          {canEdit ? '进入编排' : '查看流程'}
+        </Button>
+        {canDelete && (
+          <Button size="small" variant="ghost" icon="trash" aria-label={`删除准备流 ${flow.name}`}
+            onClick={() => void mutate('delete')} />
+        )}
+      </td>
+    </tr>
+  );
+}

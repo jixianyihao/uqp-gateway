@@ -135,7 +135,7 @@ export function validEtlDirectory(directory: string): boolean {
 }
 
 export function etlReleasePayload(
-  job: Pick<JobItem, 'id' | 'canEdit' | 'canRun'> | null,
+  job: Pick<JobItem, 'id' | 'canEdit' | 'canRun' | 'enabled' | 'scheduleCron'> | null,
   servicePrincipalId: string,
   config: EtlRepositories | null,
   target: EtlDestination,
@@ -143,6 +143,7 @@ export function etlReleasePayload(
   if (!job?.canEdit || !job.canRun || !servicePrincipalId || !config) return null;
   const base = { jobId: job.id, servicePrincipalId };
   if (config.enabled === false) return base;
+  if (job.scheduleCron?.trim() && !job.enabled) return null;
   const { repositoryId, directory } = target;
   const fixed = config.selected;
   if (config.connected === false || !repositoryId) return null;

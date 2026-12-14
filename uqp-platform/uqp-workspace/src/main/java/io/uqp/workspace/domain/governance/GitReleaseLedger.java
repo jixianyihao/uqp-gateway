@@ -54,6 +54,11 @@ final class GitReleaseLedger
             if (!Boolean.TRUE.equals(row.get("run_allowed"))) {
                 throw WorkspaceApiException.forbidden("JOB_FORBIDDEN", "发布作业需要编辑及运行权限");
             }
+            String cron = str(payload.get("scheduleCron"));
+            GitReleaseService.requireEnabledSchedule(cron, Boolean.TRUE.equals(row.get("enabled")));
+            if (!cron.equals(str(row.get("schedule_cron"))) || !str(payload.get("timezone")).equals(str(row.get("timezone")))) {
+                throw new WorkspaceApiException(409, "JOB_CHANGED", "作业调度已变化，请刷新后重新提交");
+            }
             if (!str(row.get("project_id")).equals(str(payload.get("projectId")))) {
                 throw new WorkspaceApiException(409, "JOB_CHANGED", "作业归属已变化，请刷新后重新提交");
             }

@@ -128,6 +128,15 @@ public final class GitReleaseService implements AutoCloseable
         return approvals.get(user, id);
     }
 
+    // A merged DAG activates its cron. Local draft approvals and manual-only DAGs
+    // have no automatic trigger and do not use this production Git guard.
+    static void requireEnabledSchedule(String cron, boolean enabled)
+    {
+        if (!enabled && !cron.isBlank()) {
+            throw new WorkspaceApiException(409, "SCHEDULE_PAUSED", "计划已停用，请先启用计划或移除定时配置后再提交 Git 发布");
+        }
+    }
+
     void requireAdapter()
     {
         if (git == null) {
@@ -169,6 +178,7 @@ public final class GitReleaseService implements AutoCloseable
                     throw WorkspaceApiException.forbidden("RELEASE_REQUESTER_REQUIRED", "仅原申请人可重试 Git 提交");
                 }
                 Map<String, Object> job = jobs.requirePublishableJob(actor, item.job());
+                requireEnabledSchedule(item.payload().path("scheduleCron").asText(""), Boolean.TRUE.equals(job.get("enabled")));
                 // A retry may recover an already pushed branch. Resend only the frozen file, never a later draft.
                 if (!str(job.get("projectId")).equals(item.payload().path("projectId").asText(""))) {
                     throw new WorkspaceApiException(409, "PROJECT_CHANGED", "发布期间项目已变更，请核对作业归属");

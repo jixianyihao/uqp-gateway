@@ -523,6 +523,9 @@ export const JobsPage: React.FC = () => {
             <Spinner label="正在读取发布配置…" />
           ) : releaseConfig.enabled ? (
             <>
+              {releaseTarget?.scheduleCron?.trim() && !releaseTarget.enabled && (
+                <div role="alert">该定时作业已暂停，请先在作业编辑器中启用计划并保存，再提交 Git 审核。</div>
+              )}
               {releaseConfig.connected === false ? (
                 <div role="alert">企业 Git 审核尚未接入，请联系管理员完成配置后再提交。</div>
               ) : (

@@ -518,6 +518,101 @@ class GovernanceAndApprovalsTest
     }
 
     @Test
+    void prepCompilationAcknowledgesPurposeAndPreviewExecutesOnlyBoundedSql() throws Exception
+    {
+        String base = "/ws/api/v1/prep-flows";
+        var flow = WorkspaceJson.MAPPER.createObjectNode().put("sourceCid", "10").put("sourceEngine", "TRINO")
+                .put("sourceCatalog", "datalake").put("sourceSchema", "device").put("sourceTable", "activation");
+        flow.putArray("steps").addObject().put("type", "LIMIT").put("limit", 1000);
+        var legacy = post(base + "/compile", aliceCookie, flow);
+        assertEquals(200, legacy.statusCode(), legacy.body());
+        var preview = WorkspaceJson.tryParse(legacy.body());
+        assertEquals("PREVIEW", preview.path("purpose").asText());
+        assertTrue(preview.path("compiledSql").asText().endsWith("LIMIT 200"));
+        assertEquals(400, post(base + "/compile", aliceCookie, flow.put("purpose", "UNKNOWN")).statusCode());
+        assertEquals(400, post(base + "/compile", aliceCookie, flow.putNull("purpose")).statusCode());
+        var formal = post(base + "/compile", aliceCookie, flow.put("purpose", "JOB"));
+        assertEquals(200, formal.statusCode(), formal.body());
+        var job = WorkspaceJson.tryParse(formal.body());
+        assertEquals("JOB", job.path("purpose").asText());
+        assertTrue(job.path("compiledSql").asText().contains("LIMIT 1000"));
+        assertEquals(job.path("compiledSql").asText() + "\nLIMIT 200", preview.path("compiledSql").asText());
+        assertTrue(tableChecks.isEmpty());
+        assertTrue(executedSqls.isEmpty());
+
+        // Even a caller passing the job purpose and arbitrary SQL cannot expand the preview.
+        flow.put("compiledSql", "SELECT 999");
+        var run = post(base + "/preview", aliceCookie, flow);
+        assertEquals(200, run.statusCode(), run.body());
+        String sql = preview.path("compiledSql").asText();
+        assertEquals(sql, WorkspaceJson.tryParse(run.body()).path("compiledSql").asText());
+        assertEquals(List.of(new TableCheck("Bearer " + TOKEN_PREFIX + "alice", sql)), tableChecks);
+        assertEquals(List.of(sql), executedSqls);
+        denyTableAccess = true;
+        assertEquals(403, post(base + "/preview", aliceCookie, flow).statusCode());
+        assertEquals(1, executedSqls.size());
+    }
+
+    @Test
+    void prepFlowResponsesReportOwnerEditorAndViewerRights() throws Exception
+    {
+        String base = "/ws/api/v1/prep-flows";
+        var created = post(base, aliceCookie, Map.of("name", "维测流程"));
+        assertEquals(201, created.statusCode(), created.body());
+        var owner = WorkspaceJson.tryParse(created.body());
+        assertPrepRights(owner, true, true);
+        String id = owner.get("id").asText();
+        String path = base + "/" + id;
+        var updated = put(path, aliceCookie, Map.of("name", "更新后"));
+        assertEquals(200, updated.statusCode(), updated.body());
+        assertPrepRights(WorkspaceJson.tryParse(updated.body()), true, true);
+        String runner = loginCookie("runner");
+        assertPrepRights(WorkspaceJson.tryParse(get(base, runner).body()).at("/flows/0"), false, false);
+        assertPrepRights(WorkspaceJson.tryParse(get(path, runner).body()), false, false);
+        assertEquals(403, put(path, runner, Map.of("name", "未授权")).statusCode());
+        var shared = put("/ws/api/v1/acl/prep_flow/" + id, aliceCookie, Map.of("entries",
+                List.of(Map.of("granteeKind", "USER", "granteeId", "runner", "permission", "EDITOR"))));
+        assertEquals(200, shared.statusCode(), shared.body());
+        var edited = put(path, runner, Map.of("name", "授权编辑"));
+        assertEquals(200, edited.statusCode(), edited.body());
+        assertPrepRights(WorkspaceJson.tryParse(edited.body()), true, false);
+        assertPrepRights(WorkspaceJson.tryParse(get(base, runner).body()).at("/flows/0"), true, false);
+    }
+
+    private static void assertPrepRights(JsonNode flow, boolean canEdit, boolean canDelete)
+    {
+        assertEquals(WorkspaceJson.MAPPER.valueToTree(canEdit), flow.get("canEdit"));
+        assertEquals(WorkspaceJson.MAPPER.valueToTree(canDelete), flow.get("canDelete"));
+    }
+
+    @Test
+    void prepPatchesRecompileAgainstTheCurrentSourceAndClearStaleSql() throws Exception
+    {
+        String base = "/ws/api/v1/prep-flows";
+        var created = post(base, aliceCookie, Map.of("name", "维测分析", "sourceCid", "10", "sourceEngine", "TRINO",
+                "sourceCatalog", "datalake", "sourceSchema", "device", "sourceTable", "activation",
+                "steps", List.of(Map.of("type", "LIMIT", "limit", 20))));
+        assertEquals(201, created.statusCode(), created.body());
+        String path = base + "/" + WorkspaceJson.tryParse(created.body()).get("id").asText();
+        var moved = put(path, aliceCookie, Map.of("sourceSchema", "release", "compiledSql", "SELECT 999"));
+        assertEquals(200, moved.statusCode(), moved.body());
+        String sql = WorkspaceJson.tryParse(moved.body()).get("compiledSql").asText();
+        assertTrue(sql.contains("FROM datalake.release.activation"), sql);
+        assertTrue(sql.contains("LIMIT 20\n") && sql.endsWith("LIMIT 200"), sql);
+        var recataloged = put(path, aliceCookie, Map.of("sourceCatalog", "archive"));
+        assertTrue(WorkspaceJson.tryParse(recataloged.body()).get("compiledSql").asText().contains("FROM archive.release.activation"));
+        assertEquals(400, put(path, aliceCookie, Map.of("steps", "broken")).statusCode());
+        var cleared = put(path, aliceCookie, Map.of("steps", List.of()));
+        assertEquals("SELECT *\nFROM archive.release.activation\nLIMIT 200",
+                WorkspaceJson.tryParse(cleared.body()).get("compiledSql").asText());
+        assertEquals(403, put(path, loginCookie("runner"), Map.of("sourceTable", "other")).statusCode());
+        var empty = put(path, aliceCookie, Map.of("sourceTable", ""));
+        assertEquals("", WorkspaceJson.tryParse(empty.body()).get("compiledSql").asText());
+        assertEquals("", WorkspaceJson.tryParse(get(path, aliceCookie).body()).get("compiledSql").asText());
+        assertTrue(executedSqls.isEmpty());
+    }
+
+    @Test
     void pausedQueryScheduleCannotPublishAndReviewLocksOnlyItsOwnTrigger() throws Exception
     {
         String sp = WorkspaceJson.tryParse(get("/ws/api/v1/principals?kind=SERVICE_PRINCIPAL", leadCookie).body())
@@ -693,6 +788,33 @@ class GovernanceAndApprovalsTest
                         "repositoryId", repositoryId, "directory", "orders")));
         assertEquals(expectedStatus, submitted.statusCode(), submitted.body());
         return WorkspaceJson.tryParse(submitted.body());
+    }
+
+    @Test
+    void gitRejectsPausedScheduledDraftBeforeAndDuringPreflight() throws Exception
+    {
+        var upstream = new GitReleaseUpstream();
+        enableGitReleases(upstream);
+        var draft = post("/ws/api/v1/jobs", aliceCookie, Map.of(
+                "name", "维测准备", "tags", List.of("可视化数据准备"), "enabled", false, "scheduleCron", "0 2 * * *",
+                "tasks", List.of(Map.of("name", "日报", "engine", "TRINO", "cid", "10", "catalog", "datalake",
+                        "schema", "device", "readOnly", true, "sql", "SELECT id FROM datalake.device.activation"))));
+        assertEquals(201, draft.statusCode(), draft.body());
+        String id = WorkspaceJson.tryParse(draft.body()).get("id").asText();
+        String path = "/ws/api/v1/jobs/" + id;
+        assertEquals("SCHEDULE_PAUSED", submitGitRelease(id, "sales", 409).path("code").asText());
+        assertTrue(tableChecks.isEmpty());
+        assertEquals(200, put(path, aliceCookie, Map.of("enabled", true)).statusCode());
+        onTableCheck = () -> jdbi.useHandle(h -> h.execute("UPDATE ws_job SET enabled=false WHERE id=?", id));
+        assertEquals("SCHEDULE_PAUSED", submitGitRelease(id, "sales", 409).path("code").asText());
+        assertEquals(1, tableChecks.size());
+        assertTrue(upstream.submissions.isEmpty());
+        assertEquals(0L, jdbi.withHandle(h -> h.createQuery("SELECT COUNT(*) FROM ws_approval").mapTo(Long.class).one()).longValue());
+        onTableCheck = () -> {};
+        assertEquals(200, put(path, aliceCookie, Map.of("enabled", true)).statusCode());
+        assertEquals("GIT_PENDING", submitGitRelease(id, "sales", 201).get("status").asText());
+        assertEquals(1, upstream.submissions.size());
+        assertTrue(airflowConfs.isEmpty());
     }
 
     @Test

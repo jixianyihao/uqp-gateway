@@ -496,7 +496,10 @@ public final class ApprovalService
                 if (gitReleases == null && (payloadNode.has("repositoryId") || payloadNode.has("directory"))) {
                     throw new WorkspaceApiException(503, "GIT_REVIEW_NOT_CONFIGURED", "尚未启用 Git 发布");
                 }
-                if (gitReleases != null) gitReleases.requireAdapter();
+                if (gitReleases != null) {
+                    GitReleaseService.requireEnabledSchedule(str(job.get("scheduleCron")), Boolean.TRUE.equals(job.get("enabled")));
+                    gitReleases.requireAdapter();
+                }
                 List<Map<String, Object>> checked = preflight.check(user, clientIp, job, gitReleases != null).tasks();
                 if (gitReleases != null) {
                     return gitReleases.submit(user, clientIp, reqPid, title.isBlank() ? "作业 " + str(job.get("name")) : title,

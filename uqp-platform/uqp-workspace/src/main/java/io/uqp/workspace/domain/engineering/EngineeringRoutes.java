@@ -3,7 +3,6 @@ package io.uqp.workspace.domain.engineering;
 import com.fasterxml.jackson.databind.JsonNode;
 import io.javalin.http.Context;
 import io.javalin.router.JavalinDefaultRoutingApi;
-import io.uqp.workspace.WorkspaceJson;
 import io.uqp.workspace.auth.WorkspaceAuth;
 import io.uqp.workspace.auth.WorkspaceAuth.AuthenticatedUser;
 import io.uqp.workspace.support.JobAccess;
@@ -185,35 +184,13 @@ public final class EngineeringRoutes
     private void createPrepFlow(Context ctx)
     {
         AuthenticatedUser u = requireUser(auth, ctx);
-        JsonNode body = parseBody(ctx);
-        String compiled = body.path("sourceTable").asText("").isBlank() ? ""
-                : PrepSqlCompiler.compile(
-                        body.path("sourceEngine").asText("TRINO"),
-                        body.path("sourceCatalog").asText(""),
-                        body.path("sourceSchema").asText(""),
-                        body.path("sourceTable").asText(""),
-                        body.get("steps"));
-        ctx.status(201).json(store.createPrepFlow(u.tenant(), u.account(), body, compiled));
+        ctx.status(201).json(store.createPrepFlow(u, parseBody(ctx)));
     }
 
     private void updatePrepFlow(Context ctx)
     {
         AuthenticatedUser u = requireUser(auth, ctx);
-        String id = ctx.pathParam("id");
-        Map<String, Object> existing = store.requirePrepFlow(u, id, "EDITOR");
-        JsonNode body = parseBody(ctx);
-        String compiled = null;
-        if (body.has("steps") || body.has("sourceTable")) {
-            String eng = body.has("sourceEngine") ? body.path("sourceEngine").asText("TRINO") : String.valueOf(existing.get("sourceEngine"));
-            String cat = body.has("sourceCatalog") ? body.path("sourceCatalog").asText("") : String.valueOf(existing.get("sourceCatalog"));
-            String sch = body.has("sourceSchema") ? body.path("sourceSchema").asText("") : String.valueOf(existing.get("sourceSchema"));
-            String tbl = body.has("sourceTable") ? body.path("sourceTable").asText("") : String.valueOf(existing.get("sourceTable"));
-            JsonNode steps = body.has("steps") ? body.get("steps") : WorkspaceJson.MAPPER.valueToTree(existing.get("steps"));
-            if (!tbl.isBlank()) {
-                compiled = PrepSqlCompiler.compile(eng, cat, sch, tbl, steps);
-            }
-        }
-        ctx.json(store.updatePrepFlow(u, id, body, compiled));
+        ctx.json(store.updatePrepFlow(u, ctx.pathParam("id"), parseBody(ctx)));
     }
 
     private void deletePrepFlow(Context ctx)
@@ -227,13 +204,8 @@ public final class EngineeringRoutes
     {
         requireUser(auth, ctx);
         JsonNode body = parseBody(ctx);
-        String sql = PrepSqlCompiler.compile(
-                body.path("sourceEngine").asText("TRINO"),
-                body.path("sourceCatalog").asText(""),
-                body.path("sourceSchema").asText(""),
-                body.path("sourceTable").asText(""),
-                body.get("steps"));
-        ctx.json(Map.of("compiledSql", sql));
+        var purpose = PrepSqlCompiler.purpose(body);
+        ctx.json(Map.of("compiledSql", PrepSqlCompiler.compile(body, purpose), "purpose", purpose.name()));
     }
 
     private void previewPrepFlow(Context ctx)

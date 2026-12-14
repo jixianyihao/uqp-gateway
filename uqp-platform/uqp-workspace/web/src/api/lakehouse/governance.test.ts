@@ -8,7 +8,7 @@ import {
   type EtlRepositories,
 } from './governance';
 
-const job = { id: 'sales/job', canEdit: true, canRun: true };
+const job = { id: 'sales/job', canEdit: true, canRun: true, enabled: true, scheduleCron: '0 8 * * *' };
 const target = { repositoryId: 'sales', directory: 'reporting/day' };
 const git: EtlRepositories = {
   enabled: true,
@@ -26,6 +26,13 @@ const git: EtlRepositories = {
 afterEach(() => vi.unstubAllGlobals());
 
 describe('ETL release destinations', () => {
+  it('拒绝把暂停的定时作业提交到 Git，保留本地草稿审核与手动作业', () => {
+    const stopped = { ...job, enabled: false };
+    expect(etlReleasePayload(stopped, 'sp', git, target)).toBeNull();
+    expect(etlReleasePayload(stopped, 'sp', { enabled: false, repositories: [] }, target)).toMatchObject({ jobId: job.id });
+    expect(etlReleasePayload({ ...stopped, scheduleCron: '' }, 'sp', git, target)).toMatchObject(target);
+  });
+
   it('loads the job-specific destination and never treats a broken configuration response as local mode', async () => {
     const fetch = vi
       .fn()

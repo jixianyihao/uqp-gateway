@@ -1,6 +1,11 @@
 package io.uqp.workspace.support;
 
 import com.fasterxml.jackson.databind.JsonNode;
+import io.trino.sql.parser.SqlParser;
+import io.trino.sql.tree.FunctionCall;
+import io.trino.sql.tree.Node;
+import io.trino.sql.tree.Parameter;
+import io.trino.sql.tree.Query;
 import io.uqp.workspace.WorkspaceApiException;
 
 import java.util.ArrayList;
@@ -10,7 +15,6 @@ import java.util.Set;
 
 import static io.uqp.workspace.support.SqlSafetyGuard.buildQualifiedTable;
 import static io.uqp.workspace.support.SqlSafetyGuard.containsForbiddenKeyword;
-import static io.uqp.workspace.support.SqlSafetyGuard.requireSafeIdent;
 
 /**
  * Pure stateless SQL compiler for Visual Data Prep transformation pipelines.
@@ -18,10 +22,31 @@ import static io.uqp.workspace.support.SqlSafetyGuard.requireSafeIdent;
  */
 public final class PrepSqlCompiler
 {
+    public enum Purpose { PREVIEW, JOB }
+
+    public static final int PREVIEW_ROWS = 200;
+    private static final SqlParser PARSER = new SqlParser();
+    private static final Set<String> FORBIDDEN_FUNCTIONS = Set.of("reflect", "try_reflect", "java_method", "identifier");
     private static final Set<String> ALLOWED_AGG_FUNCS = Set.of("COUNT", "SUM", "AVG", "MIN", "MAX", "COUNT_DISTINCT");
     private static final Set<String> ALLOWED_FILTER_OPS = Set.of("=", "!=", ">", ">=", "<", "<=", "CONTAINS", "NOT_NULL", "IS_NULL");
 
     private PrepSqlCompiler() {}
+
+    public static Purpose purpose(JsonNode body)
+    {
+        if (!body.has("purpose")) return Purpose.PREVIEW;
+        return switch (body.get("purpose").asText("")) {
+            case "PREVIEW" -> Purpose.PREVIEW;
+            case "JOB" -> Purpose.JOB;
+            default -> throw WorkspaceApiException.badRequest("INVALID_PREP_PURPOSE", "编译用途仅支持 PREVIEW 或 JOB");
+        };
+    }
+
+    public static String compile(JsonNode body, Purpose purpose)
+    {
+        return compile(body.path("sourceEngine").asText("TRINO"), body.path("sourceCatalog").asText(""),
+                body.path("sourceSchema").asText(""), body.path("sourceTable").asText(""), body.get("steps"), purpose);
+    }
 
     public static String compile(
             String sourceEngine,
@@ -30,32 +55,45 @@ public final class PrepSqlCompiler
             String sourceTable,
             JsonNode stepsNode)
     {
-        String tableFqn = buildQualifiedTable(sourceEngine, sourceCatalog, sourceSchema, sourceTable);
-        List<JsonNode> steps = new ArrayList<>();
-        if (stepsNode != null && stepsNode.isArray()) {
-            stepsNode.forEach(steps::add);
-        }
-        if (steps.isEmpty()) {
-            return "SELECT *\nFROM " + tableFqn + "\nLIMIT 200";
-        }
+        return compile(sourceEngine, sourceCatalog, sourceSchema, sourceTable, stepsNode, Purpose.PREVIEW);
+    }
 
+    public static String compile(String sourceEngine, String sourceCatalog, String sourceSchema, String sourceTable,
+            JsonNode stepsNode, Purpose purpose)
+    {
+        if (stepsNode != null && !stepsNode.isNull() && !stepsNode.isArray()) {
+            throw WorkspaceApiException.badRequest("INVALID_PREP_STEP", "数据准备步骤必须是数组");
+        }
+        String engine = sourceEngine == null || sourceEngine.isBlank() ? "TRINO" : sourceEngine.strip().toUpperCase(Locale.ROOT);
+        if (purpose == Purpose.JOB && !Set.of("TRINO", "SPARK").contains(engine)) {
+            throw WorkspaceApiException.badRequest("INVALID_PREP_SOURCE", "作业仅支持 TRINO 或 SPARK 数据源");
+        }
+        // Both Trino and Spark jobs need the selected catalog. Never silently switch a Spark job to its default.
+        String currentSource = buildQualifiedTable(engine.equals("SPARK") ? "TRINO" : engine, sourceCatalog, sourceSchema, sourceTable);
+        if (currentSource.contains("--")) {
+            throw WorkspaceApiException.badRequest("INVALID_IDENTIFIER", "数据源名称不能包含 SQL 注释");
+        }
         StringBuilder cte = new StringBuilder();
-        String currentSource = tableFqn;
         int cteIdx = 0;
-        boolean hasExplicitLimit = false;
-
-        for (JsonNode step : steps) {
+        Sort sort = null;
+        for (int i = 0; stepsNode != null && i < stepsNode.size(); i++) {
+            JsonNode step = stepsNode.get(i);
             String type = step.path("type").asText("").trim().toUpperCase(Locale.ROOT);
+            // Trino can discard an ORDER BY inside a CTE. Apply it at the consuming LIMIT
+            // and the final SELECT, while the sort column is still part of the result.
+            if (type.equals("SORT")) {
+                sort = sortStep(step);
+                continue;
+            }
+            if (type.equals("AGGREGATE") || (sort != null && type.equals("SELECT_COLS") && !sort.retainedBy(step))) {
+                sort = null;
+            }
             String stepSql = switch (type) {
                 case "SELECT_COLS" -> compileSelectCols(currentSource, step);
                 case "FILTER" -> compileFilter(currentSource, step);
                 case "DERIVE" -> compileDerive(currentSource, step);
                 case "AGGREGATE" -> compileAggregate(currentSource, step);
-                case "SORT" -> compileSort(currentSource, step);
-                case "LIMIT" -> {
-                    hasExplicitLimit = true;
-                    yield compileLimit(currentSource, step);
-                }
+                case "LIMIT" -> compileLimit(currentSource, step, sort);
                 default -> throw WorkspaceApiException.badRequest("INVALID_PREP_STEP", "不支持的数据准备步骤类型：" + type);
             };
             cteIdx++;
@@ -66,18 +104,36 @@ public final class PrepSqlCompiler
                     .append("\n)");
             currentSource = cteName;
         }
-        cte.append("\nSELECT *\nFROM ").append(currentSource);
-        if (!hasExplicitLimit) {
-            cte.append("\nLIMIT 200");
+        if (!cte.isEmpty()) cte.append('\n');
+        cte.append("SELECT *\nFROM ").append(currentSource);
+        if (sort != null) cte.append(sort.clause());
+        // A user LIMIT is part of the workflow, even if another transformation follows it.
+        // Only previews get an additional cap, always at the outermost level.
+        if (purpose != Purpose.JOB) cte.append("\nLIMIT ").append(PREVIEW_ROWS);
+        String sql = cte.toString();
+        try {
+            if (PARSER.createStatement(sql) instanceof Query) return sql;
         }
-        return cte.toString();
+        catch (RuntimeException | StackOverflowError ignored) {
+            // Do not return a parser error containing user data.
+        }
+        throw WorkspaceApiException.badRequest("INVALID_PREP_SQL", "请检查表名、字段名和表达式，数据准备仅支持单条只读查询");
+    }
+
+    private static String requireSafeIdent(String value, String label)
+    {
+        String ident = SqlSafetyGuard.requireSafeIdent(value, label);
+        if (ident.contains("-") || ident.contains("$")) {
+            throw WorkspaceApiException.badRequest("INVALID_IDENTIFIER", label + "仅支持字母、数字及下划线");
+        }
+        return ident;
     }
 
     private static String compileSelectCols(String src, JsonNode step)
     {
         JsonNode cols = step.get("columns");
         if (cols == null || !cols.isArray() || cols.isEmpty()) {
-            return "SELECT * FROM " + src;
+            throw WorkspaceApiException.badRequest("INVALID_PREP_STEP", "选择字段步骤至少需要一个字段");
         }
         List<String> valid = new ArrayList<>();
         for (JsonNode c : cols) {
@@ -97,7 +153,8 @@ public final class PrepSqlCompiler
         String cond = switch (op) {
             case "IS_NULL" -> col + " IS NULL";
             case "NOT_NULL" -> col + " IS NOT NULL";
-            case "CONTAINS" -> "CAST(" + col + " AS VARCHAR) LIKE '%" + val.replace("'", "''") + "%'";
+            case "CONTAINS" -> "CAST(" + col + " AS VARCHAR) LIKE '%" + val.replace("'", "''")
+                    .replace("!", "!!").replace("%", "!%").replace("_", "!_") + "%' ESCAPE '!'";
             default -> col + " " + op + " " + formatLiteral(val);
         };
         return "SELECT *\nFROM " + src + "\nWHERE " + cond;
@@ -110,7 +167,25 @@ public final class PrepSqlCompiler
         if (expr.isEmpty() || expr.contains(";") || expr.contains("--") || expr.contains("/*") || containsForbiddenKeyword(expr)) {
             throw WorkspaceApiException.badRequest("INVALID_DERIVE_EXPR", "派生列表达式为空或包含非法 SQL 关键字");
         }
+        try {
+            if (!scalar(PARSER.createExpression(expr))) throw new IllegalArgumentException();
+        }
+        catch (RuntimeException | StackOverflowError ignored) {
+            throw WorkspaceApiException.badRequest("INVALID_DERIVE_EXPR", "派生列仅支持当前结果上的单个计算表达式，不能引用其他查询或参数");
+        }
         return "SELECT *, (" + expr + ") AS " + alias + "\nFROM " + src;
+    }
+
+    private static boolean scalar(Node node)
+    {
+        if (node instanceof Query || node instanceof Parameter) return false;
+        if (node instanceof FunctionCall call && FORBIDDEN_FUNCTIONS.contains(call.getName().getSuffix().toLowerCase(Locale.ROOT))) {
+            return false;
+        }
+        for (Node child : node.getChildren()) {
+            if (!scalar(child)) return false;
+        }
+        return true;
     }
 
     private static String compileAggregate(String src, JsonNode step)
@@ -158,17 +233,36 @@ public final class PrepSqlCompiler
         return sql;
     }
 
-    private static String compileSort(String src, JsonNode step)
+    private record Sort(String column, String direction)
     {
-        String col = requireSafeIdent(step.path("column").asText(""), "排序字段");
-        String dir = "ASC".equalsIgnoreCase(step.path("direction").asText("DESC")) ? "ASC" : "DESC";
-        return "SELECT *\nFROM " + src + "\nORDER BY " + col + " " + dir;
+        String clause() { return "\nORDER BY " + column + " " + direction; }
+
+        boolean retainedBy(JsonNode select)
+        {
+            for (JsonNode field : select.path("columns")) {
+                if (column.equalsIgnoreCase(field.asText("").trim())) return true;
+            }
+            return false;
+        }
     }
 
-    private static String compileLimit(String src, JsonNode step)
+    private static Sort sortStep(JsonNode step)
     {
-        int lim = Math.max(1, Math.min(10000, step.path("limit").asInt(100)));
-        return "SELECT *\nFROM " + src + "\nLIMIT " + lim;
+        String col = requireSafeIdent(step.path("column").asText(""), "排序字段");
+        String dir = step.path("direction").asText("DESC").trim().toUpperCase(Locale.ROOT);
+        if (!dir.equals("ASC") && !dir.equals("DESC")) {
+            throw WorkspaceApiException.badRequest("INVALID_PREP_STEP", "排序方向仅支持 ASC 或 DESC");
+        }
+        return new Sort(col, dir);
+    }
+
+    private static String compileLimit(String src, JsonNode step, Sort sort)
+    {
+        JsonNode limit = step.path("limit");
+        if (!limit.isIntegralNumber() || !limit.canConvertToInt() || limit.intValue() < 1) {
+            throw WorkspaceApiException.badRequest("INVALID_PREP_STEP", "限制行数必须为正整数");
+        }
+        return "SELECT *\nFROM " + src + (sort == null ? "" : sort.clause()) + "\nLIMIT " + limit.intValue();
     }
 
     private static String formatLiteral(String val)
