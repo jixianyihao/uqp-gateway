@@ -12,7 +12,6 @@
     <modules>
         <module>uqp-authorization</module>
         <module>uqp-console</module>
-        <module>uqp-redis-client</module>
         <module>uqp-workspace</module>
         <module>uqp-usage-meter</module>
         <module>bd-cli</module>

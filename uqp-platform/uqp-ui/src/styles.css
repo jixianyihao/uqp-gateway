@@ -1,0 +1,57 @@
+.uqp-spinner { flex: none; vertical-align: middle; animation: uqp-spin .85s linear infinite; }
+@keyframes uqp-spin { to { transform: rotate(360deg); } }
+@media (prefers-reduced-motion: reduce) { .uqp-spinner { animation: none; } }
+
+.uqp-login {
+  min-height: 100vh;
+  min-height: 100dvh;
+  display: grid;
+  place-items: center;
+  overflow: auto;
+  padding: 24px;
+  box-sizing: border-box;
+  background: #f6f8fb;
+  color: #182535;
+  font: 14px/1.55 system-ui, "Microsoft YaHei", sans-serif;
+}
+.uqp-login > section {
+  width: min(100%, 440px);
+  box-sizing: border-box;
+  display: grid;
+  gap: 20px;
+  padding: clamp(20px, 5vw, 32px);
+  background: #fff;
+  border: 1px solid #dce2ea;
+  border-radius: 12px;
+  box-shadow: 0 8px 30px rgb(15 23 42 / 7%);
+}
+.uqp-login header, .uqp-login-loading, .uqp-login button { display: flex; align-items: center; gap: 12px; }
+.uqp-login header > span {
+  background: #185abc;
+  color: white;
+  border-radius: 9px;
+  padding: 11px 7px;
+  font-weight: 700;
+  font-size: 13px;
+}
+.uqp-login h1 { margin: 0; font-size: 20px; font-weight: 600; }
+.uqp-login p { margin: 0; font-size: 13px; color: #526277; overflow-wrap: anywhere; }
+.uqp-login p[role="alert"] { color: #a50e0e; }
+.uqp-login .uqp-login-message { background: #f3f6fb; padding: 10px 12px; border-radius: 6px; }
+.uqp-login form { display: grid; gap: 10px; }
+.uqp-login input, .uqp-login button {
+  width: 100%;
+  min-height: 40px;
+  padding: 8px 12px;
+  font: inherit;
+  box-sizing: border-box;
+  border: 1px solid #b9c3d1;
+  border-radius: 6px;
+  background: white;
+  color: inherit;
+}
+.uqp-login button { cursor: pointer; font-weight: 600; justify-content: center; }
+.uqp-login .uqp-login-primary { color: #fff; background: #185abc; border-color: #185abc; }
+.uqp-login button:hover:not(:disabled) { filter: brightness(.94); }
+.uqp-login button:disabled { cursor: wait; opacity: .7; }
+.uqp-login :is(input, button):focus-visible { outline: 2px solid #185abc; outline-offset: 2px; }

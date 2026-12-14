@@ -4,7 +4,6 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
 import io.javalin.Javalin;
-import io.uqp.redis.RedisClients;
 import io.uqp.workspace.auth.WorkspaceAuth;
 import io.uqp.workspace.domain.analytics.AnalyticsRoutes;
 import io.uqp.workspace.domain.analytics.AnalyticsService;
@@ -94,7 +93,7 @@ class AnalyticsResultAccessTest
         upstream.start();
         String url = "http://127.0.0.1:" + upstream.getAddress().getPort();
         var console = new ConsoleInternalClient(url, Files.writeString(dir.resolve("token"), "fixture"), http);
-        redis = RedisClients.open(System.getenv("UQP_WORKSPACE_TEST_REDIS_URI"), new GenericObjectPoolConfig<>(), 2000);
+        redis = WorkspaceApp.openRedis(System.getenv("UQP_WORKSPACE_TEST_REDIS_URI"), new GenericObjectPoolConfig<>(), 2000);
         auth = new WorkspaceAuth(new byte[32], null, redis, console, url + "/sso", "", http, Clock.systemUTC());
         viewer = auth.encodeCookie(auth.loginWithSsoToken("viewer-credential").cookie());
         bridge = new TrinoStatementBridge(url, Set.of(), http, db, 50, 90, dir);
@@ -315,7 +314,7 @@ class AnalyticsResultAccessTest
     {
         Instant now = Instant.now();
         String cookie = user.equals("viewer") ? viewer :
-                auth.encodeCookie(new WorkspaceAuth.SessionCookie(user, null, now, now.plusSeconds(120)));
+                auth.encodeCookie(new WorkspaceAuth.SessionCookie(user, "sid-" + user, now, now.plusSeconds(120)));
         var request = HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + app.port() + "/ws/api/v1" + path))
                 .header("Content-Type", "application/json")
                 .header("Cookie", WorkspaceAuth.COOKIE_NAME + "=" + cookie)

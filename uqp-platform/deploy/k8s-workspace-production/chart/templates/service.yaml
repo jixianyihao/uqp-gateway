@@ -1,5 +1,8 @@
 {{- include "uqp-workspace.validateNamespace" . -}}
 {{- $svc := .Values.service | default dict -}}
+{{- $tlsEnabled := (.Values.tls | default dict).enabled | default false -}}
+{{- $targetPort := ternary 8443 8080 $tlsEnabled -}}
+{{- $portName := ternary "https" "http" $tlsEnabled -}}
 apiVersion: v1
 kind: Service
 metadata:
@@ -14,6 +17,6 @@ spec:
   selector:
     app: uqp-workspace
   ports:
-    - port: {{ int ($svc.port | default 8443) }}
-      targetPort: 8443
-      name: https
+    - port: {{ int ($svc.port | default $targetPort) }}
+      targetPort: {{ $targetPort }}
+      name: {{ $portName }}

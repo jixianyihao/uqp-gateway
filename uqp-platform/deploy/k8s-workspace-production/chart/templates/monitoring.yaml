@@ -1,6 +1,7 @@
 {{- $monitoring := .Values.monitoring | default dict -}}
 {{- $podMonitor := $monitoring.podMonitor | default dict -}}
 {{- $prometheusRule := $monitoring.prometheusRule | default dict -}}
+{{- $tlsEnabled := (.Values.tls | default dict).enabled | default false -}}
 {{- $interval := $monitoring.interval | default "30s" -}}
 {{- $extraLabels := $monitoring.labels | default dict -}}
 {{- if $podMonitor.enabled }}
@@ -20,9 +21,10 @@ spec:
     matchLabels:
       app: uqp-workspace
   podMetricsEndpoints:
-    - port: https
+    - port: {{ ternary "https" "http" $tlsEnabled }}
       path: /metrics
-      scheme: https
+      scheme: {{ ternary "https" "http" $tlsEnabled }}
+      {{- if $tlsEnabled }}
       {{- $tls := $podMonitor.tls | default dict }}
       {{- $caMap := $tls.caConfigMap | default "" }}
       {{- $caKey := $tls.caConfigMapKey | default "ca.crt" }}
@@ -44,6 +46,7 @@ spec:
             key: {{ $caKey | quote }}
         {{- end }}
         {{- end }}
+      {{- end }}
       interval: {{ $interval | quote }}
 {{- end }}
 {{- if $prometheusRule.enabled }}

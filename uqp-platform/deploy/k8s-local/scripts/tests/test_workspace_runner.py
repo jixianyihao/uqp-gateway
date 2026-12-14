@@ -41,6 +41,18 @@ class WorkspaceRunnerTest(unittest.TestCase):
         self.assertNotIn("x-trino-catalog", headers)
 
     @patch("urllib.request.urlopen")
+    def test_spark_callback_uses_the_workspace_session(self, send):
+        send.return_value = io.BytesIO(b'{"rowCount":1}')
+        conf = {"engine": "SPARK", "sessionCookie": "fixture", "workspaceUrl": "https://workspace.example",
+                "tasks": [{"sql": "SELECT 1"}]}
+        with redirect_stdout(io.StringIO()):
+            self.execute(dag_run=SimpleNamespace(conf=conf))
+        request = send.call_args.args[0]
+        self.assertEqual(request.full_url, "https://workspace.example/ws/api/v1/spark/execute")
+        self.assertEqual(request.get_header("Cookie"), "uqp_workspace_session=fixture")
+        self.assertEqual(request.get_header("Origin"), "https://workspace.example")
+
+    @patch("urllib.request.urlopen")
     def test_missing_credentials_never_simulate_success(self, send):
         with self.assertRaises(RuntimeError):
             self.run_task(bearer="")

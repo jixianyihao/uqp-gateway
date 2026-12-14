@@ -1157,8 +1157,8 @@ def _ws_login(token: str) -> tuple[str, dict]:
                  body=json.dumps({"token": token}))
     expect(r.status == 200, f"workspace login for {token} failed: {r}")
     set_cookie = r.headers.get("Set-Cookie", "")
-    m = re.search(r"(uqp_console_session=[^;]+)", set_cookie)
-    expect(m, f"no uqp_console_session cookie in {set_cookie}")
+    m = re.match(r"(uqp_workspace_session=[^;]+)", set_cookie)
+    expect(m and "Path=/ws" in set_cookie.split("; "), "missing or incorrectly scoped Workspace cookie")
     return m.group(1), r.json()
 
 
@@ -1227,7 +1227,7 @@ def step_workspace_cli():
 
 
 def step_workspace():
-    # 1. Unified SPA, CSP (Monaco worker-src blob:), healthz/readyz
+    # 1. Workspace SPA, CSP (Monaco worker-src blob:), healthz/readyz
     r = http_req(f"{WORKSPACE}/healthz")
     expect(r.status == 200 and r.json().get("service") == "uqp-workspace", f"healthz: {r}")
     r = http_req(f"{WORKSPACE}/readyz")
@@ -1236,24 +1236,35 @@ def step_workspace():
     expect(r.status == 200 and "UQP" in r.body, f"root SPA: {r.status}")
     csp = r.headers.get("Content-Security-Policy", "")
     expect("worker-src 'self' blob:" in csp and "frame-ancestors 'none'" in csp, f"CSP mismatch: {csp}")
-    ok("uqp-workspace HTTPS /healthz, /readyz (PG+Redis), unified SPA & Monaco CSP")
+    ok("uqp-workspace HTTPS /healthz, /readyz (PG+Redis), Workspace SPA & Monaco CSP")
 
-    # 2. Unified single SSO login + strict RBAC isolation on /api/v1/**
+    # 2. Independent Workspace and Console sessions, including when both use the same hostname.
     alice_cookie, alice_sess = _ws_login("person-alice")
     expect(alice_sess.get("account") == "alice" and alice_sess.get("role") == "member", f"alice session: {alice_sess}")
-    r_gov_denied = http_req(f"{WORKSPACE}/api/v1/tenants", headers={"Cookie": alice_cookie})
+    r_gov_denied = console_login("person-alice")
     expect(r_gov_denied.status == 403 and r_gov_denied.code() == "NOT_ADMIN",
-           f"regular analyst alice must get 403 NOT_ADMIN on /api/v1/tenants, got {r_gov_denied}")
+           f"regular analyst alice must be refused by Console: {r_gov_denied.status}")
     r_internal = http_req(f"{WORKSPACE}/internal/v1/datasources/48/connection", headers={"Cookie": alice_cookie})
     expect(r_internal.status in (403, 404), f"/internal must never be proxied, got {r_internal.status}")
-    ok("regular user alice logs into workspace and is strictly blocked (403 NOT_ADMIN) from /api/v1/** & /internal/**")
+    ok("alice can use Workspace and is refused by Console")
 
     vip_cookie, vip_sess = _ws_login(ADMIN_TOKEN)
     expect(vip_sess.get("role") == "platform_admin", f"vip_admin session: {vip_sess}")
-    r_gov_ok = http_req(f"{WORKSPACE}/api/v1/tenants", headers={"Cookie": vip_cookie})
+    for cookie in (alice_cookie, vip_cookie):
+        response = http_req(f"{WORKSPACE}/api/v1/tenants", headers=_ws_headers(cookie))
+        expect(response.status == 404, f"Workspace Console proxy must be off, got {response.status}")
+    r_gov_ok = console_req("/api/v1/tenants")
     expect(r_gov_ok.status == 200 and isinstance(r_gov_ok.json().get("tenants"), list),
-           f"platform admin single-SSO cookie must open /api/v1/tenants without second login: {r_gov_ok}")
-    ok("platform admin vip_admin single SSO login unlocks BOTH /ws/api/v1/** and proxied /api/v1/**")
+           f"Console admin failed to list tenants: {r_gov_ok.status}")
+    admin_cookie = f"uqp_console_session={session_cookie()}"
+    expect(http_req(f"{WORKSPACE}/ws/api/v1/session", headers={"Cookie": admin_cookie}).status == 401,
+           "Workspace must reject a Console session")
+    expect(http_req(f"{CONSOLE}/api/v1/session", headers={"Cookie": vip_cookie}).status == 401,
+           "Console must reject a Workspace session")
+    both = f"{alice_cookie}; {admin_cookie}"
+    ws_user = http_req(f"{WORKSPACE}/ws/api/v1/session", headers={"Cookie": both})
+    expect(ws_user.status == 200 and ws_user.json().get("account") == "alice", "Console login replaced Workspace user")
+    ok("Workspace and Console keep independent sessions and Workspace exposes no Console API")
 
     # 3. Real catalogs + lazy metadata discovery + live quota
     r_cats = http_req(f"{WORKSPACE}/ws/api/v1/catalogs", headers={"Cookie": alice_cookie})
@@ -1806,7 +1817,7 @@ SECTIONS = [
             [("pod", "serving_disable")], {GW, CON, RET}),
     Section("e7", "E7 tenants: quotas, allow-list, admin scope, department move", [("pod", "e7")], {GW, CON, "tenancy"}),
     Section("workspace_cli", "personal CLI and browser saved-query round trip", [("pod", "workspace_cli")], {GW, CON}),
-    Section("workspace", "unified workspace: DB isolation, single SSO, Trino + direct Spark Connect, RBAC, CSRF, cancel slot release, cross-tenant isolation, BOM export & V2 Lakehouse",
+    Section("workspace", "workspace: DB and session isolation, Trino + direct Spark Connect, RBAC, CSRF, cancel slot release, cross-tenant isolation, BOM export & V2 Lakehouse",
             [("host", "workspace_db"), ("pod", "workspace")], {GW, CON}),
     Section("e3", "E3 website keeps serving from the PVC cache with the console down (retired)",
             [("pod", "serving_token"), ("host", "outage_start"), ("pod", "outage_check"), ("host", "outage_end", "always")],

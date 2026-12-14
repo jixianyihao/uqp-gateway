@@ -13,6 +13,7 @@ import io.uqp.workspace.auth.WorkspaceAuth;
 import io.uqp.workspace.domain.analytics.JupyterInstanceClient;
 import io.uqp.workspace.domain.engineering.AirflowClient;
 import io.uqp.workspace.domain.engineering.SparkEtlClient;
+import io.uqp.workspace.proxy.ConsoleApiProxy;
 import io.uqp.workspace.support.OutboundUrlGuard;
 import io.uqp.workspace.support.ResourceAclService;
 import io.uqp.workspace.support.SpillStorage;
@@ -25,6 +26,8 @@ import java.net.InetSocketAddress;
 import java.net.URI;
 import java.net.URLDecoder;
 import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.security.MessageDigest;
@@ -286,6 +289,39 @@ class ProductionHardeningAndBackendsTest
     }
 
     @Test
+    void optionalProxyOnlyExchangesConsoleCookies() throws Exception
+    {
+        HttpServer upstream = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        AtomicReference<String> forwarded = new AtomicReference<>();
+        upstream.createContext("/api/v1/session", exchange -> {
+            forwarded.set(exchange.getRequestHeaders().getFirst("Cookie"));
+            exchange.getResponseHeaders().add("Set-Cookie", "uqp_console_session=next; Path=/");
+            exchange.getResponseHeaders().add("Set-Cookie", "uqp_workspace_session=foreign; Path=/ws");
+            exchange.sendResponseHeaders(204, -1);
+            exchange.close();
+        });
+        upstream.start();
+        try (HttpClient http = HttpClient.newHttpClient()) {
+            var proxy = new ConsoleApiProxy("http://127.0.0.1:" + upstream.getAddress().getPort(), http);
+            var server = io.javalin.Javalin.create(cfg -> cfg.routes.get("/api/v1/session", proxy::forward)).start("127.0.0.1", 0);
+            try {
+                HttpRequest request = HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + server.port() + "/api/v1/session"))
+                        .header("Cookie", "uqp_workspace_session=private; uqp_console_session=admin; other=unrelated").build();
+                var response = http.send(request, HttpResponse.BodyHandlers.discarding());
+                assertEquals(204, response.statusCode());
+                assertEquals("uqp_console_session=admin", forwarded.get());
+                assertEquals(List.of("uqp_console_session=next; Path=/"), response.headers().allValues("Set-Cookie"));
+            }
+            finally {
+                server.stop();
+            }
+        }
+        finally {
+            upstream.stop(0);
+        }
+    }
+
+    @Test
     void securityGuardsEnforceCsrfOriginCookieRuleAndLoginRateLimit()
             throws Exception
     {
@@ -296,6 +332,7 @@ class ProductionHardeningAndBackendsTest
             cfg.routes.exception(WorkspaceApiException.class, (e, ctx) -> ctx.status(e.status()).json(e.body()));
             cfg.routes.before(guards::verifyCsrf);
             cfg.routes.post("/ws/api/v1/write", ctx -> ctx.status(200).json(Map.of("ok", true)));
+            cfg.routes.post("/api/v1/write", ctx -> ctx.status(200));
             cfg.routes.post("/ws/api/v1/auth/login", ctx -> {
                 guards.checkLoginRateLimit(ctx, guards.resolveClientIp(ctx));
                 ctx.status(200).json(Map.of("ok", true));
@@ -311,6 +348,11 @@ class ProductionHardeningAndBackendsTest
                     .POST(java.net.http.HttpRequest.BodyPublishers.ofString("{}")).build(),
                     java.net.http.HttpResponse.BodyHandlers.ofString());
             assertEquals(403, noOrigin.statusCode());
+            var mixed = HttpRequest.newBuilder(URI.create(base + "/api/v1/write"))
+                    .header("Cookie", "uqp_console_session=admin")
+                    .header("Authorization", "Bearer fixture")
+                    .POST(HttpRequest.BodyPublishers.noBody()).build();
+            assertEquals(403, http.send(mixed, HttpResponse.BodyHandlers.discarding()).statusCode());
 
             // 2. Cross-site Origin is blocked even with spoofed X-Forwarded-Host when trustProxyHeaders=false
             var spoofed = http.send(java.net.http.HttpRequest.newBuilder(URI.create(base + "/ws/api/v1/write"))

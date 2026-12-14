@@ -35,47 +35,28 @@ def main():
             raise RuntimeError(process.stderr.strip() or "kubectl request failed")
         return process.stdout
 
-    def cli(pod, container, command, *, tls, raw=False, application=False):
-        # Passwords stay in the target container. Only these preselected operational fields are read.
-        if container == "redis":
-            port = 6379
-            auth, user = ("QUOTA_PASSWORD", "uqp-quota") if application else ("REDIS_PASSWORD", "default")
-        else:
-            port = 26379
-            auth, user = ("DISCOVERY_PASSWORD", "uqp-discovery") if application else ("SENTINEL_PASSWORD", "default")
-        tls_options = "--tls --cacert /run/redis-tls/ca.crt" if tls else ""
+    def cli(pod, container, command, *, raw=False):
+        port = 6379 if container == "redis" else 26379
         output_mode = "--raw" if raw else "--json"
-        remote = f'export REDISCLI_AUTH="${auth}"; exec redis-cli -e {output_mode} {tls_options} --user {user} -p {port}'
+        remote = f'export REDISCLI_AUTH="$REDIS_PASSWORD"; exec redis-cli -e {output_mode} -p {port}'
         output = kubectl("exec", "-i", pod, "-c", container, "--", "sh", "-c", remote, data=command + "\n")
         return output if raw else json.loads(output)
 
     def check_pod(pod):
         name = pod["metadata"]["name"]
-        env = {c["name"]: {var["name"]: var.get("value") for var in c.get("env", [])}
-               for c in pod["spec"]["containers"]}
-        modes = {env[container].get("REDIS_TLS") for container in ("redis", "sentinel")}
-        if modes != {"true"} and modes != {"false"}:
-            raise ValueError(name + ": Redis and Sentinel must declare a consistent REDIS_TLS setting")
-        tls = modes == {"true"}
-        info = cli(name, "redis", "INFO replication", tls=tls, raw=True)
-        raw_config = cli(name, "redis", "CONFIG GET port tls-port maxmemory maxmemory-policy save appendonly min-replicas-to-write min-replicas-max-lag", tls=tls)
+        info = cli(name, "redis", "INFO replication", raw=True)
+        raw_config = cli(name, "redis", "CONFIG GET port maxmemory maxmemory-policy save appendonly min-replicas-to-write min-replicas-max-lag")
         replication = info_fields(info)
         config = config_fields(raw_config)
-        quorum = cli(name, "sentinel", "SENTINEL CKQUORUM mymaster", tls=tls)
-        primary = cli(name, "sentinel", "SENTINEL GET-MASTER-ADDR-BY-NAME mymaster", tls=tls)
+        quorum = cli(name, "sentinel", "SENTINEL CKQUORUM mymaster")
+        primary = cli(name, "sentinel", "SENTINEL GET-MASTER-ADDR-BY-NAME mymaster")
         try:
-            sentinel_info = cli(name, "sentinel", "INFO sentinel", tls=tls, raw=True)
+            sentinel_info = cli(name, "sentinel", "INFO sentinel", raw=True)
         except (RuntimeError, subprocess.TimeoutExpired):
             sentinel_info = ""
         tilt = {"0": 0, "1": 1}.get(info_fields(sentinel_info).get("sentinel_tilt"))
-        accounts_ok = False
-        if "QUOTA_PASSWORD" in env["redis"] and "DISCOVERY_PASSWORD" in env["sentinel"]:
-            quota = cli(name, "redis", "EXISTS uqp:slot:health-check", tls=tls, application=True)
-            discovered = cli(name, "sentinel", "SENTINEL GET-MASTER-ADDR-BY-NAME mymaster", tls=tls, application=True)
-            accounts_ok = quota in (0, 1) and discovered == primary
         return {
             "pod": name, "node": pod["spec"].get("nodeName"), "role": replication["role"],
-            "tls": tls, "application_accounts_verified": accounts_ok,
             "healthy_replicas": int(replication.get("min_slaves_good_slaves", 0)),
             "upstream": replication.get("master_host"), "link": replication.get("master_link_status"),
             "sync_in_progress": replication.get("master_sync_in_progress"),
@@ -106,9 +87,7 @@ def main():
                 problems.append(row["pod"] + ": Sentinel primary differs from Redis role")
             if row is not master and (row["role"], row["upstream"], row["link"], row["sync_in_progress"], row["priority"]) != ("slave", fqdn, "up", "0", "100"):
                 problems.append(row["pod"] + ": replica has not rejoined the primary")
-    if len({row["tls"] for row in rows}) > 1:
-        problems.append("Redis pods disagree on transport mode")
-    expected = {"save": "", "appendonly": "no", "maxmemory-policy": "noeviction",
+    expected = {"port": "6379", "save": "", "appendonly": "no", "maxmemory-policy": "noeviction",
                 "min-replicas-to-write": "1", "min-replicas-max-lag": "5"}
     for row in rows:
         if row["sentinel_tilt"] == 1:
@@ -117,11 +96,8 @@ def main():
             problems.append(row["pod"] + ": Sentinel TILT status is unknown")
         if not row["quorum"].startswith("OK 3 usable Sentinels"):
             problems.append(row["pod"] + ": missing Sentinel peer")
-        ports = {"port": "0", "tls-port": "6379"} if row["tls"] else {"port": "6379", "tls-port": "0"}
-        if any(row["config"].get(k) != v for k, v in (expected | ports).items()) or int(row["config"]["maxmemory"]) <= 0:
+        if any(row["config"].get(k) != v for k, v in expected.items()) or int(row["config"]["maxmemory"]) <= 0:
             problems.append(row["pod"] + ": unexpected production Redis configuration")
-        if not row["application_accounts_verified"]:
-            problems.append(row["pod"] + ": production quota and discovery accounts have not been verified")
         if row["has_pvc"] or row["memory_volumes"] != ["redis-runtime", "sentinel-runtime"]:
             problems.append(row["pod"] + ": unexpected storage")
     print(json.dumps({"full_redundancy": not problems, "pods": rows, "problems": problems}, indent=2))

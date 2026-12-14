@@ -102,8 +102,8 @@ def sentinel_settings(settings):
     if settings == {}:
         return {}
     if (not isinstance(settings, dict) or not {"masterName", "nodes"} <= settings.keys()
-            or settings.keys() - {"masterName", "nodes", "caConfigMap"}):
-        raise ValueError("redisSentinel requires masterName and nodes, and accepts caConfigMap")
+            or settings.keys() - {"masterName", "nodes"}):
+        raise ValueError("redisSentinel requires masterName and nodes")
     if not isinstance(settings["masterName"], str) or not re.fullmatch(r"[a-zA-Z0-9_.-]+", settings["masterName"]):
         raise ValueError("redisSentinel.masterName must name one monitored Redis master")
     nodes = settings["nodes"]
@@ -117,10 +117,6 @@ def sentinel_settings(settings):
         hosts.add(address[1].lower().rstrip("."))
     if len(hosts) != 3:
         raise ValueError("redisSentinel.nodes must use three different hosts")
-    if "caConfigMap" in settings:
-        name = settings["caConfigMap"]
-        if not isinstance(name, str) or len(name) > 253 or not re.fullmatch(r"[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*", name):
-            raise ValueError("redisSentinel.caConfigMap must be a Kubernetes ConfigMap name")
     return settings
 
 
@@ -203,9 +199,6 @@ def configure_workload(resource, images, namespace, replicas, sentinel, require_
         if sentinel:
             value("UQP_REDIS_SENTINEL_NODES", ",".join(sentinel["nodes"]))
             value("UQP_REDIS_SENTINEL_MASTER", sentinel["masterName"])
-            for var, key in (("UQP_REDIS_SENTINEL_USER", "sentinel-user"),
-                             ("UQP_REDIS_SENTINEL_PASSWORD", "sentinel-password")):
-                entries[var] = {"name": var, "valueFrom": {"secretKeyRef": {"name": "uqp-redis-secret", "key": key}}}
     if name == CONSOLE:
         setting("UQP_CONSOLE_ADMINS")
         setting("UQP_CONSOLE_SIGN_KID")
@@ -229,20 +222,6 @@ def configure_workload(resource, images, namespace, replicas, sentinel, require_
         value("JAVA_TOOL_OPTIONS", jvm_options[name])
     if entries:
         container["env"] = list(entries.values())
-    if "UQP_REDIS_URI" in entries and sentinel.get("caConfigMap"):
-        ca = redis_ca_mount(sentinel["caConfigMap"])
-        container["env"].append(ca["env"])
-        container["volumeMounts"].append(ca["mount"])
-        pod["volumes"].append(ca["volume"])
-
-
-def redis_ca_mount(config_map):
-    path = "/etc/uqp/redis-ca"
-    return {
-        "env": {"name": "UQP_REDIS_CA_FILE", "value": path + "/ca.crt"},
-        "mount": {"name": "redis-ca", "mountPath": path, "readOnly": True},
-        "volume": {"name": "redis-ca", "configMap": {"name": config_map, "items": [{"key": "ca.crt", "path": "ca.crt"}]}},
-    }
 
 
 def policies(namespace):

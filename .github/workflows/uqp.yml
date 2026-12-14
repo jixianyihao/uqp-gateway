@@ -25,15 +25,6 @@ jobs:
         image: redis:7-alpine
         ports: ["127.0.0.1:6379:6379"]
         options: --health-cmd "redis-cli ping" --health-interval 5s --health-timeout 5s --health-retries 15
-      mysql:
-        image: mysql:8.4
-        env:
-          MYSQL_ROOT_PASSWORD: uqp_ci_root
-          MYSQL_DATABASE: uqp_ci
-          MYSQL_USER: uqp_ci
-          MYSQL_PASSWORD: uqp_ci
-        ports: ["127.0.0.1:3306:3306"]
-        options: --health-cmd "mysqladmin ping -h 127.0.0.1 --silent" --health-interval 5s --health-timeout 5s --health-retries 30
     steps:
       - uses: actions/checkout@v4
         with:
@@ -43,7 +34,7 @@ jobs:
           distribution: corretto
           java-version: '25'
           cache: maven
-      - name: Build platform and test against PostgreSQL and MySQL
+      - name: Build platform and test against PostgreSQL and Redis
         working-directory: uqp-platform
         env:
           UQP_TEST_PG_URL: jdbc:postgresql://127.0.0.1:5432/
@@ -52,13 +43,7 @@ jobs:
           UQP_TEST_PG_USER: postgres
           UQP_TEST_PG_PASSWORD: uqp_ci
           UQP_TEST_METER_REDIS_URI: redis://127.0.0.1:6379/0
-          UQP_TEST_MYSQL_URL: "jdbc:mysql://127.0.0.1:3306/uqp_ci?sslMode=DISABLED&allowPublicKeyRetrieval=true"
-          UQP_TEST_MYSQL_USER: uqp_ci
-          UQP_TEST_MYSQL_PASSWORD: uqp_ci
-        run: |
-          PGHOST=127.0.0.1 PGUSER="$UQP_TEST_PG_USER" PGPASSWORD="$UQP_TEST_PG_PASSWORD" \
-            UQP_TEST_PG_DATABASE=gateway_test bash deploy/k8s-production/test_bootstrap_topology.sh
-          mvn -B -ntp package
+        run: mvn -B -ntp package
       - name: Build gateway and test plugin and extension contracts
         working-directory: uqp-platform/trino-gateway
         env:
@@ -90,11 +75,12 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
+      - name: Install Python test dependencies
+        run: python -m pip install 'PyYAML>=6,<7' 'pytest>=8,<9'
       - name: Validate core production Helm chart and release tooling
         working-directory: uqp-platform/deploy/k8s-production
         run: |
           helm version --short
-          python -m pip install 'PyYAML>=6,<7'
           python chart/generate_core.py --check
           python -m unittest discover -p 'test_*.py'
       - name: Validate standalone workspace production Helm chart
@@ -105,10 +91,19 @@ jobs:
       - name: Verify local deployment and initialization
         working-directory: uqp-platform/deploy/k8s-local
         run: python -m pytest -q scripts/tests
+      - name: Validate usage-archive and receipts unit tests
+        working-directory: uqp-platform/deploy/usage-archive
+        run: |
+          python -m unittest discover -p 'test_*.py' -v
+          python -m unittest discover -s receipts -p 'test_*.py' -v
 
   frontend:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        module: [uqp-workspace, uqp-console]
     steps:
       - uses: actions/checkout@v4
         with:
@@ -120,13 +115,13 @@ jobs:
         with:
           node-version: '22'
           cache: 'pnpm'
-          cache-dependency-path: uqp-platform/uqp-sql-editor/pnpm-lock.yaml
-      - name: Install, lint, typecheck, test and build unified frontend
-        working-directory: uqp-platform/uqp-sql-editor
+          cache-dependency-path: uqp-platform/${{ matrix.module }}/web/pnpm-lock.yaml
+      - name: Install, lint, typecheck, test and build ${{ matrix.module }} frontend
+        working-directory: uqp-platform/${{ matrix.module }}/web
         run: |
           pnpm install --frozen-lockfile
+          node ../../check-web-boundaries.mjs
           pnpm lint
           pnpm typecheck
           pnpm test
-          VITE_PLANE="workspace" VITE_BASE="./" VITE_OUT_DIR="../uqp-workspace/src/main/resources/ui" pnpm build
-          VITE_PLANE="console" VITE_BASE="/ui/" VITE_OUT_DIR="../uqp-console/src/main/resources/ui" pnpm build
+          pnpm build

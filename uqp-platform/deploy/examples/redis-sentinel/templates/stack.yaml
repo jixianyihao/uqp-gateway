@@ -15,25 +15,11 @@ app.kubernetes.io/instance: {{ .Release.Name | quote }}
   value: {{ .Release.Name | quote }}
 - name: CLUSTER_DOMAIN
   value: {{ .Values.clusterDomain | quote }}
-- name: REDIS_TLS
-  value: {{ .Values.tls.enabled | quote }}
-- name: REDIS_APPLICATION_ACL
-  value: {{ or .Values.applicationAcl .Values.tls.enabled | quote }}
 - name: REDIS_PASSWORD
   valueFrom:
     secretKeyRef:
-      name: {{ required "Set existingSecret to the Redis and Sentinel credentials Secret" .Values.existingSecret | quote }}
-      key: redis-password
-- name: SENTINEL_PASSWORD
-  valueFrom:
-    secretKeyRef:
-      name: {{ .Values.existingSecret | quote }}
-      key: sentinel-password
-{{- end -}}
-{{- define "redis-sentinel-cache.tlsMount" -}}
-- name: redis-tls
-  mountPath: /run/redis-tls
-  readOnly: true
+      name: {{ required "Set existingSecret to the Redis credentials Secret (key: password)" .Values.existingSecret | quote }}
+      key: password
 {{- end -}}
 apiVersion: v1
 kind: ConfigMap
@@ -128,13 +114,6 @@ spec:
               containerPort: 6379
           env:
             {{- include "redis-sentinel-cache.env" . | nindent 12 }}
-            {{- if or .Values.applicationAcl .Values.tls.enabled }}
-            - name: QUOTA_PASSWORD
-              valueFrom:
-                secretKeyRef:
-                  name: {{ .Values.existingSecret | quote }}
-                  key: quota-password
-            {{- end }}
             - name: REDIS_MAXMEMORY
               value: {{ .Values.redis.maxmemory | quote }}
           securityContext:
@@ -155,9 +134,6 @@ spec:
               readOnly: true
             - name: redis-runtime
               mountPath: /run/cache
-            {{- if .Values.tls.enabled }}
-            {{- include "redis-sentinel-cache.tlsMount" . | nindent 12 }}
-            {{- end }}
         - name: sentinel
           image: {{ .Values.image | quote }}
           command: ["/bin/sh", "/opt/redis-sentinel/start.sh", "sentinel"]
@@ -166,13 +142,6 @@ spec:
               containerPort: 26379
           env:
             {{- include "redis-sentinel-cache.env" . | nindent 12 }}
-            {{- if or .Values.applicationAcl .Values.tls.enabled }}
-            - name: DISCOVERY_PASSWORD
-              valueFrom:
-                secretKeyRef:
-                  name: {{ .Values.existingSecret | quote }}
-                  key: discovery-password
-            {{- end }}
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
@@ -191,9 +160,6 @@ spec:
               readOnly: true
             - name: sentinel-runtime
               mountPath: /run/cache
-            {{- if .Values.tls.enabled }}
-            {{- include "redis-sentinel-cache.tlsMount" . | nindent 12 }}
-            {{- end }}
       volumes:
         - name: startup
           configMap:
@@ -204,16 +170,3 @@ spec:
         - name: sentinel-runtime
           emptyDir:
             medium: Memory
-        {{- if .Values.tls.enabled }}
-        - name: redis-tls
-          secret:
-            secretName: {{ required "tls.existingSecret must contain ca.crt, tls.crt and tls.key" .Values.tls.existingSecret | quote }}
-            defaultMode: 0440
-            items:
-              - key: ca.crt
-                path: ca.crt
-              - key: tls.crt
-                path: tls.crt
-              - key: tls.key
-                path: tls.key
-        {{- end }}

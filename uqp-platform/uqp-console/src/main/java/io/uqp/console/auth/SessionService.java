@@ -96,7 +96,8 @@ public final class SessionService
         try {
             DecodedJWT jwt = verifier.verify(cookieValue);
             String account = jwt.getSubject();
-            if (account == null || account.isBlank()) {
+            // Legacy Workspace cookies shared the Console name and key, but carried a Redis session ID.
+            if (account == null || account.isBlank() || jwt.getClaims().containsKey("jti")) {
                 return Optional.empty();
             }
             return Optional.of(new Session(account, jwt.getExpiresAtAsInstant(), jwt.getIssuedAtAsInstant()));

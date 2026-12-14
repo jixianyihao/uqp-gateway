@@ -1,0 +1,14 @@
+{
+  "name": "@uqp/ui",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Workspace 和 Console 共用的 React 界面组件",
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts",
+    "./styles.css": "./src/styles.css"
+  },
+  "peerDependencies": {
+    "react": "^19.0.0"
+  }
+}

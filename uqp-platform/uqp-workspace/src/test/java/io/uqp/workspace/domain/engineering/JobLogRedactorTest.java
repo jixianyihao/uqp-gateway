@@ -21,6 +21,7 @@ class JobLogRedactorTest
                 Cookie: "sensitive.first"; other=sensitive.second
                 Set-Cookie: uqp_console_session=sensitive.cookie; HttpOnly
                 uqp_console_session=sensitive.direct
+                uqp_workspace_session=sensitive.workspace
                 HTTP 401: bEaReR sensitive.raw
                 rejected Basic sensitive.raw
                 INFO retry in 10s""");

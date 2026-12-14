@@ -49,9 +49,8 @@
             <version>${trino.version}</version>
         </dependency>
         <dependency>
-            <groupId>io.uqp</groupId>
-            <artifactId>uqp-redis-client</artifactId>
-            <version>${project.version}</version>
+            <groupId>redis.clients</groupId>
+            <artifactId>jedis</artifactId>
         </dependency>
         <dependency>
             <groupId>io.prometheus</groupId>

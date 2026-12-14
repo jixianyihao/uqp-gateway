@@ -72,11 +72,17 @@ public final class EnterpriseDirectory
             throw new IOException("HR returned HTTP " + response.statusCode());
         }
         JsonNode node = Json.tryParse(response.body());
-        List<String> path = new ArrayList<>();
-        if (node != null) {
-            node.path("deptPath").forEach(d -> path.add(d.asText()));
+        if (node == null || !node.path("deptPath").isArray()) {
+            throw new IOException("HR response missing department path");
         }
-        return Optional.of(path);
+        List<String> path = new ArrayList<>();
+        for (JsonNode department : node.get("deptPath")) {
+            if (!department.isTextual() || department.textValue().isBlank()) {
+                throw new IOException("HR response contains an invalid department");
+            }
+            path.add(department.textValue());
+        }
+        return Optional.of(List.copyOf(path));
     }
 
     private static void checkSafeSegment(String account)

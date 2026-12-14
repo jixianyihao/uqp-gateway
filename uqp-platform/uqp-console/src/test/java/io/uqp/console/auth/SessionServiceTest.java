@@ -71,6 +71,14 @@ class SessionServiceTest
     }
 
     @Test
+    void rejectsLegacyWorkspaceCookieEvenWithTheSameSigningKey()
+    {
+        String legacy = JWT.create().withSubject("vip_admin").withIssuedAt(T0).withExpiresAt(T0.plusSeconds(60))
+                .withJWTId("workspace-session").sign(Algorithm.HMAC256(KEY));
+        assertTrue(service(T0).verify(legacy).isEmpty());
+    }
+
+    @Test
     void cookieSignedWithAnotherKeyIsRejected()
     {
         byte[] otherKey = "fedcba9876543210fedcba9876543210".getBytes(StandardCharsets.UTF_8);

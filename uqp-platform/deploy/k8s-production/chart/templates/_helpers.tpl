@@ -76,13 +76,6 @@
 {{- if and $jvmOverride (not $jvmWritten) -}}
   {{- $env = append $env (dict "name" "JAVA_TOOL_OPTIONS" "value" $jvmOverride) -}}
 {{- end -}}
-{{- if and $redisClient $sentinel.caConfigMap -}}
-  {{- $ca := deepCopy $.redisCa -}}
-  {{- $_ := set $ca.volume.configMap "name" $sentinel.caConfigMap -}}
-  {{- $_ := set $pod "volumes" (append $pod.volumes $ca.volume) -}}
-  {{- $_ := set $container "volumeMounts" (append $container.volumeMounts $ca.mount) -}}
-  {{- $env = append $env $ca.env -}}
-{{- end -}}
 {{- $consoleOidc := .values.consoleOidc | default dict -}}
 {{- if and (eq (.name | default "") "uqp-console") $consoleOidc.enabled -}}
   {{- if $consoleOidc.issuerUrl -}}{{- $env = append $env (dict "name" "UQP_OIDC_ISSUER_URL" "value" $consoleOidc.issuerUrl) -}}{{- end -}}

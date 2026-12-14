@@ -4,6 +4,7 @@ import com.github.benmanes.caffeine.cache.Cache;
 import com.github.benmanes.caffeine.cache.Caffeine;
 import io.javalin.http.Context;
 import io.uqp.workspace.WorkspaceApiException;
+import io.uqp.workspace.proxy.ConsoleApiProxy;
 import io.uqp.workspace.support.WorkspaceMetrics;
 import redis.clients.jedis.UnifiedJedis;
 
@@ -67,9 +68,12 @@ public final class SecurityGuards
         return ctx.ip();
     }
 
-    /**
-     * Javalin before-handler enforcing Origin/Referer same-host checks on mutating API calls.
-     */
+    public static boolean hasSessionCookie(Context ctx)
+    {
+        return ctx.cookie(WorkspaceAuth.COOKIE_NAME) != null || ctx.cookie(ConsoleApiProxy.COOKIE_NAME) != null;
+    }
+
+    /** Enforce same-host checks for both Workspace and the optional Console proxy. */
     public void verifyCsrf(Context ctx)
     {
         if (!csrfEnforceOrigin) {
@@ -96,10 +100,7 @@ public final class SecurityGuards
         String source = (origin != null && !origin.isBlank()) ? origin.trim()
                 : ((referer != null && !referer.isBlank()) ? referer.trim() : null);
         if (source == null) {
-            boolean hasCookie = ctx.cookie(WorkspaceAuth.COOKIE_NAME) != null;
-            String authHdr = ctx.header("Authorization");
-            boolean hasBearer = authHdr != null && authHdr.regionMatches(true, 0, "Bearer ", 0, 7);
-            if (hasCookie && !hasBearer) {
+            if (hasSessionCookie(ctx)) {
                 blockCsrf("基于 Cookie 的写请求缺少 Origin/Referer 头，已被 CSRF 防护拦截");
             }
             return;

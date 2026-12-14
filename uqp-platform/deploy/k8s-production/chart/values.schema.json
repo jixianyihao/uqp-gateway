@@ -10,7 +10,6 @@
       "oneOf": [{"maxProperties": 0}, {"required": ["masterName", "nodes"]}],
       "properties": {
         "masterName": {"type": "string", "pattern": "^[A-Za-z0-9_.-]+$"},
-        "caConfigMap": {"$ref": "#/definitions/resourceName"},
         "nodes": {"type": "array", "minItems": 3, "maxItems": 3, "uniqueItems": true,
                   "items": {"type": "string", "pattern": "^([A-Za-z0-9.-]+|\\[[A-Fa-f0-9:.]+\\]):[1-9][0-9]{0,4}$"}}
       }

@@ -5,6 +5,7 @@ import io.uqp.workspace.WorkspaceApiException;
 import io.uqp.workspace.WorkspaceJson;
 import io.uqp.workspace.auth.WorkspaceAuth.AuthenticatedUser;
 import io.uqp.workspace.domain.engineering.Airflow3Client;
+import io.uqp.workspace.domain.engineering.EngineeringStore;
 import io.uqp.workspace.support.JobAccess;
 import org.jdbi.v3.core.Jdbi;
 import org.slf4j.Logger;
@@ -96,7 +97,7 @@ final class GitReleaseLedger
                         """).mapToMap().list());
     }
 
-    void refreshRuns(Airflow3Client airflow)
+    void refreshRuns(Airflow3Client airflow, EngineeringStore jobs)
     {
         record ActiveRun(String tenant, String job, String id, String release, String payload, String sha) {}
 
@@ -129,33 +130,7 @@ final class GitReleaseLedger
                 // The job may already have a newer release. Only read the originally submitted run.
                 String state = airflow.getDagRun(snapshot.path("dagId").textValue(), "uqp_" + run.id()).state();
                 if (!state.equals("success") && !state.equals("failed")) continue;
-                String status = state.equals("success") ? "SUCCEEDED" : "FAILED";
-                db.useTransaction(h -> {
-                    int changed = h.createUpdate("""
-                                    UPDATE ws_job_run SET status=:status,finished_at=NOW(),
-                                        duration_ms=GREATEST(duration_ms,CAST(EXTRACT(EPOCH FROM (NOW()-started_at))*1000 AS BIGINT)),
-                                        task_results_json=COALESCE((
-                                            SELECT CAST(jsonb_agg((task - 'error') || jsonb_build_object(
-                                                'status',CAST(:status AS TEXT),'airflowState',CAST(:state AS TEXT)) ORDER BY ord) AS TEXT)
-                                            FROM jsonb_array_elements(CAST(task_results_json AS jsonb)) WITH ORDINALITY AS tasks(task,ord)
-                                        ),'[]')
-                                    WHERE tenant=:t AND job_id=:job AND id=:id AND git_release_id=:release AND status='RUNNING'
-                                    """).bind("t", run.tenant()).bind("job", run.job()).bind("id", run.id())
-                            .bind("release", run.release()).bind("state", state).bind("status", status).execute();
-                    if (changed == 1) {
-                        // Match the run-then-job lock order in EngineeringStore. A concurrent start
-                        // must commit before the next statement selects the most recent run.
-                        h.createQuery("SELECT id FROM ws_job WHERE tenant=:t AND id=:job FOR UPDATE")
-                                .bind("t", run.tenant()).bind("job", run.job()).mapTo(String.class).one();
-                        h.createUpdate("""
-                                        UPDATE ws_job SET last_run_status=:status,updated_at=NOW()
-                                        WHERE tenant=:t AND id=:job AND :id=(
-                                            SELECT id FROM ws_job_run WHERE tenant=:t AND job_id=:job
-                                            ORDER BY started_at DESC,id DESC LIMIT 1)
-                                        """).bind("t", run.tenant()).bind("job", run.job()).bind("id", run.id())
-                                .bind("status", status).execute();
-                    }
-                });
+                jobs.finishGitJobRun(run.tenant(), run.job(), run.id(), run.release(), state);
             }
             catch (RuntimeException error) {
                 log.warn("Airflow run refresh failed for {} ({})", run.id(), error.getClass().getSimpleName());

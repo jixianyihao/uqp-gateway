@@ -1,17 +1,8 @@
 image: redis:8.8.4-alpine
 clusterDomain: cluster.local
 
-# Existing Secret with redis-password and sentinel-password for the two management accounts.
+# Existing Secret with a single key `password` (shared by Redis replication, clients, and Sentinel).
 existingSecret: redis-sentinel-auth
-
-# Production enables the uqp-quota and uqp-discovery accounts (quota-password and
-# discovery-password). Leave false only for existing two-password plaintext demos.
-# TLS deployments already using named accounts continue to require both role passwords.
-applicationAcl: false
-
-tls:
-  enabled: false
-  existingSecret: redis-sentinel-tls
 
 redis:
   maxmemory: 128mb

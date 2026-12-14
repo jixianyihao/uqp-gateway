@@ -148,7 +148,7 @@ public final class GitReleaseService implements AutoCloseable
                     log.warn("Git release reconciliation failed for {} ({})", row.get("id"), error.getClass().getSimpleName());
                 }
             }
-            ledger.refreshRuns(airflow);
+            ledger.refreshRuns(airflow, jobs);
         }
         catch (RuntimeException error) {
             log.warn("Git release refresh interrupted ({})", error.getClass().getSimpleName());

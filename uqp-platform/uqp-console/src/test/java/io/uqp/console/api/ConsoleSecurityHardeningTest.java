@@ -49,6 +49,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -423,13 +424,14 @@ class ConsoleSecurityHardeningTest
             throws Exception
     {
         AtomicBoolean hrDown = new AtomicBoolean(true);
+        AtomicReference<String> hrBody = new AtomicReference<>("{\"deptPath\":[\"corp\",\"finance\",\"risk\"]}");
         HttpServer hr = HttpServer.create(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0), 0);
         hr.createContext("/employees/", exchange -> {
             if (hrDown.get()) {
                 exchange.sendResponseHeaders(503, -1);
             }
             else {
-                byte[] body = "{\"deptPath\":[\"corp\",\"finance\",\"risk\"]}".getBytes(StandardCharsets.UTF_8);
+                byte[] body = hrBody.get().getBytes(StandardCharsets.UTF_8);
                 exchange.getResponseHeaders().set("Content-Type", "application/json");
                 exchange.sendResponseHeaders(200, body.length);
                 exchange.getResponseBody().write(body);
@@ -449,6 +451,15 @@ class ConsoleSecurityHardeningTest
             // 2. HR recovers -> returns deptPath and populates 5-min cache
             hrDown.set(false);
             assertEquals(List.of("corp", "finance", "risk"), handler.resolveDeptPath("alice"));
+
+            // A malformed HTTP 200 must neither replace the good path nor route a new user to public.
+            for (String body : List.of("not-json", "{}", "{\"deptPath\":{}}", "{\"deptPath\":[1]}", "{\"deptPath\":[\" \"]}")) {
+                hrBody.set(body);
+                assertEquals(List.of("corp", "finance", "risk"), handler.resolveDeptPath("alice"));
+                assertEquals(503, assertThrows(ApiException.class, () -> handler.resolveDeptPath("bob")).status());
+            }
+            hrBody.set("{\"deptPath\":[]}");
+            assertEquals(List.of(), handler.resolveDeptPath("unassigned"));
 
             // 3. HR fails again -> reuses recent cached deptPath for alice, while uncached bob still fails closed with 503
             hrDown.set(true);

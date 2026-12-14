@@ -141,16 +141,12 @@ class ProductionHelm(unittest.TestCase):
                            before[kind, name]["spec"]["template"] != after[kind, name]["spec"]["template"]}
                 self.assertEqual(changed, {GATEWAY, METER} if "redisRequireReplicaAck" in override else {GATEWAY})
 
-    def test_sentinel_example_and_private_ca_override_match_the_standalone_renderer(self):
+    def test_sentinel_example_matches_the_standalone_renderer(self):
         overlay = yaml.safe_load((HERE / "redis-sentinel.example.yaml").read_text(encoding="utf-8"))
         self.assertNotIn("caConfigMap", overlay["redisSentinel"])
         self.assertIs(overlay["redisRequireReplicaAck"], True)
-        for with_ca in (False, True):
-            with self.subTest(with_ca=with_ca):
-                release = {**self.release, **copy.deepcopy(overlay)}
-                if with_ca:
-                    release["redisSentinel"]["caConfigMap"] = "uqp-redis-ca"
-                self.assert_base_equal(self.template(release, self.release["namespace"]), indexed(render(release)))
+        release = {**self.release, **copy.deepcopy(overlay)}
+        self.assert_base_equal(self.template(release, self.release["namespace"]), indexed(render(release)))
 
     def test_archive_reuses_external_components_and_stage_cpu_is_opt_in(self):
         ns = self.release["namespace"]
@@ -216,7 +212,6 @@ class ProductionHelm(unittest.TestCase):
     def test_dedicated_analytic_gateways_render_isolated_workloads_and_policies(self):
         ns = self.release["namespace"]
         overlay = yaml.safe_load((HERE / "redis-sentinel.example.yaml").read_text(encoding="utf-8"))
-        overlay["redisSentinel"]["caConfigMap"] = "acme-redis-ca"
         analytic_gw = {
             "name": "acme-bi",
             "tenant": "acme",

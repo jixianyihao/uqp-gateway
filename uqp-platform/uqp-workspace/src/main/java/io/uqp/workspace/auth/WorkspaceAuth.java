@@ -15,6 +15,7 @@ import org.slf4j.LoggerFactory;
 import redis.clients.jedis.UnifiedJedis;
 
 import javax.crypto.Cipher;
+import javax.crypto.Mac;
 import javax.crypto.spec.GCMParameterSpec;
 import javax.crypto.spec.SecretKeySpec;
 
@@ -25,6 +26,7 @@ import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
+import java.security.GeneralSecurityException;
 import java.security.MessageDigest;
 import java.security.SecureRandom;
 import java.time.Clock;
@@ -36,14 +38,14 @@ import java.util.Optional;
 import java.util.UUID;
 
 /**
- * Unified SSO session manager for {@code uqp-workspace}. Issues and verifies the shared {@code uqp_console_session}
- * HS256 cookie (using the dedicated session secret shared with {@code uqp-console}, NOT the master encryption key),
+ * Issues and verifies Workspace-only sessions with a purpose-specific signing key,
  * stores the user's enterprise SSO token encrypted with AES-256-GCM in Redis, and enforces real-time emergency
  * person revocation ({@code uqp_person_revocation}) on every request.
  */
 public final class WorkspaceAuth
 {
-    public static final String COOKIE_NAME = "uqp_console_session";
+    public static final String COOKIE_NAME = "uqp_workspace_session";
+    private static final String COOKIE_ATTRIBUTES = "; Path=/ws; Secure; HttpOnly; SameSite=Strict";
     public static final Duration SESSION_TTL = Duration.ofHours(8);
     private static final long IAT_LEEWAY_SECONDS = 60;
     private static final String REDIS_SSO_PREFIX = "ws:sso:";
@@ -94,7 +96,8 @@ public final class WorkspaceAuth
         if (sessionHmacKey == null || sessionHmacKey.length < 16) {
             throw new IllegalArgumentException("Session HMAC key must be at least 16 bytes");
         }
-        this.sessionHmacKey = sessionHmacKey.clone();
+        this.sessionHmacKey = deriveSessionKey(sessionHmacKey);
+        // Preserve the existing encryption key for stored SSO tokens and application secrets.
         this.tokenAesKey = new SecretKeySpec(sha256(tokenCryptoRawKey != null && tokenCryptoRawKey.length >= 16
                 ? tokenCryptoRawKey
                 : concat(sessionHmacKey, ":uqp-workspace-sso-token".getBytes(StandardCharsets.UTF_8))), "AES");
@@ -104,6 +107,18 @@ public final class WorkspaceAuth
         this.ssoAudience = ssoAudience;
         this.plainHttp = plainHttp;
         this.clock = clock;
+    }
+
+    private static byte[] deriveSessionKey(byte[] key)
+    {
+        try {
+            Mac mac = Mac.getInstance("HmacSHA256");
+            mac.init(new SecretKeySpec(key, "HmacSHA256"));
+            return mac.doFinal("uqp-workspace:session:v1".getBytes(StandardCharsets.UTF_8));
+        }
+        catch (GeneralSecurityException e) {
+            throw new IllegalStateException("Could not derive Workspace session signing key", e);
+        }
     }
 
     public SsoIntrospection introspectSso(String rawToken)
@@ -246,15 +261,19 @@ public final class WorkspaceAuth
         JWTVerifier verifier = ((JWTVerifier.BaseVerification) JWT.require(Algorithm.HMAC256(sessionHmacKey))
                 .withClaimPresence("sub")
                 .withClaimPresence("exp")
+                .withClaimPresence("iat")
+                .withClaimPresence("jti")
                 .acceptIssuedAt(IAT_LEEWAY_SECONDS))
                 .build(clock);
         try {
             DecodedJWT jwt = verifier.verify(cookieValue);
             String sub = jwt.getSubject();
-            if (sub == null || sub.isBlank()) {
+            String sid = jwt.getId();
+            Instant issuedAt = jwt.getIssuedAtAsInstant();
+            if (sub == null || sub.isBlank() || sid == null || sid.isBlank() || issuedAt == null) {
                 return Optional.empty();
             }
-            return Optional.of(new SessionCookie(sub, jwt.getId(), jwt.getIssuedAtAsInstant(), jwt.getExpiresAtAsInstant()));
+            return Optional.of(new SessionCookie(sub, sid, issuedAt, jwt.getExpiresAtAsInstant()));
         }
         catch (JWTVerificationException e) {
             return Optional.empty();
@@ -264,12 +283,12 @@ public final class WorkspaceAuth
     public String setCookieHeader(SessionCookie session)
     {
         long maxAge = Math.max(60L, Duration.between(clock.instant(), session.expiresAt()).getSeconds());
-        return COOKIE_NAME + "=" + encodeCookie(session) + "; Max-Age=" + maxAge + "; Path=/; Secure; HttpOnly; SameSite=Strict";
+        return COOKIE_NAME + "=" + encodeCookie(session) + "; Max-Age=" + maxAge + COOKIE_ATTRIBUTES;
     }
 
     public static String clearCookieHeader()
     {
-        return COOKIE_NAME + "=; Max-Age=0; Path=/; Secure; HttpOnly; SameSite=Strict";
+        return COOKIE_NAME + "=; Max-Age=0" + COOKIE_ATTRIBUTES;
     }
 
     private IdentitySnapshot fetchIdentityOrFail(String account)

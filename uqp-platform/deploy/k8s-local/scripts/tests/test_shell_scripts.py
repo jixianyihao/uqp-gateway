@@ -37,6 +37,17 @@ sys.exit(0)
 """
 
 
+MOCK_PNPM = """#!/usr/bin/env python3
+import json
+import os
+import sys
+from pathlib import Path
+
+with Path(os.environ["MOCK_PNPM_LOG"]).open("a", encoding="utf-8") as fh:
+    fh.write(json.dumps([*sys.argv[1:], os.environ.get("VITE_OUT_DIR", "")]) + "\\n")
+"""
+
+
 MOCK_KUBECTL = """#!/usr/bin/env python3
 import json
 import os
@@ -143,7 +154,7 @@ class ShellScriptsTest(unittest.TestCase):
         self.root = Path(self.temp.name)
 
     def make_workspace(self) -> tuple[Path, Path, dict[str, str]]:
-        """Create an isolated minimal repo copy with mocked docker and kubectl in PATH."""
+        """Create an isolated minimal repo copy with mocked docker, pnpm and kubectl in PATH."""
         repo = self.root / "repo"
         platform = repo / "uqp-platform"
         k8s = platform / "deploy" / "k8s-local"
@@ -155,6 +166,11 @@ class ShellScriptsTest(unittest.TestCase):
 
         for d in (scripts, docker_dir, infra_dir, apps_dir, parser_dir):
             d.mkdir(parents=True, exist_ok=True)
+
+        for module in ("uqp-console", "uqp-workspace"):
+            web = platform / module / "web"
+            web.mkdir(parents=True)
+            (web / "package.json").write_text("{}", encoding="utf-8")
 
         shutil.copy2(BUILD_SH, scripts / "build.sh")
         shutil.copy2(DEPLOY_SH, scripts / "deploy.sh")
@@ -175,6 +191,7 @@ class ShellScriptsTest(unittest.TestCase):
         bin_dir = self.root / "bin"
         bin_dir.mkdir(exist_ok=True)
         write_executable(bin_dir / "docker", MOCK_DOCKER)
+        write_executable(bin_dir / "pnpm", MOCK_PNPM)
         write_executable(bin_dir / "kubectl", MOCK_KUBECTL)
 
         docker_log = self.root / "docker.log"
@@ -184,6 +201,8 @@ class ShellScriptsTest(unittest.TestCase):
         env["PATH"] = f"{bin_dir}{os.pathsep}{env.get('PATH', '')}"
         env["PYTHON_BIN"] = sys.executable
         env["MOCK_DOCKER_LOG"] = str(docker_log)
+        env["MOCK_PNPM_LOG"] = str(self.root / "pnpm.log")
+        env.pop("VITE_OUT_DIR", None)
         env["MOCK_KUBECTL_LOG"] = str(kubectl_log)
         env["MOCK_KUBECTL_STATE"] = str(kubectl_state)
         return repo, scripts, env
@@ -222,6 +241,44 @@ class ShellScriptsTest(unittest.TestCase):
         bad_deploy_flag = subprocess.run([str(DEPLOY_SH), "--bogus"], capture_output=True, text=True)
         self.assertNotEqual(bad_deploy_flag.returncode, 0)
 
+    def test_build_only_selected_frontends_into_their_own_resources(self):
+        repo, scripts, env = self.make_workspace()
+        log = Path(env["MOCK_PNPM_LOG"])
+        for components in ("workspace", "console", "meter", "console,workspace"):
+            with self.subTest(components=components):
+                log.unlink(missing_ok=True)
+                res = subprocess.run([str(scripts / "build.sh"), "--only", components],
+                                     capture_output=True, text=True, env=env)
+                self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+                expected = []
+                for component in components.split(","):
+                    if component == "meter":
+                        continue
+                    module = repo / "uqp-platform" / f"uqp-{component}"
+                    web = str(module / "web")
+                    expected.extend([
+                        ["--dir", web, "install", "--frozen-lockfile", ""],
+                        ["--dir", web, "run", "build", str(module / "src/main/resources/ui")],
+                    ])
+                self.assertEqual(self.read_log(log), expected)
+
+    def test_build_with_preinstalled_dependencies_and_only_npm(self):
+        repo, scripts, env = self.make_workspace()
+        tools = Path(env["PATH"].split(os.pathsep)[0])
+        (tools / "pnpm").rename(tools / "npm")
+        # Do not let a host installation of pnpm satisfy this fallback scenario.
+        for command in ("bash", "date", "dirname", "id", "mkdir", "cp", "cat", "python3"):
+            (tools / command).symlink_to(shutil.which(command))
+        env["PATH"] = str(tools)
+        module = repo / "uqp-platform" / "uqp-workspace"
+        (module / "web/node_modules").mkdir()
+        res = subprocess.run([str(scripts / "build.sh"), "--only", "workspace"],
+                             capture_output=True, text=True, env=env)
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertEqual(self.read_log(Path(env["MOCK_PNPM_LOG"])), [
+            ["--prefix", str(module / "web"), "run", "build", str(module / "src/main/resources/ui")],
+        ])
+
     def test_build_selected_components_merges_tags_and_copies_jmx_config(self):
         repo, scripts, env = self.make_workspace()
         docker_log = Path(env["MOCK_DOCKER_LOG"])
@@ -250,6 +307,8 @@ class ShellScriptsTest(unittest.TestCase):
         self.assertEqual(len(run_cmds), 2)
         self.assertIn(f"{platform}:/src:ro", run_cmds[0])
         self.assertEqual(run_cmds[0][-2:], ["--exclude=./trino-gateway", "."])
+        self.assertIn("--exclude=node_modules", " ".join(run_cmds[0]))
+        self.assertIn("--exclude=web/dist", " ".join(run_cmds[0]))
         self.assertIn("-pl uqp-workspace -am package", " ".join(run_cmds[0]))
         self.assertIn("-DskipTests", " ".join(run_cmds[0]))
         self.assertIn(f"{platform}:/src:ro", run_cmds[1])

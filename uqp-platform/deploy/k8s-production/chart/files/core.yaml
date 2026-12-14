@@ -182,16 +182,6 @@ resources:
             value: sentinel-0.invalid:26379,sentinel-1.invalid:26379,sentinel-2.invalid:26379
           - name: UQP_REDIS_SENTINEL_MASTER
             value: mymaster
-          - name: UQP_REDIS_SENTINEL_USER
-            valueFrom:
-              secretKeyRef:
-                name: uqp-redis-secret
-                key: sentinel-user
-          - name: UQP_REDIS_SENTINEL_PASSWORD
-            valueFrom:
-              secretKeyRef:
-                name: uqp-redis-secret
-                key: sentinel-password
           ports:
           - containerPort: 8443
             name: https
@@ -633,16 +623,6 @@ resources:
             value: sentinel-0.invalid:26379,sentinel-1.invalid:26379,sentinel-2.invalid:26379
           - name: UQP_REDIS_SENTINEL_MASTER
             value: mymaster
-          - name: UQP_REDIS_SENTINEL_USER
-            valueFrom:
-              secretKeyRef:
-                name: uqp-redis-secret
-                key: sentinel-user
-          - name: UQP_REDIS_SENTINEL_PASSWORD
-            valueFrom:
-              secretKeyRef:
-                name: uqp-redis-secret
-                key: sentinel-password
           - name: UQP_REDIS_REQUIRE_REPLICA_ACK
             value: 'true'
           ports:
@@ -771,18 +751,3 @@ resources:
       - namespaceSelector:
           matchLabels:
             uqp.io/monitoring-client: 'true'
-redisCa:
-  env:
-    name: UQP_REDIS_CA_FILE
-    value: /etc/uqp/redis-ca/ca.crt
-  mount:
-    name: redis-ca
-    mountPath: /etc/uqp/redis-ca
-    readOnly: true
-  volume:
-    name: redis-ca
-    configMap:
-      name: redis-ca.invalid
-      items:
-      - key: ca.crt
-        path: ca.crt

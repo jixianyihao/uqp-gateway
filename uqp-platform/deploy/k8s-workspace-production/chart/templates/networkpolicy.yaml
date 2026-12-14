@@ -1,4 +1,6 @@
 {{- $np := .Values.networkPolicy | default dict -}}
+{{- $tlsEnabled := (.Values.tls | default dict).enabled | default false -}}
+{{- $podPort := ternary 8443 8080 $tlsEnabled -}}
 {{- if ne $np.enabled false }}
 {{- $egressEnabled := ne $np.egressEnabled false -}}
 apiVersion: networking.k8s.io/v1
@@ -21,7 +23,7 @@ spec:
     {{- end }}
   ingress:
     - ports:
-        - port: 8443
+        - port: {{ $podPort }}
           protocol: TCP
       from:
         {{- range $sel := ($np.clientNamespaceLabels | default (list (dict "uqp.io/workspace-client" "true"))) }}

@@ -11,7 +11,7 @@ final class JobLogRedactor
     private static final String TRUNCATED = "\n[truncated]";
     private static final String ASSIGN = "[\\\\\"']*+\\h*+[:=]\\h*+";
     private static final Pattern SECRET = Pattern.compile(
-            "(?i)(?<![a-z0-9])(?:authorization|(?:set[-_]?|session[-_]?)?cookie|uqp_console_session"
+            "(?i)(?<![a-z0-9])(?:authorization|(?:set[-_]?|session[-_]?)?cookie|uqp_(?:workspace|console)_session"
                     + "|(?:(?:bearer|access|refresh|id|auth|api)[-_]?)?token|api[-_]?key"
                     + "|(?:client[-_]?)?secret(?:[-_]?(?:access[-_]?)?key)?|(?:db[-_]?)?password|passwd|pwd)" + ASSIGN
                     + "|\\b(?:bearer|basic)\\h++");

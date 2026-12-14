@@ -8,6 +8,7 @@ import io.uqp.workspace.domain.governance.EtlRelease;
 import io.uqp.workspace.support.JobAccess;
 import io.uqp.workspace.support.JobAccess.Action;
 import io.uqp.workspace.support.ResourceAclService;
+import org.jdbi.v3.core.Handle;
 import org.jdbi.v3.core.Jdbi;
 
 import java.time.Instant;
@@ -15,6 +16,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.function.ToIntFunction;
 
 import static io.uqp.workspace.support.StoreSupport.*;
 
@@ -171,7 +173,6 @@ public final class EngineeringStore
     {
         String tenant = user.tenant();
         String runId = newId("run");
-        Instant now = Instant.now();
         jdbi.useTransaction(h -> {
             Map<String, Object> current = runRow(JobAccess.lockJob(h, user, jobId, released ? Action.DISPATCH : Action.RUN));
             for (String field : List.of("tasks", "name", "projectId", "maxRetries", "timeoutSec", "canViewLogs",
@@ -183,51 +184,79 @@ public final class EngineeringStore
             h.createUpdate("""
                             INSERT INTO ws_job_run (id, job_id, job_name, tenant, trigger_type, triggered_by, status,
                                 started_at, task_results_json, git_release_id)
-                            VALUES (:id, :jid, :jname, :t, :tr, :by, 'RUNNING', :now, '[]', :release)
+                            VALUES (:id, :jid, :jname, :t, :tr, :by, 'RUNNING', clock_timestamp(), '[]', :release)
                             """)
                     .bind("release", gitReleaseId)
                     .bind("id", runId).bind("jid", jobId).bind("jname", current.get("name")).bind("t", tenant)
-                    .bind("tr", triggerType).bind("by", user.account()).bind("now", ts(now)).execute();
-            h.createUpdate("UPDATE ws_job SET last_run_status = 'RUNNING', last_run_at = :now WHERE id = :jid AND tenant = :t")
-                    .bind("now", ts(now)).bind("jid", jobId).bind("t", tenant).execute();
+                    .bind("tr", triggerType).bind("by", user.account()).execute();
+            refreshSummary(h, tenant, jobId, runId);
         });
         return runId;
     }
 
     void updateJobRunProgress(String tenant, String jobId, String runId, long durationMs, List<Map<String, Object>> taskResults)
     {
-        Instant now = Instant.now();
-        jdbi.useTransaction(h -> {
-            int changed = h.createUpdate("""
-                            UPDATE ws_job_run SET status = 'RUNNING', duration_ms = :dur, task_results_json = :tr
-                            WHERE id = :id AND tenant = :t AND job_id = :job AND status = 'RUNNING'
-                            """)
-                    .bind("job", jobId).bind("dur", Math.max(0L, durationMs))
-                    .bind("tr", WorkspaceJson.write(taskResults))
-                    .bind("id", runId).bind("t", tenant).execute();
-            if (changed == 0) return;
-            h.createUpdate("UPDATE ws_job SET last_run_status = 'RUNNING', updated_at = :now WHERE id = :jid AND tenant = :t")
-                    .bind("now", ts(now)).bind("jid", jobId).bind("t", tenant).execute();
-        });
+        updateActiveRun(tenant, jobId, runId, h -> h.createUpdate("""
+                        UPDATE ws_job_run SET duration_ms = :dur, task_results_json = :tr
+                        WHERE id = :id AND tenant = :t AND job_id = :job AND status = 'RUNNING'
+                        """)
+                .bind("job", jobId).bind("dur", Math.max(0L, durationMs)).bind("tr", WorkspaceJson.write(taskResults))
+                .bind("id", runId).bind("t", tenant).execute());
     }
 
     void finishJobRun(String tenant, String jobId, String runId, String status, long durationMs,
             List<Map<String, Object>> taskResults, String errorMessage)
     {
-        Instant now = Instant.now();
+        updateActiveRun(tenant, jobId, runId, h -> h.createUpdate("""
+                        UPDATE ws_job_run SET status = :st, finished_at = clock_timestamp(), duration_ms = :dur,
+                               task_results_json = :tr, error_message = :err
+                        WHERE id = :id AND tenant = :t AND job_id = :job AND status = 'RUNNING'
+                        """)
+                .bind("job", jobId).bind("st", status).bind("dur", Math.max(0L, durationMs))
+                .bind("tr", WorkspaceJson.write(taskResults)).bind("err", errorMessage)
+                .bind("id", runId).bind("t", tenant).execute());
+    }
+
+    public void finishGitJobRun(String tenant, String jobId, String runId, String releaseId, String airflowState)
+    {
+        String status = switch (airflowState) {
+            case "success" -> "SUCCEEDED";
+            case "failed" -> "FAILED";
+            default -> throw new IllegalArgumentException("Expected a terminal Airflow state");
+        };
+        updateActiveRun(tenant, jobId, runId, h -> h.createUpdate("""
+                        UPDATE ws_job_run SET status=:status, finished_at=clock_timestamp(),
+                            duration_ms=GREATEST(duration_ms,CAST(EXTRACT(EPOCH FROM (clock_timestamp()-started_at))*1000 AS BIGINT)),
+                            task_results_json=COALESCE((
+                                SELECT CAST(jsonb_agg((task - 'error') || jsonb_build_object(
+                                    'status',CAST(:status AS TEXT),'airflowState',CAST(:state AS TEXT)) ORDER BY ord) AS TEXT)
+                                FROM jsonb_array_elements(CAST(task_results_json AS jsonb)) WITH ORDINALITY AS tasks(task,ord)
+                            ),'[]')
+                        WHERE tenant=:t AND job_id=:job AND id=:id AND git_release_id=:release AND status='RUNNING'
+                        """).bind("t", tenant).bind("job", jobId).bind("id", runId)
+                .bind("release", releaseId).bind("state", airflowState).bind("status", status).execute());
+    }
+
+    private void updateActiveRun(String tenant, String jobId, String runId, ToIntFunction<Handle> update)
+    {
         jdbi.useTransaction(h -> {
-            int changed = h.createUpdate("""
-                            UPDATE ws_job_run SET status = :st, finished_at = :now, duration_ms = :dur,
-                                   task_results_json = :tr, error_message = :err
-                            WHERE id = :id AND tenant = :t AND job_id = :job AND status = 'RUNNING'
-                            """)
-                    .bind("job", jobId).bind("st", status).bind("now", ts(now)).bind("dur", Math.max(0L, durationMs))
-                    .bind("tr", WorkspaceJson.write(taskResults)).bind("err", errorMessage)
-                    .bind("id", runId).bind("t", tenant).execute();
-            if (changed == 0) return;
-            h.createUpdate("UPDATE ws_job SET last_run_status = :st, last_run_at = :now, updated_at = :now WHERE id = :jid AND tenant = :t")
-                    .bind("st", status).bind("now", ts(now)).bind("jid", jobId).bind("t", tenant).execute();
+            // Starts and deletes also lock the parent first. Do not hold this lock during remote calls.
+            if (h.createQuery("SELECT id FROM ws_job WHERE tenant=:t AND id=:job FOR UPDATE")
+                    .bind("t", tenant).bind("job", jobId).mapTo(String.class).findOne().isEmpty()) return;
+            if (update.applyAsInt(h) == 1) refreshSummary(h, tenant, jobId, runId);
         });
+    }
+
+    /** Same ordering as the run list. A late result belongs in its history row only. */
+    private static void refreshSummary(Handle h, String tenant, String jobId, String runId)
+    {
+        h.createUpdate("""
+                        UPDATE ws_job j SET last_run_status=r.status, last_run_at=COALESCE(r.finished_at,r.started_at),
+                            updated_at=clock_timestamp()
+                        FROM (SELECT id, status, started_at, finished_at FROM ws_job_run
+                              WHERE tenant=:t AND job_id=:job ORDER BY started_at DESC, id DESC LIMIT 1) r
+                        WHERE j.tenant=:t AND j.id=:job AND r.id=:id
+                        """).bind("t", tenant).bind("job", jobId).bind("id", runId).execute();
     }
 
     public List<Map<String, Object>> listJobRuns(AuthenticatedUser user, String jobId, int limit)

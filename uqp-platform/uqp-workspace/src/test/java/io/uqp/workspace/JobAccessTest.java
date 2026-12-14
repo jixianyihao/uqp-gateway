@@ -4,7 +4,6 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
 import io.javalin.Javalin;
-import io.uqp.redis.RedisClients;
 import org.apache.commons.pool2.impl.GenericObjectPoolConfig;
 import redis.clients.jedis.UnifiedJedis;
 import io.uqp.workspace.auth.WorkspaceAuth;
@@ -176,7 +175,7 @@ class JobAccessTest
         String url = "http://127.0.0.1:" + upstream.getAddress().getPort();
         var console = new ConsoleInternalClient(url, Files.writeString(temp.resolve("token"), "fixture"), http);
         if (System.getenv("UQP_WORKSPACE_TEST_REDIS_URI") != null) {
-            redis = RedisClients.open(System.getenv("UQP_WORKSPACE_TEST_REDIS_URI"), new GenericObjectPoolConfig<>(), 2000);
+            redis = WorkspaceApp.openRedis(System.getenv("UQP_WORKSPACE_TEST_REDIS_URI"), new GenericObjectPoolConfig<>(), 2000);
         }
         auth = new WorkspaceAuth(new byte[32], null, redis, console, url + "/sso", "", http, Clock.systemUTC());
         var airflow = new AirflowClient(new WorkspaceConfig.AirflowConfig(url, "", "", "shared", "https://airflow.invalid"), http);
@@ -572,7 +571,7 @@ class JobAccessTest
                 .method(method, body == null ? HttpRequest.BodyPublishers.noBody() : HttpRequest.BodyPublishers.ofString(body));
         if (!user.isEmpty()) {
             Instant now = Instant.now();
-            String cookie = auth.encodeCookie(new WorkspaceAuth.SessionCookie(user, null, now, now.plusSeconds(120)));
+            String cookie = auth.encodeCookie(new WorkspaceAuth.SessionCookie(user, "sid-" + user, now, now.plusSeconds(120)));
             if (user.equals("runner") && signedRunner != null) cookie = signedRunner;
             request.header("Cookie", WorkspaceAuth.COOKIE_NAME + "=" + cookie);
         }

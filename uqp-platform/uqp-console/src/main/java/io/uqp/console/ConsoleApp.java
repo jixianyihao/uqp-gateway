@@ -83,8 +83,10 @@ public final class ConsoleApp
     {
         ConsoleConfig config = ConsoleConfig.fromEnv();
         log.info("Starting uqp-console with {}", config);
-        // Fails fast without the certificate: the console serves HTTPS only (Secret uqp-console-tls).
-        Consumer<JavalinConfig> https = WebServer.https(config.tlsCertFile(), config.tlsKeyFile(), config.port());
+        boolean tlsMode = config.tlsCertFile() != null && config.tlsKeyFile() != null;
+        Consumer<JavalinConfig> listener = tlsMode
+                ? WebServer.https(config.tlsCertFile(), config.tlsKeyFile(), config.port())
+                : cfg -> {};
         InternalTokens internalTokens = new InternalTokens(config.internalTokensDir(), Clock.systemUTC());
         if (!internalTokens.present(InternalTokens.Caller.WORKSPACE)) {
             log.warn("No internal token in {}/{}: the workspace internal endpoints answer 401 until Secret uqp-internal-tokens is mounted",
@@ -122,10 +124,16 @@ public final class ConsoleApp
         ConsoleMetrics metrics = new ConsoleMetrics();
         Javalin server = WebServer.create(guard::check,
                 router -> routes(router, config, jdbi, crypto, tokens, gateway, sessions, sso, directory, backstop, internalTokens, tlsHttp, metrics),
-                https,
+                listener,
                 metrics);
-        server.start();
-        log.info("uqp-console listening on HTTPS port {}; console admins: {}", config.port(), config.admins());
+        if (tlsMode) {
+            server.start();
+            log.info("uqp-console listening on HTTPS port {}; console admins: {}", config.port(), config.admins());
+        }
+        else {
+            server.start(config.port());
+            log.info("uqp-console listening on HTTP port {} (TLS offloaded to ingress); console admins: {}", config.port(), config.admins());
+        }
 
         Runtime.getRuntime().addShutdownHook(new Thread(() -> {
             server.stop();

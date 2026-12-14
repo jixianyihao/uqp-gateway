@@ -41,8 +41,8 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
- * Every governance API call in the unified SPA (uqp-sql-editor/src/pages/GovernancePortalPage.tsx and its imported
- * governance modules) must reach a real session route of uqp-console with the same method, never an internal endpoint.
+ * Every call from the Console web application must reach its own public API.
+ * The Workspace source tree and backend must not be needed to run this contract test.
  */
 class UiApiContractTest
 {
@@ -83,25 +83,12 @@ class UiApiContractTest
 
     static Path uiSourceRoot()
     {
-        for (Path candidate : List.of(
-                Path.of("../uqp-sql-editor/src"),
-                Path.of("uqp-sql-editor/src"),
-                Path.of("web/src"),
-                Path.of("uqp-console/web/src"))) {
+        for (Path candidate : List.of(Path.of("web/src"), Path.of("uqp-console/web/src"))) {
             if (Files.isDirectory(candidate)) {
                 return candidate.toAbsolutePath().normalize();
             }
         }
-        throw new IllegalStateException("Cannot locate unified frontend src directory from " + Path.of("").toAbsolutePath());
-    }
-
-    static Path governanceEntry(Path src)
-    {
-        Path portal = src.resolve("pages/GovernancePortalPage.tsx").normalize();
-        if (Files.isRegularFile(portal)) {
-            return portal;
-        }
-        return src.resolve("App.tsx").normalize();
+        throw new IllegalStateException("Cannot locate uqp-console/web/src from " + Path.of("").toAbsolutePath());
     }
 
     private static Path resolveModule(Path fromFile, String specifier)
@@ -128,21 +115,22 @@ class UiApiContractTest
         throw new AssertionError(fromFile + " imports a missing module " + specifier);
     }
 
-    /**
-     * The governance modules the unified UI can load: GovernancePortalPage.tsx (or legacy App.tsx) and everything it imports,
-     * statically or as a lazy page.
-     */
+    /** Scan Console pages reachable through static or lazy imports. */
     static List<Path> uiModules(Path src)
             throws IOException
     {
         Set<Path> seen = new TreeSet<>();
-        Deque<Path> todo = new ArrayDeque<>(List.of(governanceEntry(src)));
+        Deque<Path> todo = new ArrayDeque<>(List.of(src.resolve("App.tsx")));
         while (!todo.isEmpty()) {
             Path file = todo.poll();
             if (!seen.add(file)) {
                 continue;
             }
-            Matcher m = IMPORT.matcher(Files.readString(file, StandardCharsets.UTF_8));
+            assertTrue(file.startsWith(src), "Cross-application source import: " + file);
+            String source = Files.readString(file, StandardCharsets.UTF_8);
+            assertTrue(!source.contains("/ws/api/") && !source.contains("monaco-editor"),
+                    "Console must not load Workspace APIs or its editor: " + file);
+            Matcher m = IMPORT.matcher(source);
             while (m.find()) {
                 Path target = resolveModule(file, m.group(1));
                 if (target != null) {
@@ -279,9 +267,9 @@ class UiApiContractTest
             throws Exception
     {
         Path src = uiSourceRoot();
-        Path entry = governanceEntry(src);
+        Path entry = src.resolve("App.tsx");
         List<Path> modules = uiModules(src);
-        Matcher page = Pattern.compile("import\\('(\\.\\./governance/pages/[^']+|\\./pages/[^']+)'\\)").matcher(Files.readString(entry, StandardCharsets.UTF_8));
+        Matcher page = Pattern.compile("import\\('(\\./pages/[^']+)'\\)").matcher(Files.readString(entry, StandardCharsets.UTF_8));
         int pages = 0;
         while (page.find()) {
             pages++;
@@ -289,9 +277,7 @@ class UiApiContractTest
             assertTrue(modules.contains(target), page.group(1) + " is routed but not scanned");
         }
         assertTrue(pages >= 18, "the console's pages are routed from " + entry.getFileName() + ": " + pages);
-        Path formFields = Files.isDirectory(src.resolve("governance"))
-                ? src.resolve("governance/components/FormFields.tsx").normalize()
-                : src.resolve("components/FormFields.tsx").normalize();
+        Path formFields = src.resolve("components/FormFields.tsx").normalize();
         assertTrue(modules.contains(formFields), "modules the pages import are scanned too");
     }
 

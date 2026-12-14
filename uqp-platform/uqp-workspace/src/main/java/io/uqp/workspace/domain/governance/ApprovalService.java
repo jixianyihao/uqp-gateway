@@ -6,8 +6,8 @@ import io.uqp.workspace.WorkspaceConfig.GovernanceConfig;
 import io.uqp.workspace.WorkspaceJson;
 import io.uqp.workspace.auth.WorkspaceAuth;
 import io.uqp.workspace.auth.WorkspaceAuth.AuthenticatedUser;
-import io.uqp.workspace.domain.engineering.EngineeringService;
 import io.uqp.workspace.domain.engineering.EngineeringStore;
+import io.uqp.workspace.domain.engineering.JobTaskPreflight;
 import io.uqp.workspace.domain.engineering.SparkEtlClient;
 import io.uqp.workspace.gateway.TrinoStatementBridge;
 import io.uqp.workspace.gateway.TrinoStatementBridge.ExecutionSession;
@@ -86,7 +86,7 @@ public final class ApprovalService
     private final ApprovalStore approvalStore;
     private final WorkspaceStore workspaceStore;
     private final EngineeringStore engineeringStore;
-    private final EngineeringService engineeringService;
+    private final JobTaskPreflight preflight;
     private final WorkspaceAuth auth;
     private final TrinoStatementBridge bridge;
     private final SparkEtlClient sparkEtl;
@@ -124,7 +124,7 @@ public final class ApprovalService
             ApprovalStore approvalStore,
             WorkspaceStore workspaceStore,
             EngineeringStore engineeringStore,
-            EngineeringService engineeringService,
+            JobTaskPreflight preflight,
             WorkspaceAuth auth,
             TrinoStatementBridge bridge,
             SparkEtlClient sparkEtl,
@@ -136,7 +136,7 @@ public final class ApprovalService
         this.approvalStore = approvalStore;
         this.workspaceStore = workspaceStore;
         this.engineeringStore = engineeringStore;
-        this.engineeringService = engineeringService;
+        this.preflight = preflight;
         this.auth = auth;
         this.bridge = bridge;
         this.sparkEtl = sparkEtl;
@@ -290,7 +290,7 @@ public final class ApprovalService
         }
     }
 
-    public EtlRelease verifiedJobRelease(Map<String, Object> job)
+    EtlRelease verifiedJobRelease(Map<String, Object> job)
     {
         String tenant = str(job.get("tenantId"));
         String approvalId = str(job.get("approvedApprovalId"));
@@ -302,7 +302,20 @@ public final class ApprovalService
         }
         if (gitReleases != null) throw EtlRelease.approvalRequired();
         Map<String, Object> sp = principalStore.requireActiveServicePrincipal(tenant, str(job.get("servicePrincipalId")));
-        return EtlRelease.verify(approvalId, digest, payload, job, sp, engineeringService.releaseDagId());
+        return EtlRelease.verify(approvalId, digest, payload, job, sp, preflight.releaseDagId());
+    }
+
+    public static void requireApprovedPipeline(Map<String, Object> pipeline, String pipelineId)
+    {
+        String approvedSha = str(pipeline.get("approvedPayloadSha256"));
+        String expectedSha = computePipelineSha256(pipeline, str(pipeline.get("servicePrincipalId")));
+        if (approvedSha.isEmpty() || !approvedSha.equals(expectedSha)) {
+            throw new WorkspaceApiException(
+                    403,
+                    "INGESTION_APPROVAL_REQUIRED",
+                    "数据入湖管道尚未通过上线审批，请先绑定 OAuth2.0 服务主体并提交审批",
+                    Map.of("pipelineId", pipelineId));
+        }
     }
 
     public static String computePipelineSha256(Map<String, Object> pipeline, String servicePrincipalId)
@@ -482,12 +495,12 @@ public final class ApprovalService
                     throw new WorkspaceApiException(503, "GIT_REVIEW_NOT_CONFIGURED", "尚未启用 Git 发布");
                 }
                 if (gitReleases != null) gitReleases.requireAdapter();
-                List<Map<String, Object>> checked = engineeringService.preflightJobTasks(user, clientIp, job);
+                List<Map<String, Object>> checked = preflight.check(user, clientIp, job, gitReleases != null).tasks();
                 if (gitReleases != null) {
                     return gitReleases.submit(user, clientIp, reqPid, title.isBlank() ? "作业 " + str(job.get("name")) : title,
                             reason, job, sp, checked, payloadNode);
                 }
-                canonicalPayload.putAll(EtlRelease.snapshot(job, sp, engineeringService.releaseDagId(), checked));
+                canonicalPayload.putAll(EtlRelease.snapshot(job, sp, preflight.releaseDagId(), checked));
                 sha256 = ApprovalStore.sha256Hex(ApprovalStore.canonicalJson(canonicalPayload));
                 riskLevel = "HIGH";
                 targetSummary = "作业 " + str(job.get("name")) + " (SP: " + str(sp.get("oauthClientId")) + ")";
@@ -752,7 +765,7 @@ public final class ApprovalService
         String spId = payload.path("servicePrincipalId").asText("");
         Map<String, Object> sp = principalStore.requireActiveServicePrincipal(user.tenant(), spId);
         Map<String, Object> job = engineeringStore.requirePublishableJob(user, jobId);
-        EtlRelease.verify(approvalId, sha256, payload, job, sp, engineeringService.releaseDagId());
+        EtlRelease.verify(approvalId, sha256, payload, job, sp, preflight.releaseDagId());
         engineeringStore.markJobApproved(user, jobId, approvalId, sha256, spId, payload.path("definitionSha256").asText());
         return Map.of(
                 "jobId", jobId,

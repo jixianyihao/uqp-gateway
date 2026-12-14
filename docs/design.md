@@ -44,8 +44,17 @@ flowchart LR
 | `uqp-console` | [分析核心 Chart](../uqp-platform/deploy/k8s-production/chart) | 租户、资源组、数据源、服务账号、审批、Trino 原生资源组同步与审计（[uqp-console](../uqp-platform/uqp-console)） |
 | `uqp-usage-meter` | [分析核心 Chart](../uqp-platform/deploy/k8s-production/chart) | 消费 Kafka `uqp-audit-trino` 完成事件，释放并发占位并幂等累计 1d/7d CPU 用量（[uqp-usage-meter](../uqp-platform/uqp-usage-meter)） |
 | `uqp-workspace` | [工作台 Chart](../uqp-platform/deploy/k8s-workspace-production/chart) | 独立库（`uqp_workspace`）与独立 Redis DB，承载湖仓分析资产、Spark Connect 直连、Airflow/Jupyter 集成（[TrinoStatementBridge](../uqp-platform/uqp-workspace/src/main/java/io/uqp/workspace/gateway/TrinoStatementBridge.java)、[EngineeringService](../uqp-platform/uqp-workspace/src/main/java/io/uqp/workspace/domain/engineering/EngineeringService.java)） |
-| `uqp-sql-editor` | 分别打入 `uqp-workspace` 与 `uqp-console` | 单源码双面构建：`VITE_PLANE=workspace`（完整湖仓 + Monaco）与 `VITE_PLANE=console`（纯治理页，零 Monaco 产物，[uqp-sql-editor](../uqp-platform/uqp-sql-editor)） |
+| [uqp-workspace/web](../uqp-platform/uqp-workspace/web) | `uqp-workspace` 的 `/` | SQL 编辑器（Monaco）、分析资产、数据开发和数据审批，调用同源 `/ws/api/v1/` |
+| [uqp-console/web](../uqp-platform/uqp-console/web) | `uqp-console` 的 `/ui/` | 租户、资源和平台变更管理，调用同源 `/api/v1/`，不依赖 Monaco |
 | `uqp-authorization` / `bd-cli` | 共享库 / CLI | 企业表授权公共库（[uqp-authorization](../uqp-platform/uqp-authorization)）与基于 Trino CLI 484 的分析命令行（[bd-cli](../uqp-platform/bd-cli)） |
+
+### 前端与登录边界
+
+Workspace 和 Console 分别维护路由、业务页面、API 客户端、状态与登录流程，独立[安装、测试并打包](development.md#web-apps)。两端只通过 [`@uqp/ui`](../uqp-platform/uqp-ui/src/index.ts) 复用按钮、加载指示器、登录表单和样式。登录表单把操作交给应用提供的回调，组件库不调用业务接口，也不保存会话。
+
+配置有效的 `UQP_CONSOLE_PUBLIC_URL` 后，平台管理员和当前租户的管理员可以通过工作台的[管理控制台链接](../uqp-platform/uqp-workspace/web/src/layout/ConsoleLink.tsx)在新标签页打开 Console。链接不携带登录凭据。两端可以接入同一企业身份提供方，各自签发和校验登录 Cookie。Console 独立检查管理权限。
+
+Workspace 默认关闭对 Console 管理 API 的代理（`UQP_CONSOLE_PROXY_ENABLED=false`）。工作台后端仍通过 `UQP_CONSOLE_URL` 调用 Console 内部接口获取身份和租户信息。浏览器只需要能访问公开入口。
 
 ---
 
@@ -131,6 +140,10 @@ flowchart LR
 
 ### 3.2 Workspace 资产与作业 / 运行 / 日志 ACL（Flyway V4）
 
+Workspace 按本次请求解析出的租户判断管理资格。[身份快照](../uqp-platform/uqp-workspace/src/main/java/io/uqp/workspace/ConsoleInternalClient.java)中平台管理员具备当前租户管理资格，租户管理员必须在 `adminTenants` 中命中当前租户。例如仅管理财务租户的用户进入销售租户，按普通成员处理。管理资格不自动授予表的 `READ` 或 `WRITE`，作业运行和日志还要分别核对作业授权。Workspace 与 `bd-cli` 共用这条规则。
+
+组织架构查询失败或响应格式异常时，Console 只复用同一账号最近 5 分钟内成功获取的部门路径。没有可用记录时拒绝解析。此缓存不含管理员资格、个人吊销状态或表权限。Console 身份服务不可用或身份响应异常时，工作台请求返回 503，CLI 保存查询接口返回 502，客户端不会自行选择公共租户。
+
 - **资产 ACL**：已保存查询、准备流（`prep_flow`）、实验（`experiment`）、模型（`model`）、推理端点（`serving_endpoint`）、仪表板、笔记本、告警、问数空间均校验租户归属与 ACL（通用资产空 ACL 默认策略见 §3.4 `G02`）；跨租户共享在已保存查询返 `403 CROSS_TENANT_SHARE_DENIED`、通用 V2 资产返 `400 INVALID_ACL`、作业返 `403 JOB_FORBIDDEN`；作业日志强制脱敏 Token/Cookie/密码/SQL，推理端点隐藏凭据头并对非本人调用记录屏蔽为 `[redacted]`。
 - **作业与项目成员**：新建作业默认**仅创建者可见**；绑定项目后“全体”仅覆盖项目内本租户成员（项目名单与作业 ACL 取交集；移出项目成员自动清理其在该项目作业上的个人授权，重加不恢复）。`GET /jobs`、`GET /runs`、`GET /compute/overview` 均在数据库分页前过滤；项目成员与作业 ACL 支持 `revision` 乐观锁（冲突 `409`）。
 
@@ -138,10 +151,16 @@ flowchart LR
 | --- | --- |
 | `VIEWER` | 作业摘要、运行状态、触发人、耗时；**不返回**任务 SQL、原始错误与日志 |
 | `VIEWER` + `LOG` | 额外允许经 `GET /runs/{id}/airflow-logs` 查看**脱敏日志**（单段 ≤ 8,000 字，仅核实匹配配置 DAG 与 `uqp_<runId>` 绑定） |
-| `EDITOR`（按需勾选 `RUN` / `LOG`） | 可编辑草稿（要求全部引用查询可读；若被撤权则隐藏旧 SQL，仅创建者可修复）；`RUN` 按本人全节点表预检 |
+| `EDITOR`（按需勾选 `RUN` / `LOG`） | 可编辑草稿（要求全部引用查询可读；若被撤权则隐藏旧 SQL，仅创建者可修复）；`RUN` 允许发起运行。个人试跑逐节点预检表权限，触发已发布的企业版本只使用核准快照 |
 | 个人 `OWNER` | 含 `EDITOR` + `RUN` + `LOG` + 授权管理（禁止全租户 `OWNER`；项目改绑仅原始创建者） |
 
 - **V4 升级与回退**：[V4 迁移](../uqp-platform/uqp-workspace/src/main/resources/db/migration/V4__job_access.sql) 将空 ACL 收紧为仅创建者可见、禁用全租户 `OWNER`、既有编辑者保留 `RUN` 不自动授 `LOG`。升级前先停旧副本相关入口完成 V4 后再放量；不可直接用旧版本镜像直连 V4 库回退。
+
+**作业运行与审批的职责划分**
+
+- [JobTaskPreflight](../uqp-platform/uqp-workspace/src/main/java/io/uqp/workspace/domain/engineering/JobTaskPreflight.java) 解析引用查询、逐节点校验表权限，供个人试跑与版本提审共用。审批服务不调用作业执行服务。
+- [JobRunPolicy](../uqp-platform/uqp-workspace/src/main/java/io/uqp/workspace/domain/governance/JobRunPolicy.java) 区分个人执行和租户发布。触发企业已发布版本仍须有作业运行权，并核对审批绑定、内容摘要和租户服务主体。核对失败会拒绝触发。Airflow 已受理的排队、定时执行与重试不依赖个人登录或个人表权限。
+- [EngineeringStore](../uqp-platform/uqp-workspace/src/main/java/io/uqp/workspace/domain/engineering/EngineeringStore.java) 在事务内先锁作业再更新运行记录。按启动时间和运行 ID 降序选出最新一次运行，只有它可以更新作业摘要。旧运行迟到时只更新自己的历史记录，终态不会被重复回调覆盖。外部调度请求不持有数据库锁。
 
 ### 3.3 Workspace 统一数据审批门禁与企业 OAuth2.0 主体台账（Flyway V5）
 

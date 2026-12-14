@@ -15,6 +15,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.time.Instant;
+import java.time.format.DateTimeParseException;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -47,12 +48,18 @@ public final class ConsoleInternalClient
             int reloadSeconds,
             String dayOffset)
     {
+        /** Administrative scope is evaluated against the resolved Workspace tenant. */
+        public boolean canAdministerTenant()
+        {
+            return platformAdmin || (tenant != null && !tenant.isBlank() && adminTenants != null && adminTenants.contains(tenant));
+        }
+
         public String role()
         {
             if (platformAdmin) {
                 return "platform_admin";
             }
-            if (adminTenants != null && !adminTenants.isEmpty()) {
+            if (canAdministerTenant()) {
                 return "tenant_admin";
             }
             return "member";
@@ -84,10 +91,11 @@ public final class ConsoleInternalClient
                 || !root.path("tenant").isTextual() || root.path("tenant").asText().isBlank()) {
             throw new IOException("控制台返回的账号不匹配或缺少租户");
         }
-        List<String> deptPath = new ArrayList<>();
-        root.path("deptPath").forEach(n -> deptPath.add(n.asText()));
-        List<String> adminTenants = new ArrayList<>();
-        root.path("adminTenants").forEach(n -> adminTenants.add(n.asText()));
+        if (root.has("platformAdmin") && !root.get("platformAdmin").isBoolean()) {
+            throw new IOException("控制台返回的平台管理员标记无效");
+        }
+        List<String> deptPath = identityList(root, "deptPath");
+        List<String> adminTenants = identityList(root, "adminTenants");
         List<Map<String, Object>> visibleTenants = new ArrayList<>();
         root.path("visibleTenants").forEach(n -> {
             Map<String, Object> t = new LinkedHashMap<>();
@@ -96,12 +104,17 @@ public final class ConsoleInternalClient
             visibleTenants.add(t);
         });
         Instant revokedBefore = null;
-        if (root.hasNonNull("revokedBefore") && !root.get("revokedBefore").asText().isBlank()) {
-            revokedBefore = Instant.parse(root.get("revokedBefore").asText());
+        if (root.hasNonNull("revokedBefore")) {
+            try {
+                revokedBefore = Instant.parse(root.get("revokedBefore").asText());
+            }
+            catch (DateTimeParseException e) {
+                throw new IOException("控制台返回的会话吊销时间无效", e);
+            }
         }
         return new IdentitySnapshot(
                 account,
-                List.copyOf(deptPath),
+                deptPath,
                 root.path("tenant").asText(),
                 root.path("tenantName").asText("公共租户"),
                 root.path("vipTier").asText("NONE"),
@@ -111,11 +124,30 @@ public final class ConsoleInternalClient
                 root.path("dedicatedGateway").asBoolean(false),
                 root.hasNonNull("dedicatedEndpoint") ? root.get("dedicatedEndpoint").asText() : null,
                 root.path("platformAdmin").asBoolean(false),
-                List.copyOf(adminTenants),
+                adminTenants,
                 List.copyOf(visibleTenants),
                 revokedBefore,
                 root.path("reloadSeconds").asInt(10),
                 root.path("dayOffset").asText("+08:00"));
+    }
+
+    private static List<String> identityList(JsonNode root, String field)
+            throws IOException
+    {
+        if (!root.has(field)) {
+            return List.of();
+        }
+        if (!root.get(field).isArray()) {
+            throw new IOException("控制台身份字段无效 " + field);
+        }
+        List<String> entries = new ArrayList<>();
+        for (JsonNode value : root.get(field)) {
+            if (!value.isTextual() || value.textValue().isBlank()) {
+                throw new IOException("控制台身份字段无效 " + field);
+            }
+            entries.add(value.textValue());
+        }
+        return List.copyOf(entries);
     }
 
     public JsonNode fetchQuota(String tenant, String account)

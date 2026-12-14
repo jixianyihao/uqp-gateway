@@ -7,7 +7,7 @@ import io.uqp.workspace.ConsoleInternalClient;
 import io.uqp.workspace.ConsoleInternalClient.IdentitySnapshot;
 import io.uqp.workspace.WorkspaceApiException;
 import io.uqp.workspace.WorkspaceJson;
-import io.uqp.workspace.auth.WorkspaceAuth;
+import io.uqp.workspace.auth.SecurityGuards;
 import io.uqp.workspace.gateway.TrinoStatementBridge;
 import io.uqp.workspace.store.WorkspaceStore;
 import io.uqp.workspace.store.WorkspaceStore.CliRequest;
@@ -61,13 +61,13 @@ public final class CliQueryRoutes
 
     private static boolean admin(IdentitySnapshot user)
     {
-        return user.platformAdmin() || user.adminTenants().contains(user.tenant());
+        return user.canAdministerTenant();
     }
 
     private static String bearer(Context ctx)
     {
         String header = ctx.header("Authorization");
-        if (ctx.cookie(WorkspaceAuth.COOKIE_NAME) != null || header == null
+        if (SecurityGuards.hasSessionCookie(ctx) || header == null
                 || !header.regionMatches(true, 0, "Bearer ", 0, 7)
                 || !header.substring(7).matches("[!-~]+")) {
             throw WorkspaceApiException.unauthorized("PERSONAL_TOKEN_REQUIRED", "请仅使用个人 Bearer 凭证访问工作台查询");

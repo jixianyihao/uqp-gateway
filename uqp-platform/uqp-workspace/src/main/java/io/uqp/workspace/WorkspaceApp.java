@@ -10,7 +10,6 @@ import io.javalin.http.HandlerType;
 import io.javalin.http.staticfiles.Location;
 import io.javalin.json.JavalinJackson;
 import io.javalin.router.JavalinDefaultRoutingApi;
-import io.uqp.redis.RedisClients;
 import io.uqp.workspace.api.CliQueryRoutes;
 import io.uqp.workspace.api.WorkspaceRoutes;
 import io.uqp.workspace.auth.OidcAuthService;
@@ -27,6 +26,7 @@ import io.uqp.workspace.domain.engineering.AirflowClient;
 import io.uqp.workspace.domain.engineering.EngineeringRoutes;
 import io.uqp.workspace.domain.engineering.EngineeringService;
 import io.uqp.workspace.domain.engineering.EngineeringStore;
+import io.uqp.workspace.domain.engineering.JobTaskPreflight;
 import io.uqp.workspace.domain.engineering.SparkEtlClient;
 import io.uqp.workspace.domain.governance.ApprovalService;
 import io.uqp.workspace.domain.governance.ApprovalStore;
@@ -54,9 +54,18 @@ import org.jdbi.v3.core.Jdbi;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import redis.clients.jedis.Connection;
+import redis.clients.jedis.DefaultJedisClientConfig;
+import redis.clients.jedis.HostAndPort;
+import redis.clients.jedis.JedisClientConfig;
+import redis.clients.jedis.JedisPooled;
+import redis.clients.jedis.JedisSentineled;
 import redis.clients.jedis.UnifiedJedis;
+import redis.clients.jedis.providers.PooledConnectionProvider;
+import redis.clients.jedis.providers.SentineledConnectionProvider;
+import redis.clients.jedis.util.JedisURIHelper;
 
 import java.io.IOException;
+import java.net.URI;
 import java.net.http.HttpClient;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -66,8 +75,10 @@ import java.time.Clock;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 import java.util.stream.Stream;
@@ -112,7 +123,7 @@ public final class WorkspaceApp
         GenericObjectPoolConfig<Connection> redisPool = new GenericObjectPoolConfig<>();
         redisPool.setMaxTotal(32);
         redisPool.setMaxIdle(8);
-        UnifiedJedis redis = RedisClients.open(config.redisUri(), redisPool, 2000);
+        UnifiedJedis redis = openRedis(config.redisUri(), redisPool, 2000);
 
         byte[] sessionKey = readKeyFile(config.sessionKeyFile(), "UQP_SESSION_KEY_FILE");
         byte[] tokenCryptoKey = (config.tokenCryptoKeyFile() != null && Files.isRegularFile(config.tokenCryptoKeyFile()))
@@ -166,12 +177,14 @@ public final class WorkspaceApp
                 ? "corp-oidc" : config.oidc().issuerUrl();
         AiGatewayService aiService = new AiGatewayService(aiStore, auth, bridge, tlsHttp, analyticsStore::listAlerts);
         AnalyticsService analyticsService = new AnalyticsService(analyticsStore, workspaceStore, auth, bridge, aiService, tlsHttp);
-        EngineeringService engineeringService = new EngineeringService(
-                engineeringStore, workspaceStore, auth, bridge, airflowClient, sparkEtlClient, metrics, demoCallbackUrl);
+        JobTaskPreflight preflight = new JobTaskPreflight(
+                workspaceStore, auth, bridge, airflowClient, sparkEtlClient, demoCallbackUrl);
         ApprovalService approvalService = new ApprovalService(
-                principalStore, approvalStore, workspaceStore, engineeringStore, engineeringService,
+                principalStore, approvalStore, workspaceStore, engineeringStore, preflight,
                 auth, bridge, sparkEtlClient, tlsHttp, config.governance(), defaultOidcIssuer);
-        engineeringService.setGovernance(approvalService, principalStore);
+        EngineeringService engineeringService = new EngineeringService(
+                engineeringStore, workspaceStore, auth, bridge, airflowClient, sparkEtlClient, metrics,
+                preflight, approvalService, principalStore);
         String gitConfig = System.getenv("UQP_GIT_RELEASE_CONFIG");
         if (gitConfig != null) {
             var adapters = java.util.ServiceLoader.load(GitReviewAdapter.class).stream().toList();
@@ -206,15 +219,22 @@ public final class WorkspaceApp
                 oidcAuth.isEnabled(),
                 oidcAuth.allowTokenLogin());
 
+        boolean tlsMode = config.tlsCertFile() != null && config.tlsKeyFile() != null;
         Javalin server = createServer(
                 auth, workspaceStore, bridge, consoleClient, consoleProxy, jdbi, redis,
                 config.gatewayPublicUrl(), config.consolePublicUrl(), domainRoutes,
                 oidcAuth, securityGuards, aclService, metrics, runtimeInfo,
                 principalStore, approvalService, defaultOidcIssuer,
-                https(config.tlsCertFile(), config.tlsKeyFile(), config.port()));
-        server.start();
+                tlsMode ? https(config.tlsCertFile(), config.tlsKeyFile(), config.port()) : null);
+        if (tlsMode) {
+            server.start();
+            log.info("uqp-workspace listening on HTTPS port {} (pod={})", config.port(), config.podName());
+        }
+        else {
+            server.start(config.port());
+            log.info("uqp-workspace listening on HTTP port {} (pod={}, TLS offloaded to ingress)", config.port(), config.podName());
+        }
         if (gitReleases != null && gitReleases.connected()) gitReleases.start();
-        log.info("uqp-workspace listening on HTTPS port {} (pod={})", config.port(), config.podName());
 
         Runtime.getRuntime().addShutdownHook(new Thread(() -> {
             server.stop();
@@ -441,6 +461,50 @@ public final class WorkspaceApp
             throw new IOException("Key file " + file + " must be at least 16 bytes");
         }
         return bytes;
+    }
+
+    public static UnifiedJedis openRedis(String redisUri, GenericObjectPoolConfig<Connection> pool, int timeoutMs)
+    {
+        return openRedis(redisUri, pool, timeoutMs, System.getenv());
+    }
+
+    static UnifiedJedis openRedis(String redisUri, GenericObjectPoolConfig<Connection> pool, int timeoutMs, Map<String, String> env)
+    {
+        URI uri;
+        String password;
+        JedisClientConfig data;
+        try {
+            uri = URI.create(redisUri);
+            int db = JedisURIHelper.getDBIndex(uri);
+            if (!"redis".equals(uri.getScheme()) || uri.getHost() == null || uri.getPort() == 0 || uri.getPort() > 65535 || db < 0) {
+                throw new IllegalArgumentException();
+            }
+            password = JedisURIHelper.getPassword(uri);
+            data = DefaultJedisClientConfig.builder().timeoutMillis(timeoutMs)
+                    .user(JedisURIHelper.getUser(uri)).password(password).database(db)
+                    .protocol(JedisURIHelper.getRedisProtocol(uri)).build();
+        }
+        catch (RuntimeException e) {
+            throw new IllegalArgumentException("Invalid UQP_REDIS_URI");
+        }
+        String rawNodes = env.getOrDefault("UQP_REDIS_SENTINEL_NODES", "").trim();
+        if (rawNodes.isEmpty()) {
+            return new JedisPooled(new PooledConnectionProvider(new HostAndPort(uri.getHost(), uri.getPort() == -1 ? 6379 : uri.getPort()), data, pool));
+        }
+        Set<HostAndPort> nodes = new LinkedHashSet<>();
+        for (String item : rawNodes.split(",", -1)) {
+            URI n = URI.create("redis://" + item.trim());
+            if (n.getHost() == null || n.getPort() < 1 || n.getPort() > 65535 || n.getRawUserInfo() != null || !n.getRawPath().isEmpty()) {
+                throw new IllegalArgumentException("UQP_REDIS_SENTINEL_NODES requires comma-separated host:port endpoints");
+            }
+            nodes.add(new HostAndPort(n.getHost(), n.getPort()));
+        }
+        String master = env.getOrDefault("UQP_REDIS_SENTINEL_MASTER", "mymaster").trim();
+        String sentinelPass = env.containsKey("UQP_REDIS_SENTINEL_PASSWORD")
+                ? (env.get("UQP_REDIS_SENTINEL_PASSWORD") == null || env.get("UQP_REDIS_SENTINEL_PASSWORD").isEmpty() ? null : env.get("UQP_REDIS_SENTINEL_PASSWORD"))
+                : (password == null || password.isEmpty() ? null : password);
+        JedisClientConfig sentinel = DefaultJedisClientConfig.builder().timeoutMillis(timeoutMs).password(sentinelPass).build();
+        return new JedisSentineled(new SentineledConnectionProvider(master.isEmpty() ? "mymaster" : master, data, pool, nodes, sentinel));
     }
 
     private static boolean isDbReady(Jdbi jdbi)

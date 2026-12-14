@@ -27,10 +27,9 @@ def base_values() -> dict:
         "replicas": 2,
         "database": {"secretName": "ws-pg-secret"},
         "redis": {"secretName": "ws-redis-secret"},
-        "tls": {"secretName": "ws-tls-secret", "caConfigMap": "ws-ca-bundle"},
         "session": {"secretName": "ws-session-secret"},
         "console": {
-            "url": "https://uqp-console.uqp-core.svc.cluster.local:8443",
+            "url": "http://uqp-console.uqp-core.svc.cluster.local:8080",
             "tokenSecretName": "ws-console-token",
             "publicUrl": "https://console.corp.local",
             "proxyEnabled": False,
@@ -41,7 +40,7 @@ def base_values() -> dict:
             "dedicatedAllowedHosts": ".uqp-core.svc.cluster.local,uqp-gateway",
         },
         "sso": {
-            "introspectUrl": "https://sso.corp.local/introspect",
+            "introspectUrl": "http://sso.corp.local/introspect",
             "audience": "uqp-gateway",
         },
     }
@@ -78,17 +77,15 @@ class WorkspaceProductionHelmTest(unittest.TestCase):
         vals["redis"]["sentinel"] = {
             "masterName": "ws-mymaster",
             "nodes": ["redis-s0.ws.local:26379", "redis-s1.ws.local:26379", "redis-s2.ws.local:26379"],
-            "caConfigMap": "ws-redis-ca",
         }
         vals["ingress"] = {
             "enabled": True,
             "className": "nginx",
-            "annotations": {"nginx.ingress.kubernetes.io/backend-protocol": "HTTPS"},
             "hosts": [{"host": "workspace.corp.local", "paths": [{"path": "/", "pathType": "Prefix"}]}],
             "tls": [{"secretName": "ws-ingress-tls", "hosts": ["workspace.corp.local"]}],
         }
         vals["monitoring"] = {
-            "podMonitor": {"enabled": True, "tls": {"caConfigMap": "ws-ca-bundle"}},
+            "podMonitor": {"enabled": True},
             "prometheusRule": {"enabled": True},
         }
 
@@ -113,16 +110,23 @@ class WorkspaceProductionHelmTest(unittest.TestCase):
         container, = pod["containers"]
         self.assertEqual(container["image"], SAMPLE_IMAGE)
         self.assertIs(container["securityContext"]["readOnlyRootFilesystem"], True)
+        # Ingress-offloaded default: plain HTTP on 8080 inside cluster, zero internal Pod TLS or Redis CA secrets.
+        self.assertEqual(container["ports"], [{"containerPort": 8080, "name": "http"}])
+        self.assertEqual(container["readinessProbe"]["httpGet"]["scheme"], "HTTP")
 
         env = {e["name"]: e for e in container["env"]}
+        self.assertEqual(env["UQP_WORKSPACE_PORT"]["value"], "8080")
+        self.assertEqual(env["UQP_TLS_ENABLED"]["value"], "false")
         self.assertEqual(env["UQP_WORKSPACE_DB_URL"]["valueFrom"]["secretKeyRef"]["name"], "ws-pg-secret")
         self.assertEqual(env["UQP_WORKSPACE_DB_USER"]["valueFrom"]["secretKeyRef"]["name"], "ws-pg-secret")
         self.assertEqual(env["UQP_WORKSPACE_DB_PASSWORD"]["valueFrom"]["secretKeyRef"]["name"], "ws-pg-secret")
         self.assertEqual(env["UQP_REDIS_URI"]["valueFrom"]["secretKeyRef"]["name"], "ws-redis-secret")
         self.assertEqual(env["UQP_REDIS_SENTINEL_MASTER"]["value"], "ws-mymaster")
-        self.assertEqual(env["UQP_REDIS_CA_FILE"]["value"], "/etc/uqp/redis-ca/ca.crt")
+        self.assertNotIn("UQP_REDIS_SENTINEL_USER", env)
+        self.assertNotIn("UQP_REDIS_SENTINEL_PASSWORD", env)
+        self.assertNotIn("UQP_REDIS_CA_FILE", env)
         self.assertEqual(env["UQP_TOKEN_CRYPTO_KEY_FILE"]["value"], "/etc/uqp/token-crypto/token-crypto-key")
-        self.assertEqual(env["UQP_CONSOLE_URL"]["value"], "https://uqp-console.uqp-core.svc.cluster.local:8443")
+        self.assertEqual(env["UQP_CONSOLE_URL"]["value"], "http://uqp-console.uqp-core.svc.cluster.local:8080")
         self.assertEqual(env["UQP_CONSOLE_PUBLIC_URL"]["value"], "https://console.corp.local")
         self.assertEqual(env["UQP_CONSOLE_PROXY_ENABLED"]["value"], "false")
         self.assertEqual(env["UQP_GATEWAY_ANALYTIC_URL"]["value"], "https://uqp-gateway.uqp-core.svc.cluster.local:8443")
@@ -131,7 +135,7 @@ class WorkspaceProductionHelmTest(unittest.TestCase):
         mounted_secrets = {v["secret"]["secretName"] for v in pod["volumes"] if "secret" in v}
         self.assertEqual(
             mounted_secrets,
-            {"ws-tls-secret", "ws-session-secret", "ws-token-crypto-secret", "ws-console-token"},
+            {"ws-session-secret", "ws-token-crypto-secret", "ws-console-token"},
         )
         token_mount = next(m for m in container["volumeMounts"] if m["name"] == "console-token")
         self.assertEqual(token_mount["mountPath"], "/etc/uqp/console-token")
@@ -140,7 +144,11 @@ class WorkspaceProductionHelmTest(unittest.TestCase):
         self.assertEqual(token_vol["secret"]["items"], [{"key": "workspace", "path": "workspace"}])
         np = objs[("NetworkPolicy", "uqp-workspace")]
         self.assertEqual(np["spec"]["policyTypes"], ["Ingress", "Egress"])
+        self.assertEqual(np["spec"]["ingress"][0]["ports"], [{"port": 8080, "protocol": "TCP"}])
         self.assertTrue(any(p["port"] == 53 for r in np["spec"]["egress"] for p in r["ports"]))
+        pm = objs[("PodMonitor", "uqp-workspace")]
+        self.assertEqual(pm["spec"]["podMetricsEndpoints"][0]["scheme"], "http")
+        self.assertNotIn("tlsConfig", pm["spec"]["podMetricsEndpoints"][0])
 
     def test_cli_queries_are_opt_in_and_independent_of_token_login(self):
         for cli_enabled in (None, False, True):
@@ -184,7 +192,10 @@ class WorkspaceProductionHelmTest(unittest.TestCase):
         ]
         for section, key, secret_name in forbidden_cases:
             vals = base_values()
-            vals.setdefault(section, {})[key] = secret_name
+            if section == "tls":
+                vals["tls"] = {"enabled": True, "secretName": secret_name}
+            else:
+                vals.setdefault(section, {})[key] = secret_name
             self.helm("template", "uqp-workspace", CHART, "--namespace", "uqp-workspace", "-f", self.write_values(vals), ok=False)
 
     def test_rejects_non_digest_image_and_namespace_mismatch(self):
@@ -248,12 +259,15 @@ class WorkspaceProductionHelmTest(unittest.TestCase):
             "redirectUri": "https://workspace.corp.local/ws/api/v1/auth/oidc/callback",
         }
         vals["security"] = {"csrfEnforceOrigin": True, "trustProxyHeaders": True, "loginRateLimitPerMin": 20, "outboundAllowlist": ".corp.local"}
+        vals["tls"] = {"enabled": True, "secretName": "ws-tls-secret", "caConfigMap": "ws-ca-bundle"}
         vals["monitoring"] = {"podMonitor": {"enabled": True}, "prometheusRule": {"enabled": False}}
 
         self.helm("lint", CHART, "--strict", "--namespace", "uqp-workspace", "-f", self.write_values(vals))
         objs = self.render(vals)
         container, = objs[("Deployment", "uqp-workspace")]["spec"]["template"]["spec"]["containers"]
         env = {e["name"]: e for e in container["env"]}
+        self.assertEqual(env["UQP_TLS_ENABLED"]["value"], "true")
+        self.assertEqual(env["UQP_WORKSPACE_PORT"]["value"], "8443")
         self.assertEqual(env["UQP_AIRFLOW_URL"]["value"], "https://airflow.uqp-etl.svc:8080")
         self.assertNotIn("UQP_AIRFLOW_DEMO_CALLBACK_URL", env)
         self.assertEqual(env["UQP_JUPYTER_MODE"]["value"], "hub")

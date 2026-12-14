@@ -21,8 +21,8 @@ class RedisHealthTest(unittest.TestCase):
                 "spec": {
                     "nodeName": f"node-{index}",
                     "containers": [
-                        {"name": name, "env": [{"name": "REDIS_TLS", "value": "false"}, {"name": password}]}
-                        for name, password in [("redis", "QUOTA_PASSWORD"), ("sentinel", "DISCOVERY_PASSWORD")]
+                        {"name": name, "env": [{"name": "REDIS_PASSWORD"}]}
+                        for name in ("redis", "sentinel")
                     ],
                     "volumes": [{"name": name, "emptyDir": {"medium": "Memory"}}
                                 for name in ("redis-runtime", "sentinel-runtime")],
@@ -42,17 +42,14 @@ class RedisHealthTest(unittest.TestCase):
             elif input.startswith("CONFIG GET"):
                 output = json.dumps({"save": "", "appendonly": "no", "maxmemory-policy": "noeviction",
                                      "min-replicas-to-write": "1", "min-replicas-max-lag": "5",
-                                     "port": "6379", "tls-port": "0", "maxmemory": "1024"})
+                                     "port": "6379", "maxmemory": "1024"})
             elif input.startswith("SENTINEL CKQUORUM"):
                 output = json.dumps("OK 3 usable Sentinels")
             elif input.startswith("SENTINEL GET-MASTER-ADDR-BY-NAME"):
                 output = json.dumps([PRIMARY, "6379"])
-            elif input.startswith("EXISTS"):
-                output = "0"
             elif input == "INFO sentinel\n":
                 self.assertIn("sentinel", args)
-                self.assertIn("--user default", args[-1])
-                self.assertIn("$SENTINEL_PASSWORD", args[-1])
+                self.assertIn("$REDIS_PASSWORD", args[-1])
                 output = "sentinel_tilt:0" if "cache-1" not in args else sentinel_reply
                 if output is None:
                     status = 1

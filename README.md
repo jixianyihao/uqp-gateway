@@ -22,6 +22,8 @@ UQP 面向企业内部团队提供**自助分析、数据开发与统一治理**
 
 生产通过**分析核心**（[Chart #1](uqp-platform/deploy/k8s-production/chart)）与 **Workspace 工作台**（[Chart #2](uqp-platform/deploy/k8s-workspace-production/chart)）两套独立 Helm Chart 与独立数据库隔离发布；新增业务线在现有部署中配置租户、成员与配额即可。
 
+[Workspace 工作台](uqp-platform/uqp-workspace/web) 和 [Console 管理控制台](uqp-platform/uqp-console/web) 是两个独立的前端应用，分别随各自的后端发布。配置 Console 公开地址后，管理员可从工作台的「管理控制台」链接在新标签页打开 Console。两端各自建立登录会话，不共用登录 Cookie。
+
 ## 文档导航
 
 | 手册 | 内容范围 |
@@ -29,7 +31,7 @@ UQP 面向企业内部团队提供**自助分析、数据开发与统一治理**
 | [docs/design.md](docs/design.md) | 平台整体架构、核心术语表与租户/配额模型、三层权限与表授权（含 V4 作业 ACL 与 GA 边界）、网关扩展点、Airflow 路线与故障恢复 |
 | [docs/user-guide.md](docs/user-guide.md) | `bd-cli` / 智能体与 Workspace 跨端分析、Console 平台/租户管理员日常操作与典型运维 SOP |
 | [docs/deploy.md](docs/deploy.md) | 双 Chart 隔离部署、ConfigMap/Secret/Kafka/企业集成契约、Redis Sentinel 建主与冷重建、可选 Iceberg 用量归档、密钥轮换与上线 10 项清单 |
-| [docs/development.md](docs/development.md) | 代码目录、统一前端双面构建、Docker Desktop K8s 本机联调、全套单测与 E2E、分支与提交规范 |
+| [docs/development.md](docs/development.md) | 代码目录、Workspace 与 Console 前端的独立开发和构建、Docker Desktop K8s 本机联调、全套单测与 E2E、分支与提交规范 |
 | [.agents/skills/uqp-query/SKILL.md](.agents/skills/uqp-query/SKILL.md) | AI 智能体通过 `bd-cli --agent` 执行只读查数、Workspace 复用与错误恢复技能说明 |
 
 独立运行上游 Trino Gateway 的用户可查阅[上游文档](uqp-platform/trino-gateway/docs/index.md)。

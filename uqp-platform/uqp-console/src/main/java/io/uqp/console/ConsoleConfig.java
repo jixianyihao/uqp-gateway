@@ -174,8 +174,13 @@ public record ConsoleConfig(
                 get(env, "UQP_OIDC_REDIRECT_URI", ""),
                 get(env, "UQP_OIDC_SCOPES", "openid profile email"),
                 Boolean.parseBoolean(get(env, "UQP_ALLOW_TOKEN_LOGIN", "true")));
+        boolean tlsEnabled = Boolean.parseBoolean(get(env, "UQP_TLS_ENABLED", "true"));
+        String tlsCertRaw = get(env, "UQP_TLS_CERT_FILE", tlsEnabled ? "/etc/uqp/tls/tls.crt" : null);
+        String tlsKeyRaw = get(env, "UQP_TLS_KEY_FILE", tlsEnabled ? "/etc/uqp/tls/tls.key" : null);
+        String caCertRaw = get(env, "UQP_CA_CERT_FILE", null);
+        int defaultPort = (tlsEnabled && tlsCertRaw != null && tlsKeyRaw != null) ? 8443 : 8080;
         return new ConsoleConfig(
-                Integer.parseInt(get(env, "UQP_CONSOLE_PORT", "8443")),
+                Integer.parseInt(get(env, "UQP_CONSOLE_PORT", String.valueOf(defaultPort))),
                 dbUrl,
                 dbUser,
                 dbPassword,
@@ -185,11 +190,11 @@ public record ConsoleConfig(
                 Path.of(get(env, "UQP_MASTER_KEY_DIR", "/etc/uqp/master-key")),
                 Path.of(get(env, "UQP_CONSOLE_SIGN_DIR", "/etc/uqp/console-sign")),
                 get(env, "UQP_CONSOLE_SIGN_KID", "c1"),
-                Path.of(get(env, "UQP_TLS_CERT_FILE", "/etc/uqp/tls/tls.crt")),
-                Path.of(get(env, "UQP_TLS_KEY_FILE", "/etc/uqp/tls/tls.key")),
+                (tlsEnabled && tlsCertRaw != null) ? Path.of(tlsCertRaw) : null,
+                (tlsEnabled && tlsKeyRaw != null) ? Path.of(tlsKeyRaw) : null,
                 Path.of(get(env, "UQP_INTERNAL_TOKENS_DIR", "/etc/uqp/internal-tokens")),
                 gatewayUrl,
-                Path.of(get(env, "UQP_CA_CERT_FILE", "/etc/uqp/ca/ca.crt")),
+                caCertRaw == null ? null : Path.of(caCertRaw),
                 ssoUrl,
                 get(env, "UQP_SSO_AUDIENCE", "uqp-gateway"),
                 get(env, "UQP_HR_URL", ""),

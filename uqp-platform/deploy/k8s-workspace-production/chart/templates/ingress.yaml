@@ -1,6 +1,8 @@
 {{- $ing := .Values.ingress | default dict -}}
 {{- if $ing.enabled }}
-{{- $svcPort := int ((.Values.service | default dict).port | default 8443) -}}
+{{- $tlsEnabled := (.Values.tls | default dict).enabled | default false -}}
+{{- $defaultPort := ternary 8443 8080 $tlsEnabled -}}
+{{- $svcPort := int ((.Values.service | default dict).port | default $defaultPort) -}}
 apiVersion: networking.k8s.io/v1
 kind: Ingress
 metadata:

@@ -4,7 +4,6 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
 import io.javalin.Javalin;
-import io.uqp.redis.RedisClients;
 import io.uqp.workspace.api.CliQueryRoutes;
 import io.uqp.workspace.auth.WorkspaceAuth;
 import io.uqp.workspace.gateway.TrinoStatementBridge;
@@ -115,14 +114,23 @@ class CliSavedQueriesTest
         upstream.createContext("/internal/v1/workspace/identity/", ex -> {
             String path = ex.getRequestURI().getPath();
             String user = path.substring(path.lastIndexOf('/') + 1);
-            reply(ex, 200, WorkspaceJson.write(Map.of("account", user.equals("wrong") ? "alice" : user,
-                    "tenant", user.equals("other") ? "tenant-b" : "tenant-a")));
+            var identity = WorkspaceJson.MAPPER.createObjectNode();
+            identity.put("account", user.equals("wrong") ? "alice" : user);
+            identity.put("tenant", user.equals("other") ? "tenant-b" : "tenant-a");
+            switch (user) {
+                case "missing-tenant" -> identity.remove("tenant");
+                case "bad-admin" -> identity.put("platformAdmin", "true");
+                case "bad-scope" -> identity.putObject("adminTenants").put("value", "tenant-a");
+                case "bad-entry" -> identity.putArray("adminTenants").add(42);
+                case "bad-revocation" -> identity.put("revokedBefore", "yesterday");
+            }
+            reply(ex, 200, WorkspaceJson.write(identity));
         });
         upstream.start();
         String url = "http://127.0.0.1:" + upstream.getAddress().getPort();
         console = new ConsoleInternalClient(url, Files.writeString(dir.resolve("console-token"), "fixture"), http);
         if (System.getenv("UQP_WORKSPACE_TEST_REDIS_URI") != null) {
-            redis = RedisClients.open(System.getenv("UQP_WORKSPACE_TEST_REDIS_URI"), new GenericObjectPoolConfig<>(), 2000);
+            redis = WorkspaceApp.openRedis(System.getenv("UQP_WORKSPACE_TEST_REDIS_URI"), new GenericObjectPoolConfig<>(), 2000);
         }
         auth = new WorkspaceAuth(new byte[32], null, redis, console, url + "/sso", "", http, Clock.systemUTC());
         testDirectory = dir;
@@ -173,9 +181,13 @@ class CliSavedQueriesTest
             check(request("GET", API, token, null), 401);
         }
         check(request("GET", API, "service", null), 403);
-        check(request("GET", API, "wrong", null), 502);
+        for (String token : List.of("wrong", "missing-tenant", "bad-admin", "bad-scope", "bad-entry", "bad-revocation")) {
+            check(request("GET", API, token, null), 502);
+            check(browser("GET", WEB, token, null), 503);
+        }
         check(request("GET", WEB, "alice", null), 401);
         check(request("GET", API, "alice", null).header("Cookie", cookie("alice")), 401);
+        check(request("GET", API, "alice", null).header("Cookie", "uqp_console_session=legacy"), 401);
         for (String bad : List.of("{}", SAVE.replace("SELECT 12", "DELETE FROM x"), SAVE.replace("sales", "missing"),
                 SAVE.replace("\"catalog\":\"sales\"", "\"cid\":\"10\""), SAVE.replace("{", "{\"owner\":\"bob\","),
                 SAVE.replace("{", "{\"tenant\":\"tenant-b\","), SAVE.replace("[\"分析\"]", "true"))) {

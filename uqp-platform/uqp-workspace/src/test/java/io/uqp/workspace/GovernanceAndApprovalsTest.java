@@ -4,7 +4,6 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
 import io.javalin.Javalin;
-import io.uqp.redis.RedisClients;
 import io.uqp.workspace.WorkspaceConfig.GovernanceConfig;
 import io.uqp.workspace.auth.SecurityGuards;
 import io.uqp.workspace.auth.WorkspaceAuth;
@@ -12,6 +11,7 @@ import io.uqp.workspace.domain.engineering.AirflowClient;
 import io.uqp.workspace.domain.engineering.EngineeringRoutes;
 import io.uqp.workspace.domain.engineering.EngineeringService;
 import io.uqp.workspace.domain.engineering.EngineeringStore;
+import io.uqp.workspace.domain.engineering.JobTaskPreflight;
 import io.uqp.workspace.domain.governance.ApprovalService;
 import io.uqp.workspace.domain.governance.ApprovalStore;
 import io.uqp.workspace.domain.governance.GitReleaseService;
@@ -128,7 +128,7 @@ class GovernanceAndApprovalsTest
                     "trinoQuota", 10,
                     "sparkQuota", 5,
                     "platformAdmin", "lead2".equals(user),
-                    "adminTenants", isAdmin ? List.of(tenant) : List.of())));
+                    "adminTenants", isAdmin ? List.of(tenant) : "finance_lead".equals(user) ? List.of("finance") : List.of())));
         });
         mockUpstream.createContext("/internal/v1/workspace/service-accounts", ex -> {
             String q = ex.getRequestURI().getQuery();
@@ -198,7 +198,7 @@ class GovernanceAndApprovalsTest
         ConsoleInternalClient console = new ConsoleInternalClient(upUrl, tokFile, http);
         String redisUri = System.getenv("UQP_WORKSPACE_TEST_REDIS_URI");
         if (redisUri != null && !redisUri.isBlank()) {
-            redis = RedisClients.open(redisUri, new GenericObjectPoolConfig<>(), 2000);
+            redis = WorkspaceApp.openRedis(redisUri, new GenericObjectPoolConfig<>(), 2000);
         }
         WorkspaceAuth auth = new WorkspaceAuth(new byte[32], null, redis, console, upUrl + "/oauth2/introspect", "uqp-gateway", http, Clock.systemUTC());
         store = new WorkspaceStore(jdbi);
@@ -206,15 +206,16 @@ class GovernanceAndApprovalsTest
                 upUrl, Set.of("127.0.0.1"), http, jdbi, 500, 300, temp.resolve("spills"));
         engStore = new EngineeringStore(jdbi);
         AirflowClient airflow = new AirflowClient(new WorkspaceConfig.AirflowConfig(upUrl, "af", "af", "shared", upUrl), http);
-        EngineeringService engService = new EngineeringService(engStore, store, auth, bridge, airflow, null, null, "");
+        JobTaskPreflight preflight = new JobTaskPreflight(store, auth, bridge, airflow, null, "");
         principalStore = new PrincipalStore(jdbi);
         approvalStore = new ApprovalStore(jdbi);
         GovernanceConfig govCfg = new GovernanceConfig(
                 true, true, 2L, true, 24, Set.of("sandbox", "tmp"), "", OA_SECRET);
         approvalService = new ApprovalService(
-                principalStore, approvalStore, store, engStore, engService,
+                principalStore, approvalStore, store, engStore, preflight,
                 auth, bridge, null, http, govCfg, "https://idp.corp.internal");
-        engService.setGovernance(approvalService, principalStore);
+        EngineeringService engService = new EngineeringService(
+                engStore, store, auth, bridge, airflow, null, null, preflight, approvalService, principalStore);
 
         SecurityGuards guards = new SecurityGuards(false, 1000, false, null, null);
         app = WorkspaceApp.createServer(
@@ -283,6 +284,26 @@ class GovernanceAndApprovalsTest
         HttpResponse<String> cross = put("/ws/api/v1/principals/" + spId + "/status", otherTenantCookie,
                 Map.of("status", "SUSPENDED"));
         assertEquals(403, cross.statusCode());
+    }
+
+    @Test
+    void administrativeScopeDoesNotFollowAnAccountIntoAnotherTenant()
+            throws Exception
+    {
+        String cookie = loginCookie("finance_lead");
+        JsonNode session = WorkspaceJson.tryParse(get("/ws/api/v1/session", cookie).body());
+        assertEquals("member", session.path("role").asText());
+        assertEquals("finance", session.at("/adminTenants/0").asText());
+        assertEquals("tenant_admin", WorkspaceJson.tryParse(get("/ws/api/v1/session", leadCookie).body()).path("role").asText());
+        HttpResponse<String> request = post("/ws/api/v1/approvals", aliceCookie, Map.of(
+                "kind", "TABLE_DDL", "reason", "review scope",
+                "payload", Map.of("engine", "TRINO", "cid", "10", "catalog", "lake", "schema", "sales",
+                        "sql", "ALTER TABLE lake.sales.orders ADD COLUMN reviewed BIGINT")));
+        assertEquals(201, request.statusCode(), request.body());
+        String path = "/ws/api/v1/approvals/" + WorkspaceJson.tryParse(request.body()).path("id").asText();
+        assertEquals(403, get(path, cookie).statusCode());
+        assertEquals(403, post(path + "/approve", cookie, Map.of()).statusCode());
+        assertEquals(200, post(path + "/approve", leadCookie, Map.of("comment", "ok")).statusCode());
     }
 
     @Test

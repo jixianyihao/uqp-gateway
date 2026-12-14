@@ -26,19 +26,21 @@ jvmOptions: "-XX:InitialRAMPercentage=55.0 -XX:MaxRAMPercentage=55.0 -XX:MaxGCPa
 database:
   secretName: uqp-workspace-db-secret
 
-# Dedicated Redis credentials for uqp-workspace (must contain key: uri; plus sentinel-user/sentinel-password if Sentinel enabled).
+# Dedicated Redis credentials for uqp-workspace (only a single key `uri`, e.g. redis://:<password>@host:6379/1).
 redis:
   secretName: uqp-workspace-redis-secret
-  # Optional Redis Sentinel topology (masterName + 3 distinct host:port nodes + optional caConfigMap).
+  # Optional plaintext Redis Sentinel topology (masterName + 3 distinct host:port nodes; reuses URI password).
   sentinel: {}
 
+# Internal Pod TLS is disabled by default: terminate HTTPS at Ingress (ingress.tls) and keep internal traffic plain HTTP.
 tls:
-  secretName: uqp-workspace-tls
-  # ConfigMap containing ca.crt trusted when calling uqp-console and uqp-gateway over HTTPS.
-  caConfigMap: uqp-workspace-ca-bundle
+  enabled: false
+  secretName: ""
+  # Optional ConfigMap containing ca.crt when calling internal HTTPS endpoints signed by a private CA.
+  caConfigMap: ""
 
 session:
-  # HMAC session signing key Secret (key: session-key). Keep isolated unless sharing SSO session cookies with Console.
+  # Workspace-only HMAC Secret (key: session-key). Login cookies are scoped to /ws and signed separately from Console.
   secretName: uqp-workspace-session-secret
 
 tokenCrypto:
@@ -157,7 +159,8 @@ governance:
 
 service:
   type: ClusterIP
-  port: 8443
+  # Defaults to 8080 when tls.enabled=false (Ingress TLS offloading) or 8443 when tls.enabled=true.
+  port: 8080
 
 ingress:
   enabled: false

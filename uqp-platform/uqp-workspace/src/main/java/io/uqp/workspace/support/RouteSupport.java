@@ -54,6 +54,6 @@ public final class RouteSupport
 
     public static boolean isTenantAdmin(AuthenticatedUser user)
     {
-        return user.identity().platformAdmin() || user.identity().adminTenants().contains(user.tenant());
+        return user.identity().canAdministerTenant();
     }
 }

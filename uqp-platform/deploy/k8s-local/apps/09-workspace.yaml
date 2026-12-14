@@ -84,7 +84,9 @@ spec:
             - name: UQP_AIRFLOW_DEMO_CALLBACK_URL
               value: "https://uqp-workspace.uqp.svc.cluster.local:8443"
             - name: UQP_CONSOLE_PUBLIC_URL
-              value: "http://localhost:28081/ui/"
+              value: "https://localhost:8443/ui/"
+            - name: UQP_CONSOLE_PROXY_ENABLED
+              value: "false"
             - name: UQP_AIRFLOW_URL
               value: "http://uqp-airflow.uqp.svc.cluster.local:8080"
             - name: UQP_AIRFLOW_PUBLIC_URL

@@ -267,7 +267,7 @@ public record WorkspaceConfig(
         this(port, tlsCertFile, tlsKeyFile, caCertFile, dbUrl, dbUser, dbPassword, redisUri, sessionKeyFile,
                 tokenCryptoKeyFile, consoleUrl, consoleWorkspaceTokenFile, gatewayAnalyticUrl,
                 allowedDedicatedGatewayHosts, ssoIntrospectUrl, ssoAudience, previewMaxRows, execIdleTimeoutSec,
-                spillDir, gatewayAnalyticUrl, "", true,
+                spillDir, gatewayAnalyticUrl, "", false,
                 "ws-local", SparkConnectConfig.DISABLED, AirflowConfig.DISABLED, JupyterConfig.DISABLED,
                 "", OidcConfig.DEFAULT, SecurityConfig.DEFAULT,
                 new SpillConfig("local", spillDir, "", "", "us-east-1", "uqp-workspace/spills", "", ""),
@@ -380,11 +380,17 @@ public record WorkspaceConfig(
                 trimSlash(get(env, "UQP_GOVERNANCE_OA_WEBHOOK_URL", "")),
                 oaSecret);
 
+        boolean tlsEnabled = Boolean.parseBoolean(get(env, "UQP_TLS_ENABLED", "true"));
+        String tlsCertRaw = get(env, "UQP_TLS_CERT_FILE", tlsEnabled ? "/etc/uqp/tls/tls.crt" : null);
+        String tlsKeyRaw = get(env, "UQP_TLS_KEY_FILE", tlsEnabled ? "/etc/uqp/tls/tls.key" : null);
+        String caCertRaw = get(env, "UQP_CA_CERT_FILE", null);
+        int defaultPort = (tlsEnabled && tlsCertRaw != null && tlsKeyRaw != null) ? 8443 : 8080;
+
         return new WorkspaceConfig(
-                Integer.parseInt(get(env, "UQP_WORKSPACE_PORT", "8443")),
-                Path.of(get(env, "UQP_TLS_CERT_FILE", "/etc/uqp/tls/tls.crt")),
-                Path.of(get(env, "UQP_TLS_KEY_FILE", "/etc/uqp/tls/tls.key")),
-                Path.of(get(env, "UQP_CA_CERT_FILE", "/etc/uqp/ca/ca.crt")),
+                Integer.parseInt(get(env, "UQP_WORKSPACE_PORT", String.valueOf(defaultPort))),
+                (tlsEnabled && tlsCertRaw != null) ? Path.of(tlsCertRaw) : null,
+                (tlsEnabled && tlsKeyRaw != null) ? Path.of(tlsKeyRaw) : null,
+                caCertRaw == null ? null : Path.of(caCertRaw),
                 dbUrl,
                 dbUser,
                 dbPassword,
@@ -402,7 +408,7 @@ public record WorkspaceConfig(
                 spillDir,
                 trimSlash(get(env, "UQP_GATEWAY_PUBLIC_URL", gatewayUrl)),
                 trimSlash(get(env, "UQP_CONSOLE_PUBLIC_URL", "")),
-                Boolean.parseBoolean(get(env, "UQP_CONSOLE_PROXY_ENABLED", "true")),
+                Boolean.parseBoolean(get(env, "UQP_CONSOLE_PROXY_ENABLED", "false")),
                 get(env, "POD_NAME", "ws-local"),
                 sparkConnect,
                 airflow,

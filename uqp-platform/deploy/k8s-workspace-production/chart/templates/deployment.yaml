@@ -4,7 +4,16 @@
 {{- if lt $replicas 1 -}}{{- fail "replicas must be at least 1" -}}{{- end -}}
 {{- $dbSecret := include "uqp-workspace.assertIsolatedSecret" (required "database.secretName is required" .Values.database.secretName) -}}
 {{- $redisSecret := include "uqp-workspace.assertIsolatedSecret" (required "redis.secretName is required" .Values.redis.secretName) -}}
-{{- $tlsSecret := include "uqp-workspace.assertIsolatedSecret" (required "tls.secretName is required" .Values.tls.secretName) -}}
+{{- $tlsCfg := .Values.tls | default dict -}}
+{{- $tlsEnabled := $tlsCfg.enabled | default false -}}
+{{- $tlsSecret := "" -}}
+{{- if $tlsEnabled -}}
+  {{- $tlsSecret = include "uqp-workspace.assertIsolatedSecret" (required "tls.secretName is required when tls.enabled=true" $tlsCfg.secretName) -}}
+{{- end -}}
+{{- $caConfigMap := $tlsCfg.caConfigMap | default "" -}}
+{{- $containerPort := ternary 8443 8080 $tlsEnabled -}}
+{{- $portName := ternary "https" "http" $tlsEnabled -}}
+{{- $probeScheme := ternary "HTTPS" "HTTP" $tlsEnabled -}}
 {{- $sessionSecret := include "uqp-workspace.assertIsolatedSecret" (required "session.secretName is required" .Values.session.secretName) -}}
 {{- $consoleTokenSecret := include "uqp-workspace.assertIsolatedSecret" (required "console.tokenSecretName is required" .Values.console.tokenSecretName) -}}
 {{- $tokenCryptoSecret := "" -}}
@@ -132,8 +141,8 @@ spec:
       annotations:
         prometheus.io/scrape: "true"
         prometheus.io/path: "/metrics"
-        prometheus.io/port: "8443"
-        prometheus.io/scheme: "https"
+        prometheus.io/port: {{ $containerPort | toString | quote }}
+        prometheus.io/scheme: {{ $portName | quote }}
     spec:
       automountServiceAccountToken: false
       {{- with .Values.imagePullSecrets }}
@@ -166,13 +175,19 @@ spec:
                 fieldRef:
                   fieldPath: metadata.name
             - name: UQP_WORKSPACE_PORT
-              value: "8443"
+              value: {{ $containerPort | toString | quote }}
+            - name: UQP_TLS_ENABLED
+              value: {{ ternary "true" "false" $tlsEnabled | quote }}
+            {{- if $tlsEnabled }}
             - name: UQP_TLS_CERT_FILE
               value: "/etc/uqp/tls/tls.crt"
             - name: UQP_TLS_KEY_FILE
               value: "/etc/uqp/tls/tls.key"
+            {{- end }}
+            {{- if $caConfigMap }}
             - name: UQP_CA_CERT_FILE
               value: "/etc/uqp/ca/ca.crt"
+            {{- end }}
             - name: UQP_WORKSPACE_DB_URL
               valueFrom:
                 secretKeyRef:
@@ -198,20 +213,6 @@ spec:
               value: {{ join "," $sentinel.nodes | quote }}
             - name: UQP_REDIS_SENTINEL_MASTER
               value: {{ $sentinel.masterName | quote }}
-            - name: UQP_REDIS_SENTINEL_USER
-              valueFrom:
-                secretKeyRef:
-                  name: {{ $redisSecret | quote }}
-                  key: sentinel-user
-            - name: UQP_REDIS_SENTINEL_PASSWORD
-              valueFrom:
-                secretKeyRef:
-                  name: {{ $redisSecret | quote }}
-                  key: sentinel-password
-            {{- if $sentinel.caConfigMap }}
-            - name: UQP_REDIS_CA_FILE
-              value: "/etc/uqp/redis-ca/ca.crt"
-            {{- end }}
             {{- end }}
             - name: UQP_SESSION_KEY_FILE
               value: "/etc/uqp/session/session-key"
@@ -435,8 +436,8 @@ spec:
             - name: JAVA_TOOL_OPTIONS
               value: {{ $jvmOpts | quote }}
           ports:
-            - containerPort: 8443
-              name: https
+            - containerPort: {{ $containerPort }}
+              name: {{ $portName }}
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
@@ -445,9 +446,11 @@ spec:
           volumeMounts:
             - name: tmp
               mountPath: /tmp
+            {{- if $tlsEnabled }}
             - name: tls
               mountPath: /etc/uqp/tls
               readOnly: true
+            {{- end }}
             - name: session-key
               mountPath: /etc/uqp/session
               readOnly: true
@@ -464,35 +467,32 @@ spec:
               mountPath: /etc/uqp/scs-token
               readOnly: true
             {{- end }}
+            {{- if $caConfigMap }}
             - name: ca-bundle
               mountPath: /etc/uqp/ca
-              readOnly: true
-            {{- if $sentinel.caConfigMap }}
-            - name: redis-ca
-              mountPath: /etc/uqp/redis-ca
               readOnly: true
             {{- end }}
           startupProbe:
             httpGet:
               path: /healthz
-              port: 8443
-              scheme: HTTPS
+              port: {{ $containerPort }}
+              scheme: {{ $probeScheme }}
             periodSeconds: 5
             timeoutSeconds: 3
             failureThreshold: 30
           readinessProbe:
             httpGet:
               path: /readyz
-              port: 8443
-              scheme: HTTPS
+              port: {{ $containerPort }}
+              scheme: {{ $probeScheme }}
             initialDelaySeconds: 5
             periodSeconds: 5
             timeoutSeconds: 10
           livenessProbe:
             httpGet:
               path: /healthz
-              port: 8443
-              scheme: HTTPS
+              port: {{ $containerPort }}
+              scheme: {{ $probeScheme }}
             initialDelaySeconds: 20
             periodSeconds: 20
             timeoutSeconds: 3
@@ -507,10 +507,12 @@ spec:
         - name: tmp
           emptyDir:
             sizeLimit: 256Mi
+        {{- if $tlsEnabled }}
         - name: tls
           secret:
             secretName: {{ $tlsSecret | quote }}
             defaultMode: 0440
+        {{- end }}
         - name: session-key
           secret:
             secretName: {{ $sessionSecret | quote }}
@@ -534,14 +536,8 @@ spec:
             secretName: {{ $sparkTokenSecret | quote }}
             defaultMode: 0440
         {{- end }}
+        {{- if $caConfigMap }}
         - name: ca-bundle
           configMap:
-            name: {{ .Values.tls.caConfigMap | quote }}
-        {{- if $sentinel.caConfigMap }}
-        - name: redis-ca
-          configMap:
-            name: {{ $sentinel.caConfigMap | quote }}
-            items:
-              - key: ca.crt
-                path: ca.crt
+            name: {{ $caConfigMap | quote }}
         {{- end }}

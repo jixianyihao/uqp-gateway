@@ -1,6 +1,6 @@
 # UQP 研发、本机联调与贡献指南
 
-本指南面向研发与测试人员，涵盖代码目录、统一前端双面构建、Docker Desktop Kubernetes 本机环境、全量测试命令以及分支与提交规范。生产部署请阅读 [生产部署手册](deploy.md)。
+本指南面向研发与测试人员，涵盖代码目录、Workspace 与 Console 的前端开发和构建、Docker Desktop Kubernetes 本机环境、全量测试命令以及分支与提交规范。生产部署请阅读 [生产部署手册](deploy.md)。
 
 ---
 
@@ -17,7 +17,9 @@
 | [gateway-ha](../uqp-platform/trino-gateway/gateway-ha) / [uqp-gateway-plugin](../uqp-platform/trino-gateway/uqp-gateway-plugin) | 基于[网关扩展点](design.md#gateway-extension-points)实现认证、表授权、并发控制与 Trino 路由 |
 | [uqp-console](../uqp-platform/uqp-console) | 租户、数据源、资源组、Trino 原生保护上限与审批控制面 |
 | [uqp-workspace](../uqp-platform/uqp-workspace) | 湖仓查询、可视化、资产/作业/日志 ACL、Spark Connect 直连与 Airflow/Jupyter 集成 |
-| [uqp-sql-editor](../uqp-platform/uqp-sql-editor) | Workspace 与 Console 统一 React/TS 前端源码，双面构建分别打包进各自 `src/main/resources/ui/` |
+| [uqp-workspace/web](../uqp-platform/uqp-workspace/web) | 工作台前端，包含 Monaco SQL 编辑器、分析资产、数据开发与数据审批 |
+| [uqp-console/web](../uqp-platform/uqp-console/web) | 管理控制台前端，包含租户、资源与平台变更管理，不依赖 Monaco |
+| [uqp-ui](../uqp-platform/uqp-ui) | 共享展示组件包 `@uqp/ui`，导出 `Button`、`Spinner`、`LoginPanel` 和样式 |
 | [uqp-usage-meter](../uqp-platform/uqp-usage-meter) | 消费 Kafka 完成事件，释放并发占位并幂等写入 Redis 1d/7d 用量 |
 | [uqp-authorization](../uqp-platform/uqp-authorization) | 分析网关与 Workspace 共用的企业表级读写授权公共库 |
 | [bd-cli](../uqp-platform/bd-cli) | 基于 Trino CLI 484 的分析命令行与智能体 `--agent` 入口 |
@@ -25,20 +27,65 @@
 
 ---
 
-## 2. 统一前端双面开发（`uqp-sql-editor`）
+<a id="web-apps"></a>
 
-使用 **Node.js 22.12+** 与 **pnpm 10**。源码结构：`src/layout/`（导航与角色菜单）、`src/editor/`（SQL 编辑器、结果与图表）、`src/pages/`（湖仓业务页）、`src/governance/`（Console 治理页）、`src/api/`（后端适配）、`src/store/` 与 `src/mock/`。
+## 2. 独立开发和构建 Workspace 与 Console
+
+使用 **Node.js 22.12+** 和 **pnpm 10**。下列 Bash 命令从仓库根目录执行。两个 React/TypeScript 应用各有 `package.json`、`pnpm-lock.yaml` 和 Vite 配置，可以只安装和启动当前开发的应用。
+
+| 改动内容 | 代码位置 | 约束 |
+| --- | --- | --- |
+| 工作台作业、运行记录、编辑表单与授权弹窗 | [features/jobs](../uqp-platform/uqp-workspace/web/src/features/jobs) | 当前租户管理资格由 [tenantAccess](../uqp-platform/uqp-workspace/web/src/features/access/tenantAccess.ts) 统一判断。具体作业操作仍以服务端为准 |
+| 工作台登录和初始化 | [sessionSlice.ts](../uqp-platform/uqp-workspace/web/src/store/sessionSlice.ts) 与 [loadWorkspace.ts](../uqp-platform/uqp-workspace/web/src/store/loadWorkspace.ts) | 会话管理负责登录、退出和迟到响应。初始化负责数据源、个人资产与草稿装载。线上租户和角色由服务端提供 |
+| Console 单实例并发上限 | [features/adapter-caps](../uqp-platform/uqp-console/web/src/features/adapter-caps) | 资源池和保护上限两个入口复用数据筛选与编辑规则 |
+| 通用展示 | [uqp-ui/src](../uqp-platform/uqp-ui/src) | 仅包含渲染、样式和交互回调。各应用保留接口、路由、权限判断与存储 |
+
+安装任一前端的依赖后，在仓库根目录运行 `node uqp-platform/check-web-boundaries.mjs`。CI 同样检查两个应用的源码导入和包依赖，禁止跨应用引用、Console 引入 Monaco、共享组件直接访问网络或浏览器存储。
+
+### 2.1 启动开发服务器
 
 ```bash
-cd uqp-platform/uqp-sql-editor
-pnpm install --frozen-lockfile
-pnpm dev             # 本地开发 http://localhost:5174（禁止 ?mock=1；无后端纯模拟须用 VITE_MOCK_MODE=true pnpm dev）
-pnpm lint && pnpm typecheck && pnpm test
+# 终端一，Workspace 开发入口 http://localhost:5174/
+pnpm --dir uqp-platform/uqp-workspace/web install --frozen-lockfile
+pnpm --dir uqp-platform/uqp-workspace/web dev
 
-# 分别构建两套独立静态产物（Console 构建零 Monaco 依赖）
-VITE_PLANE=workspace VITE_BASE=./    VITE_OUT_DIR=dist/workspace pnpm build
-VITE_PLANE=console   VITE_BASE=/ui/  VITE_OUT_DIR=dist/console   pnpm build
+# 终端二，Console 开发入口 http://localhost:5175/ui/
+pnpm --dir uqp-platform/uqp-console/web install --frozen-lockfile
+pnpm --dir uqp-platform/uqp-console/web dev
 ```
+
+两套 Vite 开发服务器均未配置 API 代理。Workspace 请求同源 `/ws/api/v1/`，Console 请求同源 `/api/v1/`。测试真实登录和接口时，请使用第 3 节的后端入口，或在各自的开发域名下转发对应 API。
+
+离线调试工作台编辑器时，可改用 `VITE_MOCK_MODE=true pnpm --dir uqp-platform/uqp-workspace/web dev` 启动 Workspace。`?mock=1` 不会启用模拟模式。
+
+### 2.2 修改共享展示组件
+
+两个应用都以 `file:../../uqp-ui` 引用 `@uqp/ui`。共享包提供组件和 CSS，路由、登录回调、API 请求与业务状态留在各自应用中。
+
+修改共享包后，重新执行两端的安装命令并重启开发服务器，再运行[两端的检查](#unit-tests)。如果仍加载旧文件，在对应的 `install --frozen-lockfile` 命令后加 `--force` 刷新本地依赖。若修改了共享包的依赖声明，先在两端分别运行 `pnpm install` 更新各自的锁文件。
+
+### 2.3 构建静态文件和后端 JAR
+
+默认构建将静态文件输出到各自的 `web/dist/`。Workspace 使用相对资源路径 `./`，Console 使用 `/ui/`。两个应用的资源路径分别固定在各自的 Vite 配置中。
+
+```bash
+pnpm --dir uqp-platform/uqp-workspace/web build
+pnpm --dir uqp-platform/uqp-console/web build
+```
+
+要让后端直接提供页面，选择对应的一组命令。先用 `VITE_OUT_DIR` 将产物写入该模块的 `src/main/resources/ui/`，再由 Maven 打包。Vite 会先清空指定的输出目录。
+
+```bash
+# Workspace，后端入口 /
+VITE_OUT_DIR=../src/main/resources/ui pnpm --dir uqp-platform/uqp-workspace/web build
+mvn -f uqp-platform/pom.xml -B -ntp -pl uqp-workspace -am package
+
+# Console，后端入口 /ui/
+VITE_OUT_DIR=../src/main/resources/ui pnpm --dir uqp-platform/uqp-console/web build
+mvn -f uqp-platform/pom.xml -B -ntp -pl uqp-console -am package
+```
+
+本机镜像构建脚本优先使用 pnpm 按锁文件安装和打包。只有 npm 的环境沿用原有构建方式，需要先在对应的 `web/` 安装依赖。只构建工作台时，执行 `./uqp-platform/deploy/k8s-local/scripts/build.sh --only workspace`。只构建控制台时，将参数改为 `--only console`。
 
 ---
 
@@ -98,10 +145,9 @@ mvn -f uqp-platform/pom.xml -B -ntp -pl uqp-workspace,bd-cli -am test
 # 网关插件与扩展点测试（含构建网关镜像）
 ./uqp-platform/deploy/k8s-local/scripts/build.sh --only gateway
 
-# 2. 前端类型检查、Lint、单测与构建
-pnpm --dir uqp-platform/uqp-sql-editor typecheck
-pnpm --dir uqp-platform/uqp-sql-editor lint
-pnpm --dir uqp-platform/uqp-sql-editor test
+# 2. 每个前端运行与 CI 相同的检查
+(cd uqp-platform/uqp-workspace/web && pnpm install --frozen-lockfile && pnpm lint && pnpm typecheck && pnpm test && pnpm build)
+(cd uqp-platform/uqp-console/web && pnpm install --frozen-lockfile && pnpm lint && pnpm typecheck && pnpm test && pnpm build)
 
 # 3. Helm Chart（核心 + 工作台）与归档单测
 python3 -m unittest discover -s uqp-platform/deploy/k8s-production -p "test_*.py" -v
@@ -125,7 +171,7 @@ python3 scripts/verify-all-e2e.py --only workspace_cli
 1. **一次只解决一个问题**：围绕一个用户可验收的行为组织跨端改动，保证单次变更可独立验证与回退；无关重构与格式化另行提交。开始前先核对 `git status --short`。
 2. **分支与提交格式**：新分支用 `<类型>/<简短英文主题>`（如 `feat/workspace-cli-queries`），提交标题用 `类型(范围): 动作和结果`（破坏兼容性在范围后加 `!` 并写迁移/回退方案）：
    - **类型**：`feat`（新能力）、`fix`（修缺陷）、`perf`（附同口径基准）、`refactor`（不改外部行为）、`test`/`docs`/`ci`/`build`。
-   - **范围**：选主责模块（`workspace`、`bd-cli`、`gateway`、`console`、`sql-editor`、`deploy`），正文列关联模块、验证覆盖与回退办法。
+   - **范围**：选主责模块（`workspace`、`bd-cli`、`gateway`、`console`、`uqp-ui`、`deploy`），正文列关联模块、验证覆盖与回退办法。
 3. **提交前四项必查**：
    - 只暂存本次修改，执行 `git diff --cached --stat` 与 `git diff --cached --check`。
    - **严禁提交**个人 Token、Cookie、私钥、`.generated/`、真实数据样本、查询溢写与本机历史。

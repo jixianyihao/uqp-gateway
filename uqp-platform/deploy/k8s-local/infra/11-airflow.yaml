@@ -60,7 +60,7 @@ data:
                         data=body,
                         headers={
                             "Content-Type": "application/json",
-                            "Cookie": f"uqp_console_session={cookie}",
+                            "Cookie": f"uqp_workspace_session={cookie}",
                             "Origin": ws_url.rstrip("/"),
                         },
                         method="POST",

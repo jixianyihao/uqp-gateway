@@ -242,6 +242,7 @@ def test_workspace_isolates_db_secrets_and_internal_token_scope():
     c = container(ws)
     e = env(c)
     assert e["UQP_WORKSPACE_DB_URL"]["value"].endswith("/uqp_workspace?sslmode=disable")
+    assert e["UQP_CONSOLE_PROXY_ENABLED"]["value"] == "false"
     assert secret_ref(e["UQP_WORKSPACE_DB_USER"]) == ("uqp-workspace-db-secret", "user")
     assert secret_ref(e["UQP_WORKSPACE_DB_PASSWORD"]) == ("uqp-workspace-db-secret", "password")
     assert ".uqp.svc.cluster.local" not in e["UQP_OUTBOUND_ALLOWLIST"]["value"].split(",")

@@ -16,10 +16,11 @@ import java.util.Set;
 /**
  * Same-origin reverse proxy forwarding {@code /api/v1/**} to {@code uqp-console}.
  * Preserves {@code uqp-console}'s strict {@code AccessGuard} (non-admins still receive {@code 403 NOT_ADMIN}),
- * forwards {@code Cookie} and {@code X-Real-IP}, and NEVER proxies {@code /internal/**}.
+ * forwards only the Console session cookie and never proxies {@code /internal/**}.
  */
 public final class ConsoleApiProxy
 {
+    public static final String COOKIE_NAME = "uqp_console_session";
     private static final Logger log = LoggerFactory.getLogger(ConsoleApiProxy.class);
     private static final Duration TIMEOUT = Duration.ofSeconds(30);
     private static final Set<String> PASS_RESPONSE_HEADERS = Set.of(
@@ -54,7 +55,10 @@ public final class ConsoleApiProxy
                 .timeout(TIMEOUT)
                 .method(method, publisher);
 
-        copyHeader(ctx, builder, "Cookie");
+        String session = ctx.cookie(COOKIE_NAME);
+        if (session != null && session.matches("[a-zA-Z0-9._-]+")) {
+            builder.header("Cookie", COOKIE_NAME + "=" + session);
+        }
         copyHeader(ctx, builder, "Content-Type");
         copyHeader(ctx, builder, "Accept");
         copyHeader(ctx, builder, "If-None-Match");
@@ -72,6 +76,9 @@ public final class ConsoleApiProxy
             resp.headers().map().forEach((name, values) -> {
                 if (PASS_RESPONSE_HEADERS.contains(name.toLowerCase(java.util.Locale.ROOT))) {
                     for (String v : values) {
+                        if ("set-cookie".equalsIgnoreCase(name) && !v.startsWith(COOKIE_NAME + "=")) {
+                            continue;
+                        }
                         ctx.res().addHeader(name, v);
                     }
                 }

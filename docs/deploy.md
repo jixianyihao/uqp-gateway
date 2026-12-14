@@ -71,7 +71,7 @@ UQP Service 默认使用 `ClusterIP`，仅向受控来源命名空间打标（�
 | K8s 对象（同命名空间） | 类型 | 必填键 | 消费组件与要求 |
 | --- | --- | --- | --- |
 | `uqp-ca-bundle` | ConfigMap | `ca.crt` | 网关、Console 信任链 |
-| `redis-sentinel-auth` / `uqp-redis-secret` | Secret | 见 §3.1 四密码表 | Redis 端与 UQP 端各自预建；跨集群 TLS 另建 **ConfigMap** `uqp-redis-ca`（`ca.crt`，并在 Helm 配置 `redisSentinel.caConfigMap` / `redis.sentinel.caConfigMap`） |
+| `redis-sentinel-auth` / `uqp-redis-secret` | Secret | `password` / `uri` | 中间件统一内网明文 + **单密码**（零 TLS、零多账号 ACL）；`uqp-redis-secret` 仅需 `uri: redis://:<password>@<host>:6379/0` |
 | `uqp-postgres-secret` / `uqp-console-trino-rg` | Secret | `password` / `url`,`user`,`password` | UQP 配置库密码 / Trino 原生资源组库连接 |
 | `uqp-gateway-tls` / `uqp-console-tls` | Secret | `server.pem` / `tls.crt`,`tls.key` | SAN 覆盖全部访问域名及 `uqp-console.<ns>.svc` |
 | `uqp-forward-sign-private` | Secret | `<forward-kid>.key`（RSA-2048） | 仅分析网关；对应 `<forward-kid>.pem` 分发给外部 Trino |
@@ -109,7 +109,7 @@ openssl rand -base64 32 > v1.key
 | **权限角色** | `GET <UQP_AUTHZ_URL>/accounts/{account}/data-roles` | `{"roles":["sales_reader","bi_analyst"]}` | 缓存 60s；字符串精确匹配 |
 | **表授权** | `POST <UQP_AUTHZ_URL>/table-grants`（`{"tables":[{"permissionName":"...","schema":"...","table":"..."}]}`） | `{"grants":[{"permissionName":"...","schema":"...","table":"...","read":["sales_reader"],"write":[]}]}` | 缓存 60s（上限 200,000）；JOIN 全表通过，缺权 `TABLE_DENIED`，不可达 `503 AUTHZ_UNAVAILABLE` |
 
-- **自动化接入 API（平台管理员）**：`POST /api/v1/tenants`、`POST/PUT /api/v1/tenants/{id}/members`（`PERSON` > 最深 `DEPT` > `public`）、`POST /api/v1/service-accounts`、`POST /api/v1/quota-overrides`（签发租户共享或单账号临时额外并发；首次启用须 V4+ 且 Redis 账号具备 `TIME` 与 `uqp:conc:tenant_extra*_z:*` 写删权，启用后不可降级放行）。
+- **自动化接入 API（平台管理员）**：`POST /api/v1/tenants`、`POST/PUT /api/v1/tenants/{id}/members`（`PERSON` > 最深 `DEPT` > `public`）、`POST /api/v1/service-accounts`、`POST /api/v1/quota-overrides`（签发租户共享或单账号临时额外并发；首次启用须 V4+，启用后不可降级放行）。
 
 ---
 
@@ -117,15 +117,13 @@ openssl rand -base64 32 > v1.key
 
 ## 3. Redis Sentinel 部署、切主验收与全冷恢复
 
-自建 [Redis Sentinel Chart](../uqp-platform/deploy/examples/redis-sentinel) 采用 **1 主 2 从 + 3 Sentinel（零 PVC、分布在 3 台节点、`32Gi` 容器 / `maxmemory=12gb` / `noeviction`、`WAIT 1` 副本确认）**，按每天 400 万完成事件保留 9 天设计。同集群默认明文 + 独立 ACL；跨集群设 `tls.enabled: true`、配置 Secret `redis-sentinel-tls` 与 **ConfigMap** `uqp-redis-ca`（并在 Helm 配置 `caConfigMap`）后改用 `rediss://`。
+企业已有现成 Redis 或哨兵集群时直接填 `uqp-redis-secret` 的 `uri`（及 `redisSentinel.masterName`/`nodes`）即可，无需自建。若需同集群自建，[Redis Sentinel Chart](../uqp-platform/deploy/examples/redis-sentinel) 采用 **1 主 2 从 + 3 Sentinel（零 PVC、分布在 3 台节点、`32Gi` 容器 / `maxmemory=12gb` / `noeviction`、`WAIT 1` 副本确认、内网明文 + 单密码、零 TLS 与 ACL）**，按每天 400 万完成事件保留 9 天设计。
 
-### 3.1 两个 Secret 与四个密码（均 ≥ 32 位十六进制随机值）
+### 3.1 极简凭据（仅 1 个密码）
 
 | 用途 | Redis Secret（`redis-sentinel-auth`） | UQP Secret（`uqp-redis-secret`） |
 | --- | --- | --- |
-| Redis 内部管理与复制 / Sentinel 通信 | `redis-password` / `sentinel-password` | 仅 Redis/Sentinel 端使用 |
-| 网关与 Meter 读写数据（需 `+wait` 权限） | `quota-password` | `uri: redis://uqp-quota:<quota-password>@<Pod-FQDN>:6379/0` |
-| 网关与 Meter 向 Sentinel 查主 | `discovery-password` | `sentinel-user=uqp-discovery`；**`sentinel-password` 填 `discovery-password`** |
+| 主从复制、数据读写、Sentinel 通信与查主 | `password`（≥ 16 位强密码） | `uri: redis://:<password>@<Pod-FQDN>:6379/0`（哨兵模式自动复用同一密码） |
 
 ### 3.2 首次安装、授权建主与巡检
 
@@ -142,13 +140,13 @@ helm --kube-context "$CTX" -n "$NS" install "$REDIS_RELEASE" "$SERVER_CHART" -f 
 kubectl --context "$CTX" -n "$NS" exec "pod/${REDIS_RELEASE}-0" -c redis -- sh -ec 'set -C; : > /run/cache/allow-bootstrap'
 kubectl --context "$CTX" -n "$NS" rollout status "statefulset/${REDIS_RELEASE}" --timeout=10m
 
-# 2. 巡检：必须退出码 0、full_redundancy: true 且 3 Pod application_accounts_verified 均为 true
+# 2. 巡检：必须退出码 0 且 full_redundancy: true
 python3 "$SERVER_CHART/check.py" --context "$CTX" --namespace "$NS" --release "$REDIS_RELEASE" --cluster-domain cluster.local
 ```
 
 ### 3.3 切主演练与迁移对账
 
-- **计划切主验收**：先跑 `check.py` 记录当前主 Pod 及网关/Meter Pod UID；在健康 Sentinel 上执行 `SENTINEL FAILOVER mymaster`（借助容器内 `$SENTINEL_PASSWORD` 调用 `redis-cli -p 26379`）；三个 Sentinel 收敛到同一新主 `NEW_PRIMARY` 后，经 `bd-cli` 跑通一条真正占并发且有 ≥ 1 ms CPU 的 Trino 业务表查询，确认：① 网关原进程自动重连返回结果；② 新主 `GET uqp:metered:{<RG>}:<QUERY_ID>` 返回 `1`；③ 原 Meter 消费组对应分区 `CURRENT-OFFSET >= N+1`；④ 复跑 `check.py` 通过。
+- **计划切主验收**：先跑 `check.py` 记录当前主 Pod 及网关/Meter Pod UID；在健康 Sentinel 上执行 `SENTINEL FAILOVER mymaster`（借助容器内 `$REDIS_PASSWORD` 调用 `redis-cli -p 26379`）；三个 Sentinel 收敛到同一新主 `NEW_PRIMARY` 后，经 `bd-cli` 跑通一条真正占并发且有 ≥ 1 ms CPU 的 Trino 业务表查询，确认：① 网关原进程自动重连返回结果；② 新主 `GET uqp:metered:{<RG>}:<QUERY_ID>` 返回 `1`；③ 原 Meter 消费组对应分区 `CURRENT-OFFSET >= N+1`；④ 复跑 `check.py` 通过。
 - **从已有 Redis 迁移**：建好目标空库并巡检 → 停新提交、等在途查询结束并记录旧库 7 日日账与 Kafka 截止位点 → 将 `uqp-usage-meter` 缩容至 `0` → 更新 `release.yaml`、`uqp-redis-secret` 及全新 `UQP_KAFKA_GROUP_ID` → 发布 UQP 并恢复 Meter 副本，对账一致后分批放量。
 
 <a id="redis-cold-rebuild"></a>
@@ -174,7 +172,7 @@ images:
   uqp-gateway: registry.corp.internal/uqp/uqp-gateway@sha256:<digest>
   uqp-console: registry.corp.internal/uqp/uqp-console@sha256:<digest>
   uqp-usage-meter: registry.corp.internal/uqp/uqp-usage-meter@sha256:<digest>
-redisRequireReplicaAck: true   # 启用前先给 uqp-quota 授 +wait 权限
+redisRequireReplicaAck: true   # 写入前要求至少 1 个从节点确认复制（WAIT 1）
 redisSentinel:
   masterName: mymaster
   nodes:
@@ -202,6 +200,13 @@ helm upgrade --install uqp ./chart --kube-context "$CTX" -n "$NS" -f release.yam
 
 ### 4.2 Chart #2：湖仓工作台独立发布与外部引擎接入
 
+**从共用登录 Cookie 的版本升级**时，先更新 Console，再切换 Workspace。Workspace 改用 `uqp_workspace_session`（`Path=/ws`）并独立签名，用户升级后需重新登录一次。Console 继续使用 `uqp_console_session`（`Path=/`），不再接受旧工作台签发的带 `jti` 的会话。两个入口可以使用同一企业 SSO。各自退出只清除本应用的会话。个人紧急吊销仍对两端生效。
+
+- 保持 Workspace 原有的凭证加密密钥不变。使用派生加密密钥的环境也应保留原来的 `session-key`，避免影响 Redis 中已有凭证的读取。不要在本次升级同时轮换密钥。新环境为两端配置独立密钥。
+- 保持外部路由的 `/ws` 前缀，避免浏览器漏发 Cookie。滚动切换期间新旧 Workspace 副本不识别对方的会话，可用蓝绿发布一次切换流量。回退到旧版后需重新登录工作台。
+- `console.url` 供后端访问身份、配额等内部接口。`console.publicUrl` 是管理员浏览器可达的 Console 页面。默认 `console.proxyEnabled=false`，有旧客户端依赖同源 `/api/v1/` 时才开启兼容代理。该代理只传递 Console Cookie，不能把 Workspace 登录换成管理权限。
+- 验收时用同一浏览器分别登录两端，退出一端并刷新另一端，确认登录互不影响。用只管理其他租户的账号核对当前租户的作业权限和控制台入口，再用纯 Bearer 调用已启用的 `bd-cli` 查询接口。
+
 > **强制顺序**：先确保所有共享与独占分析网关均已升级并验证 `POST /uqp/v1/authorize` 返回 200/403，再升级 Workspace（回退顺序相反）。
 
 ```bash
@@ -209,13 +214,14 @@ kubectl --context "$CTX" create namespace uqp-workspace
 kubectl --context "$CTX" label namespace uqp-workspace uqp.io/console-client=true uqp.io/analytic-client=true
 ```
 
-在 `uqp-platform/deploy/k8s-workspace-production/` 按 [values.yaml](../uqp-platform/deploy/k8s-workspace-production/chart/values.yaml) 预建工作台专用 Secret（数据库 `url`/`user`/`password`、Redis `uri`、会话 `session-key`、TLS `tls.crt`/`tls.key`、仅含 `workspace` 键的 `console.tokenSecretName`）与 CA **ConfigMap** `uqp-workspace-ca-bundle`（键 `ca.crt`），编写 `values.workspace.yaml` 并发布：
+在 `uqp-platform/deploy/k8s-workspace-production/` 按 [values.yaml](../uqp-platform/deploy/k8s-workspace-production/chart/values.yaml) 预建工作台专用 Secret（数据库 `url`/`user`/`password`、Redis 单键 `uri`、会话 `session-key`、仅含 `workspace` 键的 `console.tokenSecretName`）。集群内网默认免 TLS（`tls.enabled: false`，Pod 监听 HTTP `8080`，**HTTPS/TLS 统一在对外 Ingress `ingress.tls` 终结**；如需调用私有 CA HTTPS 内部接口再按需填 `tls.caConfigMap`），编写 `values.workspace.yaml` 并发布：
 
 ```yaml
 image: registry.corp.internal/uqp/uqp-workspace@sha256:<digest>
 console:
   url: https://uqp-console.uqp-prod.svc.cluster.local:8443
-  publicUrl: https://console.corp.internal
+  publicUrl: https://console.corp.internal/ui/
+  proxyEnabled: false
 gateway:
   url: https://uqp-gateway.uqp-prod.svc.cluster.local:8443
 sso:
@@ -326,7 +332,7 @@ gitRelease:
 | `403 SOURCE_NOT_ALLOWED` | 来源 IP 不在 Console「入口允许网段」，或反代 CIDR 未写入 Helm `trustedProxyCidrs` |
 | `403 TENANT_GATEWAY_MISMATCH` / `USE_DEDICATED_GATEWAY` | 租户连错共享/独占网关，按响应 `dedicatedUrl` 切流或核对 `uqp_tenant_gateway` |
 | `403 TABLE_DENIED` / `503 AUTHZ_UNAVAILABLE` | 权限中心缺对应 `permissionName` 授权或超时；在 Console 核对工号、数据角色与 `permissionName` |
-| `429` / `503`（Redis 相关） | `429` 查 Console「用量审计」并发/配额；`503` 查 Redis 主库、健康副本与 `+wait` 权限 |
+| `429` / `503`（Redis 相关） | `429` 查 Console「用量审计」并发/配额；`503` 查 Redis 主库与健康副本（`WAIT 1`） |
 
 ### 6.2 零停机密钥轮换与备份回滚闸门
 

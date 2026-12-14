@@ -1,7 +1,6 @@
 # UQP client overlay for the Redis release uqp-redis in namespace uqp-prod.
-# In uqp-redis-secret, set uri to redis://uqp-quota:<password>@<redis-pod-fqdn>:6379/0.
-# Both clients use sentinel-user=uqp-discovery and sentinel-password=<discovery-password>.
-# For cross-cluster TLS use rediss:// and, for a private CA, set redisSentinel.caConfigMap.
+# In uqp-redis-secret, set uri to redis://:<password>@<redis-pod-fqdn>:6379/0.
+# Sentinel HA automatically reuses the password from uri over internal plaintext TCP.
 # Confirm quota reservations before dispatch and metering writes before advancing Kafka offsets.
 redisRequireReplicaAck: true
 redisSentinel:

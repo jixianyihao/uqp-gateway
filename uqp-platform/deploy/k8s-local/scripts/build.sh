@@ -8,6 +8,7 @@ usage() {
 构建 UQP 的 jar 和镜像。镜像打不可变标签（构建时刻，如 20261201-193000），供 deploy.sh 部署。
 
 说明:
+  - 构建 console 或 workspace 时，优先用 pnpm 按锁文件安装并构建。只有 npm 时，需已在对应 web 目录安装依赖。
   - Maven 在 uqp-maven-builder:25 容器里构建：源码用 tar 拷进容器自己的文件系统（跳过 target、.generated），
     依赖缓存放在 Docker 卷 uqp-m2-cache，只把最终 jar 拷出到 uqp-platform/target/image-context。
   - 网关从 uqp-platform/trino-gateway 构建 gateway-ha、uqp-gateway-plugin 和公共库 uqp-authorization，跳过上游网页界面；
@@ -229,12 +230,10 @@ CA_FILE="$K8S/.generated/ca.crt"
 HOST_UID="$(id -u)"
 HOST_GID="$(id -g)"
 # The builder receives tar options and platform-relative source paths as positional arguments.
-SOURCE_COPY='set -e; mkdir -p /b; tar -C /src --exclude=target --exclude=.generated --exclude=node_modules --exclude=__pycache__ -cf - "$@" | tar -C /b -xf -; cd /b'
+SOURCE_COPY='set -e; mkdir -p /b; tar -C /src --exclude=target --exclude=.generated --exclude=node_modules --exclude=web/dist --exclude=__pycache__ -cf - "$@" | tar -C /b -xf -; cd /b'
 
 MODULES=()
 HAS_BD_CLI=0
-HAS_CONSOLE=0
-HAS_WORKSPACE=0
 HAS_GATEWAY=0
 for name in "${ONLY[@]}"; do
   if [[ "$name" == "gateway" ]]; then
@@ -246,10 +245,6 @@ for name in "${ONLY[@]}"; do
     MODULES+=("$mod")
     if [[ "$mod" == "bd-cli" ]]; then
       HAS_BD_CLI=1
-    elif [[ "$mod" == "uqp-console" ]]; then
-      HAS_CONSOLE=1
-    elif [[ "$mod" == "uqp-workspace" ]]; then
-      HAS_WORKSPACE=1
     fi
   fi
 done
@@ -271,31 +266,22 @@ if ((NEED_BUILDER)); then
   mkdir -p "$IMAGE_CONTEXT"
 fi
 
-if ((HAS_CONSOLE || HAS_WORKSPACE)) && [[ -f "$PLATFORM/uqp-sql-editor/package.json" ]]; then
-  write_step "构建统一湖仓工作台与治理前端（单源码 uqp-sql-editor）"
-  if command -v pnpm >/dev/null 2>&1; then
-    if [[ ! -d "$PLATFORM/uqp-sql-editor/node_modules" ]]; then
-      pnpm --dir "$PLATFORM/uqp-sql-editor" install --frozen-lockfile
-    fi
-    if ((HAS_WORKSPACE)); then
-      VITE_PLANE="workspace" VITE_BASE="./" VITE_OUT_DIR="$PLATFORM/uqp-workspace/src/main/resources/ui" pnpm --dir "$PLATFORM/uqp-sql-editor" run build
-    fi
-    if ((HAS_CONSOLE)); then
-      VITE_PLANE="console" VITE_BASE="/ui/" VITE_OUT_DIR="$PLATFORM/uqp-console/src/main/resources/ui" pnpm --dir "$PLATFORM/uqp-sql-editor" run build
-    fi
-  elif command -v npm >/dev/null 2>&1; then
-    if ((HAS_WORKSPACE)); then
-      VITE_PLANE="workspace" VITE_BASE="./" VITE_OUT_DIR="$PLATFORM/uqp-workspace/src/main/resources/ui" npm --prefix "$PLATFORM/uqp-sql-editor" run build
-    fi
-    if ((HAS_CONSOLE)); then
-      VITE_PLANE="console" VITE_BASE="/ui/" VITE_OUT_DIR="$PLATFORM/uqp-console/src/main/resources/ui" npm --prefix "$PLATFORM/uqp-sql-editor" run build
-    fi
-  else
-    die "构建统一前端需要 pnpm 或 npm，请先安装 Node.js"
-  fi
-fi
-
 if ((${#MODULES[@]} > 0)); then
+  for mod in "${MODULES[@]}"; do
+    [[ "$mod" == "uqp-console" || "$mod" == "uqp-workspace" ]] || continue
+    web_dir="$PLATFORM/$mod/web"
+    [[ -f "$web_dir/package.json" ]] || die "找不到前端工程：$web_dir/package.json"
+    write_step "构建 $mod 前端"
+    if command -v pnpm >/dev/null 2>&1; then
+      pnpm --dir "$web_dir" install --frozen-lockfile
+      VITE_OUT_DIR="$PLATFORM/$mod/src/main/resources/ui" pnpm --dir "$web_dir" run build
+    elif command -v npm >/dev/null 2>&1 && [[ -d "$web_dir/node_modules" ]]; then
+      VITE_OUT_DIR="$PLATFORM/$mod/src/main/resources/ui" npm --prefix "$web_dir" run build
+    else
+      die "构建 $mod 前端需要 pnpm，或 npm 和已安装的 $web_dir/node_modules"
+    fi
+  done
+
   write_step "Maven 构建 uqp-platform：$(join_by ', ' "${MODULES[@]}")"
   tests_flag=""
   if ((SKIP_TESTS)); then

@@ -56,44 +56,35 @@ class ProductionRendering(unittest.TestCase):
                 self.assertEqual(env["UQP_REDIS_URI"]["valueFrom"],
                                  {"secretKeyRef": {"name": "uqp-redis-secret", "key": consumers[name]}})
 
-    def test_sentinel_credentials_and_ca_are_scoped_to_analytic_gateway_and_meter(self):
+    def test_sentinel_is_plaintext_single_password_and_scoped_to_gateway_and_meter(self):
         nodes = [f"redis-{i}.internal:26379" for i in range(3)]
         consumers = {GATEWAY, METER}
-        for ca in ({}, {"caConfigMap": "team-redis-ca"}):
-            sentinel = {"masterName": "team-master", "nodes": nodes, **ca}
-            objects = render({**self.release, "redisSentinel": sentinel})
-            for obj in (o for o in objects if o["kind"] == "Deployment"):
-                pod = obj["spec"]["template"]["spec"]
-                container, = pod["containers"]
-                env = {e["name"]: e for e in container["env"]}
-                name = obj["metadata"]["name"]
-                if name in consumers:
-                    self.assertEqual(env["UQP_REDIS_SENTINEL_NODES"]["value"], ",".join(nodes))
-                    self.assertEqual(env["UQP_REDIS_SENTINEL_MASTER"]["value"], "team-master")
-                    for suffix in ("USER", "PASSWORD"):
-                        self.assertEqual(env["UQP_REDIS_SENTINEL_" + suffix]["valueFrom"],
-                                         {"secretKeyRef": {"name": "uqp-redis-secret", "key": "sentinel-" + suffix.lower()}})
-                    base = self.objects["Deployment", name]["spec"]["template"]["spec"]["containers"][0]["env"]
-                    self.assertEqual(env["UQP_REDIS_URI"], next(e for e in base if e["name"] == "UQP_REDIS_URI"))
-                else:
-                    self.assertFalse(any(k.startswith("UQP_REDIS_SENTINEL_") for k in env))
-                ca_volumes = [v for v in pod["volumes"] if v["name"] == "redis-ca"]
-                ca_mounts = [m for m in container.get("volumeMounts", []) if m["name"] == "redis-ca"]
-                if ca and name in consumers:
-                    self.assertEqual(env["UQP_REDIS_CA_FILE"]["value"], "/etc/uqp/redis-ca/ca.crt")
-                    self.assertEqual(ca_volumes, [{"name": "redis-ca", "configMap": {
-                        "name": "team-redis-ca", "items": [{"key": "ca.crt", "path": "ca.crt"}]}}])
-                    self.assertEqual(ca_mounts, [{"name": "redis-ca", "mountPath": "/etc/uqp/redis-ca", "readOnly": True}])
-                else:
-                    self.assertNotIn("UQP_REDIS_CA_FILE", env)
-                    self.assertEqual((ca_volumes, ca_mounts), ([], []))
+        sentinel = {"masterName": "team-master", "nodes": nodes}
+        objects = render({**self.release, "redisSentinel": sentinel})
+        for obj in (o for o in objects if o["kind"] == "Deployment"):
+            pod = obj["spec"]["template"]["spec"]
+            container, = pod["containers"]
+            env = {e["name"]: e for e in container["env"]}
+            name = obj["metadata"]["name"]
+            if name in consumers:
+                self.assertEqual(env["UQP_REDIS_SENTINEL_NODES"]["value"], ",".join(nodes))
+                self.assertEqual(env["UQP_REDIS_SENTINEL_MASTER"]["value"], "team-master")
+                self.assertNotIn("UQP_REDIS_SENTINEL_USER", env)
+                self.assertNotIn("UQP_REDIS_SENTINEL_PASSWORD", env)
+                base = self.objects["Deployment", name]["spec"]["template"]["spec"]["containers"][0]["env"]
+                self.assertEqual(env["UQP_REDIS_URI"], next(e for e in base if e["name"] == "UQP_REDIS_URI"))
+            else:
+                self.assertFalse(any(k.startswith("UQP_REDIS_SENTINEL_") for k in env))
+            self.assertNotIn("UQP_REDIS_CA_FILE", env)
+            self.assertEqual([v for v in pod["volumes"] if v["name"] == "redis-ca"], [])
+            self.assertEqual([m for m in container.get("volumeMounts", []) if m["name"] == "redis-ca"], [])
 
     def test_sentinel_settings_reject_incomplete_or_ambiguous_deployments(self):
         nodes = ["redis-0:26379", "redis-1:26379", "redis-2:26379"]
         for cfg in (None, {"nodes": nodes}, {"masterName": "m"}, {"masterName": "m", "nodes": nodes[:2]},
                     {"masterName": "", "nodes": nodes}, {"masterName": "m", "nodes": [*nodes[:2], "REDIS-1.:26400"]},
                     {"masterName": "m", "nodes": [*nodes[:2], "redis-2:99999"]},
-                    {"masterName": "m", "nodes": nodes, "caConfigMap": "../ca"}):
+                    {"masterName": "m", "nodes": nodes, "caConfigMap": "uqp-redis-ca"}):
             with self.subTest(config=cfg), self.assertRaises(ValueError):
                 render({**self.release, "redisSentinel": cfg})
 

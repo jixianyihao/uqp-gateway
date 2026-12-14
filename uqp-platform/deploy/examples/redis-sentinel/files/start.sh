@@ -4,7 +4,6 @@ umask 077
 
 state_dir=/run/cache
 master_group=mymaster
-application_acl=${REDIS_APPLICATION_ACL:-${REDIS_TLS:-false}}
 service_domain="${RELEASE_NAME}-headless.${POD_NAMESPACE}.svc.${CLUSTER_DOMAIN}"
 self="${POD_NAME}.${service_domain}"
 
@@ -12,19 +11,16 @@ pod_address() {
     printf '%s-%s.%s' "$RELEASE_NAME" "$1" "$service_domain"
 }
 
+run_cli() {
+    REDISCLI_AUTH="$REDIS_PASSWORD" timeout 3 redis-cli --raw "$@"
+}
+
 redis_cli() {
-    REDISCLI_AUTH="$REDIS_PASSWORD" run_cli -p 6379 "$@"
+    run_cli -p 6379 "$@"
 }
 
 sentinel_cli() {
-    REDISCLI_AUTH="$SENTINEL_PASSWORD" run_cli -p 26379 "$@"
-}
-
-run_cli() {
-    if [ "${REDIS_TLS:-false}" = true ]; then
-        set -- --tls --cacert /run/redis-tls/ca.crt "$@"
-    fi
-    timeout 3 redis-cli --raw "$@"
+    run_cli -p 26379 "$@"
 }
 
 # Check all three individually so two answers cannot come from the same Pod.
@@ -48,50 +44,7 @@ is_other_primary() {
 }
 
 check_password() {
-    case "$1" in
-        *[!0-9a-fA-F]*|'') return 1 ;;
-    esac
-    [ "${#1}" -ge 32 ]
-}
-
-acl_user() {
-    # Hash the exact password bytes before writing Redis ACL rules to the private config.
-    digest=$(printf '%s' "$2" | sha256sum)
-    printf 'user %s reset on #%s %s\n' "$1" "${digest%% *}" "$3"
-}
-
-listener_config() {
-    role=$1 port=$2 password=$3
-    if [ "${REDIS_TLS:-false}" = true ]; then
-        cat <<EOF
-port 0
-tls-port $port
-tls-cert-file /run/redis-tls/tls.crt
-tls-key-file /run/redis-tls/tls.key
-tls-ca-cert-file /run/redis-tls/ca.crt
-tls-auth-clients no
-tls-replication yes
-EOF
-    else
-        printf 'port %s\n' "$port"
-    fi
-    if [ "$application_acl" != true ]; then
-        # Preserve the original two-password plaintext demo.
-        printf 'requirepass "%s"\n' "$password"
-        return
-    fi
-    acl_user default "$password" '~* &* +@all'
-    session='+auth +hello +ping +client|setname +client|setinfo'
-    if [ "$role" = sentinel ]; then
-        acl_user uqp-discovery "$DISCOVERY_PASSWORD" "$session &+switch-master +subscribe +unsubscribe +sentinel|get-master-addr-by-name"
-        printf 'sentinel sentinel-user default\nsentinel sentinel-pass "%s"\nsentinel announce-port %s\n' "$password" "$port"
-    else
-        printf 'replica-announce-port %s\n' "$port"
-        session="$session +select"
-        ledger_keys='~uqp:conc:* ~uqp:slot:* ~uqp:done:* ~uqp:usage:* ~uqp:metered:*'
-        ledger_commands='+wait +eval +evalsha +time +type +exists +del +get +mget +set +expire +expireat +incrby +hget +hset +hdel +hincrby +zadd +zcard +zcount +zrange +zrem +zremrangebyscore'
-        acl_user uqp-quota "$QUOTA_PASSWORD" "$session $ledger_keys $ledger_commands"
-    fi
+    [ "${#1}" -ge 16 ]
 }
 
 redis_replication_info() {
@@ -122,12 +75,14 @@ open_replica_after_sync() {
 
 start_redis() {
     conf="$state_dir/redis.conf"
-    listener_config redis 6379 "$REDIS_PASSWORD" > "$conf"
-    cat >> "$conf" <<EOF
+    cat > "$conf" <<EOF
+port 6379
 bind 0.0.0.0
 dir $state_dir
+requirepass "$REDIS_PASSWORD"
 masterauth "$REDIS_PASSWORD"
 replica-announce-ip $self
+replica-announce-port 6379
 save ""
 appendonly no
 repl-diskless-sync yes
@@ -164,13 +119,16 @@ start_sentinel() {
     if [ ! -s "$conf" ]; then
         master=$(quorum_master)
         master=${master:-$(pod_address 0)}
-        listener_config sentinel 26379 "$SENTINEL_PASSWORD" > "$conf.new"
-        cat >> "$conf.new" <<EOF
+        cat > "$conf.new" <<EOF
+port 26379
 bind 0.0.0.0
 dir $state_dir
+requirepass "$REDIS_PASSWORD"
+sentinel sentinel-pass "$REDIS_PASSWORD"
 sentinel resolve-hostnames yes
 sentinel announce-hostnames yes
 sentinel announce-ip $self
+sentinel announce-port 26379
 sentinel monitor $master_group $master 6379 2
 sentinel auth-pass $master_group "$REDIS_PASSWORD"
 sentinel down-after-milliseconds $master_group 5000
@@ -184,19 +142,9 @@ EOF
 
 case "${1:-}" in
     redis|sentinel)
-        if ! check_password "$REDIS_PASSWORD" || ! check_password "$SENTINEL_PASSWORD"; then
-            echo 'Both Secret passwords must be at least 32 hexadecimal characters' >&2
+        if ! check_password "${REDIS_PASSWORD:-}"; then
+            echo 'REDIS_PASSWORD must be at least 16 characters' >&2
             exit 1
-        fi
-        if [ "$application_acl" = true ]; then
-            if [ "$1" = redis ] && ! check_password "${QUOTA_PASSWORD:-}"; then
-                echo 'quota-password must be at least 32 hexadecimal characters' >&2
-                exit 1
-            fi
-            if [ "$1" = sentinel ] && ! check_password "${DISCOVERY_PASSWORD:-}"; then
-                echo 'discovery-password must be at least 32 hexadecimal characters' >&2
-                exit 1
-            fi
         fi
         if [ "$1" = redis ]; then
             start_redis

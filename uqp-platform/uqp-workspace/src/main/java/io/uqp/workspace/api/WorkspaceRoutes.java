@@ -74,7 +74,7 @@ public final class WorkspaceRoutes
             TrinoStatementBridge bridge,
             ConsoleInternalClient consoleClient)
     {
-        this(auth, store, bridge, consoleClient, "", "", true, null, null, null, RuntimeInfo.DEFAULT);
+        this(auth, store, bridge, consoleClient, "", "", false, null, null, null, RuntimeInfo.DEFAULT);
     }
 
     public WorkspaceRoutes(
@@ -85,7 +85,7 @@ public final class WorkspaceRoutes
             String gatewayPublicUrl,
             String consolePublicUrl)
     {
-        this(auth, store, bridge, consoleClient, gatewayPublicUrl, consolePublicUrl, true, null, null, null, RuntimeInfo.DEFAULT);
+        this(auth, store, bridge, consoleClient, gatewayPublicUrl, consolePublicUrl, false, null, null, null, RuntimeInfo.DEFAULT);
     }
 
     public WorkspaceRoutes(
@@ -422,7 +422,7 @@ public final class WorkspaceRoutes
         Map<String, Object> payload = new LinkedHashMap<>(sessionPayload(user));
         Map<String, Object> caps = new LinkedHashMap<>();
         caps.put("workspace", true);
-        caps.put("governance", governanceProxyEnabled && (user.identity().platformAdmin() || !user.identity().adminTenants().isEmpty()));
+        caps.put("governance", governanceProxyEnabled && user.identity().canAdministerTenant());
         caps.put("dashboards", true);
         caps.put("notebooks", true);
         caps.put("jobs", true);
@@ -944,7 +944,7 @@ public final class WorkspaceRoutes
 
     private static boolean isAdminOfCurrentTenant(AuthenticatedUser user)
     {
-        return user.identity().platformAdmin() || user.identity().adminTenants().contains(user.tenant());
+        return user.identity().canAdministerTenant();
     }
 
     private static Map<String, Object> sessionPayload(AuthenticatedUser user)

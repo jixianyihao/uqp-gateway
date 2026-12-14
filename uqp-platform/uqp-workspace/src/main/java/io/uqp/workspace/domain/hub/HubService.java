@@ -162,7 +162,7 @@ public final class HubService
     public Map<String, Object> buildDiscoverFeed(AuthenticatedUser user, String clientIp)
     {
         String t = user.tenant();
-        boolean isAdmin = user.identity().platformAdmin() || user.identity().adminTenants().contains(t);
+        boolean isAdmin = user.identity().canAdministerTenant();
         List<Map<String, Object>> items = new ArrayList<>();
 
         for (Map<String, Object> q : workspaceStore.listQueries(t, user.account(), isAdmin)) {
