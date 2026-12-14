@@ -48,6 +48,15 @@ def fingerprint(draft):
     return hashlib.sha256(json.dumps(draft, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
 
 
+def receipt_text(receipt):
+    """Status statements use only validated API facts, never model predictions."""
+    status = {'DRAFT': '停用草稿，尚未提审', 'PENDING': '等待人工审核', 'APPROVED': '审核已通过',
+              'REJECTED': '审批已拒绝', 'EXPIRED': '审批已过期', 'CANCELLED': '审批已取消'}
+    number = receipt.get('approvalId') or receipt['jobId']
+    result = status.get(receipt['status'], receipt['status'])
+    return f"{number} · {result}。调度关闭，作业未运行。当前入口不提供启用调度操作。"
+
+
 class Conversation:
     def __init__(self, runtime, workspace):
         self.runtime = runtime
@@ -62,12 +71,12 @@ class Conversation:
         self.busy = False
         self.uncertain = False
 
-    def reopen(self, job_id):
+    def reopen(self, job_id, approval_id=None):
         with self.lock:
             if self.busy or self.turns or self.draft:
                 raise ValueError()
             source = self.workspace.source()
-            draft, receipt = self.workspace.reopen(job_id)
+            draft, receipt = self.workspace.reopen(job_id, approval_id)
             minute, hour = map(int, draft['scheduleCron'].split()[:2])
             spec = dict(name=draft['name'], retries=draft['maxRetries'], at=f'{hour:02d}:{minute:02d}',
                         group='version' if 'os_build' in draft['tasks'][-1]['sql'] else 'model',
@@ -177,14 +186,17 @@ class Conversation:
             '，不要先说话。只用这个工具，按返回内容用中文回答用户，最多两句、70字。不要复述指令或工具名，'
             '不要使用 Markdown。日报只支持前一自然日、上海时区、只读、不落表。成功率是成功总数除以尝试总数，'
             '分母零返回空。检查仅计数，空数据时异常数也为零，不阻断、不报警。保存与提审须分别点卡片，'
-            '不能凭文字执行，不能称已发布或运行。当前卡片和状态由服务端绑定。'
+            '不能凭文字执行，不能称已发布或运行。此入口永远不能批准或启用调度，不建议用户在卡片上操作调度。'
             '若工具允许修改，只传本轮明确修改的字段。询问或不支持的要求传空对象。'
             '当前设置' + json.dumps(self.spec, ensure_ascii=False) + '。用户本轮输入：' + item['question'])
         try:
             answer = run_tool(self.runtime, prompt, tool, execute, publish)
             if not called:
                 raise RuntimeError()
-            if self.receipt:
+            if action == 'read':
+                answer = receipt_text(self.receipt)
+                item['receiptAnswer'] = True
+            elif self.receipt:
                 ids = re.findall(r'(?:job|apr)-[a-zA-Z0-9]+', answer)
                 if (any(number not in self.receipt.values() for number in ids)
                         or re.search('已(发布|上线|启动|执行|运行|批准|启用)|审核通过了', answer)):

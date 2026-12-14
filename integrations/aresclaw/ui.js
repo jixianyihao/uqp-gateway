@@ -24,6 +24,10 @@ async function post(path, input = {}) {
 function historyView(s) {
   const box = $('#history');
   if (!s.turns.length && s.receipt.jobId) {
+    if (s.receipt.approvalId) {
+      box.innerHTML='<div class="empty"><h2>核对已提交的审批</h2><p>右侧是从 Workspace 读取的作业和审批单。点击查询审批进度，重新向工作台核实状态。</p></div>';
+      return;
+    }
     box.innerHTML='<div class="empty"><h2>继续核对已保存的作业</h2><p>已从 Workspace 读取停用草稿，请检查右侧的名称、节点和排期。你可以先询问作业状态，再决定是否提审。</p></div>';
     return;
   }
@@ -33,7 +37,7 @@ function historyView(s) {
   }
   const markup = s.turns.map((item,i) => {
     const working = i === s.turns.length-1 && s.busy;
-    const status = item.verified ? '✓ '+tools[item.tool] : item.stage;
+    const status = item.receiptAnswer ? '✓ Workspace 实时回执' : item.verified ? '✓ '+tools[item.tool] : item.stage;
     return '<div class="user">'+escape(item.question)+'</div><div class="sender"><span class="mark">A</span>AresClaw</div>'+
       '<div class="tool '+(working?'work':'')+'">'+escape(status)+
       (working?'<span id="elapsed"></span>':'')+'</div><div class="bot">'+escape(item.answer)+'</div>';

@@ -74,7 +74,14 @@ class WorkspaceTests(unittest.TestCase):
         self.assertEqual(self.writes, ['jobs'])
         reopened.submit(draft, job)
         self.assertRaises(WorkspaceError, another().reopen, job)
+        attached = another()
+        _, receipt = attached.reopen(job, self.approval['id'])
+        self.assertEqual(receipt['status'], 'PENDING')
+        self.assertRaises(WorkspaceError, attached.submit, draft, job)
         self.assertRaises(WorkspaceError, self.ws.submit, draft, job)
+        # The mismatch case deliberately detaches the test approval from its job.
+        self.approval['payload']['jobId'] = 'job-333333333333'
+        self.assertRaises(WorkspaceError, another().reopen, job, self.approval['id'])
         self.assertEqual(self.writes, ['jobs', 'approvals'])
 
     def test_sql_matches_documentation_and_changes_with_options(self):

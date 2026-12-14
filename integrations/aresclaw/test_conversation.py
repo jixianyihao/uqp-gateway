@@ -139,6 +139,18 @@ class ConversationTests(unittest.TestCase):
         self.assertFalse(self.chat.busy)
         self.assertEqual(len(self.chat.turns), 1)
 
+    def test_status_uses_actual_receipt_not_generated_instructions(self):
+        self.run_turn()
+        self.run_turn('save')
+        self.run_turn('submit')
+        self.ws.read.return_value = self.ws.submit.return_value
+        response = self.run_turn('read')['turns'][-1]
+        self.assertTrue(response['receiptAnswer'])
+        self.assertIn('approval · 等待人工审核', response['answer'])
+        self.assertIn('不提供启用调度', response['answer'])
+        self.ws.read.assert_called_once_with(self.chat.draft, 'new', 'approval')
+        self.ws.submit.assert_called_once()
+
     def test_http_origin_and_session_key(self):
         with application(self.chat) as server:
             t = threading.Thread(target=server.serve_forever, args=(.05,))

@@ -151,8 +151,8 @@ class Workspace:
             a.get("kind") == "ETL_RELEASE" and a.get("payload", {}).get("jobId") == job_id
             for a in approvals), "当前作业已有申请，请在工作台核对，不重复提审")
 
-    def reopen(self, job_id):
-        """Only resume our own disabled, never submitted, template-compatible job."""
+    def reopen(self, job_id, approval_id=None):
+        """Resume an unsent draft, or attach an exact local receipt in read-only mode."""
         with self._lock:
             _require(self._draft is None and re.fullmatch(r"job-[0-9a-f]{12}", job_id),
                      "请使用本人保存的停用草稿编号")
@@ -163,12 +163,20 @@ class Workspace:
                                             "maxRetries", "enabled", "tags", "tasks")}
             _validate(draft)
             self._preflight(job_id)
-            self._unsubmitted(job_id)
+            if approval_id is None:
+                self._unsubmitted(job_id)
+            else:
+                _require(re.fullmatch(r"apr-[0-9a-f]{12}", approval_id), "请提供有效审批编号")
+                approval = self._api("approvals/" + approval_id)
+                self._digest = approval.get("payloadSha256", "")
+                self._submitted = True
+                self._approval_id = approval_id
             self._draft, self._job_id = copy.deepcopy(draft), job_id
             try:
-                return draft, self.read(draft, job_id)
+                return draft, self.read(draft, job_id, approval_id)
             except Exception:
-                self._draft = self._job_id = None
+                self._draft = self._job_id = self._approval_id = self._digest = None
+                self._submitted = False
                 raise
 
     def save(self, draft: dict) -> dict:

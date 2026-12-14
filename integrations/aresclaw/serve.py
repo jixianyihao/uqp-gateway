@@ -74,8 +74,11 @@ if __name__ == '__main__':
     model.add_argument('--model-patch', type=Path)
     model.add_argument('--web-model', action='store_true', help='reuse compatible local Web model settings')
     parser.add_argument('--job', help='reopen a previously saved, unsubmitted local draft')
+    parser.add_argument('--approval', help='check a matching existing local approval without submitting')
     parser.add_argument('--local', action='store_true', help='allow a local TLS test certificate')
     args = parser.parse_args()
+    if args.approval and not args.job:
+        parser.error('--approval 需要同时提供 --job')
     command = shutil.which(args.runtime)
     if not command:
         parser.error('请提供已安装的智能体程序路径')
@@ -86,7 +89,7 @@ if __name__ == '__main__':
                       web_model=args.web_model)
     chat = Conversation(runtime, ws)
     if args.job:
-        chat.reopen(args.job)
+        chat.reopen(args.job, args.approval)
     with application(chat) as app:
         print('请在本机打开此临时地址。请勿转发。', app.local_url, flush=True)
         try:

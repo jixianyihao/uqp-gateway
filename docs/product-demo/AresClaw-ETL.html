@@ -1,183 +1,60 @@
 <!doctype html>
 <html lang="zh-CN">
-<head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<meta name="color-scheme" content="light">
-<title>折叠屏解锁日报 · AresClaw 交互回放</title>
+<title>AresClaw · 从草稿到本地提审</title>
 <style>
-*{box-sizing:border-box}body{margin:0;background:#f3f6fa;font:18px/1.55 "Microsoft YaHei UI","Microsoft YaHei","PingFang SC",sans-serif;color:#1c3147;--green:#087868;--fg:#102a43;--muted:#5f7488;--line:#dce5ed;--pale:#effaf6}
-button{font:inherit;cursor:pointer;background:transparent;border:0;padding:0;color:inherit;text-align:left;transition:color .14s,border-color .14s,background-color .14s,box-shadow .14s}button:focus-visible,summary:focus-visible{outline:3px solid #109980;outline-offset:3px}
-svg{width:22px;height:22px;flex:none;stroke:currentColor;stroke-width:1.75;fill:none;stroke-linecap:round;stroke-linejoin:round}
-header,main,.row,.between,.brand,.word,.user,.time,.chapter,.panel-title,.status,.avatar,.node>.row,.choices,.cta,.lineitem,.source,.foot,.back,.action,.hint,.handle{display:flex;align-items:center}
-header,.between,.panel-title,.foot,.cta{justify-content:space-between}
-header{height:76px;background:#fff;border-bottom:1px solid var(--line);padding:0 34px}
-.brand{gap:12px;font:700 27px/1.2 "Segoe UI",sans-serif;letter-spacing:-.8px;color:#0e283e}.logo,.avatar{display:grid;place-items:center;background:#0b3545;border-radius:12px;color:#6af5cb;width:40px;height:40px}.logo svg,.avatar svg{width:27px;height:27px;stroke-width:2.3}
-.headleft{gap:23px}.word{color:#4e647c;gap:15px}.word i{font-style:normal;color:#a1b0c0}.word b{font-weight:600;color:var(--fg)}
-.right{gap:26px;color:var(--muted);font-size:16px}.back{gap:9px;font-weight:600}.back:hover{color:var(--green)}
-.chapter{font-size:15px;color:#516a7d;gap:10px}.chapter b{color:#146856;font-weight:600;border-radius:6px;background:#e6f5ef;padding:4px 10px}
-.track{height:5px;background:#dee8ee;width:92px;border-radius:5px;overflow:hidden}.track i{height:100%;display:block;background:#0b927d;border-radius:5px;transition:width .35s}
-main{align-items:stretch;height:calc(100dvh - 76px);max-width:1920px;margin:auto}
-section{width:56%;display:flex;flex-direction:column;min-width:0;background:#fff;border-right:1px solid #d8e1e9}
-aside{width:44%;display:flex;flex-direction:column;min-width:0;padding:22px 28px 21px;background:linear-gradient(145deg,#f5f8fc,#edf3f8);overflow:auto}
-.top{padding:21px 40px 17px;border-bottom:1px solid #edf1f4}.top h1{font-size:23px;margin:0;letter-spacing:.2px;line-height:1.45}.top .row{gap:11px}.top .row svg{color:var(--green)}.tag{font-size:15px;color:#577289;display:inline-flex;align-items:center;gap:7px}
-#thread{position:relative;min-height:0;flex:1;overflow-y:auto;scrollbar-color:#d9e2e7 transparent;padding:26px 42px 5px 38px;scrollbar-width:thin;scroll-behavior:auto}
-.turn{margin-bottom:25px}.turn:last-child{margin-bottom:6px}.user{justify-content:flex-end;margin:0 0 19px}.user span{max-width:86%;border-radius:17px 17px 4px 17px;background:#e9f1fc;color:#173d63;padding:13px 20px;font-size:20px;line-height:1.66}
-.agent{display:grid;grid-template-columns:42px 1fr;gap:13px}.avatar{width:38px;height:38px;border-radius:12px}.agent strong{font:700 20px/1.75 'Segoe UI',sans-serif;letter-spacing:-.15px}
-.answer{font-size:20px;line-height:1.72;margin:6px 0 0;white-space:pre-line;overflow-wrap:anywhere;color:#192f45}.answer strong{font:inherit}.tool{margin:8px 0 5px;font-size:16px;gap:8px;color:#116c62;display:flex;align-items:center}.tool svg{width:19px}
-#choose{padding:14px 40px 26px 92px;flex:none}.choices{align-items:stretch;gap:13px}.choice{flex:1;min-width:0;border-radius:14px;background:white;border:1.5px solid #ccd9e3;padding:15px 18px 14px;transition:background .2s;position:relative;box-shadow:0 2px 5px #16395805}
-.choice .row{gap:10px;color:#15405b}.choice .row b{font-size:19px}.choice .row svg{color:#388576}.choice p,.optiontext{margin:6px 0 0;color:#587188;font-size:16px;line-height:1.55}
-.choice:hover,.choice.primary:hover,.cta:hover{background:#e4f8ef;border-color:#0b9279;box-shadow:0 3px 9px #117e6915}.choice.primary,.cta{background:#f2fbf8;border-color:#63b9a2}.choice.primary b,.cta b,.cta svg{color:#086c59}
-.over{font-size:15px;color:#60778d;margin:0 0 10px;letter-spacing:.65px;display:flex;align-items:center;gap:10px;font-weight:600}.over:after{content:"";height:1px;background:#e2e9ef;flex:1}
-.hint{font-size:15px;color:#60778d;margin:13px 0 0;gap:7px}.hint svg{width:17px;height:17px}.cta{padding:15px 19px;width:100%;border:1.5px solid #7ac8b3;border-radius:13px;gap:14px;font-size:19px}
-.panel-title{margin:0 0 16px;min-height:37px}.panel-title .row{gap:11px;color:#102c45;font-weight:700;font-size:22px}.panel-title svg{color:#4b6985}.status{font-size:16px;font-weight:600;gap:8px;color:#906107;background:#fff2d8;padding:5px 12px;border-radius:20px}
-.status:before{content:"";width:7px;height:7px;border-radius:10px;background:currentColor}.status.saved{color:#087463;background:#dcf4eb}.status.review{color:#2a5dad;background:#e6efff}
-.paper{padding:22px 24px;background:white;box-shadow:0 5px 22px #10355606;border:1px solid #dae4ec;border-radius:17px}.paper h2{font-size:24px;line-height:1.35;margin:0 0 9px;color:#102b44}.quiet{color:var(--muted);font-size:16px}.label{font-size:16px;font-weight:600;color:#536b81;margin:17px 0 9px}.pill{display:inline-block;font-size:14px;line-height:1.6;font-family:"Segoe UI",sans-serif;font-weight:600;color:#146ba4;background:#e5f2ff;padding:3px 9px;border-radius:6px}
-.source{border-radius:10px;border:1px solid #dbe6ee;background:#f5f8fb;padding:12px;gap:10px}.source svg{color:#497698}.source code{font:600 clamp(14px,1.23vw,21px) Consolas,monospace;letter-spacing:-.5px;overflow-wrap:anywhere}
-.settings{display:grid;grid-template-columns:1fr 1fr;gap:0 20px;margin:9px 0 0}.lineitem{align-items:baseline;gap:10px;margin:0;padding:10px 0 8px;font-size:17px;white-space:nowrap}.lineitem dt{color:#5d7388}.lineitem dd{margin:0;color:#173951;font-weight:600}.awaiting{font-weight:400;color:#8193a5}
-.rule{color:#096f63;background:#eaf7f3;padding:9px 13px;border-radius:8px;font-size:16px;margin:10px 0 0}.titleRow{padding:14px 0 10px;margin-top:13px;border-top:1px solid var(--line)}.titleRow strong{font-size:18px;color:#213f55}.titleRow .back{font-size:16px;color:var(--green)}
-.flow{display:grid;gap:12px;position:relative}.flow:before{content:"";position:absolute;height:calc(100% - 51px);top:24px;left:30px;border-left:2px solid #91bbbf}.node{position:relative;padding:12px 14px;display:flex;align-items:center;gap:13px;width:100%;border:1px solid #d6e3ea;border-radius:11px;background:#fff}.node:hover,.node.active{border-color:#38a490;background:#f4fcf9}
-.node .num{font:bold 18px/1 Consolas;color:#0b725e;background:#e4f5ee;border-radius:9px;padding:10px 8px}.node .main{flex:1}.node b{font-weight:600;font-size:18px}.node small{display:block;color:#577187;font-size:15px;line-height:1.48;margin-top:2px}
-.node .handle{color:#137563;font-weight:600;font-size:15px;gap:3px}.node .handle svg{width:16px}.empty{padding:22px 17px;border:1.5px dashed #c8d9e3;border-radius:11px;color:#657d91;background:#fafcfe;font-size:17px}
-.foot{font-size:16px;color:#4e697f;gap:16px;margin-top:18px}.foot .row{gap:8px}.foot svg{width:19px}.change{margin-top:16px;display:flex;align-items:start;gap:10px;font-size:17px;color:#16665d;line-height:1.6;padding:12px 16px;background:#e1f4ee;border-radius:11px;border:1px solid #c3e6d9}.change svg{margin-top:3px}
-.receipt{background:#f2f6fc;padding:12px 15px;border:1px solid #d2e2f1;border-radius:12px;margin-top:14px;line-height:1.85;font-size:17px}.receipt code{font:600 18px Consolas}.receipt .between{gap:6px}
-pre{font:17px/1.65 Consolas,monospace;white-space:pre-wrap;word-break:break-word;color:#deedfa;background:#122b42;border-radius:12px;margin:12px 0;padding:19px 17px;tab-size:2;overflow:auto}pre b{color:#68dfc4}pre em{font-style:normal;color:#ffd387}
-.sql-note{font-size:18px;line-height:1.62;color:#334f65}.sql-note b{color:#087365}
-.dots{display:flex;align-items:center;gap:7px;height:30px}.dots i{width:8px;height:8px;background:#198d80;border-radius:9px;animation:dot 1s infinite alternate}.dots i:nth-child(2){animation-delay:.2s}.dots i:nth-child(3){animation-delay:.4s}
-@keyframes dot{from{opacity:.3}to{opacity:1;transform:translateY(-4px)}}
-@keyframes enter{from{opacity:0;transform:translateY(7px)}to{opacity:1;transform:none}}.fresh,.change{animation:enter .26s ease-out}
-@keyframes flash{0%{background:#baf3da}100%{background:transparent}}.flash{animation:flash 1.8s ease-out}
-.settled .paper{padding:17px 23px}.settled .quiet:not(.titleRow .quiet){display:none}.settled .label{margin:11px 0 5px}.settled .lineitem{padding:7px 0 5px}.settled .titleRow{padding-top:10px;margin-top:9px}.settled .node{padding:9px 14px}.settled .foot{margin-top:12px}.settled .receipt{padding:8px 13px;margin-top:11px}.settled .change{margin-top:10px}.warning{border:1px solid #eccc85;background:#fff4da;color:#8d5415}@media(min-width:1001px){#choose{min-height:199px;display:flex;flex-direction:column;justify-content:center}#thread{mask-image:linear-gradient(transparent,#000 19px)}}
-@media(max-height:810px) and (min-width:1001px){header{height:62px}main{height:calc(100dvh - 62px)}aside{padding:14px 19px}.paper{padding:16px 20px}.node{padding:8px 12px}.top{padding:14px 31px}.paper h2{font-size:21px}.label,.foot,.titleRow{margin-top:10px}.change{margin-top:11px}.user span,.answer{font-size:18px}#choose{padding:12px 34px 17px 87px}.panel-title{margin-bottom:10px}}
-@media(max-width:1210px){.word,.track{display:none}.source{flex-wrap:wrap}.source code{font-size:16px}.lineitem{font-size:15px;gap:6px}.settings{gap:0 9px}.paper{padding:16px}.right{gap:12px}.top .tag{display:none}#choose{padding-left:25px;padding-right:25px}.choice .row b,.cta{font-size:17px}}
-@media(max-width:1000px){header{height:62px;padding:0 16px}.brand{font-size:21px;gap:7px}.logo{width:31px;height:31px}.chapter b,.back svg{display:none}main{display:block;height:auto}section,aside{width:100%}aside{padding:14px}#thread{max-height:48vh;padding:18px}#choose{padding:16px}.top{padding:14px 18px}.top h1{font-size:18px}.user span,.answer{font-size:17px}.choice{padding:11px}.right{font-size:14px}.choices{flex-wrap:wrap}.choice{min-width:185px}.settings{display:block}.hint{font-size:13px}.panel-title{margin-bottom:8px}.agent{gap:6px}.choice .row b,.node b{font-size:16px}pre{font-size:14px}}
-@media(prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
-</style></head>
-<body>
-<header><div class="row headleft"><div class="brand"><div class="logo"></div>AresClaw</div><div class="word"><i>/</i> 终端维测 <i>/</i> <b>数据开发</b></div></div>
-<div class="row right"><div class="chapter"><b>交互回放</b><span id="idx"></span><div class="track"><i></i></div></div><button class="back" id="restart">重新体验</button></div></header>
+*{box-sizing:border-box}
+body{background:#07182a;color:#eef6ff;font:17px/1.7 "Microsoft YaHei UI","PingFang SC",sans-serif;margin:0}
+main{width:min(95%,1560px);margin:auto;padding:25px 0 55px}
+header{display:flex;align-items:center;gap:18px;padding-bottom:18px;border-bottom:1px solid #2a4357;color:#a2bacc}
+header b{color:#70f1cd;font:700 25px Arial}
+a{color:#8be8d8;text-decoration:none}
+header a{margin-left:auto}
+h1{font-size:30px;margin:23px 0 16px}
+.highlight{color:#6bf2d1}
+small,p{color:#b7cad7}p{margin:6px 0 18px}
+section{display:grid;grid-template-columns:minmax(0,1fr) 310px;gap:22px;align-items:start}
+video{width:100%;display:block;aspect-ratio:16/9;border-radius:12px;background:#021121}
+aside{padding:20px;border:1px solid #2e475c;background:#0d2238;border-radius:15px}
+button{border:1px solid #324a60;border-radius:10px;background:#112d47;color:#e7f3ff;font:inherit;text-align:left;width:100%;padding:13px;cursor:pointer;margin-bottom:12px}
+button small{display:block;font-size:14px}
+.active{color:#88f4dc;border-color:#41b6a0;background:#0e393e}
+dl{display:grid;gap:3px;margin:12px 0}
+dt{color:#a2b8cd;font-size:15px;margin-top:6px}
+dd{margin:0;font:17px/1.5 Consolas,monospace}
+details{background:#11263d;padding:14px 20px;border-radius:12px;margin-top:18px}
+summary{cursor:pointer}
+@media(max-width:890px){section{display:block}aside{margin-top:16px}header span{display:none}h1{font-size:24px}}
+</style>
 <main>
-<section><div class="between top"><div class="row" id="topic"><h1>从解锁周报创建每日任务</h1></div><span class="tag">合成维测数据</span></div>
-<div id="thread" role="log" aria-live="polite" aria-label="任务对话"></div><div id="choose"></div></section>
-<aside aria-label="右侧任务草稿"><div class="panel-title"><div class="row" id="draft-title">任务草稿</div><div class="status" id="status"></div></div><div id="draft" aria-live="polite"></div></aside></main>
+<header><b>AresClaw</b><span>终端维测　/　开发环境 · 合成数据</span><a href="AresClaw.html#etl">观看配音版 ↗</a></header>
+<h1>从日报草稿到<span class="highlight">待审核</span></h1>
+<p>三段原速录屏保留实际操作和等待时间，均无配音。选择右侧片段查看同一份作业在三个会话中的变化。</p>
+<section>
+<article><video src="AresClaw-ETL-Live.mp4" controls playsinline preload="metadata"></video>
+<p id="caption">第一段　直接提问，选择分组、质量检查和排期卡片。展开两条 SQL，修改重试次数，单独确认保存停用草稿。</p></article>
+<aside>
+<button class="active" data-file="AresClaw-ETL-Live.mp4">01　起草与保存<small>01:41　·　会话 82a5a769</small></button>
+<button data-file="AresClaw-ETL-Review.mp4">02　重新打开并提审<small>00:16　·　会话 d382f5f7</small></button>
+<button data-file="AresClaw-ETL-Status.mp4">03　查询审批进度<small>00:12　·　会话 6955e11f</small></button>
+<dl><dt>作业编号</dt><dd>job-fcd666fe9308</dd><dt>同一份草稿的指纹</dt><dd>338ab524da1b</dd><dt>审批单号</dt><dd>apr-6fd1197d79b7</dd><dt>审批版本摘要</dt><dd>bb838917eb21</dd></dl>
+<span class="highlight">待审核　·　调度关闭</span>
+</aside>
+</section>
+<details><summary>为什么分成三段</summary>
+<p>保存草稿后，首次提审遇到网关登录凭证过期。核对本人申请记录，确认没有审批单后，重新登录并读取同一作业，核对节点、排期和指纹，再次确认提交。三段录像分别覆盖成功保存、重新打开至提审、只读回查，中间排障没有剪进片中。第三段在独立会话重新查询，状态文字直接取自核验后的工作台回执。</p>
+<p>这个页面供离线观看。需要亲自试用时，请按仓库 integrations/aresclaw 目录中的启动说明连接本机运行时和开发 Workspace。</p></details>
+</main>
 <script>
-'use strict';
-const talk=[{"q": "把工作台里的折叠屏解锁周报做成日报。先讨论，别创建。", "a": "日报可以基于现有周报改写。先确认两点：统计口径取前一自然日还是滚动 24 小时？结果写回原表，还是另建新的日报表？"}, {"q": "按前一个自然日统计。结果只读，不写入表。", "a": "好的，按前一自然日、只读不落表。分组维度按机型汇总，还是按系统版本分别统计？两者也可以都保留。"}, {"q": "按机型和系统版本拆分，每天早八点。汇总前加一道数据质量检查。", "a": "明白，每天早八点按机型和系统版本拆分。质量检查发现异常数据时，是继续汇总并标记，还是直接中止当日任务？"}, {"q": "异常只计数，继续汇总全部记录，我来复核。第一步具体查什么？", "a": "第一步只统计异常行数：尝试数或成功数为空、尝试数非正、成功数为负、成功数超过尝试数。只要查询本身成功就继续汇总，异常不会拦截。"}, {"q": "看看第二步。各机型样本量不同，成功率取平均吗？", "a": "不是简单平均：先按机型和系统版本分组，把成功数、尝试数分别求和，再用总成功除以总尝试，分母为零时返回空值。当天无数据则分组无行，不会自动告警。"}, {"q": "如果昨天没有一条数据，零条异常就代表正常吗？", "a": "不代表正常。没有数据时异常计数同样是零，质量检查会空跑通过，汇总也没有任何分组行。这种情况只能靠人工复核，或另加一道当日记录数检查。"}, {"q": "这次先不加断流告警。改成上海时间每天 08:15，执行失败最多重试两次。", "a": "记下了：按上海时间每天 08:15 执行，失败最多重试两次，本次不加断流告警。时区只影响排期，统计日期仍由 Trino 取前一天。"}, {"q": "作业名用「折叠屏指纹解锁日报 · 湖仓」。再对照源表和两步输出核对一次。", "a": "核对一致：名称、08:15 上海时间、重试两次、只读且停用；两步同查折叠屏指纹源表的前一天分区，分别输出异常行数与按机型加版本的尝试数、成功数、成功率。"}, {"q": "保存后明天就会跑吗？我需要确认哪些操作？", "a": "不会。当前方案是停用状态，即使保存也不会自动调度。需要您明确两件事：是否只在开发环境创建这份停用草稿，以及之后是否提交本地发布审批。"}, {"q": "确认这份草稿。只在开发环境创建停用作业，先不提审。", "a": "草稿已创建：作业编号 job-8a8560973865，来源编号 qry-96e6bd902445，调度未启用，审批未提交，尚未运行。下一步可随时确认是否提交本地发布审批。"}, {"q": "核对无误，提交本地发布审批。保留人工审核，不批准、不启用、不运行。", "a": "已提交本地发布审批：申请编号 apr-e62a6d7119da，状态为 PENDING，待审版本摘要 3fc44c9909a0。作业仍未启用、未运行，下一步等待人工审核结果。"}, {"q": "查一下这张审批单。现在是什么状态？谁来决定是否放行？", "a": "申请编号 apr-e62a6d7119da 仍是 PENDING，作业未启用也未运行。返回信息未包含审批人字段，放行由本地演示审批流程的人工审核方决定，下一步等待审核结果。"}], sql=["SELECT count(*) AS invalid_rows\nFROM datalake.terminal_ops.fold_fingerprint\nWHERE dt = current_date - INTERVAL '1' DAY\n  AND (attempts IS NULL OR successes IS NULL OR attempts \u003c= 0\n       OR successes \u003c 0 OR successes > attempts)", "SELECT model, os_build,\n       sum(attempts) AS attempts, sum(successes) AS successes,\n       round(100e0 * sum(successes) / nullif(sum(attempts), 0), 2) AS pct\nFROM datalake.terminal_ops.fold_fingerprint\nWHERE dt = current_date - INTERVAL '1' DAY\nGROUP BY model, os_build\nORDER BY pct, model, os_build"], receipt={"job": "job-8a8560973865", "apr": "apr-e62a6d7119da", "version": "3fc44c9909a0"};
-const $=s=>document.querySelector(s);
-const paths={brand:'M3 18 11 4h3L6 20m5-2 6-11 4 13-8-5',doc:'M14 2H5v20h14V7z M14 2v6h5M8 12h8M8 16h5',undo:'M3 4v6h6M3 10a9 9 0 1 1 1 7',chat:'M3 4h18v13H9l-6 4zM8 9h8M8 13h4',db:'M4 5C4 1 20 1 20 5S4 9 4 5v14c0 4 16 4 16 0V5M4 12c0 4 16 4 16 0',clock:'M12 3a9 9 0 1 0 .1 0M12 7v5l3 2',table:'M3 5h18v14H3zM3 10h18M10 10v9',arrow:'M4 12h16m-6-6 6 6-6 6',ok:'M4 12l5 5L20 6',safe:'M12 2 4 5v6c0 5 8 11 8 11s8-6 8-11V5zM8 11l3 3 5-5',info:'M12 2a10 10 0 1 0 .01 0M12 11v5M12 7v.2',right:'m9 6 6 6-6 6',back:'m15 6-6 6 6 6',edit:'m4 15-1 6 6-1L21 8l-5-5zM13 6l5 5',expand:'M4 9V4h5M15 4h5v5M4 15v5h5M15 20h5v-5',branch:'M7 4v16M17 4v5c0 4-10 3-10 8M4 7l3-3 3 3',trend:'M3 18h18M5 14l5-6 4 3 5-7',check:'M12 2a10 10 0 1 0 .01 0M7 12l3 3 6-6',pause:'M8 5v14M16 5v14',eye:'M2 12q10-15 20 0-10 15-20 0M12 9a3 3 0 1 0 .01 0'};
-const icon=k=>'<svg viewBox="0 0 24 24" aria-hidden="true"><path d="'+paths[k]+'"/></svg>';
-const safe=v=>String(v).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
-$('.logo').innerHTML=icon('brand');$('#topic').insertAdjacentHTML('afterbegin',icon('chat'));$('#draft-title').insertAdjacentHTML('afterbegin',icon('doc'));$('#restart').insertAdjacentHTML('afterbegin',icon('undo'));
-const choices=[
- ['开始会话','把解锁周报改成每日任务','只讨论需求，暂不创建','chat'],
- ['选择统计窗口','前一自然日','按日分区，只读不落表','clock','最近 24 小时','按事件发生时间滚动统计','clock'],
- ['确定分组和初始排期','机型 × 系统版本','每天 08:00，先做质量检查','table','仅按机型','合并同一机型的各个版本','trend'],
- ['发现异常时','继续汇总','异常只计数，全部记录交给人复核','check','中止任务','遇到异常就停止，不产出日报','pause'],
- ['核对汇总口径','看看第二步的 SQL','按组汇总，分母为零如何处理','trend'],
- ['检查边界情况','昨天没有数据怎么办？','确认异常为零是否等于数据正常','info'],
- ['确认调度与失败处理','改到 08:15','上海时间，失败最多重试两次','clock','保留 08:00','保持初始排期，不自动重试','undo'],
- ['核对作业清单','确认名称和两步输出','核对源表、顺序与输出','doc'],
- ['确认保存范围','保存后会自动运行吗？','区分保存、提审和实际调度','safe'],
- ['第一次确认 · 仅保存','确认创建停用草稿','先不提审，调度继续关闭','doc','回看草稿','检查两个节点的实际 SQL','eye'],
- ['第二次确认 · 人工审核','仅提交本地审批','不批准、不启用、不运行','safe','留在草稿','暂不发送发布申请','pause'],
- ['跟踪发布进度','查询审批状态','用同一张申请单核对进度','eye'],
- ['开发环境回执','从第一轮重新体验','不会重复提交申请','undo']
-];
-const changes=[
- '选择左侧卡片，逐步确定任务内容。','已定位周报的 Iceberg 源表。统计窗口和输出待确认。',
- '已选前一自然日，只读返回结果，不写表。','已添加检查和汇总两个节点。异常处理待确认。',
- '异常行单独计数，不从汇总中剔除。','总成功次数 ÷ 总尝试次数，分母为零返回空值。',
- '无数据也可能显示零条异常，当前没有断流告警。','排期从 08:00 改为 08:15。执行失败最多重试两次。',
- '已核对两条 SQL。查询日期以 Trino 会话为准。','仅保存不会自动提审，发布需要单独确认。',
- '作业已保存。调度关闭，尚未提交发布审批。','本地审批已提交，关联同租户服务身份。','等待人工审核，未接入企业 Git，未启用调度。'];
-const alternatives={1:'源表只有日期分区 dt，缺少事件时间。要统计滚动 24 小时，需要先提供时间戳字段。',2:'按机型合并版本会掩盖版本之间的差异。下方可以预览新的分组方式。',3:'当前节点只返回异常行数。要在发现异常时自动中止，需要新增阻断规则，当前模板不能直接提交。',6:'保留原排期会将重试上限改为零。这份备选草稿没有提交。',9:'逐项查看两个节点。本次回放不会执行查询。',10:'暂停在停用草稿，未继续回放提审步骤。'};
-const nextLabel={1:'使用前一自然日',2:'仍按机型和版本拆分',3:'选择只计数，继续汇总',6:'改到 08:15，失败重试两次',9:'核对完毕，只建停用草稿',10:'继续回放本地提审'};
-const actionLabels=['','','','','读取检查节点 SQL','读取汇总节点 SQL','','','核对 Iceberg 源表与任务清单','','Workspace · 创建停用草稿','Workspace · 提交发布审批','Workspace · 回查审批单'];
-let round=0,alt=false,tab=0,busy=false,generation=0;
-function pair(a,b,hl=false){return '<div class="lineitem'+(hl?' flash':'')+'"><dt>'+a+'</dt><dd>'+(b||'<span class="awaiting">待确认</span>')+'</dd></div>'}
-function node(i,desc){
- let title=i===1?'检查异常次数':alt&&round===2?'按机型汇总成功率':'按机型和版本计算成功率';
- return '<button class="node'+(tab===i?' active':'')+'" data-tab="'+i+'"><span class="num">0'+i+'</span><div class="main"><b>'+title+'</b><small>'+desc+'</small></div><span class="handle">SQL '+icon('right')+'</span></button>'
-}
-function detail(){
- let n=round,ok=n>=10,review=n>=11,preview=alt&&n<9;
- $('#draft').className=ok?'settled':'';
- $('#idx').textContent=String(n).padStart(2,'0')+' / 12';$('.track i').style.width=n/12*100+'%';
- $('#status').textContent=review?'待审核':ok?'已保存 · 停用':preview?'备选预览':n>=8?'待确认':'尚未保存';
- $('#status').className='status '+(review?'review':ok?'saved':'');
- let h='<div class="paper"><h2>'+(n>=8?'折叠屏指纹解锁日报 · 湖仓':n?'折叠屏指纹解锁日报':'新建每日任务')+'</h2>';
- let table='<div class="source">'+icon('db')+'<code>datalake.terminal_ops.fold_fingerprint</code><span class="pill">Iceberg</span></div>';
- if(tab){
-  let query=sql[tab-1];
-  if(alt&&n===2&&tab===2)query=query.replaceAll(', os_build','');
-  h+='<div class="between titleRow"><strong>0'+tab+'　'+(tab===1?'检查异常次数':'汇总成功率')+'</strong><button class="back" data-tab="0">'+icon('back')+'返回草稿</button></div>';
-  h+=table+'<pre>'+safe(query).replace(/\b(SELECT|AS|WHERE|AND|IS|NULL|OR|FROM|GROUP BY|ORDER BY|INTERVAL|DAY|current_date)\b/g,'<b>$1</b>').replace(/(datalake\.terminal_ops\.fold_fingerprint)/g,'<em>$1</em>')+'</pre>';
-  h+='<div class="sql-note"><b>输出　</b>'+(tab===1?'异常行数。检查查询成功就继续，不因异常行数大于零而中止。':'每组尝试次数、成功次数与成功率。按组先求和，再相除。')+'</div>';
-  h+='<div class="foot"><span class="row">'+icon('safe')+'Trino · 只读</span><button class="back" data-tab="'+(tab===1?2:1)+'">查看另一个节点 '+icon('right')+'</button></div>'
- }else{
-  h+='<div class="quiet">终端维测　/　Trino　·　'+(n>=2?'只读查询':'输出待确认')+'</div>';
-  h+='<div class="label">数据来源</div>'+(n?table:'<div class="empty">等待选择已有的工作台查询</div>');
-  h+='<div class="settings">'+pair('统计窗口',alt&&n===1?'最近 24 小时':n>=2?'前一自然日':'',n===2||n===1&&alt)+pair('输出',n>=2?'不落表':'',n===2)+pair('每日排期',n>=7?'08:15 上海':n>=3?'08:00':'',n===7)+pair('执行失败',n>=7?'重试 2 次':alt&&n===6?'不重试':'',n===7)+'</div>';
-  h+='<div class="between titleRow"><strong>执行节点</strong><span class="quiet">'+(n>=3?'顺序执行 · 只读':'待补充')+'</span></div>';
-  h+=n>=3?'<div class="flow">'+node(1,n>=4?'输出异常行数，保留全部记录':alt?'中止条件未实现 · 无法提交':'检查尝试次数与成功次数')+node(2,'尝试次数、成功次数、成功率')+'</div>':alt&&n===2?node(2,'合并版本，按机型分组'):'<div class="empty">确认统计维度后，在这里逐步查看任务和 SQL。</div>';
-  if(n>=4&&!ok)h+='<div class="rule">异常处理　只计数，继续汇总，人工复核</div>';
-  if(ok)h+='<div class="receipt"><div class="between">作业编号 <code>'+receipt.job+'</code></div>'+(review?'<div class="between">审批单号 <code>'+receipt.apr+'</code></div><div class="between">版本摘要 <code>'+receipt.version+'</code></div>':'')+'</div>';
-  h+='<div class="foot"><span class="row">'+icon('pause')+'调度关闭</span><span>'+(review?'待人工审核':ok?'尚未提审':'尚未提交')+'</span></div>'
- }
- $('#draft').innerHTML=h+'</div><div class="change'+(alt?' warning':'')+'">'+icon(alt?'info':'check')+'<div>'+safe(alt?alternatives[n]:changes[n])+'</div></div>';
- $('aside').scrollTop=0;
-}
-
-function choose(){
- const [title,a,b,c,d,e,f]=choices[round];
- const card=(x,y,z,k,kind)=>'<button class="choice '+kind+'" data-step="'+k+'"><div class="row">'+icon(z)+'<b>'+x+'</b></div><p>'+y+'</p></button>';
- let body='<div class="over">'+(alt?'备选方案 · 尚未应用':title)+'</div>';
- if(alt){
-  body+='<div class="choices">'+card(nextLabel[round],'继续已核验的会话路径','ok','next','primary')+card('返回选择','保留当前进度','undo','back','')+'</div>'
- }else if(d)body+='<div class="choices">'+card(a,b,c,'next','primary')+card(d,e,f,'alt','')+'</div>';
- else body+='<button class="cta" data-step="next"><span class="row" style="gap:12px">'+icon(c)+'<b>'+a+'</b></span>'+icon('arrow')+'</button>';
- body+='<div class="hint">'+icon('info')+(round>=9?'离线回放开发环境的真实回执，不会再次创建或提交。':'选择卡片可预览变更，绿色选项沿录制路径继续。')+'</div>';
- $('#choose').innerHTML=body;
-}
-function cardHtml(i){
- const t=talk[i],tool=actionLabels[i+1];
- return '<div class="user"><span>'+safe(t.q)+'</span></div><div class="agent"><div class="avatar">'+icon('brand')+'</div><div><strong>AresClaw</strong>'+(tool?'<div class="tool">'+icon('check')+safe(tool)+'</div>':'')+'<div class="answer">'+safe(t.a)+'</div></div></div>'
-}
-function start(n=0){
- generation++;round=n;busy=false;alt=false;tab=0;
- let hist=$('#thread');hist.innerHTML='<div class="agent" style="margin-bottom:24px"><div class="avatar">'+icon('brand')+'</div><div><strong>AresClaw</strong><div class="answer">已打开工作台里的「折叠屏解锁周报 · 湖仓」。这次想做什么？</div></div></div>';
- for(let i=0;i<n;i++)hist.insertAdjacentHTML('beforeend','<div class="turn">'+cardHtml(i)+'</div>');
- detail();choose();hist.scrollTop=hist.scrollHeight
-}
-function motion(ms){return new Promise(ok=>setTimeout(ok,ms))}
-async function advance(){
- if(busy)return;
- if(round===12){start();return}
- const gen=generation;busy=true;alt=false;tab=0;
- const hist=$('#thread'),item=document.createElement('div');item.className='turn';item.innerHTML=cardHtml(round);
- const msg=item.querySelector('.answer'),tool=item.querySelector('.tool'),answer=msg.textContent;
- const delay=matchMedia('(prefers-reduced-motion: reduce)').matches?0:1;
- if(tool)tool.style.display='none';
- msg.innerHTML='<span class="dots"><i></i><i></i><i></i></span>';
- item.classList.add('fresh');hist.append(item);
- $('#choose').innerHTML='<div class="hint">'+icon('chat')+'正在回放第 '+(round+1)+' 轮对话</div>';
- hist.scrollTop=hist.scrollHeight;
- await motion(730*delay);if(gen!==generation)return;
- if(tool){tool.style.display='flex';hist.scrollTop=hist.scrollHeight;await motion(440*delay)}
- if(gen!==generation)return;
- round++;tab=round===4?1:round===5?2:0;detail();
- for(let j=0;j<answer.length;j+=3){
-  if(gen!==generation)return;msg.textContent=answer.slice(0,j+3);hist.scrollTop=hist.scrollHeight;await motion(39*delay)
- }
- if(gen!==generation)return;
- choose();hist.scrollTop=hist.scrollHeight;busy=false;
-}
-$('#restart').onclick=()=>start();
-$('#choose').onclick=e=>{
- const el=e.target.closest('button[data-step]');if(!el||busy)return;
- if(el.dataset.step==='next')advance();
- else{alt=el.dataset.step==='alt';tab=alt&&round===9?1:0;detail();choose();$('#thread').scrollTop=$('#thread').scrollHeight}
-};
-$('#draft').onclick=e=>{let el=e.target.closest('[data-tab]');if(el){tab=Number(el.dataset.tab);detail()}};
-start();
-</script></body></html>
+const captions=['第一段　直接提问，选择分组、质量检查和排期卡片。展开两条 SQL，修改重试次数，单独确认保存停用草稿。','第二段　新会话从工作台重新打开原作业。核对作业编号，另行确认提交本地审批。','第三段　重新读取同一份作业和审批单。进度卡显示实时回执，未批准、未调度、未运行。'];
+const video=document.querySelector('video');
+const buttons=Array.from(document.querySelectorAll('button'));
+buttons.forEach((button,i)=>button.addEventListener('click',()=>{
+ buttons.forEach(x=>x.classList.toggle('active',x===button));
+ document.getElementById('caption').textContent=captions[i];
+ video.src=button.dataset.file;
+ video.play().catch(()=>{});
+}));
+</script>
+</html>
