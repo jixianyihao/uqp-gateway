@@ -4,6 +4,7 @@ import com.fasterxml.jackson.annotation.JsonIgnore;
 import com.fasterxml.jackson.databind.JsonNode;
 import io.uqp.workspace.WorkspaceApiException;
 import io.uqp.workspace.WorkspaceJson;
+import io.uqp.workspace.api.SavedQueryParameters;
 import io.uqp.workspace.auth.WorkspaceAuth;
 import io.uqp.workspace.auth.WorkspaceAuth.AuthenticatedUser;
 import io.uqp.workspace.gateway.TrinoStatementBridge;
@@ -96,6 +97,9 @@ public final class JobTaskPreflight
             }
             if (sql.isEmpty()) {
                 throw WorkspaceApiException.badRequest("EMPTY_TASK_SQL", "第 " + idx + " 个任务节点缺少可执行 SQL");
+            }
+            if (QuerySchedule.matches(job)) {
+                SavedQueryParameters.requireSchedulable(sql);
             }
             Map<String, Object> rt = new LinkedHashMap<>();
             rt.put("name", nonBlank(t.path("name").asText(""), "任务-" + idx));

@@ -11,6 +11,7 @@ import java.time.Instant;
 import java.time.LocalDateTime;
 import java.time.OffsetDateTime;
 import java.time.ZoneOffset;
+import java.time.format.DateTimeParseException;
 import java.util.UUID;
 
 /**
@@ -87,6 +88,16 @@ public final class StoreSupport
         if (s.isEmpty()) return fallback;
         JsonNode n = WorkspaceJson.tryParse(s);
         return n == null ? fallback : n;
+    }
+
+    public static Instant requireVersionTime(JsonNode value)
+    {
+        try {
+            return Instant.parse(value.asText(""));
+        }
+        catch (DateTimeParseException ignored) {
+            throw WorkspaceApiException.badRequest("INVALID_VERSION", "请提供服务端返回的版本时间");
+        }
     }
 
     public static Instant toInstant(Object o)

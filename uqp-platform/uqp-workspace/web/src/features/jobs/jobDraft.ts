@@ -1,8 +1,18 @@
 import { engineeringApi, type JobItem, type JobTaskDef } from '../../api/lakehouse/engineering';
 import type { DatasourceSelection } from '../../pages/lakehouse/shared';
+import { scheduleError } from '../scheduling/cron';
 
-type EditableJob = Pick<JobItem, 'name' | 'description' | 'scheduleCron' | 'enabled' | 'maxRetries' | 'tags' | 'tasks'>;
-export type JobDraft = Omit<EditableJob, 'tags' | 'maxRetries'> & { tagsText: string; maxRetries: string };
+type EditableJob = Pick<JobItem,
+  'name' | 'description' | 'scheduleCron' | 'timezone' | 'enabled' | 'maxRetries' | 'timeoutSec' | 'tags' | 'tasks' | 'updatedAt'>;
+// A historical job can contain both queryId and inline SQL. Keep its mode stable while the user retypes the SQL.
+type DraftTask = JobTaskDef & { inlineQuery?: boolean };
+export type JobDraft = Omit<EditableJob, 'tags' | 'maxRetries' | 'timeoutSec' | 'tasks' | 'updatedAt'> & {
+  expectedUpdatedAt?: string;
+  tagsText: string;
+  maxRetries: string;
+  timeoutSec: string;
+  tasks: DraftTask[];
+};
 
 export function newTask(ds: DatasourceSelection, number: number): JobTaskDef {
   return {
@@ -19,51 +29,77 @@ export function newTask(ds: DatasourceSelection, number: number): JobTaskDef {
 export function jobDraft(job: EditableJob | null, ds: DatasourceSelection): JobDraft {
   if (job) {
     return {
+      expectedUpdatedAt: job.updatedAt,
       name: job.name,
       description: job.description,
-      scheduleCron: job.scheduleCron,
+      scheduleCron: job.scheduleCron ?? '',
+      timezone: job.timezone || 'Asia/Shanghai',
       enabled: job.enabled,
-      maxRetries: String(job.maxRetries),
+      maxRetries: String(job.maxRetries ?? 0),
+      timeoutSec: String(job.timeoutSec ?? 300),
       tagsText: (job.tags ?? []).join(','),
-      tasks: job.tasks.map((task) => ({ ...task })),
+      tasks: job.tasks.map((task) => task.queryId?.trim() && task.sql?.trim()
+        ? { ...task, inlineQuery: true }
+        : { ...task }),
     };
   }
   return {
     name: '',
     description: '',
     scheduleCron: '0 8 * * *',
+    timezone: 'Asia/Shanghai',
     enabled: true,
     maxRetries: '1',
-    tagsText: '数仓调度',
-    tasks: [{
-      ...newTask(ds, 1),
-      name: '步骤 1：订单日汇总校验',
-      sql: 'SELECT orderpriority, COUNT(*) AS cnt, ROUND(SUM(totalprice), 2) AS total_amount FROM tpch.tiny.orders GROUP BY orderpriority',
-    }],
+    timeoutSec: '300',
+    tagsText: '',
+    tasks: [newTask(ds, 1)],
   };
 }
 
-export function switchTaskEngine(task: JobTaskDef, engine: string): JobTaskDef {
+export function isQueryReference(task: DraftTask) {
+  return Boolean(task.queryId?.trim() && !task.inlineQuery && !task.sql?.trim());
+}
+
+export function editTask(task: DraftTask, patch: Partial<JobTaskDef>): DraftTask {
+  if (isQueryReference(task)) return { ...task, name: patch.name ?? task.name };
+  return { ...task, ...patch };
+}
+
+export function switchTaskEngine(task: DraftTask, engine: string): DraftTask {
+  return editTask(task, { engine });
+}
+
+function inRange(value: string, min: number, max: number) {
+  return /^\d+$/.test(value) && Number(value) >= min && Number(value) <= max;
+}
+
+export function jobDraftErrors(draft: JobDraft) {
+  // JobTaskPreflight resolves blank SQL and the engine from a bound query.
+  const missingSql = draft.tasks.findIndex((task) => !task.sql?.trim() && !isQueryReference(task));
   return {
-    ...task,
-    engine,
-    schema: engine === 'SPARK' ? task.schema || 'default' : task.schema,
-    sql: engine === 'SPARK' && task.sql.includes('tpch.tiny.')
-      ? 'SELECT region, COUNT(*) AS cnt, ROUND(SUM(revenue), 2) AS total_rev FROM default.spark_sales GROUP BY region'
-      : task.sql,
+    name: draft.name.trim() ? null : '请填写作业名称',
+    schedule: scheduleError(draft.scheduleCron, draft.timezone, true),
+    maxRetries: inRange(draft.maxRetries, 0, 5) ? null : '重试次数须为 0 到 5 的整数',
+    timeoutSec: inRange(draft.timeoutSec, 10, 3600) ? null : '超时秒数须为 10 到 3600 的整数',
+    tasks: !draft.tasks.length ? '请至少添加一个任务节点'
+      : missingSql >= 0 ? `请填写第 ${missingSql + 1} 个任务节点的 SQL` : null,
   };
 }
 
-export function saveJobDraft(id: string | undefined, draft: JobDraft) {
+export async function saveJobDraft(id: string | undefined, draft: JobDraft) {
+  const error = Object.values(jobDraftErrors(draft)).find(Boolean);
+  if (error) throw new Error(error);
   const body = {
+    ...(id ? { expectedUpdatedAt: draft.expectedUpdatedAt } : {}),
     name: draft.name.trim(),
     description: draft.description.trim(),
     scheduleCron: draft.scheduleCron.trim(),
-    timezone: 'Asia/Shanghai',
+    timezone: draft.timezone,
     enabled: draft.enabled,
-    maxRetries: Number(draft.maxRetries) || 0,
+    maxRetries: Number(draft.maxRetries),
+    timeoutSec: Number(draft.timeoutSec),
     tags: draft.tagsText.split(/[,，]/).map((tag) => tag.trim()).filter(Boolean),
-    tasks: draft.tasks,
+    tasks: draft.tasks.map(({ inlineQuery: _inlineQuery, ...task }) => task),
   };
   return id ? engineeringApi.updateJob(id, body) : engineeringApi.createJob(body);
 }

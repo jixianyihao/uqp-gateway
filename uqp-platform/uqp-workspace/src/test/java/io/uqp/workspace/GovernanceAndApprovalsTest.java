@@ -70,6 +70,7 @@ class GovernanceAndApprovalsTest
     private final List<JsonNode> airflowConfs = new CopyOnWriteArrayList<>();
     private final List<TableCheck> tableChecks = new CopyOnWriteArrayList<>();
     private volatile boolean denyTableAccess;
+    private volatile Runnable onTableCheck = () -> {};
     private HttpServer mockUpstream;
     private Javalin app;
     private Jdbi jdbi;
@@ -143,6 +144,7 @@ class GovernanceAndApprovalsTest
             String authz = ex.getRequestHeaders().getFirst("Authorization");
             JsonNode request = WorkspaceJson.tryParse(new String(ex.getRequestBody().readAllBytes(), StandardCharsets.UTF_8));
             tableChecks.add(new TableCheck(authz, request.path("sql").asText()));
+            onTableCheck.run();
             if (denyTableAccess) {
                 reply(ex, 403, WorkspaceJson.write(Map.of("code", "TABLE_DENIED", "message", "Table access revoked")));
                 return;
@@ -516,6 +518,57 @@ class GovernanceAndApprovalsTest
     }
 
     @Test
+    void pausedQueryScheduleCannotPublishAndReviewLocksOnlyItsOwnTrigger() throws Exception
+    {
+        String sp = WorkspaceJson.tryParse(get("/ws/api/v1/principals?kind=SERVICE_PRINCIPAL", leadCookie).body())
+                .at("/principals/0/id").asText();
+        JsonNode query = WorkspaceJson.tryParse(post("/ws/api/v1/queries", aliceCookie, Map.of(
+                "name", "激活量", "sql", "SELECT id FROM lake.sales.orders", "engine", "TRINO",
+                "cid", "10", "catalog", "lake", "schema", "sales")).body());
+        String path = "/ws/api/v1/queries/" + query.get("id").asText() + "/schedules";
+        var created = post(path, aliceCookie, Map.of("name", "激活量日报", "scheduleCron", "0 0 * * *", "timezone", "Asia/Shanghai",
+                "enabled", false, "expectedQueryUpdatedAt", query.get("updatedAt").asText()));
+        assertEquals(201, created.statusCode(), created.body());
+        var paused = WorkspaceJson.tryParse(created.body());
+        String id = paused.get("id").asText();
+        var release = Map.of("kind", "ETL_RELEASE", "reason", "生产发布",
+                "payload", Map.of("jobId", id, "servicePrincipalId", sp));
+        var blocked = post("/ws/api/v1/approvals", aliceCookie, release);
+        assertEquals(409, blocked.statusCode(), blocked.body());
+        assertEquals("SCHEDULE_PAUSED", WorkspaceJson.tryParse(blocked.body()).path("code").asText());
+        assertTrue(tableChecks.isEmpty());
+        var enabled = put(path + "/" + id, aliceCookie, Map.of("name", "激活量日报", "scheduleCron", "0 0 * * *",
+                "timezone", "Asia/Shanghai", "enabled", true, "expectedUpdatedAt", paused.get("updatedAt").asText()));
+        assertEquals(200, enabled.statusCode(), enabled.body());
+        var pending = post("/ws/api/v1/approvals", aliceCookie, release);
+        assertEquals(201, pending.statusCode(), pending.body());
+        var removal = Map.of("name", "激活量日报", "scheduleCron", "", "timezone", "Asia/Shanghai", "enabled", false,
+                "expectedUpdatedAt", WorkspaceJson.tryParse(enabled.body()).get("updatedAt").asText());
+        String approval = "/ws/api/v1/approvals/" + WorkspaceJson.tryParse(pending.body()).get("id").asText();
+        for (String state : List.of("PENDING", "APPROVED", "EXECUTED")) {
+            if (state.equals("APPROVED")) {
+                assertEquals(200, post(approval + "/approve", leadCookie, Map.of("comment", "准予上线")).statusCode());
+            }
+            if (state.equals("EXECUTED")) {
+                assertEquals(200, post(approval + "/execute", aliceCookie, Map.of()).statusCode());
+            }
+            assertTrue(WorkspaceJson.tryParse(get(path, aliceCookie).body()).at("/jobs/0/scheduleLocked").asBoolean(), state);
+            var locked = put(path + "/" + id, aliceCookie, removal);
+            assertEquals(409, locked.statusCode(), locked.body());
+            assertEquals("SCHEDULE_LOCKED", WorkspaceJson.tryParse(locked.body()).path("code").asText());
+        }
+
+        // An ordinary AresClaw draft can be disabled before its first release.
+        var draft = post("/ws/api/v1/jobs", aliceCookie, Map.of("name", "AresClaw 草案", "enabled", false,
+                "scheduleCron", "@daily", "tasks", List.of(Map.of("queryId", query.get("id").asText(), "readOnly", true))));
+        String draftId = WorkspaceJson.tryParse(draft.body()).get("id").asText();
+        var submitted = post("/ws/api/v1/approvals", aliceCookie, Map.of("kind", "ETL_RELEASE", "reason", "提审",
+                "payload", Map.of("jobId", draftId, "servicePrincipalId", sp)));
+        assertEquals(201, submitted.statusCode(), submitted.body());
+        assertTrue(airflowConfs.isEmpty());
+    }
+
+    @Test
     void approvedAirflowReleaseKeepsCheckedQuerySnapshotWhenPersonalTableAccessIsRevoked()
             throws Exception
     {
@@ -640,6 +693,39 @@ class GovernanceAndApprovalsTest
                         "repositoryId", repositoryId, "directory", "orders")));
         assertEquals(expectedStatus, submitted.statusCode(), submitted.body());
         return WorkspaceJson.tryParse(submitted.body());
+    }
+
+    @Test
+    void gitSubmissionRechecksPausedScheduleAfterPreflightAndLocksPendingReview() throws Exception
+    {
+        var upstream = new GitReleaseUpstream();
+        enableGitReleases(upstream);
+        var query = store.createQuery("sales", "alice", "维测日报", "", "SELECT id FROM lake.sales.orders",
+                null, "10", "lake", "sales", "TRINO", List.of());
+        String path = "/ws/api/v1/queries/" + query.get("id") + "/schedules";
+        var created = post(path, aliceCookie, Map.of("name", "日报", "scheduleCron", "15 1 * * *", "timezone", "Asia/Shanghai",
+                "enabled", true, "expectedQueryUpdatedAt", query.get("updatedAt")));
+        assertEquals(201, created.statusCode(), created.body());
+        String id = WorkspaceJson.tryParse(created.body()).get("id").asText();
+        // Force a competing writer exactly between ACL preflight and the approval INSERT.
+        onTableCheck = () -> jdbi.useHandle(h -> h.execute(
+                "UPDATE ws_job SET enabled=false, updated_at=clock_timestamp() WHERE id=?", id));
+        var blocked = submitGitRelease(id, "sales", 409);
+        assertEquals("SCHEDULE_PAUSED", blocked.path("code").asText());
+        assertTrue(upstream.submissions.isEmpty());
+        assertEquals(0L, jdbi.withHandle(h -> h.createQuery("SELECT COUNT(*) FROM ws_approval").mapTo(Long.class).one()).longValue());
+        onTableCheck = () -> {};
+        var paused = WorkspaceJson.tryParse(get(path, aliceCookie).body()).at("/jobs/0");
+        var resumed = put(path + "/" + id, aliceCookie, Map.of("name", "日报", "scheduleCron", "15 1 * * *", "timezone", "Asia/Shanghai",
+                "enabled", true, "expectedUpdatedAt", paused.get("updatedAt").asText()));
+        assertEquals(200, resumed.statusCode(), resumed.body());
+        assertEquals("GIT_PENDING", submitGitRelease(id, "sales", 201).get("status").asText());
+        var pending = WorkspaceJson.tryParse(get(path, aliceCookie).body()).at("/jobs/0");
+        assertTrue(pending.path("scheduleLocked").asBoolean());
+        var attempted = put(path + "/" + id, aliceCookie, Map.of("name", "日报", "scheduleCron", "", "timezone", "Asia/Shanghai",
+                "enabled", false, "expectedUpdatedAt", pending.get("updatedAt").asText()));
+        assertEquals(409, attempted.statusCode(), attempted.body());
+        assertEquals(1, upstream.submissions.size());
     }
 
     @Test

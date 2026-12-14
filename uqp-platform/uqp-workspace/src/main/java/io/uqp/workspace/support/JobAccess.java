@@ -66,17 +66,58 @@ public final class JobAccess
                     AND m.project_id=j.project_id AND m.account=:actor))
             """;
 
+    private static final String EDITABLE = "refs.readable AND (j.owner=:actor OR rights.level>=2)";
     private static final String FLAGS = """
             , j.owner=:actor AS creator, (j.owner=:actor OR rights.level=3) AS manage_allowed,
-              (refs.readable AND (j.owner=:actor OR rights.level>=2)) AS edit_allowed,
+              (%s) AS edit_allowed,
               (refs.readable AND (j.owner=:actor OR rights.level=3 OR rights.run_granted)) AS run_allowed,
               (j.approved_approval_id IS NOT NULL AND (j.owner=:actor OR rights.level=3 OR rights.run_granted)) AS release_run_allowed,
               (j.owner=:actor OR rights.level=3 OR rights.log_granted) AS log_allowed
+            """.formatted(EDITABLE);
+
+    // The legacy editor emitted a single tagged task with embedded SQL. Never infer
+    // ownership of a schedule from a display name or a node in a larger workflow.
+    private static final String QUERY_ID = "CAST(j.tasks_json AS jsonb)->0->>'queryId'";
+    private static final String SCHEDULE_FILTER = """
+              AND (%s)
+              AND TRIM(j.schedule_cron) <> ''
+              AND CAST(j.tags_json AS jsonb) @> '["SQL调度"]'
+              AND jsonb_array_length(CAST(j.tasks_json AS jsonb)) = 1
+              AND jsonb_typeof(CAST(j.tasks_json AS jsonb)->0->'queryId') = 'string'
+              AND TRIM(%s) <> ''
+            """.formatted(EDITABLE, QUERY_ID);
+    private static final String SCHEDULE_LOCKED = """
+            , (j.approved_approval_id IS NOT NULL OR EXISTS (
+                SELECT 1 FROM ws_approval a WHERE a.tenant=j.tenant AND a.kind='ETL_RELEASE'
+                  AND ((a.git_job_id=j.id AND a.status IN ('GIT_PENDING','EXECUTED'))
+                    OR (a.git_job_id IS NULL AND a.status IN ('PENDING','APPROVED','EXECUTING')
+                        AND CAST(a.payload_json AS jsonb)->>'jobId'=j.id))
+              )) AS schedule_locked
             """;
+
+    public static List<String> scheduledQueryIds(Handle h, AuthenticatedUser user)
+    {
+        return scopedJobs(h, user, "DISTINCT " + QUERY_ID, SCHEDULE_FILTER + " ORDER BY 1")
+                .mapTo(String.class).list();
+    }
+
+    public static Query querySchedules(Handle h, AuthenticatedUser user, String queryId, String jobId)
+    {
+        Query query = scopedJobs(h, user, "j.* " + FLAGS + SCHEDULE_LOCKED,
+                SCHEDULE_FILTER + " AND " + QUERY_ID + "=:qid" +
+                        (jobId == null ? " ORDER BY j.updated_at DESC, j.id DESC" : " AND j.id=:jid"))
+                .bind("qid", queryId);
+        return jobId == null ? query : query.bind("jid", jobId);
+    }
 
     public static Query jobs(Handle h, AuthenticatedUser user, String suffix)
     {
-        return h.createQuery("SELECT j.* " + FLAGS + " FROM ws_job j " + RIGHTS + suffix)
+        return scopedJobs(h, user, "j.* " + FLAGS, suffix);
+    }
+
+    private static Query scopedJobs(Handle h, AuthenticatedUser user, String projection, String suffix)
+    {
+        return h.createQuery("SELECT " + projection + " FROM ws_job j " + RIGHTS + suffix)
                 .bind("actor", user.account()).bind("tenant", user.tenant()).bind("queryAdmin", RouteSupport.isTenantAdmin(user));
     }
 

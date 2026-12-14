@@ -268,7 +268,7 @@ export const JobsPage: React.FC = () => {
         <div className="db-page__title-group">
           <h1 className="db-page__title">作业调度</h1>
           <p className="db-page__subtitle">
-            手动提交时会检查各任务的表权限。已接入 Airflow 时由调度器受理。保存 Cron 表达式只记录计划，周期运行需由调度方确认。
+            手动提交时会检查各任务的表权限。保存只更新 Workspace 中的计划，发布并由 Airflow 加载后才会生效。
           </p>
         </div>
         <div className="db-page__actions" style={{ flexWrap: 'wrap' }}>
@@ -363,7 +363,7 @@ export const JobsPage: React.FC = () => {
                 <tr>
                   <th>作业名称</th>
                   <th>任务数</th>
-                  <th>触发计划 (Cron)</th>
+                  <th>作业定义中的触发计划</th>
                   <th>发布状态</th>
                   <th>标签</th>
                   <th>最近运行状态</th>
@@ -403,8 +403,9 @@ export const JobsPage: React.FC = () => {
                     </td>
                     <td>{j.canEdit ? `${j.tasks.length} 个任务` : '—'}</td>
                     <td className="db-nowrap">
-                      {j.scheduleCron ? <code>{j.scheduleCron}</code> : <span className="muted">手动触发</span>}{' '}
+                      {j.scheduleCron?.trim() ? <code>{j.scheduleCron}</code> : <span className="muted">手动触发</span>}{' '}
                       <Tag tone={j.enabled ? 'success' : 'neutral'}>{j.enabled ? '启用' : '暂停'}</Tag>
+                      {j.scheduleCron?.trim() && <div className="db-muted">{j.timezone}</div>}
                     </td>
                     <td className="db-nowrap">
                       {j.approvedApprovalId ? (

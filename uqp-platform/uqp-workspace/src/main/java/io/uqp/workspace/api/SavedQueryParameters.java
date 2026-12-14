@@ -9,12 +9,27 @@ import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 /** bd-cli placeholders are values only. No identifiers, predicates or arbitrary SQL fragments. */
-final class SavedQueryParameters
+public final class SavedQueryParameters
 {
     private static final Pattern VARIABLE = Pattern.compile("\\$\\{([A-Za-z_][A-Za-z0-9_]*)}");
     private static final Pattern NUMBER = Pattern.compile("[+-]?[0-9]+(?:\\.[0-9]+)?");
 
     private SavedQueryParameters() {}
+
+    /** Scheduled queries have no interactive value prompt. Use the same lexer as Run. */
+    public static void requireSchedulable(String sql)
+    {
+        if (sql.isBlank()) {
+            throw WorkspaceApiException.badRequest("EMPTY_TASK_SQL", "请先保存可执行的 SQL");
+        }
+        if (!sql.contains("${")) return;
+        try {
+            bind(sql, null);
+        }
+        catch (WorkspaceApiException error) {
+            throw WorkspaceApiException.badRequest("INVALID_QUERY_PARAMETERS", "含未绑定参数的查询暂不可调度，请先保存不含参数的 SQL");
+        }
+    }
 
     static String bind(String sql, JsonNode parameters)
     {

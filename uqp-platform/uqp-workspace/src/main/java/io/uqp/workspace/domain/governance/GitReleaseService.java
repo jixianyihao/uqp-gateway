@@ -106,7 +106,7 @@ public final class GitReleaseService implements AutoCloseable
         String digest = ApprovalStore.sha256Hex(ApprovalStore.canonicalJson(payload));
         String id = newId("apr");
         GitDagFile.render(WorkspaceJson.MAPPER.valueToTree(payload), digest, id);
-        ledger.create(user, requesterId, id, title, reason, payload, digest);
+        ledger.create(user, requesterId, id, title, reason, payload, digest, job);
         audit.audit(user.tenant(), user.account(), "GIT_RELEASE_REQUEST", "approval", id, ip,
                 Map.of("jobId", jobId, "repositoryId", t.id(), "path", path, "payloadSha256", digest));
         return sync(user, id);

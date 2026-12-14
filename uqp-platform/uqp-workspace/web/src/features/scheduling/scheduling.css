@@ -1,0 +1,47 @@
+.schedule-fields {
+  display: grid;
+  gap: var(--db-space-3);
+  min-width: 0;
+}
+.schedule-fields__row {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(136px, 100%), 1fr));
+  gap: var(--db-space-3);
+}
+.schedule-fields__row .db-field {
+  min-width: 0;
+}
+.schedule-fields__week {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--db-space-1);
+}
+.schedule-fields__week button {
+  flex: 1 0 44px;
+  height: var(--db-input-height);
+  border: 1px solid var(--db-input-border);
+  border-radius: var(--db-input-radius);
+}
+.schedule-fields__week button[aria-pressed='true'] {
+  background: var(--db-accent-surface-subtle);
+  color: var(--db-accent-text);
+  border-color: var(--db-accent-border);
+  font-weight: var(--db-font-weight-semibold);
+}
+.schedule-fields__week button:hover:enabled {
+  border-color: var(--db-input-border-hover);
+}
+.schedule-fields__summary {
+  display: grid;
+  gap: var(--db-space-1);
+  font-size: var(--db-font-size-sm);
+  color: var(--db-text-subtle);
+  overflow-wrap: anywhere;
+}
+.schedule-fields__times {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--db-space-1) var(--db-space-3);
+  color: var(--db-text-base);
+  font-variant-numeric: tabular-nums;
+}

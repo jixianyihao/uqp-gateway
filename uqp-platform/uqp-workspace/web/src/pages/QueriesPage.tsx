@@ -20,6 +20,8 @@ import {
 } from '../components';
 import { getWorkspaceBackend } from '../api/backend';
 import type { QueryResult } from '../api/WorkspaceBackend';
+import { scheduledQueryIds } from '../features/scheduling/querySchedules';
+import { useScheduleData } from '../features/scheduling/scheduleData';
 import { ResultChart } from '../editor/ResultChart';
 import { Icon } from '../icons/Icon';
 import { copyText, downloadText, formatDuration, formatRelativeTime, toCsv } from '../lib/format';
@@ -103,6 +105,9 @@ export const QueriesPage: React.FC = () => {
   const toggleQueryFavorite = useAppStore((s) => s.toggleQueryFavorite);
 
   const [scope, setScope] = useState<QueryScope>('all');
+  const filterSchedules = getWorkspaceBackend().mode === 'http' && scope === 'scheduled' && !linkedId;
+  const { data: scheduled, error: scheduleError, loading: scheduleLoading, reload: reloadSchedules } =
+    useScheduleData(filterSchedules ? 'scheduled' : undefined, scheduledQueryIds);
   const [search, setSearch] = useState('');
   const [owner, setOwner] = useState('');
   const [sort, setSort] = useState<SortKey>('updated');
@@ -125,7 +130,9 @@ export const QueriesPage: React.FC = () => {
   }, [queries]);
 
   const filtered = useMemo(() => {
-    const scoped = queriesInScope(queries, scope, account, linkedId);
+    const scoped = filterSchedules
+      ? queries.filter(query => scheduled?.has(query.id))
+      : queriesInScope(queries, scope, account, linkedId);
     if (linkedId) return scoped;
     const term = search.trim().toLowerCase();
     const list = scoped.filter((query) => {
@@ -143,7 +150,7 @@ export const QueriesPage: React.FC = () => {
     else if (sort === 'runs') sorted.sort((a, b) => b.runCount - a.runCount);
     else sorted.sort((a, b) => new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime());
     return sorted;
-  }, [queries, linkedId, scope, account, search, owner, sort]);
+  }, [queries, linkedId, scope, account, search, owner, sort, filterSchedules, scheduled]);
 
   const pageCount = Math.max(1, Math.ceil(filtered.length / PAGE_SIZE));
   const currentPage = Math.min(page, pageCount);
@@ -270,7 +277,7 @@ export const QueriesPage: React.FC = () => {
           <div className="db-page__subtitle">当前租户工作区内共享与个人维护的 SQL 查询资产</div>
         </div>
         <div className="db-page__actions">
-          <Button icon="refresh" onClick={() => void refreshQueries()}>
+          <Button icon="refresh" onClick={() => { if (filterSchedules) reloadSchedules(); void refreshQueries(); }}>
             刷新查询
           </Button>
           <Button variant="primary" icon="plus" onClick={() => newTab()}>
@@ -339,7 +346,10 @@ export const QueriesPage: React.FC = () => {
         </div>
       )}
       <div className="db-page__body">
-        {filtered.length === 0 ? (
+        {scheduleLoading ? <div role="status">正在核对已配调度的查询…</div> : scheduleError ? (
+          <EmptyState title="无法读取计划" description={scheduleError}
+            actions={<Button onClick={reloadSchedules}>重新加载</Button>} />
+        ) : filtered.length === 0 ? (
           <EmptyState
             icon="search-empty"
             title={linkedId ? '查询不存在或当前账号无权查看' : '没有符合条件的查询'}

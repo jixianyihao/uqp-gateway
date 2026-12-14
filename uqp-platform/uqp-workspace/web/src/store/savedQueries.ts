@@ -1,4 +1,4 @@
-import type { SavedQuery, Warehouse, WorkspaceFile } from './types';
+import type { EditorTab, SavedQuery, Warehouse, WorkspaceFile } from './types';
 
 export type QueryScope = 'all' | 'mine' | 'bd-cli' | 'favorites' | 'scheduled';
 
@@ -71,6 +71,23 @@ export function queryWarehouse(
     return !!query.catalog && query.catalog === w.tags.catalog;
   });
   return matches.length === 1 ? matches[0] : undefined;
+}
+
+/** Mirror openQueryInTab defaults. Server queries store a cid and engine, while
+ * older and bd-cli responses may have only a short id or the catalog. */
+export function queryContextChanged(
+  tab: Pick<EditorTab, 'warehouseId' | 'catalog' | 'schema'>,
+  query: SavedQuery & { engine?: string },
+  warehouses: Warehouse[],
+): boolean {
+  const saved = queryWarehouse(query, warehouses);
+  if (tab.catalog !== (query.catalog || saved?.tags.catalog || '') || tab.schema !== query.schema) return true;
+  if (!tab.warehouseId) return !!saved;
+  const current = findWarehouse(warehouses, tab.warehouseId, tab.catalog);
+  if (!current) return tab.warehouseId !== (saved?.id ?? query.warehouseId);
+  const engine = query.engine?.toUpperCase() || saved?.engine;
+  if (engine && current.engine !== engine) return true;
+  return query.cid ? current.cid !== query.cid : current.id !== saved?.id;
 }
 
 /** 与 bd-cli 的 BdSqlText.PLACEHOLDER 保持一致，只识别变量名，实际绑定在服务端完成。 */

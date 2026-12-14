@@ -3,11 +3,14 @@ package io.uqp.workspace.domain.engineering;
 import com.fasterxml.jackson.databind.JsonNode;
 import io.uqp.workspace.WorkspaceApiException;
 import io.uqp.workspace.WorkspaceJson;
+import io.uqp.workspace.api.SavedQueryParameters;
 import io.uqp.workspace.auth.WorkspaceAuth.AuthenticatedUser;
 import io.uqp.workspace.domain.governance.EtlRelease;
+import io.uqp.workspace.store.WorkspaceStore;
 import io.uqp.workspace.support.JobAccess;
 import io.uqp.workspace.support.JobAccess.Action;
 import io.uqp.workspace.support.ResourceAclService;
+import io.uqp.workspace.support.RouteSupport;
 import org.jdbi.v3.core.Handle;
 import org.jdbi.v3.core.Jdbi;
 
@@ -57,7 +60,24 @@ public final class EngineeringStore
         if (!Boolean.TRUE.equals(job.get("canRun"))) {
             throw WorkspaceApiException.forbidden("JOB_FORBIDDEN", "发布作业需同时具备编辑和运行权限");
         }
+        if (QuerySchedule.matches(job) && !Boolean.TRUE.equals(job.get("enabled"))) {
+            throw new WorkspaceApiException(409, "SCHEDULE_PAUSED", "查询调度已暂停，请先恢复计划再提交发布");
+        }
         return job;
+    }
+
+    /** Recheck after external table validation, under the same job lock as the approval insert. */
+    public static Map<String, Object> lockReleaseCandidate(Handle h, AuthenticatedUser user, Map<String, Object> checked)
+    {
+        var row = JobAccess.lockJob(h, user, str(checked.get("id")), Action.EDIT);
+        if (QuerySchedule.matches(checked)) {
+            var current = requirePublishable(jobRow(row));
+            if (!Objects.equals(current.get("updatedAt"), checked.get("updatedAt"))
+                    || !QuerySchedule.matches(current) || !EtlRelease.definitionHash(current).equals(EtlRelease.definitionHash(checked))) {
+                throw new WorkspaceApiException(409, "SCHEDULE_CHANGED", "调度计划已变更，请刷新后重新提交发布");
+            }
+        }
+        return row;
     }
 
     Map<String, Object> prepareRun(AuthenticatedUser user, String id, boolean enterprise)
@@ -77,35 +97,95 @@ public final class EngineeringStore
 
     public Map<String, Object> createJob(AuthenticatedUser user, JsonNode body)
     {
+        return jdbi.inTransaction(h -> insertJob(h, user, body));
+    }
+
+    private static String jobCron(JsonNode body)
+    {
+        String cron = body.path("scheduleCron").asText("");
+        if (cron.length() > 64 || cron.indexOf(0) >= 0) {
+            throw WorkspaceApiException.badRequest("INVALID_JOB_CRON", "Cron 表达式不能超过 64 个字符或包含空字符");
+        }
+        return cron;
+    }
+
+    private static Map<String, Object> insertJob(Handle h, AuthenticatedUser user, JsonNode body)
+    {
         String tenant = user.tenant();
         String owner = user.account();
         String name = requireName(body.path("name").asText(""), "作业名称");
         String id = newId("job");
         Instant now = Instant.now();
+        h.createUpdate("""
+                        INSERT INTO ws_job (id, tenant, name, description, owner, schedule_cron, timezone, enabled, favorite, max_retries, timeout_sec, tags_json, tasks_json, created_at, updated_at)
+                        VALUES (:id, :t, :name, :desc, :owner, :cron, :tz, :en, :fav, :ret, :to, :tags, :tasks, :now, :now)
+                        """)
+                .bind("id", id).bind("t", tenant).bind("name", name)
+                .bind("desc", body.path("description").asText("")).bind("owner", owner)
+                .bind("cron", jobCron(body))
+                .bind("tz", nonBlank(body.path("timezone").asText(""), "Asia/Shanghai"))
+                .bind("en", body.path("enabled").asBoolean(true))
+                .bind("fav", body.path("favorite").asBoolean(false))
+                .bind("ret", clamp(body.path("maxRetries").asInt(0), 0, 5))
+                .bind("to", clamp(body.path("timeoutSec").asInt(300), 10, 3600))
+                .bind("tags", toJsonArray(body.get("tags")))
+                .bind("tasks", toJsonArray(body.get("tasks")))
+                .bind("now", ts(now)).execute();
+        return jobRow(JobAccess.requireJob(h, user, id, Action.EDIT));
+    }
+
+    public List<String> scheduledQueryIds(AuthenticatedUser user)
+    {
+        return jdbi.withHandle(h -> JobAccess.scheduledQueryIds(h, user));
+    }
+
+    public List<Map<String, Object>> querySchedules(AuthenticatedUser user, String queryId)
+    {
         return jdbi.inTransaction(h -> {
+            WorkspaceStore.lockScheduleSource(h, user.tenant(), user.account(), RouteSupport.isTenantAdmin(user), queryId);
+            return JobAccess.querySchedules(h, user, queryId, null).mapToMap().map(EngineeringStore::jobRow).list();
+        });
+    }
+
+    public Map<String, Object> createQuerySchedule(AuthenticatedUser user, String queryId, JsonNode body)
+    {
+        QuerySchedule schedule = QuerySchedule.parse(body, true);
+        return jdbi.inTransaction(h -> {
+            var source = WorkspaceStore.lockScheduleSource(h, user.tenant(), user.account(), RouteSupport.isTenantAdmin(user), queryId);
+            schedule.requireCurrent(source.updatedAt());
+            SavedQueryParameters.requireSchedulable(h.createQuery("SELECT sql_text FROM ws_query WHERE tenant=:tenant AND id=:id")
+                    .bind("tenant", user.tenant()).bind("id", queryId).mapTo(String.class).one());
+            return insertJob(h, user, schedule.jobDefinition(queryId, source.name()));
+        });
+    }
+
+    public Map<String, Object> updateQuerySchedule(AuthenticatedUser user, String queryId, String jobId, JsonNode body)
+    {
+        QuerySchedule schedule = QuerySchedule.parse(body, false);
+        return jdbi.inTransaction(h -> {
+            JobAccess.lockJob(h, user, jobId, Action.EDIT);
+            WorkspaceStore.lockScheduleSource(h, user.tenant(), user.account(), RouteSupport.isTenantAdmin(user), queryId);
+            var current = JobAccess.querySchedules(h, user, queryId, jobId).mapToMap().findOne()
+                    .orElseThrow(() -> WorkspaceApiException.notFound("该查询的调度计划不存在或已移除"));
+            if (Boolean.TRUE.equals(current.get("schedule_locked"))) {
+                throw new WorkspaceApiException(409, "SCHEDULE_LOCKED", "作业已发布或正在审批，请在作业发布流程中管理调度");
+            }
+            schedule.requireCurrent(toInstant(current.get("updated_at")));
+            // Removing a schedule retires the trigger only. Job history, tasks and ACL remain intact.
             h.createUpdate("""
-                            INSERT INTO ws_job (id, tenant, name, description, owner, schedule_cron, timezone, enabled, favorite, max_retries, timeout_sec, tags_json, tasks_json, created_at, updated_at)
-                            VALUES (:id, :t, :name, :desc, :owner, :cron, :tz, :en, :fav, :ret, :to, :tags, :tasks, :now, :now)
+                            UPDATE ws_job SET name=:name, schedule_cron=:cron, timezone=:tz, enabled=:enabled,
+                                updated_at=GREATEST(clock_timestamp(), updated_at + INTERVAL '1 microsecond')
+                            WHERE tenant=:tenant AND id=:job
                             """)
-                    .bind("id", id).bind("t", tenant).bind("name", name)
-                    .bind("desc", body.path("description").asText("")).bind("owner", owner)
-                    .bind("cron", body.path("scheduleCron").asText(""))
-                    .bind("tz", nonBlank(body.path("timezone").asText(""), "Asia/Shanghai"))
-                    .bind("en", body.path("enabled").asBoolean(true))
-                    .bind("fav", body.path("favorite").asBoolean(false))
-                    .bind("ret", clamp(body.path("maxRetries").asInt(0), 0, 5))
-                    .bind("to", clamp(body.path("timeoutSec").asInt(300), 10, 3600))
-                    .bind("tags", toJsonArray(body.get("tags")))
-                    .bind("tasks", toJsonArray(body.get("tasks")))
-                    .bind("now", ts(now)).execute();
-            return jobRow(JobAccess.requireJob(h, user, id, Action.EDIT));
+                    .bind("name", schedule.name()).bind("cron", schedule.cron()).bind("tz", schedule.timezone())
+                    .bind("enabled", schedule.enabled()).bind("tenant", user.tenant()).bind("job", jobId).execute();
+            return jobRow(JobAccess.requireJob(h, user, jobId, Action.EDIT));
         });
     }
 
     public Map<String, Object> updateJob(AuthenticatedUser user, String id, JsonNode body)
     {
         String tenant = user.tenant();
-        Instant now = Instant.now();
         return jdbi.inTransaction(h -> {
             // If a referenced query has been removed or unshared, let the original owner
             // replace the full definition without disclosing the old SQL or losing history.
@@ -113,6 +193,9 @@ public final class EngineeringStore
             if (!Boolean.TRUE.equals(existing.get("edit_allowed"))
                     && !(Boolean.TRUE.equals(existing.get("creator")) && body.path("tasks").isArray() && !body.path("tasks").isEmpty())) {
                 throw WorkspaceApiException.forbidden("JOB_FORBIDDEN", "无权修改作业或引用的查询已不可用");
+            }
+            if (body.has("expectedUpdatedAt") && !requireVersionTime(body.get("expectedUpdatedAt")).equals(toInstant(existing.get("updated_at")))) {
+                throw new WorkspaceApiException(409, "JOB_CHANGED", "作业已更新，请刷新后再保存");
             }
             boolean publishedGit = existing.get("approved_approval_id") != null && h.createQuery("""
                             SELECT EXISTS (SELECT 1 FROM ws_approval WHERE tenant=:t AND git_job_id=:j
@@ -136,12 +219,12 @@ public final class EngineeringStore
                               service_principal_id = COALESCE(:spId, service_principal_id),
                               approved_approval_id = CASE WHEN :inv THEN NULL ELSE approved_approval_id END,
                               approved_payload_sha256 = CASE WHEN :inv THEN NULL ELSE approved_payload_sha256 END,
-                              updated_at = :now
+                              updated_at = GREATEST(clock_timestamp(), updated_at + INTERVAL '1 microsecond')
                             WHERE id = :id AND tenant = :t
                             """)
                     .bind("name", body.has("name") ? requireName(body.path("name").asText(""), "作业名称") : null)
                     .bind("desc", body.has("description") ? body.path("description").asText("") : null)
-                    .bind("cron", body.has("scheduleCron") ? body.path("scheduleCron").asText("") : null)
+                    .bind("cron", body.has("scheduleCron") ? jobCron(body) : null)
                     .bind("tz", body.has("timezone") ? body.path("timezone").asText("Asia/Shanghai") : null)
                     .bind("en", body.has("enabled") ? body.path("enabled").asBoolean() : null)
                     .bind("fav", body.has("favorite") ? body.path("favorite").asBoolean() : null)
@@ -151,7 +234,7 @@ public final class EngineeringStore
                     .bind("tasks", body.has("tasks") ? toJsonArray(body.get("tasks")) : null)
                     .bind("spId", !publishedGit && body.has("servicePrincipalId") ? blankToNull(body.path("servicePrincipalId").asText("")) : null)
                     .bind("inv", invalidateApproval)
-                    .bind("now", ts(now)).bind("id", id).bind("t", tenant).execute();
+                    .bind("id", id).bind("t", tenant).execute();
             return jobRow(JobAccess.requireJob(h, user, id, Action.EDIT));
         });
     }
@@ -572,6 +655,9 @@ public final class EngineeringStore
         m.put("tasks", Boolean.TRUE.equals(r.get("edit_allowed")) ? parseJsonOr(r.get("tasks_json"), List.of()) : List.of());
         m.put("servicePrincipalId", r.get("service_principal_id"));
         m.put("approvedApprovalId", r.get("approved_approval_id"));
+        if (r.containsKey("schedule_locked")) {
+            m.put("scheduleLocked", r.get("schedule_locked"));
+        }
         m.put("approvedPayloadSha256", r.get("approved_payload_sha256"));
         m.put("lastRunStatus", r.get("last_run_status"));
         m.put("lastRunAt", toInstant(r.get("last_run_at")));

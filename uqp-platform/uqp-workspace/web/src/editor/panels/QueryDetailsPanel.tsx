@@ -4,6 +4,8 @@ import { formatDateTime, formatRelativeTime } from '../../lib/format';
 import { useAppStore } from '../../store/appStore';
 import { CURRENT_USER } from '../../store/seed';
 import type { EditorTab } from '../../store/types';
+import { getWorkspaceBackend } from '../../api/backend';
+import { ScheduleSummary } from '../../features/scheduling/QueryScheduleModal';
 import { SidePanel } from './SidePanel';
 
 export const QueryDetailsPanel: React.FC<{ tab: EditorTab | null }> = ({ tab }) => {
@@ -12,6 +14,7 @@ export const QueryDetailsPanel: React.FC<{ tab: EditorTab | null }> = ({ tab }) 
   const updateTab = useAppStore((s) => s.updateTab);
   const updateQuery = useAppStore((s) => s.updateQuery);
   const setRightPanel = useAppStore((s) => s.setRightPanel);
+  const scheduleOpen = useAppStore(s => s.modal?.type === 'schedule');
   const setModal = useAppStore((s) => s.setModal);
 
   const query = tab?.queryId ? queries.find((item) => item.id === tab.queryId) : undefined;
@@ -45,6 +48,7 @@ export const QueryDetailsPanel: React.FC<{ tab: EditorTab | null }> = ({ tab }) 
     updateQuery(query.id, { description });
   };
 
+  const http = getWorkspaceBackend().mode === 'http';
   const CADENCE_TEXT = { hourly: '每小时', daily: '每天', weekly: '每周' } as const;
 
   return (
@@ -113,7 +117,7 @@ export const QueryDetailsPanel: React.FC<{ tab: EditorTab | null }> = ({ tab }) 
 
       <div className="db-panel-section">
         <div className="db-panel-section__title">定时调度</div>
-        {query?.schedule ? (
+        {query && http ? <ScheduleSummary key={JSON.stringify([query.id, scheduleOpen])} id={query.id} /> : query?.schedule ? (
           <div className="col gap-1">
             <div>
               <Tag tone="teal" icon="calendar">
@@ -138,7 +142,7 @@ export const QueryDetailsPanel: React.FC<{ tab: EditorTab | null }> = ({ tab }) 
             disabled={!query}
             onClick={() => setModal({ type: 'schedule', tabId: tab.id })}
           >
-            {query?.schedule ? '编辑调度' : '配置调度'}
+            {http ? '管理计划' : query?.schedule ? '编辑调度' : '配置调度'}
           </Button>
         </div>
       </div>

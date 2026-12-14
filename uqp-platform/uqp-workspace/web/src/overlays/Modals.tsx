@@ -14,11 +14,11 @@ import {
 } from '../components';
 import { getWorkspaceBackend } from '../api/backend';
 import { httpWorkspaceBackend } from '../api/httpBackend';
-import { lakehouseApi } from '../api/lakehouseApi';
+import { QueryScheduleModal, ScheduleSummary } from '../features/scheduling/QueryScheduleModal';
 import type { AclEntry } from '../api/WorkspaceBackend';
 import { copyText, formatDateTime, formatRelativeTime } from '../lib/format';
 import { buildRouteHash } from '../lib/router';
-import { findWarehouse } from '../store/savedQueries';
+import { findWarehouse, queryContextChanged } from '../store/savedQueries';
 import { nextScheduleRun, useAppStore } from '../store/appStore';
 import { CURRENT_USER } from '../store/seed';
 import type { QuerySchedule } from '../store/types';
@@ -96,6 +96,7 @@ const TIMEZONES = ['Asia/Shanghai', 'UTC', 'Asia/Singapore', 'Asia/Tokyo'];
 const ScheduleModal: React.FC<{ tabId: string; onClose: () => void }> = ({ tabId, onClose }) => {
   const tabs = useAppStore((s) => s.tabs);
   const queries = useAppStore((s) => s.queries);
+  const warehouses = useAppStore((s) => s.warehouses);
   const setQuerySchedule = useAppStore((s) => s.setQuerySchedule);
   const setModal = useAppStore((s) => s.setModal);
   const tab = tabs.find((item) => item.id === tabId);
@@ -130,58 +131,20 @@ const ScheduleModal: React.FC<{ tabId: string; onClose: () => void }> = ({ tabId
     );
   }
 
-  const save = async () => {
+  if (getWorkspaceBackend().mode === 'http') {
+    return (
+      <QueryScheduleModal
+        key={JSON.stringify([query.tenantId, query.id, query.updatedAt])}
+        query={query}
+        unsaved={tab.sql !== query.sql || queryContextChanged(tab, query, warehouses)}
+        onClose={onClose}
+      />
+    );
+  }
+
+  // The local demo store does not have a scheduler.
+  const save = () => {
     setQuerySchedule(query.id, { cadence, time, timezone, paused, nextRunAt: nextScheduleRun(cadence) });
-    if (getWorkspaceBackend().mode === 'http') {
-      const [hh, mm] = (time || '08:00').split(':');
-      const cron =
-        cadence === 'hourly'
-          ? `${Number(mm) || 0} * * * *`
-          : cadence === 'weekly'
-            ? `${Number(mm) || 0} ${Number(hh) || 8} * * 1`
-            : `${Number(mm) || 0} ${Number(hh) || 8} * * *`;
-      const wh = findWarehouse(useAppStore.getState().warehouses, tab.warehouseId, tab.catalog);
-      const jobPayload = {
-        name: `定时调度 · ${query.name}`,
-        description: `由 SQL 编辑器创建的定时作业（${CADENCE_CN[cadence]} ${time}）`,
-        scheduleCron: cron,
-        timezone,
-        enabled: !paused,
-        tags: ['SQL调度'],
-        tasks: [
-          {
-            name: query.name,
-            queryId: query.id,
-            sql: tab.sql || query.sql,
-            cid: wh?.cid ?? '',
-            engine: wh?.engine ?? 'TRINO',
-            catalog: tab.catalog || query.catalog,
-            schema: tab.schema || query.schema,
-            readOnly: tab.readOnly,
-          },
-        ],
-      };
-      try {
-        const existingJobs = await lakehouseApi.listJobs().catch(() => []);
-        const matched = existingJobs.find(
-          (j) =>
-            j.name === jobPayload.name ||
-            (Array.isArray(j.tasks) && j.tasks.some((t) => (t as { queryId?: string }).queryId === query.id)),
-        );
-        if (matched) {
-          await lakehouseApi.updateJob(matched.id, jobPayload);
-          toast.success('已更新定时调度作业', `${query.name} · Cron: ${cron}`);
-        } else {
-          await lakehouseApi.createJob(jobPayload);
-          toast.success('已持久化至作业调度中心', `${query.name} · Cron: ${cron}（可在「作业调度」立即运行）`);
-        }
-        onClose();
-        return;
-      } catch (err) {
-        toast.error('保存定时作业失败', err instanceof Error ? err.message : '请稍后重试');
-        return;
-      }
-    }
     toast.success(paused ? '调度已暂停' : '调度已保存', `${query.name} · ${CADENCE_CN[cadence]} ${time}（${timezone}）`);
     onClose();
   };
@@ -584,7 +547,7 @@ const QueryDetailsModal: React.FC<{ queryId: string; onClose: () => void }> = ({
             { label: '历史版本', value: `${query.versions.length} 个` },
             {
               label: '定时调度',
-              value: query.schedule ? `${CADENCE_CN[query.schedule.cadence]} ${query.schedule.time}（${query.schedule.timezone}）` : '未配置',
+              value: getWorkspaceBackend().mode === 'http' ? <ScheduleSummary id={query.id} /> : query.schedule ? `${CADENCE_CN[query.schedule.cadence]} ${query.schedule.time}（${query.schedule.timezone}）` : '未配置',
             },
             {
               label: '标签',

@@ -31,6 +31,15 @@ public final class EngineeringRoutes
 
     public void register(JavalinDefaultRoutingApi app)
     {
+        app.get("/ws/api/v1/query-schedules", ctx ->
+                ctx.json(Map.of("queryIds", store.scheduledQueryIds(requireUser(auth, ctx)))));
+        app.get("/ws/api/v1/queries/{queryId}/schedules", ctx ->
+                ctx.json(Map.of("jobs", store.querySchedules(requireUser(auth, ctx), ctx.pathParam("queryId")))));
+        app.post("/ws/api/v1/queries/{queryId}/schedules", ctx ->
+                ctx.status(201).json(store.createQuerySchedule(requireUser(auth, ctx), ctx.pathParam("queryId"), parseBody(ctx))));
+        app.put("/ws/api/v1/queries/{queryId}/schedules/{jobId}", ctx ->
+                ctx.json(store.updateQuerySchedule(requireUser(auth, ctx), ctx.pathParam("queryId"), ctx.pathParam("jobId"), parseBody(ctx))));
+
         app.get("/ws/api/v1/jobs", this::listJobs);
         app.post("/ws/api/v1/jobs", this::createJob);
         app.get("/ws/api/v1/jobs/{id}", this::getJob);

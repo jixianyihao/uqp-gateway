@@ -6,6 +6,7 @@ import com.fasterxml.jackson.databind.json.JsonMapper;
 import io.uqp.workspace.WorkspaceApiException;
 import io.uqp.workspace.WorkspaceJson;
 import io.uqp.workspace.auth.WorkspaceAuth.AuthenticatedUser;
+import io.uqp.workspace.domain.engineering.EngineeringStore;
 import io.uqp.workspace.support.RouteSupport;
 import org.jdbi.v3.core.Jdbi;
 
@@ -71,42 +72,48 @@ public final class ApprovalStore
     }
 
     public Map<String, Object> create(
-            String tenant,
+            AuthenticatedUser user,
             String kind,
             String title,
             String reason,
             String riskLevel,
             String requesterPrincipalId,
-            String requesterAccount,
             String targetSummary,
             String canonicalPayloadJson,
-            String payloadSha256)
+            String payloadSha256,
+            Map<String, Object> checkedJob)
     {
         String id = newId("apr");
         Instant now = Instant.now();
-        jdbi.useHandle(h -> h.createUpdate("""
-                        INSERT INTO ws_approval
-                          (id, tenant, kind, title, reason, risk_level, status,
-                           requester_principal_id, requester_account, target_summary,
-                           payload_json, payload_sha256, created_at, updated_at)
-                        VALUES
-                          (:id, :t, :kind, :title, :reason, :risk, 'PENDING',
-                           :reqPid, :reqAcct, :summary,
-                           :payload, :sha, :now, :now)
-                        """)
-                .bind("id", id)
-                .bind("t", tenant)
-                .bind("kind", kind)
-                .bind("title", title)
-                .bind("reason", reason == null ? "" : reason.trim())
-                .bind("risk", nonBlank(riskLevel, "MEDIUM"))
-                .bind("reqPid", requesterPrincipalId)
-                .bind("reqAcct", requesterAccount)
-                .bind("summary", targetSummary == null ? "" : targetSummary.substring(0, Math.min(targetSummary.length(), 500)))
-                .bind("payload", canonicalPayloadJson)
-                .bind("sha", payloadSha256)
-                .bind("now", ts(now))
-                .execute());
+        String tenant = user.tenant();
+        jdbi.useTransaction(h -> {
+            if (KIND_ETL_RELEASE.equals(kind)) {
+                EngineeringStore.lockReleaseCandidate(h, user, checkedJob);
+            }
+            h.createUpdate("""
+                            INSERT INTO ws_approval
+                              (id, tenant, kind, title, reason, risk_level, status,
+                               requester_principal_id, requester_account, target_summary,
+                               payload_json, payload_sha256, created_at, updated_at)
+                            VALUES
+                              (:id, :t, :kind, :title, :reason, :risk, 'PENDING',
+                               :reqPid, :reqAcct, :summary,
+                               :payload, :sha, :now, :now)
+                            """)
+                    .bind("id", id)
+                    .bind("t", tenant)
+                    .bind("kind", kind)
+                    .bind("title", title)
+                    .bind("reason", reason == null ? "" : reason.trim())
+                    .bind("risk", nonBlank(riskLevel, "MEDIUM"))
+                    .bind("reqPid", requesterPrincipalId)
+                    .bind("reqAcct", user.account())
+                    .bind("summary", targetSummary == null ? "" : targetSummary.substring(0, Math.min(targetSummary.length(), 500)))
+                    .bind("payload", canonicalPayloadJson)
+                    .bind("sha", payloadSha256)
+                    .bind("now", ts(now))
+                    .execute();
+        });
         return getByIdUnchecked(tenant, id);
     }
 

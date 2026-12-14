@@ -3,9 +3,10 @@ import { enc, lhRequest } from './http';
 export interface JobTaskDef {
   name: string;
   queryId?: string;
-  sql: string;
-  cid: string;
-  engine: string;
+  // A saved-query reference can omit all three. The server resolves them together.
+  sql?: string;
+  cid?: string;
+  engine?: string;
   catalog?: string;
   schema?: string;
   readOnly?: boolean;
@@ -36,6 +37,7 @@ export interface JobItem {
   lastRunAt?: string | null;
   servicePrincipalId?: string | null;
   approvedApprovalId?: string | null;
+  scheduleLocked?: boolean;
   approvedPayloadSha256?: string | null;
   createdAt: string;
   updatedAt: string;

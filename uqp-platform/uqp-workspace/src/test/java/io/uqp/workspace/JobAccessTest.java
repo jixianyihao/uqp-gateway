@@ -365,6 +365,145 @@ class JobAccessTest
     }
 
     @Test
+    void genericJobUpdatesHonorOptionalVersionAndRejectOversizedCron() throws Exception
+    {
+        String oversized = WorkspaceJson.write(Map.of("name", "过长", "scheduleCron", "1".repeat(65)));
+        request("alice", "POST", "/jobs", oversized, 400);
+        request("alice", "PUT", job, oversized, 400);
+        request("alice", "PUT", job, "{\"expectedUpdatedAt\":\"invalid\"}", 400);
+        String version = get("alice", job).get("updatedAt").asText();
+        String change = WorkspaceJson.write(Map.of("name", "版本一", "expectedUpdatedAt", version));
+        request("alice", "PUT", job, change, 200);
+        request("alice", "PUT", job, "{\"name\":\"老客户端\"}", 200);
+        assertEquals("JOB_CHANGED", request("alice", "PUT", job, change, 409).get("code").asText());
+        assertEquals("老客户端", get("alice", job).get("name").asText());
+    }
+
+    @Test
+    void querySchedulesHaveIndependentVersionsAndKeepRunHistory() throws Exception
+    {
+        var query = savedQuery("SELECT 1 -- ${ignored}");
+        String id = query.get("id").asText();
+        String path = "/queries/" + id + "/schedules";
+        String create = schedule(query, "0 0 * * *", true);
+        var first = request("alice", "POST", path, create, 201);
+        var second = request("alice", "POST", path, schedule(query, "@hourly", false), 201);
+        assertFalse(first.get("id").equals(second.get("id")));
+        assertEquals(id, first.at("/tasks/0/queryId").asText());
+        assertTrue(first.at("/tasks/0/readOnly").asBoolean());
+        assertFalse(first.at("/tasks/0").has("sql"));
+        assertEquals("SQL调度", first.at("/tags/0").asText());
+        assertEquals(2, get("alice", path).get("jobs").size());
+        assertEquals(WorkspaceJson.MAPPER.valueToTree(Map.of("queryIds", List.of(id))), get("alice", "/query-schedules"));
+        String item = path + "/" + first.get("id").asText();
+        var pause = schedule(first, "5 1 * * MON", false);
+        var paused = request("alice", "PUT", item, pause, 200);
+        assertFalse(paused.get("enabled").asBoolean());
+        assertEquals("5 1 * * MON", paused.get("scheduleCron").asText());
+        assertEquals(first.get("tasks"), paused.get("tasks"));
+        assertEquals("SCHEDULE_CHANGED", request("alice", "PUT", item, pause, 409).get("code").asText());
+        assertEquals(1, get("alice", "/query-schedules").get("queryIds").size());
+        var resumed = request("alice", "PUT", item, schedule(paused, "@daily", true), 200);
+        assertTrue(resumed.get("enabled").asBoolean());
+        var removed = request("alice", "PUT", item, schedule(resumed, "", false), 200);
+        request("alice", "PUT", item, schedule(removed, "@daily", true), 404);
+        assertEquals(second.get("id"), get("alice", path).at("/jobs/0/id"));
+        request("alice", "PUT", path + "/" + second.get("id").asText(), schedule(second, "", false), 200);
+        assertTrue(get("alice", path).get("jobs").isEmpty());
+        assertTrue(get("alice", "/query-schedules").get("queryIds").isEmpty());
+
+        // Legacy jobs keep their inline SQL, retry policy and historical runs.
+        var old = request("alice", "PUT", job, """
+                {"tags":["SQL调度","legacy"],"scheduleCron":"@weekly","maxRetries":3,
+                 "tasks":[{"queryId":"%s","sql":"SELECT 17"}]}
+                """.formatted(id), 200);
+        assertEquals(old.get("tasks"), get("alice", path).at("/jobs/0/tasks"));
+        var retired = request("alice", "PUT", path + "/" + old.get("id").asText(), schedule(old, "", false), 200);
+        assertEquals(old.get("tasks"), retired.get("tasks"));
+        assertEquals(old.get("tags"), retired.get("tags"));
+        assertEquals(3, retired.path("maxRetries").asInt());
+        assertEquals("run-visible", get("alice", RUN).path("id").asText());
+        assertTrue(airflowCalls.isEmpty());
+    }
+
+    @Test
+    void querySchedulesRejectSqlOverridesUnboundParametersAndStaleOrForeignSources() throws Exception
+    {
+        var query = savedQuery("SELECT 1");
+        String path = "/queries/" + query.get("id").asText() + "/schedules";
+        String valid = schedule(query, "@daily", true);
+        for (String invalid : List.of(valid.replace("@daily", "0 2 31 FEB *"), valid.replace("Asia/Shanghai", "GMT+8"),
+                valid.replace("@daily", ""), valid.replace("expectedQueryUpdatedAt", "unexpected"),
+                valid.replace("{", "{\"tasks\":[],"),
+                valid.replace("{", "{\"sql\":\"SELECT 2\","))) {
+            request("alice", "POST", path, invalid, 400);
+        }
+        for (String sql : List.of("SELECT ${limit}", "SELECT '${device}'")) {
+            var parameterized = savedQuery(sql);
+            var error = request("alice", "POST", "/queries/" + parameterized.get("id").asText() + "/schedules",
+                    schedule(parameterized, "@daily", true), 400);
+            assertEquals("INVALID_QUERY_PARAMETERS", error.get("code").asText());
+        }
+        request("alice", "POST", path, valid.replace(query.get("updatedAt").asText(), "2021-01-01T00:00:00Z"), 409);
+        request("other", "POST", path, valid, 404);
+        request("bob", "POST", path, valid, 403);
+        request("bob", "GET", path, null, 403);
+        assertTrue(get("alice", path).get("jobs").isEmpty());
+        assertTrue(get("alice", "/query-schedules").get("queryIds").isEmpty());
+        assertTrue(airflowCalls.isEmpty());
+    }
+
+    @Test
+    void querySchedulesRequireBothJobEditAndReadableQueryWithoutAdoptingOtherJobs() throws Exception
+    {
+        var query = savedQuery("SELECT 1");
+        String id = query.get("id").asText();
+        String path = "/queries/" + id + "/schedules";
+        String item = path + job.substring("/jobs".length());
+        var noTag = request("alice", "PUT", job, """
+                {"name":"定时调度","scheduleCron":"@daily","tasks":[{"queryId":"%s"}]}
+                """.formatted(id), 200);
+        request("alice", "PUT", item, schedule(noTag, "@weekly", false), 404);
+        var multi = request("alice", "PUT", job, """
+                {"tags":["SQL调度"],"tasks":[{"queryId":"%s"},{"sql":"SELECT 2"}]}
+                """.formatted(id), 200);
+        request("alice", "PUT", item, schedule(multi, "@weekly", false), 404);
+        assertTrue(get("alice", path).get("jobs").isEmpty());
+        var single = request("alice", "PUT", job, """
+                {"tasks":[{"queryId":"%s","sql":"SELECT 77"}]}
+                """.formatted(id), 200);
+        var another = savedQuery("SELECT 2");
+        request("alice", "PUT", "/queries/" + another.get("id").asText() + "/schedules/" + single.get("id").asText(),
+                schedule(single, "@weekly", false), 404);
+        request("alice", "PUT", acl, SHARED, 200);
+        request("alice", "PUT", "/queries/" + id + "/acl", """
+                {"entries":[{"granteeId":"writer","permission":"VIEW"},{"granteeId":"bob","permission":"VIEW"}]}
+                """, 200);
+        assertTrue(get("bob", path).get("jobs").isEmpty());
+        assertTrue(get("bob", "/query-schedules").get("queryIds").isEmpty());
+        request("bob", "PUT", item, schedule(single, "@monthly", false), 403);
+        assertEquals(1, get("writer", path).get("jobs").size());
+        assertEquals(id, get("writer", "/query-schedules").at("/queryIds/0").asText());
+        request("alice", "PUT", "/queries/" + id + "/acl", "{\"entries\":[]}", 200);
+        assertTrue(get("writer", "/query-schedules").get("queryIds").isEmpty());
+        request("writer", "GET", path, null, 403);
+        request("writer", "PUT", item, schedule(single, "@monthly", false), 403);
+        assertEquals("@daily", get("alice", job).path("scheduleCron").asText());
+    }
+
+    private JsonNode savedQuery(String sql)
+    {
+        return WorkspaceJson.MAPPER.valueToTree(new WorkspaceStore(db).createQuery("sales", "alice", "维测统计", "", sql,
+                null, "10", "tpch", "tiny", "TRINO", List.of()));
+    }
+
+    private static String schedule(JsonNode source, String cron, boolean enabled)
+    {
+        return WorkspaceJson.write(Map.of("name", "定时调度", "scheduleCron", cron, "timezone", "Asia/Shanghai", "enabled", enabled,
+                source.has("tasks") ? "expectedUpdatedAt" : "expectedQueryUpdatedAt", source.get("updatedAt").asText()));
+    }
+
+    @Test
     void queryRevocationAlsoCoversEmbeddedSqlAndGenericAcl() throws Exception
     {
         var workspace = new WorkspaceStore(db);

@@ -3,6 +3,7 @@ package io.uqp.workspace.store;
 import com.fasterxml.jackson.core.type.TypeReference;
 import io.uqp.workspace.WorkspaceApiException;
 import io.uqp.workspace.WorkspaceJson;
+import org.jdbi.v3.core.Handle;
 import org.jdbi.v3.core.Jdbi;
 
 import java.sql.Timestamp;
@@ -304,6 +305,23 @@ public final class WorkspaceStore
                     .bind("t", tenant).bind("a", account).bind("id", queryId).mapTo(Integer.class).one() > 0;
             return queryRow(row, fav, loadVersions(h, tenant, List.of(queryId)).getOrDefault(queryId, List.of()));
         });
+    }
+
+    public record ScheduleSource(String name, Instant updatedAt) {}
+
+    /** Pin the saved query until the job transaction commits, without loading SQL or revision history. */
+    public static ScheduleSource lockScheduleSource(Handle h, String tenant, String account, boolean admin, String queryId)
+    {
+        Map<String, Object> row = h.createQuery("""
+                        SELECT id, owner, name, updated_at
+                        FROM ws_query WHERE tenant=:tenant AND id=:id FOR SHARE
+                        """)
+                .bind("tenant", tenant).bind("id", queryId).mapToMap().findOne()
+                .orElseThrow(() -> WorkspaceApiException.notFound("查询不存在或不属于当前租户"));
+        if (!canReadQuery(h, tenant, account, admin, row)) {
+            throw WorkspaceApiException.forbidden("FORBIDDEN", "您没有查看该查询的权限");
+        }
+        return new ScheduleSource(str(row.get("name")), toInstant(row.get("updated_at")));
     }
 
     public Map<String, Object> createQuery(
@@ -791,7 +809,7 @@ public final class WorkspaceStore
 
     /* ==================== Helpers ==================== */
 
-    private boolean canReadQuery(org.jdbi.v3.core.Handle h, String tenant, String account, boolean admin, Map<String, Object> row)
+    private static boolean canReadQuery(Handle h, String tenant, String account, boolean admin, Map<String, Object> row)
     {
         if (admin || account.equals(row.get("owner"))) {
             return true;

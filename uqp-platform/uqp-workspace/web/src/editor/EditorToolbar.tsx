@@ -21,6 +21,7 @@ import { Icon } from '../icons/Icon';
 import { formatRelativeTime } from '../lib/format';
 import { useElementWidth } from '../lib/useElementWidth';
 import { useAppStore } from '../store/appStore';
+import { findWarehouse, queryContextChanged } from '../store/savedQueries';
 import type { EditorTab, WarehouseStatus } from '../store/types';
 import type { EditorAction } from './MonacoEditor';
 
@@ -73,6 +74,7 @@ export const EditorToolbar: React.FC<EditorToolbarProps> = ({
 }) => {
   const tenantId = useAppStore((s) => s.tenantId);
   const warehouses = useAppStore((s) => s.warehouses);
+  const query = useAppStore((s) => s.queries.find((q) => q.id === tab.queryId));
   const capabilities = useAppStore((s) => s.capabilities);
   const loadQueryComments = useAppStore((s) => s.loadQueryComments);
   const { catalogs } = useCatalogs(tenantId);
@@ -108,9 +110,9 @@ export const EditorToolbar: React.FC<EditorToolbarProps> = ({
   /** 中间列放不下全部动作时，次要动作收进 ⋮ 菜单，保证入口不丢。 */
   const compact = toolbarWidth > 0 && toolbarWidth <= COMPACT_TOOLBAR_WIDTH;
   const minimal = toolbarWidth > 0 && toolbarWidth <= MINIMAL_TOOLBAR_WIDTH;
-  const warehouse = warehouses.find((w) => w.id === tab.warehouseId);
+  const warehouse = findWarehouse(warehouses, tab.warehouseId, tab.catalog);
   const running = tab.run.phase === 'running' || tab.run.phase === 'starting-warehouse';
-  const dirty = tab.sql !== tab.savedSql;
+  const dirty = tab.sql !== tab.savedSql || (query && queryContextChanged(tab, query, warehouses));
   const commentKey = tab.queryId ?? tab.id;
   const tabComments = comments[commentKey] ?? [];
   const openComments = tabComments.filter((comment) => !comment.resolved).length;

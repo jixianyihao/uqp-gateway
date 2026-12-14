@@ -3,7 +3,7 @@ import { getWorkspaceBackend, setWorkspaceBackend } from '../api/backend';
 import { httpWorkspaceBackend } from '../api/httpBackend';
 import { parseRouteHash } from '../lib/router';
 import { defaultChart, useAppStore } from './appStore';
-import { queriesInScope, queryWarehouse, savedQueryParameters } from './savedQueries';
+import { queriesInScope, queryContextChanged, queryWarehouse, savedQueryParameters } from './savedQueries';
 import { SEED_QUERIES, SEED_WAREHOUSES } from './seed';
 import type { SavedQuery } from './types';
 
@@ -99,6 +99,44 @@ describe('bd-cli saved queries', () => {
     expect(queryWarehouse({ ...cli, catalog: '' }, warehouses)).toBeUndefined();
     expect(queryWarehouse({ ...cli, cid: '99' }, warehouses)).toBeUndefined();
     expect(queryWarehouse({ ...cli, catalog: 'missing' }, warehouses)).toBeUndefined();
+  });
+
+  it('recognizes saved contexts with exact, legacy or absent bd-cli warehouse IDs', () => {
+    const tab = { warehouseId: 'cid-10-mysql', catalog: 'mysql', schema: 'shop' };
+    expect(queryContextChanged(tab, { ...cli, warehouseId: tab.warehouseId }, warehouses)).toBe(false);
+    expect(queryContextChanged(tab, cli, warehouses)).toBe(false);
+    expect(queryContextChanged({ ...tab, warehouseId: 'cid-10' }, cli, warehouses)).toBe(false);
+    expect(queryContextChanged(tab, { ...cli, warehouseId: null }, warehouses)).toBe(false);
+    expect(queryContextChanged(tab, { ...cli, warehouseId: null, cid: null }, warehouses)).toBe(false);
+    expect(queryContextChanged(tab, { ...cli, catalog: '', warehouseId: null }, [warehouses[1]])).toBe(false);
+  });
+
+  it('requires saving catalog, schema, connection and engine changes even when SQL is unchanged', () => {
+    const tab = { warehouseId: 'cid-10-mysql', catalog: 'mysql', schema: 'shop' };
+    const other = { ...warehouses[1], cid: '42', id: 'cid-42-mysql' };
+    expect(queryContextChanged({ ...tab, catalog: 'tpch' }, cli, warehouses)).toBe(true);
+    expect(queryContextChanged({ ...tab, schema: 'quality' }, cli, warehouses)).toBe(true);
+    expect(queryContextChanged({ ...tab, warehouseId: other.id }, cli, [...warehouses, other])).toBe(true);
+    expect(queryContextChanged(tab, { ...cli, engine: 'SPARK' }, warehouses)).toBe(true);
+  });
+
+  it('saves a context-only edit with the selected engine without overwriting server SQL', async () => {
+    setWorkspaceBackend(httpWorkspaceBackend);
+    const spark = { ...warehouses[1], cid: '42', id: 'cid-42-mysql', engine: 'SPARK' as const };
+    const sources = [...warehouses, spark];
+    const saved = { ...cli, cid: spark.cid, warehouseId: spark.id, engine: spark.engine, schema: 'quality' };
+    const tab = {
+      ...original.tabs[0], queryId: cli.id, warehouseId: 'cid-42', catalog: cli.catalog,
+      schema: saved.schema, sql: cli.sql, savedSql: cli.sql,
+    };
+    const update = vi.spyOn(httpWorkspaceBackend, 'updateQuery').mockResolvedValue(saved);
+    useAppStore.setState({ tabs: [tab], queries: [cli], warehouses: sources });
+    original.saveTab(tab.id);
+    expect(update).toHaveBeenCalledWith(cli.id, {
+      cid: '42', engine: 'SPARK', catalog: 'mysql', schema: 'quality', comment: expect.any(String),
+    });
+    await vi.waitFor(() => expect(useAppStore.getState().queries[0]).toBe(saved));
+    expect(queryContextChanged(tab, saved, sources)).toBe(false);
   });
 
   it('detects unique bd-cli variables in numeric and quoted positions', () => {

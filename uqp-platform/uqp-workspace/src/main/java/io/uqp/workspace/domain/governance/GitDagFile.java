@@ -47,13 +47,9 @@ public final class GitDagFile
         if (!DAG_ID.matcher(dagId).matches() || !DAG_ID.matcher(runner).matches() || dagId.equals(runner)) {
             throw invalid("作业 DAG 与企业执行 DAG 必须使用不同的有效 ID");
         }
-        String timezone = release.get("timezone").textValue();
-        if (!ZoneId.getAvailableZoneIds().contains(timezone) || timezone.startsWith("SystemV/")) {
-            throw invalid("不支持的作业时区，请使用 IANA 时区名称");
-        }
         if (!payload.path("scheduleCron").isTextual()) throw invalid("调度表达式必须是字符串，留空可手动触发");
         String cron = payload.get("scheduleCron").textValue().strip();
-        validateCron(cron);
+        validateSchedule(cron, release.get("timezone").textValue());
         release.put("scheduleCron", cron);
         release.put("maxRetries", integer(payload, "maxRetries", 0, 5));
         release.put("timeoutSec", integer(payload, "timeoutSec", 10, 3600));
@@ -147,9 +143,12 @@ public final class GitDagFile
         return value.intValue();
     }
 
-    // Accept the five-field cron subset we can verify before opening a merge request.
-    private static void validateCron(String cron)
+    /** Drafts and published DAGs must accept exactly the same timezone and cron syntax. */
+    public static void validateSchedule(String cron, String timezone)
     {
+        if (!ZoneId.getAvailableZoneIds().contains(timezone) || timezone.startsWith("SystemV/")) {
+            throw invalid("不支持的作业时区，请使用 IANA 时区名称");
+        }
         if (cron.isEmpty() || PRESETS.contains(cron)) return;
         String[] fields = cron.toUpperCase(Locale.ROOT).split("[ \\t]+");
         if (fields.length != 5) throw invalid("仅支持五段 Cron 表达式或 Airflow 调度预设");

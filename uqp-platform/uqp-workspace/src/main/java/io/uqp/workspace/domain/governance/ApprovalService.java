@@ -359,6 +359,7 @@ public final class ApprovalService
         String riskLevel;
         String targetSummary;
         Map<String, Object> canonicalPayload = new LinkedHashMap<>();
+        Map<String, Object> checkedJob = null;
         String sha256;
 
         switch (kind) {
@@ -489,6 +490,7 @@ public final class ApprovalService
                     throw WorkspaceApiException.badRequest("INVALID_JOB", "缺少作业 ID（jobId）");
                 }
                 Map<String, Object> job = engineeringStore.requirePublishableJob(user, jobId);
+                checkedJob = job;
                 String spId = payloadNode.path("servicePrincipalId").asText("").trim();
                 Map<String, Object> sp = principalStore.requireActiveServicePrincipal(user.tenant(), spId);
                 if (gitReleases == null && (payloadNode.has("repositoryId") || payloadNode.has("directory"))) {
@@ -513,8 +515,8 @@ public final class ApprovalService
 
         String canonicalJson = ApprovalStore.canonicalJson(canonicalPayload);
         Map<String, Object> created = approvalStore.create(
-                user.tenant(), kind, title, reason, riskLevel,
-                reqPid, user.account(), targetSummary, canonicalJson, sha256);
+                user, kind, title, reason, riskLevel,
+                reqPid, targetSummary, canonicalJson, sha256, checkedJob);
 
         workspaceStore.audit(user.tenant(), user.account(), "APPROVAL_SUBMIT", "approval", str(created.get("id")), clientIp,
                 Map.of("kind", kind, "riskLevel", riskLevel, "payloadSha256", sha256),

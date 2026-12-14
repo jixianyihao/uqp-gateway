@@ -644,13 +644,12 @@ export const useAppStore = create<AppState>((set, get) => {
         return;
       }
       if (isHttpMode()) {
-        const wh = state.warehouses.find((w) => w.id === tab.warehouseId);
+        const wh = findWarehouse(state.warehouses, tab.warehouseId, tab.catalog);
         const currentSession = captureSession();
         void httpWorkspaceBackend
           .updateQuery(query.id, {
-            sql: tab.sql,
-            cid: wh?.cid ?? null,
-            engine: wh?.engine ?? 'TRINO',
+            ...(tab.sql !== tab.savedSql ? { sql: tab.sql } : {}),
+            ...(wh ? { cid: wh.cid, engine: wh.engine } : {}),
             catalog: tab.catalog,
             schema: tab.schema,
             comment: '通过 SQL 编辑器保存',
@@ -687,7 +686,7 @@ export const useAppStore = create<AppState>((set, get) => {
       const tab = state.tabs.find((t) => t.id === id);
       if (!tab) return;
       if (isHttpMode()) {
-        const wh = state.warehouses.find((w) => w.id === tab.warehouseId);
+        const wh = findWarehouse(state.warehouses, tab.warehouseId, tab.catalog);
         const currentSession = captureSession();
         void httpWorkspaceBackend
           .createQuery({

@@ -6,7 +6,6 @@ import io.uqp.workspace.WorkspaceJson;
 import io.uqp.workspace.auth.WorkspaceAuth.AuthenticatedUser;
 import io.uqp.workspace.domain.engineering.Airflow3Client;
 import io.uqp.workspace.domain.engineering.EngineeringStore;
-import io.uqp.workspace.support.JobAccess;
 import org.jdbi.v3.core.Jdbi;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -47,11 +46,11 @@ final class GitReleaseLedger
     }
 
     void create(AuthenticatedUser user, String principalId, String id, String title, String reason,
-            Map<String, Object> payload, String digest)
+            Map<String, Object> payload, String digest, Map<String, Object> checkedJob)
     {
         String job = str(payload.get("jobId"));
         db.useTransaction(h -> {
-            Map<String, Object> row = JobAccess.lockJob(h, user, job, JobAccess.Action.EDIT);
+            Map<String, Object> row = EngineeringStore.lockReleaseCandidate(h, user, checkedJob);
             if (!Boolean.TRUE.equals(row.get("run_allowed"))) {
                 throw WorkspaceApiException.forbidden("JOB_FORBIDDEN", "发布作业需要编辑及运行权限");
             }
