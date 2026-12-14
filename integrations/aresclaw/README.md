@@ -1,8 +1,29 @@
-# AresClaw 原生会话中的 ETL 审阅
+# AresClaw 原生问数与 ETL 审阅
 
 [观看带中文讲解的两段原生对话实录](../../docs/product-demo/AresClaw-Native-Review.mp4) · [字幕](../../docs/product-demo/AresClaw-Native-Review.zh-CN.srt)
 
-## 先看哪里
+## 只做问数
+
+使用已安装的原生 Web 运行时。从 Workspace 的智能问数空间进入「问数范围 → 在 AresClaw 中问数」，复制空间 ID。确认个人账号能读取空间和绑定表。开发集群已通过 HTTPS 转发至可信本机回环地址后，在仓库根目录运行以下 PowerShell 命令。
+
+```powershell
+$env:UQP_WORKSPACE_URL = Read-Host "Workspace 本机 HTTPS 回环地址"
+$env:UQP_GENIE_SPACE_ID = Read-Host "问数空间 ID"
+$dir = New-Item -ItemType Directory -Path (Join-Path $env:TEMP ("AresClaw-Ask-" + [Guid]::NewGuid().ToString("N")))
+python -B integrations/aresclaw/native_app.py --base $env:UQP_WORKSPACE_URL --directory $dir.FullName
+```
+
+在终端隐藏输入个人令牌。选择新工作目录并新建会话。单独问数仅注册 `uqp_ask`，无需绑定周报和服务主体，也不会获得 ETL 写入工具。该开发入口仅接受 `https://127.0.0.1` 加端口的本地转发，原有本地模式不校验转发证书。仅在可信本机使用。不要在共享机器或生产环境中沿用该配置。
+
+1. 问“折叠屏指纹解锁率是多少”，在问题卡选择日期。选择「返回对话」不会发送下一次查询。
+2. 等结果返回，核对右侧「问数分析」里的时间、表、公式、图表和 SQL。再问“按版本呢”。
+3. 需要从头分析时，明确要求“重新开始问数”。只允许工具提交问题和重新开始标记。空间 ID 由启动配置决定。完整条件、授权及存储见[连续问数说明](../../docs/superpowers/plans/2026-12-14-agent-analysis.md)。
+
+当前原生工具只展示核对通过的指纹率和记录数聚合。查询明细不会作为工具结果发给模型。临时会话会包含本地侧栏显示内容，正常退出由启动器清理。没有设置 `UQP_GENIE_SPACE_ID` 时，原 ETL 命令只加载 ETL 工具。使用独立终端或通过 `Remove-Item Env:UQP_GENIE_SPACE_ID` 清除当前进程中的问数配置。
+
+回归测试包括 `python -B -m unittest discover -s integrations/aresclaw` 和 `node --test --test-isolation=none integrations/aresclaw/native/client.test.mjs integrations/aresclaw/native/host.test.mjs`。客户端渲染测试复用 Workspace 安装的 React 依赖。
+
+## 既有 ETL 实录的观看位置
 
 | 时间 | 在会话里做什么 | 看哪里 |
 | --- | --- | --- |

@@ -33,11 +33,15 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Clock;
 import java.time.Instant;
+import java.time.LocalDate;
+import java.time.ZoneId;
+import java.util.Arrays;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
-import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.CopyOnWriteArrayList;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -51,10 +55,15 @@ class AnalyticsResultAccessTest
             {"entries":[{"granteeId":"viewer","permission":"VIEWER"}]}
             """;
     private static final String ASK = "{\"question\":\"count orders\"}";
+    private static final String FINGERPRINT = "datalake.terminal_ops.fold_fingerprint";
+    private static final ZoneId SHANGHAI = ZoneId.of("Asia/Shanghai");
     private static final int VALUE = 78123456;
     private final String schema = "ws_analytics_" + UUID.randomUUID().toString().replace("-", "");
     private final HttpClient http = HttpClient.newHttpClient();
-    private final AtomicInteger authzCalls = new AtomicInteger();
+    private final List<String> checkedSql = new CopyOnWriteArrayList<>();
+    private final List<String> statements = new CopyOnWriteArrayList<>();
+    private final List<String> describedTables = new CopyOnWriteArrayList<>();
+    private volatile boolean denyTableAccess;
     private Jdbi db;
     private HttpServer upstream;
     private Javalin app;
@@ -83,13 +92,16 @@ class AnalyticsResultAccessTest
         });
         upstream.createContext("/sso", ex -> reply(ex, 200, Map.of("active", true, "sub", "viewer")));
         upstream.createContext("/uqp/v1/authorize", ex -> {
-            authzCalls.incrementAndGet();
+            var body = WorkspaceJson.tryParse(new String(ex.getRequestBody().readAllBytes(), StandardCharsets.UTF_8));
+            checkedSql.add(body.path("sql").asText());
+            if (denyTableAccess) {
+                reply(ex, 403, Map.of("code", "TABLE_DENIED", "message", "Table access revoked"));
+                return;
+            }
             reply(ex, 200, Map.of("account", "viewer", "tenant", "sales", "allowed", isViewer(ex),
                     "fingerprint", "a".repeat(64)));
         });
-        upstream.createContext("/v1/statement", ex -> reply(ex, isViewer(ex) ? 200 : 403, Map.of(
-                "id", "fixture", "columns", List.of(Map.of("name", "total", "type", "bigint")),
-                "data", List.of(List.of(VALUE)), "stats", Map.of("state", "FINISHED"))));
+        upstream.createContext("/v1/statement", this::gatewayStatement);
         upstream.start();
         String url = "http://127.0.0.1:" + upstream.getAddress().getPort();
         var console = new ConsoleInternalClient(url, Files.writeString(dir.resolve("token"), "fixture"), http);
@@ -104,6 +116,40 @@ class AnalyticsResultAccessTest
         var routes = new AnalyticsRoutes(auth, store, service, null, acl, null);
         app = WorkspaceApp.createServer(auth, workspace, bridge, console, null, db, null, "", "",
                 List.of(routes::register), null, null, acl, null, null, null).start("127.0.0.1", 0);
+    }
+
+    private void gatewayStatement(HttpExchange ex) throws IOException
+    {
+        String sql = new String(ex.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
+        String normalized = sql.replace("\"", "").strip().toLowerCase(Locale.ROOT);
+        if (normalized.startsWith("describe ")) {
+            String table = normalized.substring("describe ".length());
+            describedTables.add(table);
+            var fields = FINGERPRINT.equals(table)
+                    ? List.of(List.of("dt", "date"), List.of("model", "varchar"), List.of("os_build", "varchar"),
+                            List.of("attempts", "bigint"), List.of("successes", "bigint"))
+                    : List.of(List.of("total", "bigint"));
+            reply(ex, isViewer(ex) ? 200 : 403, Map.of("id", "schema",
+                    "columns", List.of(Map.of("name", "Column", "type", "varchar"), Map.of("name", "Type", "type", "varchar")),
+                    "data", fields, "stats", Map.of("state", "FINISHED")));
+            return;
+        }
+        statements.add(sql);
+        if (normalized.contains(FINGERPRINT) && normalized.contains(" as pct")) {
+            var model = Map.of("name", "model", "type", "varchar");
+            var version = Map.of("name", "os_build", "type", "varchar");
+            var pct = Map.of("name", "pct", "type", "double");
+            boolean byVersion = normalized.contains("os_build");
+            reply(ex, isViewer(ex) ? 200 : 403, Map.of("id", "rate-" + statements.size(),
+                    "columns", byVersion ? List.of(model, version, pct) : List.of(model, pct),
+                    "data", byVersion ? List.of(List.of("N", "V1", 97.5), Arrays.asList("N", "V2", null))
+                            : List.of(List.of("N", 97.5)),
+                    "stats", Map.of("state", "FINISHED")));
+            return;
+        }
+        reply(ex, isViewer(ex) ? 200 : 403, Map.of("id", "fixture",
+                "columns", List.of(Map.of("name", "total", "type", "bigint")),
+                "data", List.of(List.of(VALUE)), "stats", Map.of("state", "FINISHED")));
     }
 
     @AfterEach
@@ -195,12 +241,12 @@ class AnalyticsResultAccessTest
         assertFalse(blocked.hasNonNull("lastResult"));
         assertTrue(blocked.hasNonNull("lastError"));
         assertFalse(blocked.toString().contains("SELECT 61"));
-        assertEquals(0, authzCalls.get());
+        assertTrue(checkedSql.isEmpty());
         request("alice", "PUT", "/acl/query/" + id, GRANT, 200);
         assertEquals(VALUE, run(single, "{}").at("/widgets/0/lastResult/rows/0/0").asInt());
         request("alice", "PUT", "/acl/query/" + id, "{\"entries\":[]}", 200);
         request("viewer", "POST", single, "{}", 403);
-        assertEquals(1, authzCalls.get());
+        assertEquals(1, checkedSql.size());
     }
 
     @Test
@@ -242,8 +288,172 @@ class AnalyticsResultAccessTest
         JsonNode answer = run(path + "/ask", ASK);
         assertEquals(VALUE, answer.at("/result/rows/0/0").asInt());
         assertEquals("viewer", answer.path("account").asText());
+        assertEquals(List.of(answer.path("generatedSql").asText()), statements);
+        assertEquals(statements, checkedSql);
+        assertTrue(statements.getFirst().toLowerCase(Locale.ROOT).contains("count(*)"));
         assertDefinition(path);
         assertTrue(request("viewer", "GET", path, null, 200).path("messages").isEmpty());
+    }
+
+    private String fingerprintSpace() throws Exception
+    {
+        return shared("/genie/spaces", "genie", """
+                {"name":"终端维测","cid":"10","engine":"TRINO","catalog":"datalake","schema":"terminal_ops",
+                 "tables":["%s"]}
+                """.formatted(FINGERPRINT));
+    }
+
+    private static String followUp(String question, JsonNode answer)
+    {
+        return WorkspaceJson.write(Map.of("question", question, "context", answer.at("/analysis/context")));
+    }
+
+    @Test
+    void genieFollowUpPreservesShanghaiDayAndRateAndRechecksTableAccess() throws Exception
+    {
+        String path = fingerprintSpace();
+        String ask = path + "/ask";
+        LocalDate before = LocalDate.now(SHANGHAI).minusDays(1);
+        JsonNode first = run(ask, "{\"question\":\"昨天各机型的指纹解锁成功率是多少？\"}");
+        LocalDate after = LocalDate.now(SHANGHAI).minusDays(1);
+        String day = first.at("/analysis/context/from").asText();
+        // A request can span midnight in Shanghai.
+        assertTrue(day.equals(before.toString()) || day.equals(after.toString()), first::toString);
+        assertRate(first, 1, day, day, List.of("model"));
+        assertTrue(describedTables.contains(FINGERPRINT));
+        assertEquals(97.5, first.at("/result/rows/0/1").asDouble());
+
+        String next = followUp("按版本呢？", first);
+        JsonNode second = run(ask, next);
+        assertRate(second, 2, day, day, List.of("model", "os_build"));
+        assertEquals(97.5, second.at("/result/rows/0/2").asDouble());
+        assertTrue(second.at("/result/rows/1/2").isNull(), "A zero denominator must not become 0%.");
+        assertTrue(request("viewer", "GET", path, null, 200).path("messages").isEmpty());
+        assertTrue(request("alice", "GET", path, null, 200).path("messages").isEmpty());
+
+        denyTableAccess = true;
+        request("viewer", "POST", ask, next, 403);
+        assertEquals(3, checkedSql.size());
+        assertEquals(checkedSql.get(1), checkedSql.get(2));
+        assertEquals(2, statements.size(), "A prior answer must not authorize the next turn.");
+    }
+
+    private void assertRate(JsonNode answer, int turn, String from, String to, List<String> dimensions)
+    {
+        assertEquals("SUCCEEDED", answer.path("status").asText(), answer::toString);
+        JsonNode analysis = answer.path("analysis");
+        JsonNode context = analysis.path("context");
+        assertEquals(FINGERPRINT, context.path("table").asText());
+        assertEquals("fingerprint_rate", context.path("metric").asText());
+        assertEquals(from, context.path("from").asText());
+        assertEquals(to, context.path("to").asText());
+        assertEquals(WorkspaceJson.MAPPER.valueToTree(dimensions), context.path("groupBy"));
+        assertEquals("pct", analysis.path("valueColumn").asText());
+        assertFalse(analysis.path("formula").asText().isBlank());
+        assertEquals("rate-" + turn, analysis.path("queryId").asText());
+        assertEquals(turn, statements.size());
+        assertEquals(checkedSql, statements);
+        assertEquals(answer.path("generatedSql").asText(), statements.getLast());
+        String keys = String.join(", ", dimensions);
+        String expected = """
+                SELECT %s, SUM(successes) * 100.0 / NULLIF(SUM(attempts), 0) AS pct
+                FROM %s
+                WHERE dt BETWEEN DATE '%s' AND DATE '%s'
+                GROUP BY %s
+                ORDER BY pct DESC LIMIT 100
+                """.formatted(keys, FINGERPRINT, from, to, keys);
+        assertEquals(expected.strip().replaceAll("\\s+", " ").toLowerCase(Locale.ROOT),
+                statements.getLast().strip().replaceAll("\\s+", " ").toLowerCase(Locale.ROOT));
+    }
+
+    @Test
+    void genieClarifiesUnsupportedMetricsAndMissingDatesWithoutCountingOrPreviewingRows() throws Exception
+    {
+        String ask = fingerprintSpace() + "/ask";
+        JsonNode unknown = run(ask, "{\"question\":\"昨天各机型的异常设备占比是多少？\"}");
+        JsonNode missingDate = run(ask, "{\"question\":\"各机型的指纹解锁成功率是多少？\"}");
+        for (JsonNode reply : List.of(unknown, missingDate)) {
+            assertEquals("NEEDS_CLARIFICATION", reply.path("status").asText(), reply::toString);
+            assertTrue(reply.path("generatedSql").asText("").isBlank());
+            assertFalse(reply.hasNonNull("result"));
+            assertFalse(reply.at("/analysis/choices/0/label").asText().isBlank());
+            assertFalse(reply.at("/analysis/choices/0/question").asText().isBlank());
+        }
+        assertTrue(checkedSql.isEmpty());
+        assertTrue(statements.isEmpty());
+
+        JsonNode choice = missingDate.at("/analysis/choices/0");
+        String question = choice.path("question").asText();
+        JsonNode confirmed = run(ask, followUp(question, missingDate));
+        String day = confirmed.at("/analysis/context/from").asText();
+        assertTrue(question.contains(day));
+        assertRate(confirmed, 1, day, day, List.of("model"));
+    }
+
+    @Test
+    void genieRevalidatesContextInTheDestinationSpaceBeforeQuerying() throws Exception
+    {
+        String ask = fingerprintSpace() + "/ask";
+        String other = shared("/genie/spaces", "genie", """
+                {"name":"授权范围不同","cid":"10","catalog":"archive","schema":"terminal_ops",
+                 "tables":["archive.terminal_ops.fold_fingerprint"]}
+                """) + "/ask";
+        String question = WorkspaceJson.write(Map.of("question", "按版本呢？", "context", Map.of(
+                "table", FINGERPRINT, "metric", "fingerprint_rate", "from", "2026-12-07", "to", "2026-12-13",
+                "groupBy", List.of("model"))));
+        request("stranger", "POST", ask, question, 403);
+        request("other", "POST", ask, question, 404);
+        JsonNode forbidden = request("viewer", "POST", other, question, 403);
+        assertEquals("GENIE_TABLE_FORBIDDEN", forbidden.path("code").asText());
+        assertFalse(describedTables.contains(FINGERPRINT));
+        for (String invalid : List.of(
+                question.replace("2026-12-07", "2026-12-32"),
+                question.replace("2026-12-07", "2026-12-14"),
+                question.replace("model", "model, private_column"))) {
+            JsonNode rejected = request("viewer", "POST", ask, invalid, 400);
+            assertEquals("INVALID_GENIE_CONTEXT", rejected.path("code").asText());
+        }
+        assertTrue(checkedSql.isEmpty());
+        assertTrue(statements.isEmpty());
+        assertRate(run(ask, question), 1, "2026-12-07", "2026-12-13", List.of("model", "os_build"));
+    }
+
+    @Test
+    void nativeAggregateOnlyBypassesConfiguredModelBeforeAnyQuery() throws Exception
+    {
+        String path = shared("/genie/spaces", "genie", """
+                {"name":"终端问数","cid":"10","tables":["datalake.terminal_ops.fold_fingerprint"],"aiEndpointId":"offline-endpoint"}
+                """) + "/ask";
+        JsonNode clarification = run(path, """
+                {"question":"统计每日尝试次数中位数","aggregateOnly":true}
+                """);
+        assertEquals("NEEDS_CLARIFICATION", clarification.path("status").asText(), clarification::toString);
+        assertEquals("SCHEMA_ENGINE", clarification.path("engineMode").asText());
+        assertFalse(clarification.hasNonNull("result"));
+        request("viewer", "POST", path, """
+                {"question":"统计每日尝试次数中位数","aggregateOnly":"true"}
+                """, 400);
+        assertTrue(checkedSql.isEmpty());
+        assertTrue(statements.isEmpty());
+        JsonNode answer = run(path, """
+                {"question":"2026-12-13 指纹解锁率是多少？","aggregateOnly":true}
+                """);
+        assertRate(answer, 1, "2026-12-13", "2026-12-13", List.of("model"));
+        assertEquals("SCHEMA_ENGINE", answer.path("engineMode").asText());
+    }
+
+    @Test
+    void genieUnavailableConfiguredModelCannotSilentlyRunAnotherQuery() throws Exception
+    {
+        // This fixture has no AI gateway. An open question must not silently turn into a sample query.
+        String path = shared("/genie/spaces", "genie", """
+                {"name":"独立分析","cid":"10","tables":["sales.daily.orders"],"aiEndpointId":"offline-endpoint"}
+                """);
+        JsonNode reply = run(path + "/ask", "{\"question\":\"统计 orders 的金额中位数\"}");
+        assertEquals("FAILED", reply.path("status").asText(), reply::toString);
+        assertFalse(reply.hasNonNull("result"));
+        assertTrue(checkedSql.isEmpty());
+        assertTrue(statements.isEmpty());
     }
 
     @Test
@@ -302,7 +512,7 @@ class AnalyticsResultAccessTest
         request("stranger", "GET", path, null, 403);
         request("stranger", "POST", run, body, 403);
         request("other", "GET", path, null, 404);
-        assertEquals(0, authzCalls.get());
+        assertTrue(checkedSql.isEmpty());
     }
 
     private JsonNode run(String path, String body) throws Exception

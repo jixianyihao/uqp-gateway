@@ -120,7 +120,24 @@ export interface AlertEventItem {
   createdAt: string;
 }
 
+export interface GenieContext {
+  table?: string;
+  metric?: 'fingerprint_rate' | 'count';
+  from?: string;
+  to?: string;
+  groupBy?: string[];
+}
+
+export interface GenieAnalysis {
+  context: GenieContext;
+  formula?: string;
+  valueColumn?: string;
+  choices?: Array<{ label: string; question: string }>;
+  queryId?: string;
+}
+
 export interface GenieMessageItem {
+  analysis?: GenieAnalysis;
   id: string;
   spaceId: string;
   account: string;
@@ -250,6 +267,6 @@ export const analyticsApi = {
   createGenieSpace: (body: Record<string, unknown>) => lhRequest<GenieSpaceItem>('POST', '/ws/api/v1/genie/spaces', body),
   updateGenieSpace: (id: string, body: Record<string, unknown>) => lhRequest<GenieSpaceItem>('PUT', `/ws/api/v1/genie/spaces/${enc(id)}`, body),
   deleteGenieSpace: (id: string) => lhRequest<void>('DELETE', `/ws/api/v1/genie/spaces/${enc(id)}`),
-  askGenie: (spaceId: string, question: string) =>
-    lhRequest<GenieMessageItem>('POST', `/ws/api/v1/genie/spaces/${enc(spaceId)}/ask`, { question }),
+  askGenie: (spaceId: string, question: string, context?: GenieContext) =>
+    lhRequest<GenieMessageItem>('POST', `/ws/api/v1/genie/spaces/${enc(spaceId)}/ask`, { question, context }),
 };

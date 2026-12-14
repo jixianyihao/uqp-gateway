@@ -10,9 +10,6 @@ import io.uqp.workspace.gateway.TrinoStatementBridge;
 import io.uqp.workspace.gateway.TrinoStatementBridge.ExecutionSession;
 import io.uqp.workspace.store.WorkspaceStore;
 import io.uqp.workspace.support.OutboundUrlGuard;
-import io.uqp.workspace.support.SqlSafetyGuard;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
 
 import java.net.URI;
 import java.net.http.HttpClient;
@@ -37,8 +34,6 @@ import static io.uqp.workspace.support.StoreSupport.str;
  */
 public final class AnalyticsService
 {
-    private static final Logger log = LoggerFactory.getLogger(AnalyticsService.class);
-
     private final AnalyticsStore store;
     private final WorkspaceStore workspaceStore;
     private final WorkspaceAuth auth;
@@ -301,94 +296,96 @@ public final class AnalyticsService
 
     /* ==================== Genie Controlled NL2SQL ==================== */
 
-    public Map<String, Object> askGenie(AuthenticatedUser user, String clientIp, String spaceId, String question)
+    public Map<String, Object> askGenie(AuthenticatedUser user, String clientIp, String spaceId, JsonNode body)
     {
-        if (question == null || question.isBlank()) {
-            throw WorkspaceApiException.badRequest("EMPTY_QUESTION", "请输入您要查询的自然语言问题");
+        String question = body.path("question").isTextual() ? body.get("question").textValue().strip() : "";
+        if (question.isEmpty() || question.length() > 2000) {
+            throw WorkspaceApiException.badRequest("INVALID_QUESTION", "请填写 1 到 2000 字的自然语言问题");
         }
+        boolean aggregateOnly = body.has("aggregateOnly");
+        if ((aggregateOnly && !body.get("aggregateOnly").isBoolean())
+                || body.size() != 1 + (body.has("context") ? 1 : 0) + (aggregateOnly ? 1 : 0)) {
+            throw WorkspaceApiException.badRequest("INVALID_GENIE_CONTEXT", "问数只接受问题、结构化分析上下文和聚合限制");
+        }
+        long started = System.currentTimeMillis();
         Map<String, Object> space = store.requireVisible(user, "genie", store.getGenieSpace(user.tenant(), spaceId));
-        String cid = str(space.get("cid")).trim();
+        String cid = str(space.get("cid")).strip();
         String engine = nonBlank(str(space.get("engine")), "TRINO");
-        String catalog = str(space.get("catalog")).trim();
-        String schema = str(space.get("schema")).trim();
-        String aiEndpointId = str(space.get("aiEndpointId")).trim();
-        String instructions = str(space.get("instructions")).trim();
-        JsonNode tablesNode = WorkspaceJson.MAPPER.valueToTree(space.get("tables"));
-        List<String> tables = new ArrayList<>();
-        if (tablesNode != null && tablesNode.isArray()) {
-            tablesNode.forEach(t -> {
-                String s = t.asText("").trim();
-                if (!s.isEmpty()) tables.add(s);
-            });
+        String endpoint = str(space.get("aiEndpointId")).strip();
+        // The local question tool may narrow the space's capabilities, never expand them.
+        boolean configured = !body.path("aggregateOnly").asBoolean(false)
+                && !endpoint.isEmpty() && !"builtin-uqp-sql".equals(endpoint);
+        var plan = new GenieQueryPlanner(space).plan(question, body.get("context"), configured);
+        var analysis = plan.analysis();
+        String mode = plan.usesModel() ? "LLM_GATEWAY" : "SCHEMA_ENGINE";
+        if (!plan.clarification().isEmpty()) {
+            return genieAnswer(spaceId, user.account(), question, plan.clarification(), "", mode,
+                    "NEEDS_CLARIFICATION", null, null, started, analysis);
+        }
+        if (cid.isEmpty() || (plan.usesModel() && aiGateway == null)) {
+            return genieAnswer(spaceId, user.account(), question, "问数数据源或模型服务不可用，未执行查询。", "", mode,
+                    "FAILED", null, "GENIE_UNAVAILABLE", started, analysis);
         }
 
+        var source = plan.source();
         String ssoToken = auth.requireUserSsoToken(user);
-        Map<String, List<Map<String, Object>>> tableCols = new LinkedHashMap<>();
-        if (!cid.isEmpty() && !schema.isEmpty()) {
-            for (String tbl : tables) {
-                try {
-                    String shortTbl = tbl.contains(".") ? tbl.substring(tbl.lastIndexOf('.') + 1) : tbl;
-                    tableCols.put(tbl, bridge.listColumns(user.tenant(), user.account(), ssoToken, clientIp,
-                            user.identity().dedicatedEndpoint(), cid, engine, catalog, schema, shortTbl));
-                }
-                catch (RuntimeException e) {
-                    log.debug("Genie metadata lookup skipped for {}: {}", tbl, e.getMessage());
-                }
-            }
+        // Never use the space defaults to describe a fully qualified table from another catalog.
+        var metadata = bridge.listColumns(user.tenant(), user.account(), ssoToken, clientIp,
+                user.identity().dedicatedEndpoint(), cid, engine, source.catalog(), source.schema(), source.table());
+        Map<String, String> columns = new LinkedHashMap<>();
+        for (var column : metadata) {
+            columns.put(str(column.get("name")).toLowerCase(Locale.ROOT), str(column.get("type")));
+        }
+        if (!plan.supportedBy(columns)) {
+            return genieAnswer(spaceId, user.account(), question, "当前表缺少指标、日期或分组所需的字段，请核对空间绑定。", "", mode,
+                    "FAILED", null, "GENIE_SCHEMA_MISMATCH", started, analysis);
         }
 
-        long t0 = System.currentTimeMillis();
-        String generatedSql = "";
-        String mode = "SCHEMA_ENGINE";
-        if (!aiEndpointId.isEmpty() && !"builtin-uqp-sql".equals(aiEndpointId)) {
+        String sql;
+        if (plan.usesModel()) {
             try {
-                String schemaPrompt = buildGenieSchemaPrompt(engine, catalog, schema, tables, tableCols, instructions);
-                Map<String, Object> llm = aiGateway.chatCompletion(user, aiEndpointId, "GENIE",
-                        "你是企业湖仓只读 SQL 生成专家。只能输出单条只读 SELECT/WITH/SHOW/DESCRIBE SQL，并用 ```sql ... ``` 包裹，严禁输出写操作。",
-                        List.of(Map.of("role", "user", "content", schemaPrompt + "\n\n用户问题：" + question)), 0.1, 512);
-                String extracted = SqlSafetyGuard.extractSqlFromMarkdown(str(llm.get("content")));
-                if (SqlSafetyGuard.isReadOnlySql(extracted)) {
-                    generatedSql = extracted;
-                    mode = "LLM_GATEWAY";
+                String prompt = "当前唯一可用的表为 " + source.name() + "，可用字段为 " + WorkspaceJson.write(columns)
+                        + "\n业务说明：" + str(space.get("instructions")) + "\n问题：" + question;
+                var reply = aiGateway.chatCompletion(user, endpoint, "GENIE",
+                        "仅返回一条 Trino 只读 SELECT 聚合查询。使用给定表的完整名称并明确列出字段。"
+                                + "不能查询其他表或使用 SELECT *。若问题不明确，不能自行替换为计数或抽样。",
+                        List.of(Map.of("role", "user", "content", prompt)), 0.1, 512);
+                sql = str(reply.get("content")).strip();
+                if (sql.startsWith("```") && sql.endsWith("```") && sql.length() >= 6) {
+                    sql = sql.substring(3, sql.length() - 3).replaceFirst("(?i)^sql\\s+", "").strip();
+                }
+                if (!GenieQueryPlanner.safeModelSql(sql, source)) {
+                    return genieAnswer(spaceId, user.account(), question, "模型返回的查询未通过当前空间的只读检查，未执行。", "", mode,
+                            "FAILED", null, "GENIE_SQL_REJECTED", started, analysis);
                 }
             }
-            catch (RuntimeException e) {
-                log.warn("Genie LLM generation fell back to schema engine: {}", e.getMessage());
+            catch (RuntimeException ignored) {
+                return genieAnswer(spaceId, user.account(), question, "模型服务未能生成可用查询，请稍后再试。", "", mode,
+                        "FAILED", null, "GENIE_MODEL_FAILED", started, analysis);
             }
         }
-        if (generatedSql.isEmpty()) {
-            generatedSql = buildDeterministicNl2Sql(question, engine, catalog, schema, tables, tableCols);
+        else {
+            sql = plan.sql();
         }
-
-        if (!SqlSafetyGuard.isReadOnlySql(generatedSql)) {
-            long dur = System.currentTimeMillis() - t0;
-            return genieAnswer(spaceId, user.account(), question,
-                    "安全拦截：生成的语句不符合只读查询规范，已拒绝下发。", generatedSql, mode, "BLOCKED", null, "READ_ONLY_REQUIRED", dur);
-        }
-
+        // The current viewer's live authorization remains mandatory for every turn, including a repeat or drill-down.
         ExecutionSession exec = bridge.executeSync(
                 user.tenant(), user.account(), ssoToken, clientIp, user.identity().dedicatedEndpoint(),
-                null, "智能问数:" + str(space.get("name")),
-                cid, engine, catalog, schema, generatedSql, true, 100, 30_000L);
-        long dur = System.currentTimeMillis() - t0;
-
-        if ("SUCCEEDED".equals(exec.status)) {
-            String summary = summarizeResultInChinese(exec);
-            Map<String, Object> compact = Map.of("columns", exec.columns, "rows", new ArrayList<>(exec.previewRows),
-                    "rowCount", exec.totalRows, "truncated", exec.truncated, "durationMs", dur);
-            workspaceStore.audit(user.tenant(), user.account(), "GENIE_ASK", "genie", spaceId, clientIp,
-                    Map.of("mode", mode));
-            return genieAnswer(spaceId, user.account(), question,
-                    summary, generatedSql, mode, "SUCCEEDED", compact, null, dur);
+                null, "智能问数:" + str(space.get("name")), cid, engine, source.catalog(), source.schema(), sql, true, 100, 30_000L);
+        analysis.put("queryId", nonBlank(exec.gatewayQueryId, exec.id));
+        if (!"SUCCEEDED".equals(exec.status)) {
+            return genieAnswer(spaceId, user.account(), question, "查询未能完成，请核对数据源及访问权限。", sql, mode,
+                    "FAILED", null, "GENIE_EXECUTION_FAILED", started, analysis);
         }
-        String errMsg = exec.error != null ? exec.error.message() : "查询执行失败";
-        return genieAnswer(spaceId, user.account(), question,
-                "执行未通过网关校验或引擎报错：" + errMsg, generatedSql, mode, "FAILED", null, errMsg, dur);
+        Map<String, Object> compact = Map.of("columns", exec.columns, "rows", new ArrayList<>(exec.previewRows),
+                "rowCount", exec.totalRows, "truncated", exec.truncated, "durationMs", System.currentTimeMillis() - started);
+        workspaceStore.audit(user.tenant(), user.account(), "GENIE_ASK", "genie", spaceId, clientIp, Map.of("mode", mode));
+        return genieAnswer(spaceId, user.account(), question, summarizeResultInChinese(exec), sql, mode,
+                "SUCCEEDED", compact, null, started, analysis);
     }
 
     // Questions, generated SQL and answers never become part of the shared space.
     private static Map<String, Object> genieAnswer(String spaceId, String account, String question,
-            String answer, String sql, String mode, String status, Object result, String error, long durationMs)
+            String answer, String sql, String mode, String status, Object result, String error, long started, Map<String, Object> analysis)
     {
         Map<String, Object> message = new LinkedHashMap<>();
         message.put("id", newId("gmsg"));
@@ -401,80 +398,10 @@ public final class AnalyticsService
         message.put("status", status);
         message.put("result", result);
         message.put("errorMessage", error);
-        message.put("durationMs", durationMs);
+        message.put("durationMs", System.currentTimeMillis() - started);
+        message.put("analysis", analysis);
         message.put("createdAt", Instant.now());
         return message;
-    }
-
-    private static String buildGenieSchemaPrompt(String engine, String catalog, String schema, List<String> tables,
-            Map<String, List<Map<String, Object>>> tableCols, String instructions)
-    {
-        StringBuilder sb = new StringBuilder();
-        sb.append("查询引擎: ").append(engine);
-        if (!catalog.isEmpty()) sb.append(", Catalog: ").append(catalog);
-        if (!schema.isEmpty()) sb.append(", Schema: ").append(schema);
-        sb.append("\n授权数据表:\n");
-        for (String t : tables) {
-            sb.append("- ").append(t);
-            List<Map<String, Object>> cols = tableCols.get(t);
-            if (cols != null && !cols.isEmpty()) {
-                sb.append(" (");
-                for (int i = 0; i < cols.size(); i++) {
-                    if (i > 0) sb.append(", ");
-                    sb.append(cols.get(i).get("name")).append(" ").append(cols.get(i).get("type"));
-                }
-                sb.append(")");
-            }
-            sb.append("\n");
-        }
-        if (!instructions.isEmpty()) sb.append("业务口径说明:\n").append(instructions).append("\n");
-        return sb.toString();
-    }
-
-    private static String buildDeterministicNl2Sql(String question, String engine, String catalog, String schema,
-            List<String> tables, Map<String, List<Map<String, Object>>> tableCols)
-    {
-        String q = question.toLowerCase(Locale.ROOT);
-        if (tables.isEmpty()) {
-            return ("TRINO".equalsIgnoreCase(engine) && !catalog.isEmpty() && !schema.isEmpty())
-                    ? "SHOW TABLES FROM " + catalog + "." + schema
-                    : "SELECT 1 AS status, '请先为该问数空间绑定至少一张授权表' AS tip";
-        }
-        String chosen = tables.getFirst();
-        for (String t : tables) {
-            String shortName = t.contains(".") ? t.substring(t.lastIndexOf('.') + 1) : t;
-            if (q.contains(shortName.toLowerCase(Locale.ROOT))) {
-                chosen = t;
-                break;
-            }
-        }
-        String fqn = chosen.contains(".") ? chosen : SqlSafetyGuard.buildQualifiedTable(engine, catalog, schema, chosen);
-        List<Map<String, Object>> cols = tableCols.getOrDefault(chosen, List.of());
-
-        String textCol = null;
-        String numCol = null;
-        for (Map<String, Object> c : cols) {
-            String cname = str(c.get("name"));
-            String ctype = str(c.get("type")).toLowerCase(Locale.ROOT);
-            if (textCol == null && (ctype.contains("char") || ctype.contains("string") || ctype.contains("text"))) textCol = cname;
-            if (numCol == null && (ctype.contains("int") || ctype.contains("double") || ctype.contains("decimal") || ctype.contains("float") || ctype.contains("number") || ctype.contains("bigint"))) {
-                if (!cname.toLowerCase(Locale.ROOT).endsWith("key") && !cname.toLowerCase(Locale.ROOT).endsWith("id")) numCol = cname;
-            }
-        }
-        if (q.contains("多少") || q.contains("总数") || q.contains("行数") || q.contains("count")) {
-            if ((q.contains("分组") || q.contains("按") || q.contains("分布") || q.contains("各")) && textCol != null) {
-                String agg = numCol != null ? ", ROUND(SUM(" + numCol + "), 2) AS total_" + numCol : "";
-                return "SELECT " + textCol + ", COUNT(*) AS cnt" + agg + "\nFROM " + fqn + "\nGROUP BY " + textCol + "\nORDER BY cnt DESC\nLIMIT 20";
-            }
-            return "SELECT COUNT(*) AS total_rows FROM " + fqn;
-        }
-        if ((q.contains("排行") || q.contains("前") || q.contains("top") || q.contains("最高") || q.contains("最大") || q.contains("汇总")) && textCol != null && numCol != null) {
-            return "SELECT " + textCol + ", COUNT(*) AS record_count, ROUND(SUM(" + numCol + "), 2) AS total_" + numCol + "\nFROM " + fqn + "\nGROUP BY " + textCol + "\nORDER BY total_" + numCol + " DESC\nLIMIT 15";
-        }
-        if (q.contains("结构") || q.contains("字段") || q.contains("列")) {
-            return "DESCRIBE " + fqn;
-        }
-        return "SELECT * FROM " + fqn + " LIMIT 20";
     }
 
     private static String summarizeResultInChinese(ExecutionSession exec)

@@ -16,7 +16,7 @@ import webbrowser
 
 from native_review import Review
 from runtime import entrypoint, overlay, web_overlay
-from workspace import Workspace, WorkspaceError
+from workspace import Workspace, WorkspaceError, configured_space
 
 PLUGIN = Path(__file__).resolve().parent / "native" / "host.mjs"
 
@@ -39,9 +39,11 @@ def bridge(review):
                 return
             try:
                 n = int(self.headers["Content-Length"])
-                if not 0 < n <= 4096:
+                if not 0 < n <= 16384:
                     raise ValueError()
                 msg = json.loads(self.rfile.read(n))
+                if msg["action"] != "ask" and n > 4096:
+                    raise ValueError()
                 result = review.handle(msg["session"], msg["action"], msg["body"])
             except WorkspaceError as exc:
                 result = {"error": str(exc)}
@@ -59,7 +61,12 @@ def bridge(review):
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         try:
-            yield {"UQP_NATIVE_URL": "http://" + server.url + "/review", "UQP_NATIVE_KEY": key}
+            pipe = {"UQP_NATIVE_URL": "http://" + server.url + "/review", "UQP_NATIVE_KEY": key}
+            if review.questions:
+                pipe["UQP_NATIVE_ASK"] = "1"
+            if review.ask_only:
+                pipe["UQP_NATIVE_ASK_ONLY"] = "1"
+            yield pipe
         finally:
             server.shutdown()
             thread.join()
@@ -116,17 +123,30 @@ def serve(review, directory, port=29759, executable=None):
                     proc.terminate()
 
 
+def open_review(args):
+    ask_only = args.query is None and args.service is None
+    if ask_only:
+        if not configured_space() or args.job is not None or args.approval is not None:
+            raise WorkspaceError("单独问数需配置 UQP_GENIE_SPACE_ID，且不能指定作业或审批")
+    elif not args.query or not args.service:
+        raise WorkspaceError("ETL 模式请同时提供 --query 和 --service")
+    ws = Workspace(args.base, getpass("Workspace 登录令牌 "), args.query or "", args.service or "",
+                   local=True, ask_only=ask_only)
+    return Review(ws, args.job, args.approval)
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    for param in ("base", "query", "service", "directory"):
+    for param in ("base", "directory"):
         parser.add_argument("--" + param, required=True)
+    parser.add_argument("--query")
+    parser.add_argument("--service")
     parser.add_argument("--job")
     parser.add_argument("--approval")
     parser.add_argument("--port", type=int, default=29759)
     args = parser.parse_args()
     try:
-        ws = Workspace(args.base, getpass("Workspace 登录令牌 "), args.query, args.service, local=True)
-        serve(Review(ws, args.job, args.approval), args.directory, args.port)
+        serve(open_review(args), args.directory, args.port)
     except KeyboardInterrupt:
         pass
     except (WorkspaceError, ValueError) as err:

@@ -9,6 +9,7 @@ import copy
 import http.client
 import http.cookiejar
 import json
+import os
 import re
 import ssl
 import threading
@@ -24,6 +25,13 @@ class WorkspaceError(RuntimeError):
 def _require(ok, message):
     if not ok:
         raise WorkspaceError(message)
+
+
+def configured_space():
+    space = os.environ.get("UQP_GENIE_SPACE_ID", "")
+    _require(not space or re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,39}", space),
+             "请核对本机配置的问数空间编号")
+    return space
 
 
 TABLE = "datalake.terminal_ops.fold_fingerprint"
@@ -79,7 +87,8 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 
 
 class Workspace:
-    def __init__(self, base: str, token: str, query_id: str, service_id: str, *, local: bool = False):
+    def __init__(self, base: str, token: str, query_id: str, service_id: str, *, local: bool = False,
+                 ask_only: bool = False):
         url = urlsplit(base)
         _require(url.scheme == "https" and url.hostname and not url.username and "@" not in url.netloc
                  and not url.query and not url.fragment and url.path in ("", "/"), "请填写 Workspace HTTPS 地址")
@@ -89,7 +98,12 @@ class Workspace:
                      "本地模式只允许连接回环地址的 HTTPS 转发端口")
             context.check_hostname = False
             context.verify_mode = ssl.CERT_NONE
-        _require(token and service_id and re.fullmatch(r"qry-[0-9a-f]{12}", query_id), "缺少有效的会话、查询或服务身份")
+        self._ask_space = configured_space() if ask_only else ""
+        if ask_only:
+            _require(local and token and self._ask_space and not query_id and not service_id,
+                     "单独问数需配置 UQP_GENIE_SPACE_ID 并使用本机 Workspace 登录")
+        else:
+            _require(token and service_id and re.fullmatch(r"qry-[0-9a-f]{12}", query_id), "缺少有效的会话、查询或服务身份")
         self._base = base.rstrip("/")
         self._http = urllib.request.build_opener(
             urllib.request.ProxyHandler({}), _NoRedirect(), urllib.request.HTTPSHandler(context=context),
@@ -104,6 +118,8 @@ class Workspace:
         _require(self._account and self._tenant, "请使用本人的 Workspace 账号登录")
 
     def _api(self, path, data=None):
+        if self._ask_space:
+            _require(path in ("session", f"genie/spaces/{self._ask_space}/ask"), "此连接仅支持问数")
         body = json.dumps(data).encode() if data is not None else None
         request = urllib.request.Request(self._base + "/ws/api/v1/" + path, data=body,
                                          headers={"Origin": self._base, "Content-Type": "application/json"})

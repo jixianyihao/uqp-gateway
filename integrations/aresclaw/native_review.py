@@ -7,8 +7,9 @@ import secrets
 import threading
 
 from conversation import draft_of, fingerprint, FIELDS
+from native_ask import Questions
 from release_check import verify_release, _principal
-from workspace import WorkspaceError, _require, _summary, _WEEK
+from workspace import WorkspaceError, _require, _summary, _WEEK, configured_space
 
 DEFAULT = dict(group="model", check=False, at="08:00", retries=0, name="折叠屏指纹解锁日报")
 
@@ -44,6 +45,10 @@ class Review:
     def __init__(self, ws, job=None, approval=None):
         _require(re.fullmatch(r"https://127\.0\.0\.1:\d{1,5}", ws._base), "只允许本机开发集群")
         _require(not approval or job, "审批编号需要对应作业")
+        self.ask_only = bool(ws._ask_space)
+        _require(not self.ask_only or not (job or approval), "问数专用模式不能接续作业或审批")
+        space = ws._ask_space or configured_space()
+        self.questions = Questions(ws, space) if space else None
         self.ws, self.job, self.approval = ws, job, approval
         self.lock = threading.Lock()
         self.sid = self.pending = self.draft = None
@@ -58,7 +63,13 @@ class Review:
         with self.lock:
             _require(isinstance(sid, str) and re.fullmatch(r"[a-zA-Z0-9_-]{20,100}", sid)
                      and self.sid in (None, sid), "该入口绑定了另一个会话，请重新启动")
-            _require(type(body) is dict and not self.blocked, "操作状态不确定，请先到 Workspace 核对")
+            _require(type(body) is dict, "参数格式无效")
+            if action == "ask":
+                _require(self.questions is not None, "请先配置 UQP_GENIE_SPACE_ID 并重新启动")
+                self.sid = sid
+                return {"view": self.questions.ask(body)}
+            _require(not self.ask_only, "问数专用模式不能操作 ETL")
+            _require(not self.blocked, "操作状态不确定，请先到 Workspace 核对")
             self.sid = sid
             pending, self.pending = self.pending, None
             if action == "commit":

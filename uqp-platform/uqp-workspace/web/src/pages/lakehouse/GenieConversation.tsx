@@ -1,0 +1,244 @@
+import { useEffect, useRef, useState } from 'react';
+import { lakehouseApi, type GenieSpaceItem, type GenieContext } from '../../api/lakehouseApi';
+import { copyText } from '../../lib/format';
+import { useAppStore } from '../../store/appStore';
+import { WorkspaceHttpError } from '../../api/httpBackend';
+import { Button, Spinner, Tag, Textarea, toast } from '../../components';
+import { PageBackHeader, safeErrMsg } from './shared';
+import { GenieAnswer } from './GenieAnswer';
+import { completeTurn, contextTags, starterQuestions, type Thread } from './genieThread';
+import './genieConversation.css';
+
+export function GenieConversation({ space, onBack }: { space: GenieSpaceItem; onBack: () => void }) {
+  const [thread, setThread] = useState<Thread>({ turns: [] });
+  const [question, setQuestion] = useState('');
+  const [busy, setBusy] = useState(false);
+  const request = useRef(0);
+  const waiting = useRef(false);
+  const latest = useRef<HTMLElement | null>(null);
+  const context = thread.clarification ?? thread.confirmed;
+  const tags = contextTags(context);
+  const starters = starterQuestions(space.tables ?? [], space.sampleQuestions ?? []);
+  const messages = thread.turns;
+  const reset = () => {
+    request.current++;
+    waiting.current = false;
+    setThread({ turns: [] });
+    setBusy(false);
+    setQuestion('');
+  };
+  useEffect(
+    () => () => {
+      request.current++;
+    },
+    [],
+  );
+  useEffect(() => {
+    latest.current?.scrollIntoView({ block: 'start' });
+  }, [messages.length, busy]);
+
+  const ask = async (text: string, base?: GenieContext) => {
+    const q = text.trim();
+    if (!q || waiting.current) return;
+    waiting.current = true;
+    const id = ++request.current;
+    const started = { ...thread, turns: [...thread.turns, { id, question: q, context: base }] };
+    setThread(started);
+    setQuestion('');
+    setBusy(true);
+    try {
+      const response = await lakehouseApi.askGenie(space.id, q, base);
+      if (request.current !== id) return;
+      const current = useAppStore.getState();
+      if (current.tenantId !== space.tenantId || current.userAccount !== response.account) {
+        reset();
+        toast.error('登录身份已发生变化，请重新打开问数空间');
+        onBack();
+        return;
+      }
+      setThread(completeTurn(started, id, space.id, response));
+    } catch (error) {
+      if (request.current !== id) return;
+      const denied = error instanceof WorkspaceHttpError && [401, 403, 404].includes(error.status);
+      setThread({
+        confirmed: denied ? undefined : thread.confirmed,
+        turns: [
+          ...(denied ? [] : messages),
+          {
+            id,
+            question: q,
+            context: denied ? undefined : base,
+            failure: safeErrMsg(error),
+          },
+        ],
+      });
+    } finally {
+      if (request.current === id) {
+        waiting.current = false;
+        setBusy(false);
+      }
+    }
+  };
+  const submit = () => void ask(question, context);
+  return (
+    <div className="db-page uqp-thread">
+      <PageBackHeader
+        title={space.name}
+        subtitle="只读问数 · 按你的表权限执行 · 离开空间即清空本页对话"
+        onBack={onBack}
+        actions={
+          <Button icon="plus" onClick={reset} disabled={!messages.length && !question}>
+            新对话
+          </Button>
+        }
+      />
+      <div className="db-page__body uqp-thread-body">
+        <div className="uqp-thread-layout">
+          <section className="lh-pane uqp-thread-panel" aria-label="当前对话">
+            <div className="uqp-turns">
+              {!messages.length ? (
+                <div className="uqp-thread-intro">
+                  <Tag tone="accent">{space.engine} · 只读</Tag>
+                  <h2>想从这些数据中了解什么？</h2>
+                  <p>{space.description || '选择一个问题开始。你可以继续追问时间范围或统计维度。'}</p>
+                  <div className="uqp-starters">
+                    {starters.map((q) => (
+                      <button type="button" key={q} onClick={() => void ask(q)}>
+                        {q}
+                        <span aria-hidden="true">↗</span>
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              ) : (
+                messages.map((turn, index) => {
+                  const isLast = index === messages.length - 1;
+                  const answer = turn.response;
+                  return (
+                    <article key={turn.id} ref={isLast ? latest : undefined} className="uqp-turn">
+                      <div className="uqp-question">{turn.question}</div>
+                      {answer ? (
+                        <GenieAnswer
+                          message={answer}
+                          space={space}
+                          busy={busy}
+                          onAsk={(q) => void ask(q, answer.analysis?.context)}
+                        />
+                      ) : turn.failure ? (
+                        <div role="alert" className="uqp-ask-error">
+                          <p>{turn.failure}</p>
+                          <Button
+                            size="small"
+                            icon="refresh"
+                            disabled={busy}
+                            onClick={() => void ask(turn.question, turn.context)}
+                          >
+                            重试本次提问
+                          </Button>
+                        </div>
+                      ) : (
+                        <div className="uqp-wait" role="status">
+                          <Spinner size={16} label="问题已发送，正在等待问数服务返回…" />
+                        </div>
+                      )}
+                    </article>
+                  );
+                })
+              )}
+            </div>
+            <div className="uqp-composer">
+              {!!tags.length && (
+                <div className="uqp-context">
+                  <span className="muted">{thread.clarification ? '待确认' : '沿用'}</span>
+                  {tags.map((text, i) => (
+                    <Tag key={i}>{text}</Tag>
+                  ))}
+                  <Button variant="ghost" size="small" disabled={busy} onClick={() => setThread({ turns: messages })}>
+                    清除条件
+                  </Button>
+                </div>
+              )}
+              <div className="uqp-prompt">
+                <Textarea
+                  aria-label="问数问题"
+                  maxLength={2000}
+                  rows={2}
+                  value={question}
+                  placeholder={
+                    context?.metric === 'fingerprint_rate'
+                      ? '继续追问，例如“按版本呢？”'
+                      : '输入问题，Enter 发送，Shift + Enter 换行'
+                  }
+                  onChange={(e) => setQuestion(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
+                      e.preventDefault();
+                      submit();
+                    }
+                  }}
+                />
+                <Button variant="primary" icon="send" disabled={!question.trim() || busy} onClick={submit}>
+                  发送
+                </Button>
+              </div>
+            </div>
+          </section>
+          <aside className="lh-pane uqp-space-detail">
+            <div className="lh-pane__head">问数范围</div>
+            <div className="lh-pane__body">
+              <strong>绑定表 · {space.tables?.length ?? 0}</strong>
+              {space.tables?.map((table) => (
+                <code key={table}>
+                  {table.split('.').map((part, i) => (
+                    <span key={i}>
+                      {i > 0 && (
+                        <>
+                          .<wbr />
+                        </>
+                      )}
+                      {part}
+                    </span>
+                  ))}
+                </code>
+              ))}
+              <p className="muted">每次提问都会重新检查表权限。绑定表不会授予访问权。</p>
+              {space.instructions && (
+                <>
+                  <strong>业务说明</strong>
+                  <p>{space.instructions}</p>
+                </>
+              )}
+              <details className="uqp-connect">
+                <summary>在 AresClaw 中问数</summary>
+                <p>复制空间 ID，在本机启动原生问数工具。使用同一账号登录后即可提问。</p>
+                <code>{space.id}</code>
+                <Button
+                  size="small"
+                  icon="copy"
+                  onClick={async () => {
+                    if (await copyText(space.id).catch(() => false)) toast.success('已复制问数空间 ID');
+                    else toast.error('复制失败，请手动复制空间 ID');
+                  }}
+                >
+                  复制空间 ID
+                </Button>
+              </details>
+              {messages.length > 0 && starters.length > 0 && (
+                <>
+                  <strong>从新问题开始</strong>
+                  <div className="uqp-starters">
+                    {starters.map((q) => (
+                      <button key={q} disabled={busy} onClick={() => void ask(q)}>
+                        {q}
+                      </button>
+                    ))}
+                  </div>
+                </>
+              )}
+            </div>
+          </aside>
+        </div>
+      </div>
+    </div>
+  );
+}

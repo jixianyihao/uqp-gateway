@@ -354,7 +354,7 @@ public final class AnalyticsRoutes
 
     private void askGenie(Context ctx)
     {
-        ctx.json(service.askGenie(requireUser(auth, ctx), clientIp(ctx), ctx.pathParam("id"), parseBody(ctx).path("question").asText("")));
+        ctx.json(service.askGenie(requireUser(auth, ctx), clientIp(ctx), ctx.pathParam("id"), parseBody(ctx)));
     }
 
 }
