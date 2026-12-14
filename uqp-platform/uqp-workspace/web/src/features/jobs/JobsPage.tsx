@@ -28,6 +28,7 @@ import { isCurrentTenantAdmin } from '../access/tenantAccess';
 import { JobAclModal } from './JobAclModal';
 import { JobEditorModal } from './JobEditorModal';
 import { JobProjectMembersModal } from './JobProjectMembersModal';
+import { loadReleaseJob, ReleaseJobSummary } from './ReleaseJobSummary';
 import { jobAccessLost } from './jobAccess';
 import {
   FavoriteStarButton,
@@ -56,7 +57,11 @@ export const JobsPage: React.FC = () => {
   const [runningId, setRunningId] = useState<string | null>(null);
   const [acl, setAcl] = useState<{ job: JobItem; initial: JobAcl } | null>(null);
   const [membersOpen, setMembersOpen] = useState(false);
-  const [releaseTarget, setReleaseTarget] = useState<JobItem | null>(null);
+  const [releaseDialog, setReleaseDialog] = useState<{ tenantId: string; userAccount: string; job: JobItem | null } | null>(null);
+  const releaseOpen = releaseDialog?.tenantId === tenantId && releaseDialog.userAccount === userAccount;
+  const releaseTarget = releaseOpen ? releaseDialog.job : null;
+  const [referenceUnavailable, setReferenceUnavailable] = useState(false);
+  const blockRelease = useCallback(() => setReferenceUnavailable(true), []);
   const [releaseConfig, setReleaseConfig] = useState<EtlRepositories | null>(null);
   const [destination, setDestination] = useState<EtlDestination>({ repositoryId: '', directory: '' });
   const [releaseSpId, setReleaseSpId] = useState('');
@@ -96,7 +101,7 @@ export const JobsPage: React.FC = () => {
   }, []);
 
   useEffect(() => {
-    setReleaseTarget(null);
+    setReleaseDialog(null);
     setReleaseConfig(null);
     void loadJobs();
     return () => {
@@ -110,7 +115,7 @@ export const JobsPage: React.FC = () => {
     ++releaseRequest.current;
     setMembersOpen(false);
     setAcl(null);
-    setReleaseTarget(null);
+    setReleaseDialog(null);
     setEditor(null);
     setJobs([]);
     void loadJobs();
@@ -167,34 +172,40 @@ export const JobsPage: React.FC = () => {
   }, [jobs, search, onlyFavorite, onlyEnabled]);
 
   const repository = releaseConfig?.repositories.find((repo) => repo.id === destination.repositoryId);
-  const releasePayload = etlReleasePayload(releaseTarget, releaseSpId, releaseConfig, destination);
+  const releasePayload = referenceUnavailable ? null : etlReleasePayload(releaseTarget, releaseSpId, releaseConfig, destination);
   const directoryValid = validEtlDirectory(destination.directory);
 
   const openReleaseModal = async (j: JobItem) => {
     if (!j.canEdit || !j.canRun || j.tenantId !== tenantId) return;
     ++opening.current;
     const ticket = ++releaseRequest.current;
-    setReleaseTarget(j);
+    setReleaseDialog({ tenantId, userAccount, job: null });
+    setReferenceUnavailable(false);
     setReleaseConfig(null);
-    const preferred = j.servicePrincipalId || servicePrincipals[0]?.id;
-    setReleaseSpId(servicePrincipals.find((sp) => sp.id === preferred)?.id ?? '');
+    setReleaseSpId('');
     setReleaseReason('');
     try {
-      const config = await governanceApi.listEtlRepositories(j.id, userAccount);
+      const [job, config] = await Promise.all([
+        loadReleaseJob(j.id, tenantId),
+        governanceApi.listEtlRepositories(j.id, userAccount),
+      ]);
       if (ticket !== releaseRequest.current) return;
+      setReleaseDialog({ tenantId, userAccount, job });
+      const preferred = job.servicePrincipalId || servicePrincipals[0]?.id;
+      setReleaseSpId(servicePrincipals.find((sp) => sp.id === preferred)?.id ?? '');
       setDestination(config.selected ?? { repositoryId: '', directory: '' });
       setReleaseConfig(config);
     } catch (err) {
       if (ticket !== releaseRequest.current) return;
-      setReleaseTarget(null);
-      reportError('读取 ETL 发布配置失败', err);
+      setReleaseDialog(null);
+      reportError('读取作业或 ETL 发布配置失败', err);
     }
   };
 
   const closeReleaseModal = () => {
     if (releaseBusy) return;
     ++releaseRequest.current;
-    setReleaseTarget(null);
+    setReleaseDialog(null);
   };
 
   const submitReleaseApproval = async () => {
@@ -209,7 +220,7 @@ export const JobsPage: React.FC = () => {
         payload: releasePayload,
       });
       if (ticket !== releaseRequest.current) return;
-      setReleaseTarget(null);
+      setReleaseDialog(null);
       if (releaseConfig?.enabled) {
         if (created.result?.phase === 'SUBMIT_FAILED') {
           toast.error('Git 提交失败', `请在申请单 ${created.id} 中重试，无需重新提审`);
@@ -499,10 +510,10 @@ export const JobsPage: React.FC = () => {
         />
       )}
       <Modal
-        open={releaseTarget !== null}
+        open={releaseOpen}
         onClose={closeReleaseModal}
         hideClose={releaseBusy}
-        width={640}
+        width={760}
         title={releaseTarget ? `ETL 生产发布审批 · ${releaseTarget.name}` : 'ETL 生产发布审批'}
         footer={
           <>
@@ -519,8 +530,10 @@ export const JobsPage: React.FC = () => {
         }
       >
         <div className="db-form-stack">
+          {releaseTarget && <ReleaseJobSummary job={releaseTarget} onUnavailable={blockRelease} />}
+          {referenceUnavailable && <div role="alert">无法核对引用查询，已暂停提交。请关闭窗口并重新打开后再核对。</div>}
           {!releaseConfig ? (
-            <Spinner label="正在读取发布配置…" />
+            <Spinner label="正在读取最新作业定义和发布配置…" />
           ) : releaseConfig.enabled ? (
             <>
               {releaseTarget?.scheduleCron?.trim() && !releaseTarget.enabled && (
@@ -578,7 +591,7 @@ export const JobsPage: React.FC = () => {
                       disabled={releaseBusy || !!releaseConfig.selected}
                       invalid={!directoryValid}
                       aria-invalid={!directoryValid}
-                      placeholder="sales/daily"
+                      placeholder="quality/daily"
                       onChange={(e) => setDestination({ ...destination, directory: e.target.value })}
                     />
                   </Field>
@@ -600,7 +613,7 @@ export const JobsPage: React.FC = () => {
                 aria-label="绑定服务主体"
                 placeholder="请选择可用的服务主体"
                 value={releaseSpId}
-                disabled={releaseBusy}
+                disabled={releaseBusy || !releaseTarget}
                 options={servicePrincipals.map((sp) => ({
                   value: sp.id,
                   label: `${sp.account} (${sp.oauthClientId || sp.oauthSub})`,
@@ -612,8 +625,8 @@ export const JobsPage: React.FC = () => {
           <Field label="发布说明与变更影响" required>
             <Textarea
               value={releaseReason}
-              disabled={releaseBusy}
-              placeholder="例如：每日营收汇总表上线，已通过沙箱测试并确认幂等覆盖逻辑"
+              disabled={releaseBusy || !releaseTarget}
+              placeholder="请说明改动的任务、涉及的湖仓表及下游影响"
               onChange={(e) => setReleaseReason(e.target.value)}
             />
           </Field>

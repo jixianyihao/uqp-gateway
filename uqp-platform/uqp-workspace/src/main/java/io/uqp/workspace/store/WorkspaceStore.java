@@ -3,6 +3,8 @@ package io.uqp.workspace.store;
 import com.fasterxml.jackson.core.type.TypeReference;
 import io.uqp.workspace.WorkspaceApiException;
 import io.uqp.workspace.WorkspaceJson;
+import io.uqp.workspace.auth.WorkspaceAuth.AuthenticatedUser;
+import io.uqp.workspace.support.RouteSupport;
 import org.jdbi.v3.core.Handle;
 import org.jdbi.v3.core.Jdbi;
 
@@ -240,6 +242,12 @@ public final class WorkspaceStore
     private static org.jdbi.v3.core.statement.Query visibleQueries(org.jdbi.v3.core.Handle h, String fields,
             String tenant, String account, boolean admin)
     {
+        return visibleQueries(h, fields, tenant, account, admin, Set.of());
+    }
+
+    private static org.jdbi.v3.core.statement.Query visibleQueries(Handle h, String fields,
+            String tenant, String account, boolean admin, Set<String> ids)
+    {
         // UNION deduplicates an owner who also has a direct or tenant-wide grant.
         String visible = admin ? "" : """
                 JOIN (
@@ -250,12 +258,28 @@ public final class WorkspaceStore
                            OR (grantee_kind = 'USER' AND grantee_id = :acct))
                 ) visible ON visible.id = q.id
                 """;
+        String scope = ids.isEmpty() ? " ORDER BY q.updated_at DESC, q.id" : " AND q.id IN (<ids>)";
         var query = h.createQuery("SELECT " + fields + " FROM ws_query q " + visible
-                + " WHERE q.tenant = :tenant ORDER BY q.updated_at DESC, q.id").bind("tenant", tenant);
+                + " WHERE q.tenant = :tenant" + scope).bind("tenant", tenant);
+        if (!ids.isEmpty()) query.bindList("ids", ids);
         if (!admin) {
             query.bind("acct", account);
         }
         return query;
+    }
+
+    /** Only current readable definitions, never historic SQL from ws_query_version. */
+    public static Map<String, Map<String, Object>> currentQueriesForReview(Handle h, AuthenticatedUser user, Set<String> ids)
+    {
+        if (ids.isEmpty()) return Map.of();
+        Map<String, Map<String, Object>> current = new LinkedHashMap<>();
+        visibleQueries(h, "q.id, q.sql_text AS sql, q.cid, q.engine, q.catalog_name AS catalog, q.schema_name AS schema",
+                user.tenant(), user.account(), RouteSupport.isTenantAdmin(user), ids)
+                .mapToMap().forEach(row -> current.put(str(row.get("id")), row));
+        if (current.size() != ids.size()) {
+            throw WorkspaceApiException.forbidden("JOB_FORBIDDEN", "无权查看作业引用的全部查询");
+        }
+        return current;
     }
 
     /** Name lookup must not fetch SQL, comments or the version history of every accessible query. */

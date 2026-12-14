@@ -15,6 +15,7 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.function.Function;
 
 import static io.uqp.workspace.support.StoreSupport.nonBlank;
 import static io.uqp.workspace.support.StoreSupport.str;
@@ -77,42 +78,49 @@ public final class JobTaskPreflight
         List<Map<String, Object>> resolved = new ArrayList<>();
         int idx = 0;
         for (JsonNode t : tasksNode) {
-            idx++;
-            String sql = t.path("sql").asText("").trim();
-            String cid = t.path("cid").asText("").trim();
-            String engine = nonBlank(t.path("engine").asText(""), "TRINO").toUpperCase();
-            String catalog = t.path("catalog").asText("").trim();
-            String schema = t.path("schema").asText("").trim();
-            boolean readOnly = t.path("readOnly").asBoolean(true);
-            String qid = t.path("queryId").asText("").trim();
-            if (!qid.isEmpty()) {
-                Map<String, Object> q = workspaceStore.getQuery(user.tenant(), user.account(), RouteSupport.isTenantAdmin(user), qid);
-                if (sql.isEmpty()) {
-                    sql = str(q.get("sql")).trim();
-                    if (cid.isEmpty()) cid = str(q.get("cid")).trim();
-                    if (catalog.isEmpty()) catalog = str(q.get("catalog")).trim();
-                    if (schema.isEmpty()) schema = str(q.get("schema")).trim();
-                    engine = nonBlank(str(q.get("engine")), engine).toUpperCase();
-                }
-            }
-            if (sql.isEmpty()) {
-                throw WorkspaceApiException.badRequest("EMPTY_TASK_SQL", "第 " + idx + " 个任务节点缺少可执行 SQL");
-            }
+            Map<String, Object> task = resolveTask(t, ++idx, qid ->
+                    workspaceStore.getQuery(user.tenant(), user.account(), RouteSupport.isTenantAdmin(user), qid));
             if (QuerySchedule.matches(job)) {
-                SavedQueryParameters.requireSchedulable(sql);
+                SavedQueryParameters.requireSchedulable(str(task.get("sql")));
             }
-            Map<String, Object> rt = new LinkedHashMap<>();
-            rt.put("name", nonBlank(t.path("name").asText(""), "任务-" + idx));
-            rt.put("queryId", qid);
-            rt.put("sql", sql);
-            rt.put("cid", cid);
-            rt.put("engine", engine);
-            rt.put("catalog", catalog);
-            rt.put("schema", schema);
-            rt.put("readOnly", readOnly);
-            resolved.add(rt);
+            resolved.add(task);
         }
         return resolved;
+    }
+
+    /** Share the exact field precedence and defaults with review, without executing a preflight. */
+    public static Map<String, Object> resolveTask(JsonNode t, int idx, Function<String, Map<String, Object>> loadQuery)
+    {
+        String sql = t.path("sql").asText("").trim();
+        String cid = t.path("cid").asText("").trim();
+        String engine = nonBlank(t.path("engine").asText(""), "TRINO").toUpperCase();
+        String catalog = t.path("catalog").asText("").trim();
+        String schema = t.path("schema").asText("").trim();
+        boolean readOnly = t.path("readOnly").asBoolean(true);
+        String qid = t.path("queryId").asText("").trim();
+        if (!qid.isEmpty()) {
+            Map<String, Object> q = loadQuery.apply(qid);
+            if (sql.isEmpty()) {
+                sql = str(q.get("sql")).trim();
+                if (cid.isEmpty()) cid = str(q.get("cid")).trim();
+                if (catalog.isEmpty()) catalog = str(q.get("catalog")).trim();
+                if (schema.isEmpty()) schema = str(q.get("schema")).trim();
+                engine = nonBlank(str(q.get("engine")), engine).toUpperCase();
+            }
+        }
+        if (sql.isEmpty()) {
+            throw WorkspaceApiException.badRequest("EMPTY_TASK_SQL", "第 " + idx + " 个任务节点缺少可执行 SQL");
+        }
+        Map<String, Object> rt = new LinkedHashMap<>();
+        rt.put("name", nonBlank(t.path("name").asText(""), "任务-" + idx));
+        rt.put("queryId", qid);
+        rt.put("sql", sql);
+        rt.put("cid", cid);
+        rt.put("engine", engine);
+        rt.put("catalog", catalog);
+        rt.put("schema", schema);
+        rt.put("readOnly", readOnly);
+        return rt;
     }
 
     private void preflightResolvedTasks(

@@ -755,6 +755,218 @@ class GovernanceAndApprovalsTest
         assertEquals(2, airflowConfs.size());
     }
 
+    private static JsonNode reviewResponse(HttpResponse<String> response, int status, String... privateValues)
+    {
+        assertEquals(status, response.statusCode(), response.body());
+        assertTrue(response.headers().firstValue("Cache-Control").orElse("").contains("no-store"));
+        for (String value : privateValues) {
+            assertFalse(response.body().contains(value), "Unexpected disclosure in " + response.uri().getPath());
+        }
+        return WorkspaceJson.tryParse(response.body());
+    }
+
+    private void assertEtlSummariesHideSql(String id, String sqlMarker)
+            throws Exception
+    {
+        String base = "/ws/api/v1/approvals";
+        for (String cookie : List.of(aliceCookie, leadCookie)) {
+            String scope = cookie.equals(aliceCookie) ? "mine" : "pending";
+            var list = reviewResponse(get(base + "?scope=" + scope, cookie), 200, sqlMarker);
+            var detail = reviewResponse(get(base + "/" + id, cookie), 200, sqlMarker);
+            assertEquals(id, list.at("/approvals/0/id").asText());
+            assertEquals(id, detail.path("id").asText());
+            for (JsonNode result : List.of(list, detail)) {
+                assertTrue(result.findValues("sql").isEmpty());
+                assertTrue(result.findValues("tasks").isEmpty());
+                assertTrue(result.findValues("servicePrincipalClientId").isEmpty());
+            }
+        }
+    }
+
+    private JsonNode submitLocalReview(String jobId)
+            throws Exception
+    {
+        var principals = get("/ws/api/v1/principals?kind=SERVICE_PRINCIPAL", leadCookie);
+        String sp = WorkspaceJson.tryParse(principals.body()).at("/principals/0/id").asText();
+        var response = post("/ws/api/v1/approvals", aliceCookie, Map.of(
+                "kind", "ETL_RELEASE", "reason", "核对维测汇总任务",
+                "payload", Map.of("jobId", jobId, "servicePrincipalId", sp)));
+        assertEquals(201, response.statusCode(), response.body());
+        var approval = WorkspaceJson.tryParse(response.body());
+        assertTrue(approval.findValues("sql").isEmpty());
+        return approval;
+    }
+
+    private String sharedReviewQuery(String owner, String sql)
+            throws Exception
+    {
+        var created = post("/ws/api/v1/queries", owner, Map.of("name", "维测汇总", "cid", "10",
+                "catalog", "datalake", "schema", "terminal_ops", "engine", "TRINO", "sql", sql));
+        assertEquals(201, created.statusCode(), created.body());
+        String id = WorkspaceJson.tryParse(created.body()).path("id").asText();
+        assertEquals(200, put("/ws/api/v1/queries/" + id + "/acl", owner, Map.of(
+                "entries", List.of(Map.of("granteeId", "alice", "permission", "VIEW")))).statusCode());
+        return id;
+    }
+
+    @Test
+    void etlReviewRequiresApprovalVisibilityJobEditingAndEveryReferencedQuery()
+            throws Exception
+    {
+        String runner = loginCookie("runner");
+        String firstSql = "SELECT model, COUNT(*) AS reviewed_count FROM datalake.terminal_ops.activation GROUP BY model";
+        String secondSql = "SELECT SUM(attempts) AS reviewed_attempts FROM datalake.terminal_ops.fold_fingerprint";
+        String first = sharedReviewQuery(runner, firstSql);
+        String second = sharedReviewQuery(runner, secondSql);
+        var job = post("/ws/api/v1/jobs", aliceCookie, Map.of(
+                "name", "终端日报", "scheduleCron", "15 8 * * *", "timezone", "Asia/Shanghai",
+                "maxRetries", 2, "timeoutSec", 180, "tasks", List.of(
+                        Map.of("name", "汇总激活", "queryId", first, "readOnly", true),
+                        Map.of("name", "汇总解锁", "queryId", second, "readOnly", true))));
+        assertEquals(201, job.statusCode(), job.body());
+        String jobId = WorkspaceJson.tryParse(job.body()).path("id").asText();
+        JsonNode approval = submitLocalReview(jobId);
+        String id = approval.path("id").asText();
+        String review = "/ws/api/v1/approvals/" + id + "/etl-review";
+        String acl = "/ws/api/v1/acl/job/" + jobId;
+        tableChecks.clear();
+        assertEtlSummariesHideSql(id, "reviewed_");
+        reviewResponse(get(review, otherTenantCookie), 404, "reviewed_", jobId);
+        // A tenant administrator can read the approval but has no automatic job access.
+        reviewResponse(get(review, leadCookie), 404, "reviewed_", jobId);
+        assertEquals(200, put(acl, aliceCookie, Map.of("entries", List.of(
+                Map.of("granteeId", "runner", "permission", "EDITOR"),
+                Map.of("granteeId", "lead", "permission", "VIEWER")))).statusCode());
+        assertTrue(WorkspaceJson.tryParse(get("/ws/api/v1/jobs/" + jobId, runner).body()).path("canEdit").asBoolean());
+        assertEquals("APPROVAL_FORBIDDEN", reviewResponse(get(review, runner), 403, "reviewed_", jobId).path("code").asText());
+        assertEquals("JOB_FORBIDDEN", reviewResponse(get(review, leadCookie), 403, "reviewed_", jobId).path("code").asText());
+
+        // EDIT without RUN is sufficient for inspection. No personal table preflight is performed here.
+        assertEquals(200, put(acl, aliceCookie, Map.of("entries", List.of(
+                Map.of("granteeId", "lead", "permission", "EDITOR")))).statusCode());
+        denyTableAccess = true;
+        var matched = reviewResponse(get(review, leadCookie), 200, TOKEN_PREFIX, "servicePrincipalClientId");
+        assertEquals(id, matched.path("approvalId").asText());
+        assertEquals(jobId, matched.path("jobId").asText());
+        assertEquals(approval.path("payloadSha256"), matched.path("payloadSha256"));
+        assertTrue(matched.path("definitionSha256").asText().matches("[0-9a-f]{64}"));
+        assertEquals(approval.at("/payload/servicePrincipalId"), matched.path("servicePrincipalId"));
+        assertEquals("15 8 * * *", matched.path("scheduleCron").asText());
+        assertEquals("Asia/Shanghai", matched.path("timezone").asText());
+        assertEquals(2, matched.path("maxRetries").asInt());
+        assertEquals(180, matched.path("timeoutSec").asInt());
+        assertTrue(matched.path("definitionMatches").asBoolean());
+        assertEquals(2, matched.path("tasks").size());
+        assertEquals("MATCHED", matched.at("/tasks/0/status").asText());
+        assertEquals(firstSql, matched.at("/tasks/0/sql").asText());
+        assertEquals(secondSql, matched.at("/tasks/1/sql").asText());
+        assertEquals(second, matched.at("/tasks/1/queryId").asText());
+        assertEquals(2, matched.at("/tasks/1/index").asInt());
+        assertEquals("datalake", matched.at("/tasks/1/catalog").asText());
+        assertEquals("terminal_ops", matched.at("/tasks/1/schema").asText());
+        assertTrue(matched.at("/tasks/1/readOnly").asBoolean());
+        assertEquals(secondSql, reviewResponse(get(review, aliceCookie), 200).at("/tasks/1/sql").asText());
+
+        String query = "/ws/api/v1/queries/" + second;
+        String replacement = "SELECT SUM(successes) AS new_metric FROM datalake.terminal_ops.fold_fingerprint";
+        assertEquals(200, put(query, runner, Map.of("sql", replacement)).statusCode());
+        var changed = reviewResponse(get(review, aliceCookie), 200, "reviewed_attempts", "new_metric");
+        assertFalse(changed.path("definitionMatches").asBoolean(true));
+        assertEquals(firstSql, changed.at("/tasks/0/sql").asText());
+        assertEquals("CHANGED", changed.at("/tasks/1/status").asText());
+        assertFalse(changed.at("/tasks/1").has("sql"));
+
+        assertEquals(200, put(query + "/acl", runner, Map.of("entries", List.of())).statusCode());
+        var revoked = reviewResponse(get(review, aliceCookie), 403, "reviewed_", "new_metric", jobId);
+        assertEquals("JOB_FORBIDDEN", revoked.path("code").asText());
+        // The creator can repair the current draft. Removing a private reference from it must
+        // not make the submitted snapshot (which still includes the private query) readable.
+        var repaired = put("/ws/api/v1/jobs/" + jobId, aliceCookie, Map.of(
+                "tasks", List.of(Map.of("name", "汇总激活", "queryId", first, "readOnly", true))));
+        assertEquals(200, repaired.statusCode(), repaired.body());
+        assertTrue(WorkspaceJson.tryParse(repaired.body()).path("canEdit").asBoolean());
+        var hidden = reviewResponse(get(review, aliceCookie), 403, "reviewed_", "new_metric", jobId);
+        assertEquals("JOB_FORBIDDEN", hidden.path("code").asText());
+        assertTrue(tableChecks.isEmpty());
+        assertTrue(executedSqls.isEmpty());
+        assertTrue(airflowConfs.isEmpty());
+    }
+
+    @Test
+    void etlReviewComparesGitSnapshotWithoutReturningReplacedOrRemovedSql()
+            throws Exception
+    {
+        var upstream = new GitReleaseUpstream();
+        enableGitReleases(upstream);
+        String sql = "INSERT INTO lake.sales.daily SELECT original_metric FROM lake.sales.events";
+        String jobId = createGitJob(sql);
+        JsonNode approval = submitGitRelease(jobId, "sales", 201);
+        String id = approval.path("id").asText();
+        String review = "/ws/api/v1/approvals/" + id + "/etl-review";
+        assertEtlSummariesHideSql(id, "original_metric");
+        tableChecks.clear();
+        var original = reviewResponse(get(review, aliceCookie), 200, TOKEN_PREFIX, "mock-airflow", "servicePrincipalClientId");
+        assertEquals(approval.at("/result/dagId"), original.path("dagId"));
+        assertEquals(approval.path("payloadSha256"), original.path("payloadSha256"));
+        assertTrue(original.path("definitionMatches").asBoolean());
+        assertEquals("MATCHED", original.at("/tasks/0/status").asText());
+        assertEquals(sql, original.at("/tasks/0/sql").asText());
+        assertEquals("TRINO", original.at("/tasks/0/engine").asText());
+        assertFalse(original.at("/tasks/0/readOnly").asBoolean(true));
+
+        // Once released, the Git snapshot stays active while the next draft changes.
+        mockUpstream.createContext("/api/v2/dags/", ex -> upstream.airflow(ex,
+                approval.at("/result/dagId").asText(), approval.get("payloadSha256").asText()));
+        upstream.approver = "lead";
+        upstream.loaded = true;
+        String approvalPath = "/ws/api/v1/approvals/" + id;
+        assertEquals("EXECUTED", assertGitPhase(approvalPath, "PUBLISHED").path("status").asText());
+        reviewResponse(get(approvalPath, aliceCookie), 200, "original_metric");
+        String job = "/ws/api/v1/jobs/" + jobId;
+        var edit = put(job, aliceCookie, Map.of("scheduleCron", "0 3 * * *", "tasks", List.of(Map.of(
+                "name", "load", "engine", "TRINO", "cid", "10", "catalog", "lake", "schema", "sales",
+                "readOnly", false, "sql", sql.replace("original_metric", "replacement_metric")))));
+        assertEquals(200, edit.statusCode(), edit.body());
+        var changed = reviewResponse(get(review, aliceCookie), 200, "original_metric", "replacement_metric");
+        assertFalse(changed.path("definitionMatches").asBoolean(true));
+        assertEquals(original.path("definitionSha256"), changed.path("definitionSha256"));
+        assertEquals("0 2 * * *", changed.path("scheduleCron").asText());
+        assertEquals("CHANGED", changed.at("/tasks/0/status").asText());
+        assertFalse(changed.at("/tasks/0").has("sql"));
+        assertEquals(200, put(job, aliceCookie, Map.of("tasks", List.of())).statusCode());
+        var missing = reviewResponse(get(review, aliceCookie), 200, "original_metric", "replacement_metric");
+        assertEquals("UNAVAILABLE", missing.at("/tasks/0/status").asText());
+        assertFalse(missing.at("/tasks/0").has("sql"));
+        assertEquals(1, upstream.submissions.size());
+        assertTrue(upstream.triggers.isEmpty());
+        assertTrue(tableChecks.isEmpty());
+        assertTrue(executedSqls.isEmpty());
+    }
+
+    @Test
+    void etlReviewRejectsTamperedPayloadAndOtherApprovalKinds()
+            throws Exception
+    {
+        String jobId = createGitJob("SELECT sensitive_metric FROM lake.sales.events");
+        String id = submitLocalReview(jobId).path("id").asText();
+        String path = "/ws/api/v1/approvals/" + id + "/etl-review";
+        assertEquals(200, get(path, aliceCookie).statusCode());
+        jdbi.useHandle(h -> assertEquals(1, h.execute("""
+                UPDATE ws_approval SET payload_json = replace(payload_json, 'sensitive_metric', 'tampered_metric')
+                WHERE tenant = 'sales' AND id = ? AND payload_json LIKE '%sensitive_metric%'
+                """, id)));
+        var corrupted = reviewResponse(get(path, aliceCookie), 409, "sensitive_metric", "tampered_metric");
+        assertEquals("PAYLOAD_MISMATCH", corrupted.path("code").asText());
+
+        var ddl = post("/ws/api/v1/approvals", aliceCookie, Map.of("kind", "TABLE_DDL", "reason", "调整字段",
+                "payload", Map.of("engine", "TRINO", "cid", "10", "catalog", "lake", "schema", "sales",
+                        "sql", "ALTER TABLE lake.sales.events ADD COLUMN ddl_marker BIGINT")));
+        assertEquals(201, ddl.statusCode(), ddl.body());
+        String ddlId = WorkspaceJson.tryParse(ddl.body()).path("id").asText();
+        var other = reviewResponse(get("/ws/api/v1/approvals/" + ddlId + "/etl-review", aliceCookie), 400, "ddl_marker");
+        assertEquals("NOT_ETL_RELEASE", other.path("code").asText());
+    }
+
     private void enableGitReleases(GitReviewAdapter adapter)
     {
         String config = """

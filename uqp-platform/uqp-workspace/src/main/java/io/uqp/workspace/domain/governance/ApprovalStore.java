@@ -9,6 +9,7 @@ import io.uqp.workspace.auth.WorkspaceAuth.AuthenticatedUser;
 import io.uqp.workspace.domain.engineering.EngineeringStore;
 import io.uqp.workspace.support.RouteSupport;
 import org.jdbi.v3.core.Jdbi;
+import org.jdbi.v3.core.transaction.TransactionIsolationLevel;
 
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
@@ -163,10 +164,33 @@ public final class ApprovalStore
     public Map<String, Object> get(AuthenticatedUser user, String id)
     {
         Map<String, Object> m = getByIdUnchecked(user.tenant(), id);
-        if (!RouteSupport.isTenantAdmin(user) && !user.account().equals(m.get("requesterAccount"))) {
+        requireDetailAccess(user, m.get("requesterAccount"));
+        return m;
+    }
+
+    private static void requireDetailAccess(AuthenticatedUser user, Object requester)
+    {
+        if (!RouteSupport.isTenantAdmin(user) && !user.account().equals(requester)) {
             throw WorkspaceApiException.forbidden("APPROVAL_FORBIDDEN", "无权查看他人的审批申请单");
         }
-        return m;
+    }
+
+    /** Read the approval, job ACL and query ACLs from one consistent snapshot. No release claim or external calls. */
+    Map<String, Object> etlReview(AuthenticatedUser user, String id)
+    {
+        return jdbi.inTransaction(TransactionIsolationLevel.REPEATABLE_READ, h -> {
+            var row = h.createQuery("""
+                            SELECT id, tenant, kind, requester_account, payload_json, payload_sha256, git_job_id, created_at
+                            FROM ws_approval WHERE tenant=:tenant AND id=:id
+                            """)
+                    .bind("tenant", user.tenant()).bind("id", id).mapToMap().findOne()
+                    .orElseThrow(() -> WorkspaceApiException.notFound("审批单不存在或不属于当前租户"));
+            requireDetailAccess(user, row.get("requester_account"));
+            if (!KIND_ETL_RELEASE.equals(row.get("kind"))) {
+                throw WorkspaceApiException.badRequest("NOT_ETL_RELEASE", "仅支持核对 ETL 发布审批单");
+            }
+            return EtlReview.read(h, user, row);
+        });
     }
 
     public Map<String, Object> decide(

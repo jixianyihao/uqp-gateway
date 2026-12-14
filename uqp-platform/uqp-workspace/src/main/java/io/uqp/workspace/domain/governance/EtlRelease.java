@@ -15,7 +15,7 @@ import static io.uqp.workspace.support.StoreSupport.str;
 public record EtlRelease(String approvalId, String payloadSha256, String clientId, List<Map<String, Object>> tasks,
         String dagId, String bundle)
 {
-    private static final String VERSION = "uqp.etl.v1";
+    static final String VERSION = "uqp.etl.v1";
 
     public static String definitionHash(Map<String, Object> job)
     {

@@ -52,6 +52,11 @@ public final class EngineeringStore
         return jdbi.withHandle(h -> jobRow(JobAccess.requireJob(h, user, id, action)));
     }
 
+    public static Map<String, Object> jobForReview(Handle h, AuthenticatedUser user, String id)
+    {
+        return jobRow(JobAccess.requireJob(h, user, id, Action.EDIT));
+    }
+
     public Map<String, Object> requirePublishableJob(AuthenticatedUser user, String id)
     {
         return requirePublishable(getJob(user, id, Action.EDIT));

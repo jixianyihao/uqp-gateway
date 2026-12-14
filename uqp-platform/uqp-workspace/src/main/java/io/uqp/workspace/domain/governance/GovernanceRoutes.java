@@ -57,6 +57,10 @@ public final class GovernanceRoutes
         app.get("/ws/api/v1/approvals", this::listApprovals);
         app.post("/ws/api/v1/approvals", this::submitApproval);
         app.get("/ws/api/v1/approvals/{id}", this::getApproval);
+        app.get("/ws/api/v1/approvals/{id}/etl-review", ctx -> {
+            ctx.header("Cache-Control", "private, no-store");
+            ctx.json(approvalStore.etlReview(requireUser(auth, ctx), ctx.pathParam("id")));
+        });
         app.post("/ws/api/v1/approvals/{id}/approve", this::approve);
         app.post("/ws/api/v1/approvals/{id}/reject", this::reject);
         app.post("/ws/api/v1/approvals/{id}/withdraw", this::withdraw);

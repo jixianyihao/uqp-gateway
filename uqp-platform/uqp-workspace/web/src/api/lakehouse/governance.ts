@@ -75,6 +75,36 @@ export interface ApprovalItem {
   updatedAt: string;
 }
 
+export interface EtlReviewTask {
+  index: number;
+  name?: string;
+  queryId?: string;
+  engine?: string;
+  cid?: string;
+  catalog?: string;
+  schema?: string;
+  readOnly?: boolean;
+  status: 'MATCHED' | 'CHANGED' | 'UNAVAILABLE';
+  sql?: string;
+}
+
+export interface EtlReview {
+  approvalId: string;
+  jobId: string;
+  version: string;
+  payloadSha256: string;
+  definitionSha256: string;
+  createdAt: string;
+  scheduleCron: string;
+  timezone: string;
+  maxRetries: number;
+  timeoutSec: number;
+  servicePrincipalId: string;
+  dagId: string;
+  definitionMatches: boolean;
+  tasks: EtlReviewTask[];
+}
+
 export interface SubmitApprovalReq {
   kind: ApprovalKind;
   title?: string;
@@ -225,6 +255,8 @@ export const governanceApi = {
   submitApproval: (req: SubmitApprovalReq) => lhRequest<ApprovalItem>('POST', '/ws/api/v1/approvals', req),
 
   getApproval: (id: string) => lhRequest<ApprovalItem>('GET', `/ws/api/v1/approvals/${enc(id)}`),
+
+  getEtlReview: (id: string) => lhRequest<EtlReview>('GET', `/ws/api/v1/approvals/${enc(id)}/etl-review`),
 
   syncApproval: (id: string) => lhRequest<ApprovalItem>('POST', `/ws/api/v1/approvals/${enc(id)}/sync`, {}),
 

@@ -25,6 +25,7 @@ import {
   Textarea,
   toast,
 } from '../components';
+import { EtlSubmissionReview, useEtlReview } from '../features/jobs/EtlSubmissionReview';
 import { formatDateTime } from '../lib/format';
 import { isCurrentTenantAdmin } from '../features/access/tenantAccess';
 import { useAppStore } from '../store/appStore';
@@ -186,6 +187,9 @@ export const ApprovalsPage: React.FC = () => {
 
   // Decision modal (approve/reject)
   const [decisionModal, setDecisionModal] = useState<{ item: ApprovalItem; approve: boolean } | null>(null);
+  const detailReview = useEtlReview(detailItem);
+  const decisionReview = useEtlReview(decisionModal?.item);
+  const etlDecision = decisionModal?.item.kind === 'ETL_RELEASE';
   const [decisionComment, setDecisionComment] = useState('');
 
   // Create OAuth2 Service Principal modal
@@ -288,12 +292,12 @@ export const ApprovalsPage: React.FC = () => {
   };
 
   const submitDecision = async () => {
-    if (!isAdmin || !decisionModal) return;
+    if (!isAdmin || !decisionModal || (decisionModal.approve && decisionReview.pending)) return;
     setBusyId(decisionModal.item.id);
     try {
       if (decisionModal.approve) {
         await lakehouseApi.approveRequest(decisionModal.item.id, decisionComment.trim());
-        toast.success('审批已通过', `${decisionModal.item.title} · 票据有效期 ${govConfig?.approvalTtlHours ?? 24} 小时`);
+        toast.success('审批已通过', etlDecision ? '请在作业调度中核对后续发布状态' : `${decisionModal.item.title} · 票据有效期 ${govConfig?.approvalTtlHours ?? 24} 小时`);
       } else {
         await lakehouseApi.rejectRequest(decisionModal.item.id, decisionComment.trim() || '不符合生产数据变更规范');
         toast.info('审批已驳回', decisionModal.item.title);
@@ -798,7 +802,7 @@ export const ApprovalsPage: React.FC = () => {
         open={detailItem !== null}
         onClose={() => setDetailItem(null)}
         title={detailItem ? `审批单详情 · ${detailItem.id}` : '审批单详情'}
-        width={680}
+        width={detailItem?.kind === 'ETL_RELEASE' ? 840 : 680}
         footer={
           <>
             <Button onClick={() => setDetailItem(null)}>关闭</Button>
@@ -843,19 +847,21 @@ export const ApprovalsPage: React.FC = () => {
               )}
             </div>
             {isGitRelease(detailItem) ? <GitReleaseDetails item={detailItem} /> : null}
-            <Field label="防篡改载荷指纹 (SHA-256)">
+            {detailItem.kind === 'ETL_RELEASE' ? (
+              <EtlSubmissionReview item={detailItem} review={detailReview} />
+            ) : <Field label="防篡改载荷指纹 (SHA-256)">
               <code style={{ wordBreak: 'break-all' }}>{detailItem.payloadSha256}</code>
-            </Field>
+            </Field>}
             {detailItem.decisionComment ? (
               <Field label="审批意见">
                 <div>{detailItem.decisionComment}</div>
               </Field>
             ) : null}
-            <Field label="审批载荷快照 (不可篡改)">
+            {detailItem.kind !== 'ETL_RELEASE' && <Field label="审批载荷快照 (不可篡改)">
               <pre className="db-sqlblock" style={{ maxHeight: 220 }}>
                 {JSON.stringify(detailItem.payload, null, 2)}
               </pre>
-            </Field>
+            </Field>}
             {detailItem.result && !isGitRelease(detailItem) ? (
               <Field label="执行结果回执">
                 <pre className="db-sqlblock" style={{ maxHeight: 160 }}>
@@ -871,17 +877,18 @@ export const ApprovalsPage: React.FC = () => {
       <Modal
         open={decisionModal !== null}
         onClose={() => setDecisionModal(null)}
-        title={decisionModal?.approve ? '确认批准数据变更申请' : '确认驳回数据变更申请'}
-        width={600}
+        title={etlDecision ? '核对 ETL 生产发布申请' : decisionModal?.approve ? '确认批准数据变更申请' : '确认驳回数据变更申请'}
+        width={etlDecision ? 840 : 600}
         footer={
           <>
             <Button onClick={() => setDecisionModal(null)}>取消</Button>
             <Button
               variant={decisionModal?.approve ? 'primary' : 'danger'}
               loading={busyId !== null}
+              disabled={!!decisionModal?.approve && decisionReview.pending}
               onClick={() => void submitDecision()}
             >
-              {decisionModal?.approve ? '确认批准并签发一次性票据' : '确认驳回'}
+              {decisionModal?.approve ? etlDecision ? '确认批准本次发布申请' : '确认批准并签发一次性票据' : '确认驳回'}
             </Button>
           </>
         }
@@ -894,13 +901,15 @@ export const ApprovalsPage: React.FC = () => {
                 申请人：{decisionModal.item.requesterAccount} · 目标：{decisionModal.item.targetSummary}
               </div>
             </div>
-            <pre className="db-sqlblock" style={{ maxHeight: 180 }}>
-              {JSON.stringify(decisionModal.item.payload, null, 2)}
-            </pre>
+            {etlDecision ? <EtlSubmissionReview item={decisionModal.item} review={decisionReview} /> : (
+              <pre className="db-sqlblock" style={{ maxHeight: 180 }}>
+                {JSON.stringify(decisionModal.item.payload, null, 2)}
+              </pre>
+            )}
             <Field label="审批意见">
               <Textarea
                 value={decisionComment}
-                placeholder={decisionModal.approve ? '例如：已复核 Iceberg 分区变更与回滚方案，同意执行' : '请填写驳回原因'}
+                placeholder={decisionModal.approve ? etlDecision ? '说明核对的版本、排期和执行身份' : '已复核 Iceberg 分区变更与回滚方案，同意执行' : '请填写驳回原因'}
                 onChange={(e) => setDecisionComment(e.target.value)}
               />
             </Field>
