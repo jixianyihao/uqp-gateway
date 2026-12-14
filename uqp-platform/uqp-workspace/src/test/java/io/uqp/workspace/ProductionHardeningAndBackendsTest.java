@@ -64,6 +64,11 @@ class ProductionHardeningAndBackendsTest
         URI allowed = OutboundUrlGuard.validate("http://notify.uqp.svc.cluster.local:8080/hook", Set.of(".uqp.svc.cluster.local"));
         assertEquals("notify.uqp.svc.cluster.local", allowed.getHost());
 
+        // Unresolvable host outside allowlist must fail-closed
+        WorkspaceApiException unresolvable = assertThrows(WorkspaceApiException.class,
+                () -> OutboundUrlGuard.validate("https://nonexistent.uqp-test.invalid/hook", Set.of()));
+        assertEquals("SSRF_BLOCKED", unresolvable.body().get("code"));
+
         // Cloud metadata remains ALWAYS blocked even when allowlist is set
         WorkspaceApiException meta = assertThrows(WorkspaceApiException.class,
                 () -> OutboundUrlGuard.validate("http://169.254.169.254/latest/meta-data", Set.of("169.254.169.254")));
@@ -162,6 +167,10 @@ class ProductionHardeningAndBackendsTest
             String recomputed = Base64.getUrlEncoder().withoutPadding().encodeToString(digest);
             assertEquals(challenge, recomputed);
 
+            // Backslash redirectAfter must be sanitized to "/"
+            String badNext = oidc.beginLogin("https://ws.uqp.local", "/\\evil.com");
+            assertFalse(badNext.contains("evil.com"));
+
             // Replaying the same state must fail with 401 OIDC_INVALID_STATE
             WorkspaceApiException replay = assertThrows(WorkspaceApiException.class, () -> oidc.handleCallback("code-123", state));
             assertEquals(401, replay.status());
@@ -257,8 +266,19 @@ class ProductionHardeningAndBackendsTest
             Map<String, Object> jst = jp.status("public", "alice");
             assertEquals(true, jst.get("healthy"));
             assertEquals("RUNNING", jst.get("state"));
-            assertTrue(String.valueOf(jst.get("publicUrl")).contains("tok-123"));
-            assertEquals(1, jp.listFiles("").size());
+            // Global shared token must NEVER be leaked in browser launch URL
+            assertEquals("http://jupyter.local/lab", jst.get("publicUrl"));
+            assertFalse(String.valueOf(jst.get("publicUrl")).contains("tok-123"));
+            assertEquals(1, jp.listFiles("alice", "").size());
+            // Path traversal must be rejected
+            assertThrows(WorkspaceApiException.class, () -> jp.listFiles("alice", "../../etc/passwd"));
+            // Shared lab mode must refuse blank kernelId kill-all
+            WorkspaceApiException killAll = assertThrows(WorkspaceApiException.class, () -> jp.stopInstance("public", "alice", ""));
+            assertEquals("KERNEL_ID_REQUIRED", killAll.code());
+
+            // JupyterHub mode builds per-user isolated launch URL
+            JupyterInstanceClient hub = new JupyterInstanceClient(new JupyterConfig(base, "http://hub.local", "hub-tok", "hub"), http);
+            assertEquals("http://hub.local/user/alice/lab", hub.status("public", "alice").get("publicUrl"));
         }
         finally {
             srv.stop(0);
@@ -266,31 +286,66 @@ class ProductionHardeningAndBackendsTest
     }
 
     @Test
-    void sparkEtlClientEnforcesSameSourceTableAuthzAndRateLimitGuardWorks()
+    void securityGuardsEnforceCsrfOriginCookieRuleAndLoginRateLimit()
             throws Exception
     {
-        HttpServer authz = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
-        authz.createContext("/authz/accounts/alice/data-roles", ex -> sendJson(ex, 200, "{\"roles\":[\"r_analyst\"]}"));
-        authz.createContext("/authz/table-grants", ex -> sendJson(ex, 200,
-                "{\"grants\":[{\"permissionName\":\"spark\",\"schema\":\"default\",\"table\":\"secret_audit\",\"read\":[\"r_admin\"],\"write\":[\"r_admin\"]}]}"));
-        authz.start();
+        WorkspaceMetrics metrics = new WorkspaceMetrics(null, () -> 0);
+        SecurityGuards guards = new SecurityGuards(true, 2, false, null, metrics);
+        io.javalin.Javalin server = io.javalin.Javalin.create(cfg -> {
+            cfg.startup.showJavalinBanner = false;
+            cfg.routes.exception(WorkspaceApiException.class, (e, ctx) -> ctx.status(e.status()).json(e.body()));
+            cfg.routes.before(guards::verifyCsrf);
+            cfg.routes.post("/ws/api/v1/write", ctx -> ctx.status(200).json(Map.of("ok", true)));
+            cfg.routes.post("/ws/api/v1/auth/login", ctx -> {
+                guards.checkLoginRateLimit(ctx, guards.resolveClientIp(ctx));
+                ctx.status(200).json(Map.of("ok", true));
+            });
+        }).start("127.0.0.1", 0);
         try {
-            String authzUrl = "http://127.0.0.1:" + authz.getAddress().getPort() + "/authz";
-            SparkEtlClient client = new SparkEtlClient(SparkConnectConfig.DISABLED, authzUrl, null, HttpClient.newHttpClient());
-            try {
-                // Verify table extraction & write detection
-                assertFalse(client.isEnabled());
-                // Same-source AuthZ denial must throw 403 TABLE_DENIED when alice queries secret_audit
-                // Reflection/method call via package-private authorizeTables is not needed if tested in same package — verify SecurityGuards rate limit too:
-                SecurityGuards guards = new SecurityGuards(true, 2, null, new WorkspaceMetrics(null, () -> 0));
-                assertTrue(guards != null);
-            }
-            finally {
-                client.close();
+            HttpClient http = HttpClient.newHttpClient();
+            String base = "http://127.0.0.1:" + server.port();
+
+            // 1. Cookie-authenticated write with missing Origin/Referer is blocked
+            var noOrigin = http.send(java.net.http.HttpRequest.newBuilder(URI.create(base + "/ws/api/v1/write"))
+                    .header("Cookie", WorkspaceAuth.COOKIE_NAME + "=dummy")
+                    .POST(java.net.http.HttpRequest.BodyPublishers.ofString("{}")).build(),
+                    java.net.http.HttpResponse.BodyHandlers.ofString());
+            assertEquals(403, noOrigin.statusCode());
+
+            // 2. Cross-site Origin is blocked even with spoofed X-Forwarded-Host when trustProxyHeaders=false
+            var spoofed = http.send(java.net.http.HttpRequest.newBuilder(URI.create(base + "/ws/api/v1/write"))
+                    .header("Cookie", WorkspaceAuth.COOKIE_NAME + "=dummy")
+                    .header("Origin", "https://evil.example")
+                    .header("X-Forwarded-Host", "evil.example")
+                    .POST(java.net.http.HttpRequest.BodyPublishers.ofString("{}")).build(),
+                    java.net.http.HttpResponse.BodyHandlers.ofString());
+            assertEquals(403, spoofed.statusCode());
+
+            // 3. Same-origin write succeeds
+            var sameOrigin = http.send(java.net.http.HttpRequest.newBuilder(URI.create(base + "/ws/api/v1/write"))
+                    .header("Cookie", WorkspaceAuth.COOKIE_NAME + "=dummy")
+                    .header("Origin", base)
+                    .POST(java.net.http.HttpRequest.BodyPublishers.ofString("{}")).build(),
+                    java.net.http.HttpResponse.BodyHandlers.ofString());
+            assertEquals(200, sameOrigin.statusCode());
+
+            // 4. Login rate limit allows 2 per minute and returns 429 + Retry-After on the 3rd (ignoring spoofed X-Real-IP)
+            for (int i = 1; i <= 3; i++) {
+                var r = http.send(java.net.http.HttpRequest.newBuilder(URI.create(base + "/ws/api/v1/auth/login"))
+                        .header("X-Real-IP", "10.0.0." + i)
+                        .POST(java.net.http.HttpRequest.BodyPublishers.ofString("{}")).build(),
+                        java.net.http.HttpResponse.BodyHandlers.ofString());
+                if (i <= 2) {
+                    assertEquals(200, r.statusCode());
+                }
+                else {
+                    assertEquals(429, r.statusCode());
+                    assertEquals("60", r.headers().firstValue("Retry-After").orElse(""));
+                }
             }
         }
         finally {
-            authz.stop(0);
+            server.stop();
         }
     }
 

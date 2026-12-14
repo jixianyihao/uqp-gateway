@@ -254,7 +254,7 @@ export const AgentsPage: React.FC = () => {
               ))}
             </div>
           </Field>
-          <Field label="系统提示词 (System Prompt)">
+          <Field label="系统提示词">
             <Textarea value={sysPrompt} onChange={(e) => setSysPrompt(e.target.value)} />
           </Field>
         </div>

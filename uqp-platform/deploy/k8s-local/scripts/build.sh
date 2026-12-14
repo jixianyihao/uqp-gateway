@@ -18,7 +18,8 @@ usage() {
 
 选项:
   --only <list>        只构建指定组件（逗号分隔，可重复），可选:
-                       gateway, console, workspace, meter, client
+                       gateway, console, workspace, meter, client, jupyter, airflow
+                       （默认构建前 5 个业务镜像；jupyter/airflow 按需显式指定）
   --skip-tests         跳过单元测试
   --tag <tag>          镜像标签（默认当前时间 yyyyMMdd-HHmmss）
   --builder <image>    Maven 构建镜像（默认 uqp-maven-builder:25）
@@ -83,6 +84,8 @@ component_image() {
     workspace) printf 'uqp-workspace' ;;
     meter) printf 'uqp-usage-meter' ;;
     client) printf 'uqp-client' ;;
+    jupyter) printf 'localhost:30500/uqp-jupyter' ;;
+    airflow) printf 'localhost:30500/uqp-airflow' ;;
     *) return 1 ;;
   esac
 }
@@ -94,6 +97,8 @@ component_dockerfile() {
     workspace) printf 'Dockerfile.workspace' ;;
     meter) printf 'Dockerfile.meter' ;;
     client) printf 'Dockerfile.client' ;;
+    jupyter) printf 'Dockerfile.jupyter' ;;
+    airflow) printf '' ;;
     *) return 1 ;;
   esac
 }
@@ -105,13 +110,15 @@ component_module() {
     workspace) printf 'uqp-workspace' ;;
     meter) printf 'uqp-usage-meter' ;;
     client) printf 'bd-cli' ;;
+    jupyter) printf '' ;;
+    airflow) printf '' ;;
     *) return 1 ;;
   esac
 }
 
 is_valid_component() {
   case "$1" in
-    gateway|console|workspace|meter|client) return 0 ;;
+    gateway|console|workspace|meter|client|jupyter|airflow) return 0 ;;
     *) return 1 ;;
   esac
 }
@@ -123,7 +130,7 @@ append_only_items() {
   IFS=',' read -r -a parts <<< "$raw"
   local item existing dup
   for item in "${parts[@]}"; do
-    is_valid_component "$item" || die "未知组件 '$item'（可选: gateway, console, workspace, meter, client）" 2
+    is_valid_component "$item" || die "未知组件 '$item'（可选: gateway, console, workspace, meter, client, jupyter, airflow）" 2
     dup=0
     for existing in "${ONLY[@]+"${ONLY[@]}"}"; do
       if [[ "$existing" == "$item" ]]; then
@@ -247,15 +254,22 @@ for name in "${ONLY[@]}"; do
   fi
 done
 
-write_step "镜像标签：$TAG；构建：$(join_by ', ' "${ONLY[@]}")"
-write_step "准备构建镜像 $BUILDER"
-docker build -q -t "$BUILDER" -f "$DOCKER_DIR/Dockerfile.builder" "$DOCKER_DIR"
-
-if [[ -e "$IMAGE_CONTEXT" ]] && ! rm -rf "$IMAGE_CONTEXT" 2>/dev/null; then
-  docker run --rm -v "${IMAGE_CONTEXT}:/out" "$BUILDER" sh -c 'rm -rf /out/* /out/.[!.]* /out/..?*'
-  rm -rf "$IMAGE_CONTEXT"
+NEED_BUILDER=0
+if ((HAS_GATEWAY || ${#MODULES[@]} > 0)); then
+  NEED_BUILDER=1
 fi
-mkdir -p "$IMAGE_CONTEXT"
+
+write_step "镜像标签：$TAG；构建：$(join_by ', ' "${ONLY[@]}")"
+if ((NEED_BUILDER)); then
+  write_step "准备构建镜像 $BUILDER"
+  docker build -q -t "$BUILDER" -f "$DOCKER_DIR/Dockerfile.builder" "$DOCKER_DIR"
+
+  if [[ -e "$IMAGE_CONTEXT" ]] && ! rm -rf "$IMAGE_CONTEXT" 2>/dev/null; then
+    docker run --rm -v "${IMAGE_CONTEXT}:/out" "$BUILDER" sh -c 'rm -rf /out/* /out/.[!.]* /out/..?*'
+    rm -rf "$IMAGE_CONTEXT"
+  fi
+  mkdir -p "$IMAGE_CONTEXT"
+fi
 
 if ((HAS_CONSOLE || HAS_WORKSPACE)) && [[ -f "$PLATFORM/uqp-sql-editor/package.json" ]]; then
   write_step "构建统一湖仓工作台与治理前端（单源码 uqp-sql-editor）"
@@ -328,21 +342,35 @@ if ((HAS_GATEWAY)); then
   cp "$DOCKER_DIR/gateway-jmx-exporter.yaml" "$IMAGE_CONTEXT/"
 fi
 
+BUILT_IMAGES=()
 for name in "${ONLY[@]}"; do
+  if [[ "$name" == "jupyter" ]]; then
+    ref="localhost:30500/uqp-jupyter:4.0.5"
+    write_step "构建镜像 $ref"
+    docker build -q -t "$ref" -f "$DOCKER_DIR/Dockerfile.jupyter" "$DOCKER_DIR"
+    continue
+  fi
+  if [[ "$name" == "airflow" ]]; then
+    ref="localhost:30500/uqp-airflow:2.10.5"
+    base_airflow="${UQP_AIRFLOW_BASE_IMAGE:-apache/airflow:2.10.5-python3.12}"
+    write_step "准备镜像 $ref（基于 $base_airflow）"
+    if ! docker image inspect "$base_airflow" >/dev/null 2>&1; then
+      docker pull "$base_airflow"
+    fi
+    docker tag "$base_airflow" "$ref"
+    continue
+  fi
   image="$(component_image "$name")"
   dockerfile="$(component_dockerfile "$name")"
   ref="${image}:${TAG}"
   write_step "构建镜像 $ref"
   docker build -q -t "$ref" -f "$DOCKER_DIR/$dockerfile" "$IMAGE_CONTEXT"
+  BUILT_IMAGES+=("$image")
 done
 
-BUILT_IMAGES=()
-for name in "${ONLY[@]}"; do
-  BUILT_IMAGES+=("$(component_image "$name")")
-done
-
-mkdir -p "$(dirname "$TAG_FILE")"
-"$PYTHON_CMD" - "$TAG_FILE" "$TAG" "${BUILT_IMAGES[@]}" <<'PY'
+if ((${#BUILT_IMAGES[@]} > 0)); then
+  mkdir -p "$(dirname "$TAG_FILE")"
+  "$PYTHON_CMD" - "$TAG_FILE" "$TAG" "${BUILT_IMAGES[@]}" <<'PY'
 import json
 import sys
 from pathlib import Path
@@ -362,5 +390,6 @@ for img in images:
 
 tag_file.write_text(json.dumps(tags, indent=2) + "\n", encoding="utf-8")
 PY
+fi
 
 write_step "完成。镜像标签已记入 $TAG_FILE，下一步运行 ./deploy.sh"

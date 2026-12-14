@@ -83,5 +83,21 @@
   {{- $_ := set $container "volumeMounts" (append $container.volumeMounts $ca.mount) -}}
   {{- $env = append $env $ca.env -}}
 {{- end -}}
+{{- $consoleOidc := .values.consoleOidc | default dict -}}
+{{- if and (eq (.name | default "") "uqp-console") $consoleOidc.enabled -}}
+  {{- if $consoleOidc.issuerUrl -}}{{- $env = append $env (dict "name" "UQP_OIDC_ISSUER_URL" "value" $consoleOidc.issuerUrl) -}}{{- end -}}
+  {{- if $consoleOidc.authorizeUrl -}}{{- $env = append $env (dict "name" "UQP_OIDC_AUTHORIZE_URL" "value" $consoleOidc.authorizeUrl) -}}{{- end -}}
+  {{- if $consoleOidc.tokenUrl -}}{{- $env = append $env (dict "name" "UQP_OIDC_TOKEN_URL" "value" $consoleOidc.tokenUrl) -}}{{- end -}}
+  {{- if $consoleOidc.userinfoUrl -}}{{- $env = append $env (dict "name" "UQP_OIDC_USERINFO_URL" "value" $consoleOidc.userinfoUrl) -}}{{- end -}}
+  {{- if $consoleOidc.scopes -}}{{- $env = append $env (dict "name" "UQP_OIDC_SCOPES" "value" $consoleOidc.scopes) -}}{{- end -}}
+  {{- $env = append $env (dict "name" "UQP_OIDC_CLIENT_ID" "value" $consoleOidc.clientId) -}}
+  {{- if $consoleOidc.redirectUri -}}{{- $env = append $env (dict "name" "UQP_OIDC_REDIRECT_URI" "value" $consoleOidc.redirectUri) -}}{{- end -}}
+  {{- if hasKey $consoleOidc "allowTokenLogin" -}}
+    {{- $env = append $env (dict "name" "UQP_ALLOW_TOKEN_LOGIN" "value" (ternary "true" "false" $consoleOidc.allowTokenLogin)) -}}
+  {{- end -}}
+  {{- if $consoleOidc.clientSecretName -}}
+    {{- $env = append $env (dict "name" "UQP_OIDC_CLIENT_SECRET" "valueFrom" (dict "secretKeyRef" (dict "name" $consoleOidc.clientSecretName "key" "client-secret"))) -}}
+  {{- end -}}
+{{- end -}}
 {{- if $env -}}{{- $_ := set $container "env" $env -}}{{- end -}}
 {{- end -}}

@@ -1,0 +1,936 @@
+package io.uqp.workspace;
+
+import com.fasterxml.jackson.databind.JsonNode;
+import com.sun.net.httpserver.HttpExchange;
+import com.sun.net.httpserver.HttpServer;
+import io.javalin.Javalin;
+import io.uqp.redis.RedisClients;
+import io.uqp.workspace.WorkspaceConfig.GovernanceConfig;
+import io.uqp.workspace.auth.SecurityGuards;
+import io.uqp.workspace.auth.WorkspaceAuth;
+import io.uqp.workspace.domain.engineering.AirflowClient;
+import io.uqp.workspace.domain.engineering.EngineeringRoutes;
+import io.uqp.workspace.domain.engineering.EngineeringService;
+import io.uqp.workspace.domain.engineering.EngineeringStore;
+import io.uqp.workspace.domain.governance.ApprovalService;
+import io.uqp.workspace.domain.governance.ApprovalStore;
+import io.uqp.workspace.domain.governance.GitReleaseService;
+import io.uqp.workspace.domain.governance.GitReviewAdapter;
+import io.uqp.workspace.domain.governance.GovernanceRoutes;
+import io.uqp.workspace.domain.governance.PrincipalStore;
+import io.uqp.workspace.gateway.TrinoStatementBridge;
+import io.uqp.workspace.store.WorkspaceStore;
+import io.uqp.workspace.support.ResourceAclService;
+import org.apache.commons.pool2.impl.GenericObjectPoolConfig;
+import org.flywaydb.core.Flyway;
+import org.jdbi.v3.core.Jdbi;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
+import org.junit.jupiter.api.io.TempDir;
+import org.postgresql.ds.PGSimpleDataSource;
+import redis.clients.jedis.UnifiedJedis;
+
+import javax.crypto.Mac;
+import javax.crypto.spec.SecretKeySpec;
+
+import java.io.IOException;
+import java.net.InetSocketAddress;
+import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.time.Clock;
+import java.util.HexFormat;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.UUID;
+import java.util.concurrent.CopyOnWriteArrayList;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+@EnabledIfEnvironmentVariable(named = "UQP_WORKSPACE_TEST_PG_URL", matches = "jdbc:postgresql:.+")
+class GovernanceAndApprovalsTest
+{
+    private static final String OA_SECRET = "test-enterprise-oa-hmac-secret-32b";
+    private static final String TOKEN_PREFIX = "fixture-sso-";
+
+    private record TableCheck(String authorization, String sql) {}
+
+    private final HttpClient http = HttpClient.newHttpClient();
+    private final List<String> executedSqls = new CopyOnWriteArrayList<>();
+    private final List<JsonNode> airflowConfs = new CopyOnWriteArrayList<>();
+    private final List<TableCheck> tableChecks = new CopyOnWriteArrayList<>();
+    private volatile boolean denyTableAccess;
+    private HttpServer mockUpstream;
+    private Javalin app;
+    private Jdbi jdbi;
+    private WorkspaceStore store;
+    private EngineeringStore engStore;
+    private PrincipalStore principalStore;
+    private ApprovalStore approvalStore;
+    private ApprovalService approvalService;
+    private GitReleaseService gitReleases;
+    private UnifiedJedis redis;
+    private String schema;
+    private String upUrl;
+    private String baseUrl;
+    private String aliceCookie;
+    private String leadCookie;
+    private String otherTenantCookie;
+
+    @BeforeEach
+    void setup(@TempDir Path temp)
+            throws Exception
+    {
+        executedSqls.clear();
+        airflowConfs.clear();
+        schema = "ws_gov_" + UUID.randomUUID().toString().replace("-", "").substring(0, 12);
+        String pgUrl = System.getenv("UQP_WORKSPACE_TEST_PG_URL");
+        String pgUser = System.getenv().getOrDefault("UQP_WORKSPACE_TEST_PG_USER",
+                System.getenv().getOrDefault("UQP_TEST_PG_USER", "uqp_workspace_app"));
+        String pgPass = System.getenv().getOrDefault("UQP_WORKSPACE_TEST_PG_PASSWORD",
+                System.getenv().getOrDefault("UQP_TEST_PG_PASSWORD", "uqp_workspace_pwd"));
+        PGSimpleDataSource ds = new PGSimpleDataSource();
+        ds.setUrl(pgUrl + (pgUrl.contains("?") ? "&" : "?") + "currentSchema=" + schema);
+        ds.setUser(pgUser);
+        ds.setPassword(pgPass);
+        jdbi = Jdbi.create(ds);
+        jdbi.useHandle(h -> h.execute("CREATE SCHEMA " + schema));
+        Flyway.configure().dataSource(ds).schemas(schema).locations("classpath:db/migration").load().migrate();
+
+        mockUpstream = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        // SSO introspect
+        mockUpstream.createContext("/oauth2/introspect", ex -> {
+            String body = new String(ex.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
+            String account = body.replace("token=" + TOKEN_PREFIX, "").trim();
+            reply(ex, 200, WorkspaceJson.write(Map.of("active", true, "sub", account, "aud", "uqp-gateway", "exp", 2500000000L)));
+        });
+        // Console internal identity + service-accounts
+        mockUpstream.createContext("/internal/v1/workspace/identity/", ex -> {
+            String p = ex.getRequestURI().getPath();
+            String user = p.substring(p.lastIndexOf('/') + 1);
+            String tenant = "bob_other".equals(user) ? "finance" : "sales";
+            boolean isAdmin = "lead".equals(user) || "lead2".equals(user);
+            reply(ex, 200, WorkspaceJson.write(Map.of(
+                    "account", user,
+                    "deptPath", List.of("D0", "D_" + tenant.toUpperCase()),
+                    "tenant", tenant,
+                    "tenantName", tenant,
+                    "trinoQuota", 10,
+                    "sparkQuota", 5,
+                    "platformAdmin", "lead2".equals(user),
+                    "adminTenants", isAdmin ? List.of(tenant) : List.of())));
+        });
+        mockUpstream.createContext("/internal/v1/workspace/service-accounts", ex -> {
+            String q = ex.getRequestURI().getQuery();
+            String t = q != null && q.contains("tenant=sales") ? "sales" : "finance";
+            List<Map<String, Object>> sas = "sales".equals(t)
+                    ? List.of(Map.of("account", "sa-sales-etl", "ownerId", "lead", "workload", "ETL", "status", "ACTIVE"))
+                    : List.of();
+            reply(ex, 200, WorkspaceJson.write(Map.of("tenant", t, "serviceAccounts", sas)));
+        });
+        // Gateway authorize + /v1/statement
+        mockUpstream.createContext("/uqp/v1/authorize", ex -> {
+            String authz = ex.getRequestHeaders().getFirst("Authorization");
+            JsonNode request = WorkspaceJson.tryParse(new String(ex.getRequestBody().readAllBytes(), StandardCharsets.UTF_8));
+            tableChecks.add(new TableCheck(authz, request.path("sql").asText()));
+            if (denyTableAccess) {
+                reply(ex, 403, WorkspaceJson.write(Map.of("code", "TABLE_DENIED", "message", "Table access revoked")));
+                return;
+            }
+            String acct = authz == null ? "" : authz.replace("Bearer " + TOKEN_PREFIX, "");
+            String ten = "bob_other".equals(acct) ? "finance" : "sales";
+            String fp = "a".repeat(64);
+            reply(ex, 200, WorkspaceJson.write(Map.of(
+                    "allowed", true,
+                    "account", acct,
+                    "tenant", ten,
+                    "fingerprint", fp)));
+        });
+        mockUpstream.createContext("/v1/statement", ex -> {
+            String sql = new String(ex.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
+            executedSqls.add(sql);
+            boolean multiRowSelect = sql.toUpperCase().contains("EXPORT_ROWS");
+            List<List<Object>> rows = multiRowSelect
+                    ? List.of(List.of(1, "A"), List.of(2, "B"), List.of(3, "C"))
+                    : List.of(List.of(1));
+            List<Map<String, Object>> cols = multiRowSelect
+                    ? List.of(Map.of("name", "id", "type", "bigint"), Map.of("name", "val", "type", "varchar"))
+                    : List.of(Map.of("name", "ok", "type", "bigint"));
+            reply(ex, 200, WorkspaceJson.write(Map.of(
+                    "id", "q-" + UUID.randomUUID().toString().substring(0, 8),
+                    "columns", cols,
+                    "data", rows,
+                    "stats", Map.of("state", "FINISHED"))));
+        });
+        // Airflow DAG trigger
+        mockUpstream.createContext("/api/v1/dags", ex -> {
+            String path = ex.getRequestURI().getPath();
+            if ("POST".equals(ex.getRequestMethod()) && path.endsWith("/dagRuns")) {
+                JsonNode req = WorkspaceJson.tryParse(new String(ex.getRequestBody().readAllBytes(), StandardCharsets.UTF_8));
+                airflowConfs.add(req.path("conf"));
+                reply(ex, 200, WorkspaceJson.write(Map.of("dag_run_id", req.path("dag_run_id").asText("r1"), "state", "success")));
+            }
+            else if (path.contains("/taskInstances")) {
+                reply(ex, 200, WorkspaceJson.write(Map.of("task_instances", List.of())));
+            }
+            else if (path.contains("/dagRuns/")) {
+                String runId = path.substring(path.lastIndexOf('/') + 1);
+                reply(ex, 200, WorkspaceJson.write(Map.of("dag_id", "shared", "dag_run_id", runId, "state", "success")));
+            }
+            else {
+                reply(ex, 200, WorkspaceJson.write(Map.of("dag_id", "shared", "is_active", true, "is_paused", false)));
+            }
+        });
+        mockUpstream.start();
+
+        upUrl = "http://127.0.0.1:" + mockUpstream.getAddress().getPort();
+        Path tokFile = Files.writeString(temp.resolve("tok"), "internal-ws-tok");
+        ConsoleInternalClient console = new ConsoleInternalClient(upUrl, tokFile, http);
+        String redisUri = System.getenv("UQP_WORKSPACE_TEST_REDIS_URI");
+        if (redisUri != null && !redisUri.isBlank()) {
+            redis = RedisClients.open(redisUri, new GenericObjectPoolConfig<>(), 2000);
+        }
+        WorkspaceAuth auth = new WorkspaceAuth(new byte[32], null, redis, console, upUrl + "/oauth2/introspect", "uqp-gateway", http, Clock.systemUTC());
+        store = new WorkspaceStore(jdbi);
+        TrinoStatementBridge bridge = new TrinoStatementBridge(
+                upUrl, Set.of("127.0.0.1"), http, jdbi, 500, 300, temp.resolve("spills"));
+        engStore = new EngineeringStore(jdbi);
+        AirflowClient airflow = new AirflowClient(new WorkspaceConfig.AirflowConfig(upUrl, "af", "af", "shared", upUrl), http);
+        EngineeringService engService = new EngineeringService(engStore, store, auth, bridge, airflow, null, null, "");
+        principalStore = new PrincipalStore(jdbi);
+        approvalStore = new ApprovalStore(jdbi);
+        GovernanceConfig govCfg = new GovernanceConfig(
+                true, true, 2L, true, 24, Set.of("sandbox", "tmp"), "", OA_SECRET);
+        approvalService = new ApprovalService(
+                principalStore, approvalStore, store, engStore, engService,
+                auth, bridge, null, http, govCfg, "https://idp.corp.internal");
+        engService.setGovernance(approvalService, principalStore);
+
+        SecurityGuards guards = new SecurityGuards(false, 1000, false, null, null);
+        app = WorkspaceApp.createServer(
+                auth, store, bridge, console, null, jdbi, null,
+                upUrl, "", List.of(
+                        new EngineeringRoutes(auth, engStore, engService)::register,
+                        new GovernanceRoutes(auth, principalStore, approvalStore, approvalService, console, "https://idp.corp.internal")::register),
+                null, guards, new ResourceAclService(jdbi), null, null,
+                principalStore, approvalService, "https://idp.corp.internal",
+                cfg -> {});
+        app.start(0);
+        baseUrl = "http://127.0.0.1:" + app.port();
+
+        aliceCookie = loginCookie("alice");
+        leadCookie = loginCookie("lead");
+        otherTenantCookie = loginCookie("bob_other");
+    }
+
+    @AfterEach
+    void teardown()
+    {
+        if (gitReleases != null) gitReleases.close();
+        if (app != null) app.stop();
+        if (mockUpstream != null) mockUpstream.stop(0);
+        if (redis != null) {
+            redis.close();
+            redis = null;
+        }
+        if (jdbi != null && schema != null) {
+            jdbi.useHandle(h -> h.execute("DROP SCHEMA IF EXISTS " + schema + " CASCADE"));
+        }
+    }
+
+    @Test
+    void principalsSyncFromEnterpriseAndSupportServicePrincipalHandover()
+            throws Exception
+    {
+        HttpResponse<String> listResp = get("/ws/api/v1/principals", leadCookie);
+        assertEquals(200, listResp.statusCode());
+        JsonNode list = WorkspaceJson.tryParse(listResp.body()).path("principals");
+        // Includes alice & lead (auto-upserted on login) + sa-sales-etl (synced from Console)
+        boolean foundUser = false;
+        boolean foundSyncedSp = false;
+        String alicePid = null;
+        String spId = null;
+        for (JsonNode p : list) {
+            if ("USER".equals(p.path("kind").asText()) && "alice".equals(p.path("account").asText())) {
+                foundUser = true;
+                alicePid = p.path("id").asText();
+                assertEquals("https://idp.corp.internal", p.path("oauthIssuer").asText());
+            }
+            if ("SERVICE_PRINCIPAL".equals(p.path("kind").asText()) && "sa-sales-etl".equals(p.path("account").asText())) {
+                foundSyncedSp = true;
+                spId = p.path("id").asText();
+            }
+        }
+        assertTrue(foundUser && foundSyncedSp, "Expected enterprise USER and Console-synced SERVICE_PRINCIPAL");
+
+        // Owner handover to alice
+        HttpResponse<String> transfer = put("/ws/api/v1/principals/" + spId + "/owner", leadCookie,
+                Map.of("ownerPrincipalId", alicePid));
+        assertEquals(200, transfer.statusCode());
+        assertEquals(alicePid, WorkspaceJson.tryParse(transfer.body()).path("ownerPrincipalId").asText());
+
+        // Cross-tenant isolation: finance user cannot touch sales principal
+        HttpResponse<String> cross = put("/ws/api/v1/principals/" + spId + "/status", otherTenantCookie,
+                Map.of("status", "SUSPENDED"));
+        assertEquals(403, cross.statusCode());
+    }
+
+    @Test
+    void icebergDdlApprovalEnforcesGateSodAntiTamperAndSingleExecution()
+            throws Exception
+    {
+        // 1. Production Iceberg ALTER TABLE blocked in direct statement submission
+        String icebergSql = "ALTER TABLE lake.sales.orders SET PROPERTIES partitioning = ARRAY['day(created_at)'], format_version = 2";
+        HttpResponse<String> blocked = post("/ws/api/v1/statements", aliceCookie,
+                Map.of("cid", "10", "catalog", "lake", "schema", "sales", "sql", icebergSql, "readOnly", false));
+        assertEquals(403, blocked.statusCode());
+        assertEquals("DDL_APPROVAL_REQUIRED", WorkspaceJson.tryParse(blocked.body()).path("code").asText());
+
+        // 2. Sandbox CREATE TABLE bypasses approval gate
+        HttpResponse<String> sandboxOk = post("/ws/api/v1/statements", aliceCookie,
+                Map.of("cid", "10", "catalog", "lake", "schema", "sandbox_alice", "sql", "CREATE TABLE sandbox_alice.t1 (id bigint)", "readOnly", false));
+        assertEquals(202, sandboxOk.statusCode());
+
+        // 3. Submit TABLE_DDL approval
+        HttpResponse<String> sub = post("/ws/api/v1/approvals", aliceCookie, Map.of(
+                "kind", "TABLE_DDL",
+                "reason", "演进 Iceberg 分区字段",
+                "payload", Map.of("engine", "TRINO", "cid", "10", "catalog", "lake", "schema", "sales", "sql", icebergSql)));
+        assertEquals(201, sub.statusCode());
+        String aprId = WorkspaceJson.tryParse(sub.body()).path("id").asText();
+        assertEquals("HIGH", WorkspaceJson.tryParse(sub.body()).path("riskLevel").asText());
+
+        // 4. Separation of Duties: lead submits own DDL and cannot self-approve
+        HttpResponse<String> leadSelf = post("/ws/api/v1/approvals", leadCookie, Map.of(
+                "kind", "TABLE_DDL",
+                "reason", "自提测试",
+                "payload", Map.of("engine", "TRINO", "cid", "10", "catalog", "lake", "schema", "sales", "sql", "DROP TABLE lake.sales.old_tmp")));
+        String selfId = WorkspaceJson.tryParse(leadSelf.body()).path("id").asText();
+        HttpResponse<String> selfApprove = post("/ws/api/v1/approvals/" + selfId + "/approve", leadCookie, Map.of("comment", "ok"));
+        assertEquals(403, selfApprove.statusCode());
+        assertEquals("SELF_APPROVAL_DENIED", WorkspaceJson.tryParse(selfApprove.body()).path("code").asText());
+
+        // 5. Lead approves alice's Iceberg DDL and alice executes
+        HttpResponse<String> approved = post("/ws/api/v1/approvals/" + aprId + "/approve", leadCookie, Map.of("comment", "同意演进"));
+        assertEquals(200, approved.statusCode());
+        assertEquals("APPROVED", WorkspaceJson.tryParse(approved.body()).path("status").asText());
+
+        executedSqls.clear();
+        HttpResponse<String> exec = post("/ws/api/v1/approvals/" + aprId + "/execute", aliceCookie, Map.of());
+        assertEquals(200, exec.statusCode());
+        assertEquals("EXECUTED", WorkspaceJson.tryParse(exec.body()).path("status").asText());
+        assertTrue(executedSqls.stream().anyMatch(s -> s.contains("SET PROPERTIES partitioning")));
+
+        // 6. Replay blocked (409)
+        HttpResponse<String> replay = post("/ws/api/v1/approvals/" + aprId + "/execute", aliceCookie, Map.of());
+        assertEquals(409, replay.statusCode());
+        assertEquals("APPROVAL_ALREADY_USED", WorkspaceJson.tryParse(replay.body()).path("code").asText());
+
+        // 7. Audit row carries principal_id, oauth_sub, approval_id
+        HttpResponse<String> audit = get("/ws/api/v1/audit?limit=20", leadCookie);
+        JsonNode logs = WorkspaceJson.tryParse(audit.body()).path("logs");
+        boolean foundExecAudit = false;
+        for (JsonNode row : logs) {
+            if ("APPROVAL_EXECUTE".equals(row.path("action").asText()) && aprId.equals(row.path("approvalId").asText())) {
+                foundExecAudit = true;
+                assertFalse(row.path("principalId").asText("").isBlank());
+                assertEquals("alice", row.path("oauthSub").asText());
+            }
+        }
+        assertTrue(foundExecAudit, "Audit trail must record principalId, oauthSub, and approvalId");
+    }
+
+    @Test
+    void fileIngestionExportThresholdEtlReleaseAndOaCallbackWorkEndToEnd()
+            throws Exception
+    {
+        // --- A. Real Small-File DATA_INGESTION ---
+        HttpResponse<String> ingSub = post("/ws/api/v1/approvals", aliceCookie, Map.of(
+                "kind", "DATA_INGESTION",
+                "reason", "导入月度渠道维表",
+                "payload", Map.of(
+                        "mode", "FILE_UPLOAD",
+                        "fileName", "channels.csv",
+                        "targetEngine", "TRINO",
+                        "targetCid", "10",
+                        "targetCatalog", "lake",
+                        "targetSchema", "sales",
+                        "targetTable", "dim_channel",
+                        "writeMode", "CREATE",
+                        "columns", List.of(Map.of("name", "id", "type", "BIGINT"), Map.of("name", "name", "type", "VARCHAR")),
+                        "rows", List.of(List.of("1", "线上"), List.of("2", "线下"), List.of("3", "O'Brien")))));
+        assertEquals(201, ingSub.statusCode());
+        String ingAprId = WorkspaceJson.tryParse(ingSub.body()).path("id").asText();
+
+        // Approve via HMAC-signed Enterprise OA webhook callback!
+        String cbBody = WorkspaceJson.write(Map.of(
+                "approvalId", ingAprId, "externalOaId", "OA-2026-001", "decision", "APPROVE",
+                "approverAccount", "oa-director", "comment", "OA 已批"));
+        HttpResponse<String> badSig = postRaw("/ws/api/v1/approvals/oa-callback", cbBody, "sha256=deadbeef");
+        assertEquals(401, badSig.statusCode());
+        HttpResponse<String> goodSig = postRaw("/ws/api/v1/approvals/oa-callback", cbBody, "sha256=" + hmac(OA_SECRET, cbBody));
+        assertEquals(200, goodSig.statusCode());
+        assertEquals("APPROVED", WorkspaceJson.tryParse(goodSig.body()).path("status").asText());
+
+        executedSqls.clear();
+        HttpResponse<String> ingExec = post("/ws/api/v1/approvals/" + ingAprId + "/execute", aliceCookie, Map.of());
+        assertEquals(200, ingExec.statusCode());
+        assertEquals(3, WorkspaceJson.tryParse(ingExec.body()).path("result").path("writtenRows").asInt());
+        assertTrue(executedSqls.stream().anyMatch(s -> s.startsWith("CREATE TABLE IF NOT EXISTS lake.sales.dim_channel")));
+        assertTrue(executedSqls.stream().anyMatch(s -> s.contains("INSERT INTO lake.sales.dim_channel") && s.contains("'O''Brien'")));
+
+        // --- B. Tiered DATA_EXPORT (3 rows > freeRowLimit=2) ---
+        HttpResponse<String> stmtResp = post("/ws/api/v1/statements", aliceCookie,
+                Map.of("cid", "10", "catalog", "lake", "schema", "sales", "sql", "SELECT id, val FROM lake.sales.export_rows", "readOnly", true));
+        assertEquals(202, stmtResp.statusCode());
+        String stmtId = WorkspaceJson.tryParse(stmtResp.body()).path("id").asText();
+        // Wait briefly for virtual-thread completion
+        for (int i = 0; i < 30; i++) {
+            JsonNode st = WorkspaceJson.tryParse(get("/ws/api/v1/statements/" + stmtId, aliceCookie).body());
+            if ("SUCCEEDED".equals(st.path("status").asText())) break;
+            Thread.sleep(50);
+        }
+        HttpResponse<String> dlBlocked = get("/ws/api/v1/statements/" + stmtId + "/download?format=csv", aliceCookie);
+        assertEquals(403, dlBlocked.statusCode());
+        assertEquals("EXPORT_APPROVAL_REQUIRED", WorkspaceJson.tryParse(dlBlocked.body()).path("code").asText());
+
+        HttpResponse<String> expSub = post("/ws/api/v1/approvals", aliceCookie, Map.of(
+                "kind", "DATA_EXPORT",
+                "reason", "季度复盘导出",
+                "payload", Map.of("statementId", stmtId, "format", "csv")));
+        assertEquals(201, expSub.statusCode());
+        String expAprId = WorkspaceJson.tryParse(expSub.body()).path("id").asText();
+        assertEquals(200, post("/ws/api/v1/approvals/" + expAprId + "/approve", leadCookie, Map.of("comment", "允许导出")).statusCode());
+
+        // Format mismatch tamper check (requested csv, try downloading json) -> 403 PAYLOAD_MISMATCH
+        HttpResponse<String> dlTamper = get("/ws/api/v1/statements/" + stmtId + "/download?format=json&approvalId=" + expAprId, aliceCookie);
+        assertEquals(403, dlTamper.statusCode());
+        assertEquals("PAYLOAD_MISMATCH", WorkspaceJson.tryParse(dlTamper.body()).path("code").asText());
+
+        // Valid ticket downloads CSV & consumes ticket
+        HttpResponse<String> dlOk = get("/ws/api/v1/statements/" + stmtId + "/download?format=csv&approvalId=" + expAprId, aliceCookie);
+        assertEquals(200, dlOk.statusCode());
+        assertTrue(dlOk.body().contains("id,val"));
+        HttpResponse<String> dlReuse = get("/ws/api/v1/statements/" + stmtId + "/download?format=csv&approvalId=" + expAprId, aliceCookie);
+        assertEquals(409, dlReuse.statusCode());
+
+        // --- C. ETL_RELEASE bound to Console-synced SERVICE_PRINCIPAL ---
+        JsonNode principals = WorkspaceJson.tryParse(get("/ws/api/v1/principals?kind=SERVICE_PRINCIPAL", leadCookie).body()).path("principals");
+        String spId = principals.get(0).path("id").asText();
+
+        HttpResponse<String> jobResp = post("/ws/api/v1/jobs", aliceCookie, Map.of(
+                "name", "每日订单汇总",
+                "scheduleCron", "0 2 * * *",
+                "tasks", List.of(Map.of("name", "t1", "engine", "TRINO", "cid", "10", "catalog", "lake",
+                        "schema", "sales", "readOnly", false, "sql", "INSERT INTO lake.sales.orders_daily SELECT 1"))));
+        assertEquals(201, jobResp.statusCode());
+        String jobId = WorkspaceJson.tryParse(jobResp.body()).path("id").asText();
+
+        // Direct run blocked until approved
+        HttpResponse<String> runBlocked = post("/ws/api/v1/jobs/" + jobId + "/run", aliceCookie, Map.of());
+        assertEquals(403, runBlocked.statusCode());
+        assertEquals("ETL_APPROVAL_REQUIRED", WorkspaceJson.tryParse(runBlocked.body()).path("code").asText());
+
+        // Submit ETL_RELEASE -> approve -> execute -> run succeeds with servicePrincipalClientId in Airflow conf
+        HttpResponse<String> etlSub = post("/ws/api/v1/approvals", aliceCookie, Map.of(
+                "kind", "ETL_RELEASE",
+                "reason", "首次生产上线",
+                "payload", Map.of("jobId", jobId, "servicePrincipalId", spId)));
+        assertEquals(201, etlSub.statusCode());
+        String etlAprId = WorkspaceJson.tryParse(etlSub.body()).path("id").asText();
+        assertEquals(200, post("/ws/api/v1/approvals/" + etlAprId + "/approve", leadCookie, Map.of("comment", "准予上线")).statusCode());
+        assertEquals(200, post("/ws/api/v1/approvals/" + etlAprId + "/execute", aliceCookie, Map.of()).statusCode());
+
+        tableChecks.clear();
+        HttpResponse<String> runOk = post("/ws/api/v1/jobs/" + jobId + "/run", aliceCookie, Map.of());
+        assertEquals(200, runOk.statusCode());
+        assertEquals("SUCCEEDED", WorkspaceJson.tryParse(runOk.body()).path("status").asText());
+        assertTrue(tableChecks.isEmpty(), tableChecks::toString);
+        assertFalse(airflowConfs.isEmpty());
+        assertEquals("sa-sales-etl", airflowConfs.getLast().path("servicePrincipalClientId").asText());
+
+        // Editing job SQL invalidates approval automatically
+        assertEquals(200, put("/ws/api/v1/jobs/" + jobId, aliceCookie, Map.of(
+                "tasks", List.of(Map.of("name", "t1", "engine", "TRINO", "cid", "10", "catalog", "lake",
+                        "schema", "sales", "readOnly", false, "sql", "INSERT INTO lake.sales.orders_daily SELECT 2")))).statusCode());
+        HttpResponse<String> runAfterEdit = post("/ws/api/v1/jobs/" + jobId + "/run", aliceCookie, Map.of());
+        assertEquals(403, runAfterEdit.statusCode());
+        assertEquals("ETL_APPROVAL_REQUIRED", WorkspaceJson.tryParse(runAfterEdit.body()).path("code").asText());
+        assertNotNull(runAfterEdit.body());
+    }
+
+    @Test
+    void sandboxRunsCheckPersonalTableAccessBeforeEachAirflowSubmission()
+            throws Exception
+    {
+        String sql = "INSERT INTO lake.sandbox_alice.daily SELECT * FROM lake.sales.orders";
+        HttpResponse<String> job = post("/ws/api/v1/jobs", aliceCookie, Map.of(
+                "name", "订单试跑",
+                "tasks", List.of(Map.of("name", "trial", "engine", "TRINO", "cid", "10", "catalog", "lake",
+                        "schema", "sandbox_alice", "readOnly", false, "sql", sql))));
+        assertEquals(201, job.statusCode(), job.body());
+        String path = "/ws/api/v1/jobs/" + WorkspaceJson.tryParse(job.body()).path("id").asText() + "/run";
+        TableCheck check = new TableCheck("Bearer " + TOKEN_PREFIX + "alice", sql);
+        HttpResponse<String> trial = post(path, aliceCookie, Map.of());
+        assertEquals(200, trial.statusCode(), trial.body());
+        assertEquals(List.of(check), tableChecks);
+        assertEquals(1, airflowConfs.size());
+
+        denyTableAccess = true;
+        HttpResponse<String> denied = post(path, aliceCookie, Map.of());
+        assertEquals(403, denied.statusCode(), denied.body());
+        assertEquals("TABLE_DENIED", WorkspaceJson.tryParse(denied.body()).path("code").asText());
+        assertEquals(List.of(check, check), tableChecks);
+        assertEquals(1, airflowConfs.size());
+    }
+
+    @Test
+    void approvedAirflowReleaseKeepsCheckedQuerySnapshotWhenPersonalTableAccessIsRevoked()
+            throws Exception
+    {
+        String sql = "INSERT INTO lake.sales.orders_daily SELECT id FROM lake.sales.orders";
+        String changedSql = "INSERT INTO lake.sales.orders_daily SELECT id FROM lake.sales.other_orders";
+        HttpResponse<String> query = post("/ws/api/v1/queries", aliceCookie, Map.of(
+                "name", "订单来源", "sql", sql, "engine", "TRINO", "cid", "10", "catalog", "lake", "schema", "sales"));
+        assertEquals(201, query.statusCode(), query.body());
+        String queryId = WorkspaceJson.tryParse(query.body()).path("id").asText();
+        String queryPath = "/ws/api/v1/queries/" + queryId;
+        HttpResponse<String> job = post("/ws/api/v1/jobs", aliceCookie, Map.of(
+                "name", "每日订单快照", "scheduleCron", "0 2 * * *",
+                "tasks", List.of(Map.of("name", "load", "queryId", queryId, "readOnly", false))));
+        assertEquals(201, job.statusCode(), job.body());
+        String jobId = WorkspaceJson.tryParse(job.body()).path("id").asText();
+        String runPath = "/ws/api/v1/jobs/" + jobId + "/run";
+        String spId = WorkspaceJson.tryParse(get("/ws/api/v1/principals?kind=SERVICE_PRINCIPAL", leadCookie).body())
+                .at("/principals/0/id").asText();
+        Map<String, Object> release = Map.of("kind", "ETL_RELEASE", "reason", "每日订单上线",
+                "payload", Map.of("jobId", jobId, "servicePrincipalId", spId));
+
+        // Reading the query and editing the job do not grant the right to release or run it.
+        String runnerCookie = loginCookie("runner");
+        assertEquals(200, put(queryPath + "/acl", aliceCookie, Map.of("entries", List.of(
+                Map.of("granteeId", "runner", "permission", "VIEW")))).statusCode());
+        String jobAcl = "/ws/api/v1/acl/job/" + jobId;
+        assertEquals(200, put(jobAcl, aliceCookie, Map.of("entries", List.of(
+                Map.of("granteeId", "runner", "permission", "EDITOR")))).statusCode());
+        JsonNode editable = WorkspaceJson.tryParse(get("/ws/api/v1/jobs/" + jobId, runnerCookie).body());
+        assertTrue(editable.path("canEdit").asBoolean());
+        assertFalse(editable.path("canRun").asBoolean());
+        HttpResponse<String> forbidden = post("/ws/api/v1/approvals", runnerCookie, release);
+        assertEquals(403, forbidden.statusCode(), forbidden.body());
+        assertTrue(tableChecks.isEmpty(), tableChecks::toString);
+
+        HttpResponse<String> submitted = post("/ws/api/v1/approvals", aliceCookie, release);
+        assertEquals(201, submitted.statusCode(), submitted.body());
+        assertEquals(List.of(new TableCheck("Bearer " + TOKEN_PREFIX + "alice", sql)), tableChecks);
+        JsonNode approval = WorkspaceJson.tryParse(submitted.body());
+        String approvalId = approval.path("id").asText();
+        String digest = approval.path("payloadSha256").asText();
+        assertTrue(digest.matches("[0-9a-f]{64}"));
+        HttpResponse<String> pending = get("/ws/api/v1/approvals?scope=pending", leadCookie);
+        assertEquals(200, pending.statusCode(), pending.body());
+        assertEquals(approvalId, WorkspaceJson.tryParse(pending.body()).at("/approvals/0/id").asText());
+        assertFalse(pending.body().contains(sql));
+        assertEquals(200, post("/ws/api/v1/approvals/" + approvalId + "/approve", leadCookie, Map.of("comment", "准予上线")).statusCode());
+        HttpResponse<String> activated = post("/ws/api/v1/approvals/" + approvalId + "/execute", aliceCookie, Map.of());
+        assertEquals(200, activated.statusCode(), activated.body());
+        assertEquals("EXECUTED", WorkspaceJson.tryParse(activated.body()).path("status").asText());
+        assertTrue(airflowConfs.isEmpty());
+
+        tableChecks.clear();
+        assertEquals(403, post(runPath, runnerCookie, Map.of()).statusCode());
+        assertTrue(airflowConfs.isEmpty());
+        HttpResponse<String> first = post(runPath, aliceCookie, Map.of());
+        assertEquals(200, first.statusCode(), first.body());
+        assertEquals(1, airflowConfs.size());
+        assertTrue(tableChecks.isEmpty(), tableChecks::toString);
+
+        assertEquals(200, put(queryPath, aliceCookie, Map.of("sql", changedSql)).statusCode());
+        assertEquals(200, put(jobAcl, aliceCookie, Map.of("entries", List.of(
+                Map.of("granteeId", "runner", "permission", "EDITOR", "actions", List.of("RUN"))))).statusCode());
+        denyTableAccess = true;
+        HttpResponse<String> retried = post(runPath, runnerCookie, Map.of());
+        assertEquals(200, retried.statusCode(), retried.body());
+        assertEquals("SUCCEEDED", WorkspaceJson.tryParse(retried.body()).path("status").asText());
+        assertTrue(tableChecks.isEmpty(), tableChecks::toString);
+        assertEquals(2, airflowConfs.size());
+        assertEquals("runner", airflowConfs.getLast().path("account").asText());
+        for (JsonNode conf : airflowConfs) {
+            assertEquals(approvalId, conf.path("approvalId").asText());
+            assertEquals(digest, conf.path("payloadSha256").asText());
+            assertEquals(spId, conf.path("servicePrincipalId").asText());
+            assertEquals("sa-sales-etl", conf.path("servicePrincipalClientId").asText());
+            assertEquals(sql, conf.at("/tasks/0/sql").asText());
+            assertEquals("10", conf.at("/tasks/0/cid").asText());
+            assertFalse(conf.has("bearerToken"));
+            assertFalse(conf.has("sessionCookie"));
+            assertFalse(conf.toString().contains(TOKEN_PREFIX));
+            assertFalse(conf.toString().contains(aliceCookie.split("=", 2)[1]));
+            assertFalse(conf.toString().contains(runnerCookie.split("=", 2)[1]));
+        }
+
+        HttpResponse<String> next = post("/ws/api/v1/approvals", aliceCookie, release);
+        assertEquals(403, next.statusCode(), next.body());
+        assertEquals("TABLE_DENIED", WorkspaceJson.tryParse(next.body()).path("code").asText());
+        assertEquals(List.of(new TableCheck("Bearer " + TOKEN_PREFIX + "alice", changedSql)), tableChecks);
+        assertEquals(2, airflowConfs.size());
+    }
+
+    private void enableGitReleases(GitReviewAdapter adapter)
+    {
+        String config = """
+                {"airflowUrl":"%s","repositories":[
+                  {"id":"sales","label":"Sales","tenant":"sales","project":"42","branch":"main","root":"dags",
+                   "bundle":"sales-bundle","runnerDagId":"shared","reviewers":["lead","alice"]}]}
+                """.formatted(upUrl);
+        gitReleases = new GitReleaseService(jdbi, principalStore, approvalStore, engStore, store, http, config, adapter, "mock-airflow");
+        approvalService.enableGitReleases(gitReleases);
+    }
+
+    private String createGitJob(String sql)
+            throws Exception
+    {
+        HttpResponse<String> job = post("/ws/api/v1/jobs", aliceCookie, Map.of(
+                "name", "Git 订单发布", "scheduleCron", "0 2 * * *",
+                "tasks", List.of(Map.of("name", "load", "engine", "TRINO", "cid", "10", "catalog", "lake",
+                        "schema", "sales", "readOnly", false, "sql", sql))));
+        assertEquals(201, job.statusCode(), job.body());
+        return WorkspaceJson.tryParse(job.body()).path("id").asText();
+    }
+
+    private JsonNode submitGitRelease(String jobId, String repositoryId, int expectedStatus)
+            throws Exception
+    {
+        String spId = WorkspaceJson.tryParse(get("/ws/api/v1/principals?kind=SERVICE_PRINCIPAL", leadCookie).body())
+                .at("/principals/0/id").asText();
+        HttpResponse<String> submitted = post("/ws/api/v1/approvals", aliceCookie, Map.of(
+                "kind", "ETL_RELEASE", "reason", "每日订单生产发布",
+                "payload", Map.of("jobId", jobId, "servicePrincipalId", spId,
+                        "repositoryId", repositoryId, "directory", "orders")));
+        assertEquals(expectedStatus, submitted.statusCode(), submitted.body());
+        return WorkspaceJson.tryParse(submitted.body());
+    }
+
+    @Test
+    void missingGitAdapterRejectsReleaseBeforeCreatingApproval()
+            throws Exception
+    {
+        enableGitReleases(null);
+        String jobId = createGitJob("INSERT INTO lake.sales.orders_daily SELECT 1");
+        HttpResponse<String> choices = get("/ws/api/v1/etl/repositories?jobId=" + jobId, aliceCookie);
+        assertEquals(200, choices.statusCode(), choices.body());
+        assertTrue(WorkspaceJson.tryParse(choices.body()).path("enabled").asBoolean());
+        assertFalse(WorkspaceJson.tryParse(choices.body()).path("connected").asBoolean(true));
+        JsonNode error = submitGitRelease(jobId, "sales", 503);
+        assertEquals("GIT_REVIEW_NOT_CONFIGURED", error.path("code").asText());
+        long approvals = jdbi.withHandle(h -> h.createQuery("SELECT count(*) FROM ws_approval").mapTo(Long.class).one());
+        assertEquals(0L, approvals);
+        assertTrue(airflowConfs.isEmpty());
+        assertTrue(tableChecks.isEmpty(), "No Git adapter is installed, so no SQL should be sent for checking");
+    }
+
+    @Test
+    void failedGitCommitDoesNotOpenReviewOrPublishAndRetriesTheSameRequest()
+            throws Exception
+    {
+        GitReleaseUpstream upstream = new GitReleaseUpstream();
+        enableGitReleases(upstream);
+        upstream.failCommit = true;
+        String jobId = createGitJob("INSERT INTO lake.sales.orders_daily SELECT 1");
+        JsonNode failed = submitGitRelease(jobId, "sales", 201);
+        mockUpstream.createContext("/api/v2/dags/", ex -> upstream.airflow(
+                ex, failed.at("/result/dagId").asText(), failed.path("payloadSha256").asText()));
+        assertEquals("SUBMIT_FAILED", failed.at("/result/phase").asText(), failed::toString);
+        assertEquals("GIT_PENDING", failed.path("status").asText());
+        assertEquals(1, upstream.submissions.size());
+        assertFalse(failed.path("result").hasNonNull("reviewUrl"));
+        assertEquals(403, post("/ws/api/v1/jobs/" + jobId + "/run", aliceCookie, Map.of()).statusCode());
+        assertTrue(airflowConfs.isEmpty());
+        assertTrue(upstream.triggers.isEmpty());
+
+        assertEquals(200, put("/ws/api/v1/jobs/" + jobId, aliceCookie, Map.of("scheduleCron", "0 3 * * *")).statusCode());
+        upstream.failCommit = false;
+        assertGitPhase("/ws/api/v1/approvals/" + failed.path("id").asText(), "REVIEWING");
+        assertEquals(2, upstream.submissions.size());
+        assertEquals(upstream.submissions.getFirst(), upstream.submissions.getLast());
+    }
+
+    @Test
+    void gitReleaseRequiresReviewedMergeAndLoadedAirflowBundleBeforeTrigger()
+            throws Exception
+    {
+        GitReleaseUpstream upstream = new GitReleaseUpstream();
+        enableGitReleases(upstream);
+        String sql = "INSERT INTO lake.sales.orders_daily SELECT id FROM lake.sales.orders";
+        String jobId = createGitJob(sql);
+        String runPath = "/ws/api/v1/jobs/" + jobId + "/run";
+        HttpResponse<String> choices = get("/ws/api/v1/etl/repositories?jobId=" + jobId, aliceCookie);
+        assertEquals(200, choices.statusCode(), choices.body());
+        JsonNode repo = WorkspaceJson.tryParse(choices.body()).at("/repositories/0");
+        assertEquals("sales", repo.path("id").asText());
+        assertEquals("dags", repo.path("root").asText());
+        assertEquals("lead", repo.at("/reviewers/0").asText());
+        assertFalse(choices.body().contains("mock-airflow"));
+
+        JsonNode approval = submitGitRelease(jobId, repo.path("id").asText(), 201);
+        assertEquals(List.of(new TableCheck("Bearer " + TOKEN_PREFIX + "alice", sql)), tableChecks);
+        String approvalId = approval.path("id").asText();
+        String approvalPath = "/ws/api/v1/approvals/" + approvalId;
+        String digest = approval.path("payloadSha256").asText();
+        String dagId = approval.at("/result/dagId").asText();
+        String path = "dags/orders/" + dagId + ".py";
+        assertFalse(dagId.isBlank());
+        assertTrue(digest.matches("[0-9a-f]{64}"));
+        assertEquals("REVIEWING", approval.at("/result/phase").asText());
+        assertEquals(path, approval.at("/result/path").asText());
+        assertEquals(upstream.reviewUrl, approval.at("/result/reviewUrl").asText());
+        assertEquals(GitReleaseUpstream.HEAD, approval.at("/result/commitSha").asText());
+        assertEquals(1, upstream.submissions.size());
+        SubmittedDag submitted = upstream.submissions.getFirst();
+        assertEquals("42", submitted.project());
+        assertEquals("main", submitted.targetBranch());
+        assertEquals("uqp/" + approvalId, submitted.branch());
+        assertEquals(path, submitted.path());
+        assertTrue(submitted.content().contains("uqp-sha256:" + digest));
+        assertFalse(submitted.content().contains(TOKEN_PREFIX));
+        // The configured reviewer group includes the requester. Only independent reviewers may be notified.
+        assertEquals("alice", submitted.requester());
+        assertEquals(List.of("lead"), submitted.reviewers());
+
+        mockUpstream.createContext("/api/v2/dags/", ex -> upstream.airflow(ex, dagId, digest));
+        HttpResponse<String> ordinary = post(approvalPath + "/approve", leadCookie, Map.of("comment", "同意"));
+        assertTrue(Set.of(403, 409).contains(ordinary.statusCode()), ordinary.body());
+        assertGitPhase(approvalPath, "REVIEWING");
+        assertEquals(0, upstream.dagReads);
+        assertEquals(403, post(runPath, aliceCookie, Map.of()).statusCode());
+
+        upstream.approver = "alice";
+        JsonNode selfReviewed = assertGitPhase(approvalPath, "REVIEWING");
+        assertEquals("GIT_PENDING", selfReviewed.path("status").asText());
+        assertEquals(0, upstream.dagReads);
+
+        upstream.approver = "lead";
+        assertGitPhase(approvalPath, "WAITING_AIRFLOW");
+        assertTrue(upstream.dagReads > 0);
+        assertEquals(403, post(runPath, aliceCookie, Map.of()).statusCode());
+        assertTrue(upstream.triggers.isEmpty());
+        assertTrue(airflowConfs.isEmpty());
+
+        upstream.loaded = true;
+        JsonNode published = assertGitPhase(approvalPath, "PUBLISHED");
+        assertEquals("EXECUTED", published.path("status").asText());
+        assertEquals("lead", published.path("approverAccount").asText());
+        // Editing the next draft cannot modify what Airflow runs, even when the new SQL would be denied.
+        HttpResponse<String> edit = put("/ws/api/v1/jobs/" + jobId, aliceCookie, Map.of(
+                "tasks", List.of(Map.of("sql", "SELECT 123", "engine", "TRINO", "readOnly", true))));
+        assertEquals(200, edit.statusCode(), edit.body());
+        assertEquals(approvalId, WorkspaceJson.tryParse(edit.body()).path("approvedApprovalId").asText());
+        assertEquals(1, upstream.submissions.size());
+        assertTrue(upstream.triggers.isEmpty());
+        tableChecks.clear();
+        denyTableAccess = true;
+        HttpResponse<String> run = post(runPath, aliceCookie, Map.of());
+        assertEquals(200, run.statusCode(), run.body());
+        JsonNode result = WorkspaceJson.tryParse(run.body());
+        assertEquals("SUCCEEDED", result.path("status").asText(), run.body());
+        assertTrue(tableChecks.isEmpty(), tableChecks::toString);
+        assertTrue(airflowConfs.isEmpty(), "A Git release must not fall back to the v1 runner");
+        assertEquals(1, upstream.triggers.size());
+        JsonNode request = upstream.triggers.getFirst();
+        assertEquals(WorkspaceJson.MAPPER.valueToTree(Map.of(
+                "runId", result.path("id").asText(), "approvalId", approvalId, "payloadSha256", digest)), request.path("conf"));
+        assertFalse(request.toString().contains(sql));
+        assertFalse(request.toString().contains(TOKEN_PREFIX));
+        assertFalse(request.toString().contains(aliceCookie.split("=", 2)[1]));
+        assertTrue(upstream.polled);
+
+        // The scheduler accepted a second run but the caller lost the POST response.
+        upstream.polled = false;
+        upstream.loseResponse = true;
+        HttpResponse<String> delayed = post(runPath, aliceCookie, Map.of());
+        assertEquals(200, delayed.statusCode(), delayed.body());
+        JsonNode pending = WorkspaceJson.tryParse(delayed.body());
+        assertEquals("RUNNING", pending.path("status").asText());
+        assertFalse(upstream.polled);
+        String id = pending.path("id").asText();
+        jdbi.useHandle(h -> h.createUpdate("UPDATE ws_job_run SET started_at=NOW()-INTERVAL '1 minute' WHERE id=:id")
+                .bind("id", id).execute());
+        gitReleases.refresh();
+        gitReleases.refresh();
+        assertTrue(upstream.polled);
+        assertEquals(2, upstream.triggers.size(), "No repeated POST during reconciliation");
+        String state = jdbi.withHandle(h -> h.createQuery("SELECT status FROM ws_job_run WHERE id=:id")
+                .bind("id", id).mapTo(String.class).one());
+        assertEquals("SUCCEEDED", state);
+        assertTrue(tableChecks.isEmpty(), tableChecks::toString);
+    }
+
+    private JsonNode assertGitPhase(String approvalPath, String phase)
+            throws Exception
+    {
+        HttpResponse<String> synced = post(approvalPath + "/sync", aliceCookie, Map.of());
+        assertEquals(200, synced.statusCode(), synced.body());
+        JsonNode approval = WorkspaceJson.tryParse(synced.body());
+        assertEquals(approvalPath, "/ws/api/v1/approvals/" + approval.path("id").asText());
+        assertEquals(phase, approval.at("/result/phase").asText(), synced.body());
+        return approval;
+    }
+
+    private record SubmittedDag(String project, String targetBranch, String branch, String path, String content,
+            List<String> reviewers, String requester) {}
+
+    private final class GitReleaseUpstream implements GitReviewAdapter
+    {
+        private static final String HEAD = "2".repeat(40);
+        private static final String MERGE = "3".repeat(40);
+        private final String reviewUrl = "https://git.example.test/sales/dags/reviews/7";
+        private final List<SubmittedDag> submissions = new CopyOnWriteArrayList<>();
+        private final List<JsonNode> triggers = new CopyOnWriteArrayList<>();
+        private volatile boolean failCommit;
+        private volatile boolean loseResponse;
+        private volatile String approver;
+        private volatile boolean loaded;
+        private volatile int dagReads;
+        private volatile boolean polled;
+
+        @Override
+        public Review submit(String project, String targetBranch, String branch, String path, String content,
+                String title, List<String> reviewers, String requester)
+        {
+            submissions.add(new SubmittedDag(project, targetBranch, branch, path, content, List.copyOf(reviewers), requester));
+            if (failCommit) {
+                throw new WorkspaceApiException(503, "GIT_UNAVAILABLE", "模拟提交失败");
+            }
+            return new Review(HEAD, 7, reviewUrl);
+        }
+
+        @Override
+        public Decision inspect(String project, String targetBranch, String branch, String path, String content,
+                Review review, List<String> reviewers, String requester)
+        {
+            SubmittedDag inspected = new SubmittedDag(project, targetBranch, branch, path, content, reviewers, requester);
+            if (!submissions.getFirst().equals(inspected) || !new Review(HEAD, 7, reviewUrl).equals(review)) {
+                throw new WorkspaceApiException(409, "REVIEW_CHANGED", "审核版本与提交版本不同");
+            }
+            return approver == null ? new Decision("REVIEWING", "", "") : new Decision("MERGED", MERGE, approver);
+        }
+
+        private void airflow(HttpExchange ex, String dagId, String digest)
+                throws IOException
+        {
+            if (!"Bearer mock-airflow".equals(ex.getRequestHeaders().getFirst("Authorization")) ||
+                    ex.getRequestHeaders().containsKey("Cookie")) {
+                reply(ex, 401, "{}");
+                return;
+            }
+            String dag = "/api/v2/dags/" + dagId;
+            String path = ex.getRequestURI().getPath();
+            String method = ex.getRequestMethod();
+            if ("GET".equals(method) && path.equals(dag)) {
+                dagReads++;
+                if (!loaded) {
+                    reply(ex, 404, "{}");
+                    return;
+                }
+                reply(ex, 200, WorkspaceJson.write(Map.of(
+                        "dag_id", dagId, "bundle_name", "sales-bundle", "bundle_version", MERGE,
+                        "is_paused", false, "is_stale", false, "has_import_errors", false,
+                        "tags", List.of(Map.of("name", "uqp-sha256:" + digest, "dag_id", dagId)))));
+                return;
+            }
+            if ("POST".equals(method) && path.equals(dag + "/dagRuns")) {
+                triggers.add(WorkspaceJson.MAPPER.readTree(ex.getRequestBody()));
+                if (loseResponse) {
+                    reply(ex, 503, "{}");
+                    return;
+                }
+            }
+            else if ("GET".equals(method) && !triggers.isEmpty() &&
+                    path.equals(dag + "/dagRuns/" + triggers.getLast().path("dag_run_id").asText())) {
+                polled = true;
+            }
+            else {
+                reply(ex, 404, "{}");
+                return;
+            }
+            reply(ex, 200, WorkspaceJson.write(Map.of(
+                    "dag_id", dagId, "dag_run_id", triggers.getLast().path("dag_run_id").asText(),
+                    "bundle_version", MERGE, "state", polled ? "success" : "queued")));
+        }
+    }
+
+    private String loginCookie(String account)
+            throws Exception
+    {
+        HttpResponse<String> r = post("/ws/api/v1/session", null, Map.of("token", TOKEN_PREFIX + account));
+        assertEquals(200, r.statusCode());
+        return r.headers().firstValue("Set-Cookie").orElseThrow().split(";")[0];
+    }
+
+    private HttpResponse<String> get(String path, String cookie)
+            throws Exception
+    {
+        HttpRequest.Builder b = HttpRequest.newBuilder(URI.create(baseUrl + path)).GET();
+        if (cookie != null) b.header("Cookie", cookie);
+        return http.send(b.build(), HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+    }
+
+    private HttpResponse<String> post(String path, String cookie, Object body)
+            throws Exception
+    {
+        HttpRequest.Builder b = HttpRequest.newBuilder(URI.create(baseUrl + path))
+                .header("Content-Type", "application/json")
+                .POST(HttpRequest.BodyPublishers.ofString(WorkspaceJson.write(body), StandardCharsets.UTF_8));
+        if (cookie != null) b.header("Cookie", cookie);
+        return http.send(b.build(), HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+    }
+
+    private HttpResponse<String> put(String path, String cookie, Object body)
+            throws Exception
+    {
+        HttpRequest.Builder b = HttpRequest.newBuilder(URI.create(baseUrl + path))
+                .header("Content-Type", "application/json")
+                .PUT(HttpRequest.BodyPublishers.ofString(WorkspaceJson.write(body), StandardCharsets.UTF_8));
+        if (cookie != null) b.header("Cookie", cookie);
+        return http.send(b.build(), HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+    }
+
+    private HttpResponse<String> postRaw(String path, String body, String sig)
+            throws Exception
+    {
+        HttpRequest req = HttpRequest.newBuilder(URI.create(baseUrl + path))
+                .header("Content-Type", "application/json")
+                .header("X-Uqp-Signature", sig)
+                .POST(HttpRequest.BodyPublishers.ofString(body, StandardCharsets.UTF_8))
+                .build();
+        return http.send(req, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+    }
+
+    private static String hmac(String secret, String body)
+            throws Exception
+    {
+        Mac mac = Mac.getInstance("HmacSHA256");
+        mac.init(new SecretKeySpec(secret.getBytes(StandardCharsets.UTF_8), "HmacSHA256"));
+        return HexFormat.of().formatHex(mac.doFinal(body.getBytes(StandardCharsets.UTF_8)));
+    }
+
+    private static void reply(HttpExchange ex, int status, String body)
+            throws IOException
+    {
+        byte[] bytes = body.getBytes(StandardCharsets.UTF_8);
+        ex.getResponseHeaders().add("Content-Type", "application/json");
+        ex.sendResponseHeaders(status, bytes.length);
+        ex.getResponseBody().write(bytes);
+        ex.close();
+    }
+}

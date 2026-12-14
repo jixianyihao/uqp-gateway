@@ -19,6 +19,7 @@ export const VALID_ROUTES: ReadonlySet<RouteId> = new Set<RouteId>([
   'sql-warehouses',
   'runs',
   'data-ingestion',
+  'approvals',
   'playground',
   'agents',
   'ai-gateway',

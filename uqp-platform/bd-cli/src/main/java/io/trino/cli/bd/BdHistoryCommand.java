@@ -265,7 +265,7 @@ public class BdHistoryCommand
             if (from.isPresent() && (cid.isPresent() || catalog.isPresent() || schema.isPresent())) {
                 throw new ParameterException(spec.commandLine(), "--from 会带上历史记录的数据源、catalog 和 schema，不能再指定这些选项");
             }
-            if (cid.isPresent() && catalog.isPresent()) {
+            if (!remote && cid.isPresent() && catalog.isPresent()) {
                 throw new ParameterException(spec.commandLine(), "--cid 与 --catalog 不能同时使用");
             }
             BdHistoryStore.SavedQuery query = new BdHistoryStore.SavedQuery();
@@ -360,6 +360,7 @@ public class BdHistoryCommand
             BdHistoryStore.SavedQuery query;
             boolean remote = target.remote(spec);
             if (remote) {
+                BdCli.rejectWorkspaceTargetOverrides(spec, queryOptions);
                 try (BdWorkspaceClient client = new BdWorkspaceClient(queryOptions)) {
                     query = client.latest(name);
                 }

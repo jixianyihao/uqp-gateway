@@ -70,7 +70,7 @@ export const ParametersPanel: React.FC<{ tab: EditorTab | null }> = ({ tab }) =>
           compact
           icon="sliders"
           title="暂无查询参数"
-          description="在 SQL 中使用 :参数名 或 {{参数名}} 占位符后，参数会自动出现在此处。"
+          description="在 SQL 中使用 ${参数名}（文本用 '${参数名}'，兼容 :参数名 / {{参数名}}）后，参数会自动出现在此处。"
         />
       ) : (
         <>
@@ -81,7 +81,7 @@ export const ParametersPanel: React.FC<{ tab: EditorTab | null }> = ({ tab }) =>
             <div className="db-param-row" key={row.detected ? `detected-${row.name}` : `manual-${index}`}>
               {row.detected ? (
                 <span className="truncate" title={row.name} style={{ fontFamily: 'var(--db-mono)', fontSize: 12 }}>
-                  :{row.name}
+                  {`\${${row.name}}`}
                 </span>
               ) : (
                 <Input

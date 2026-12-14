@@ -20,10 +20,9 @@ from pathlib import Path
 IMAGES = {
     "uqp-gateway": ["/usr/lib/trino-gateway/gateway-ha.jar",
                     "/usr/lib/trino-gateway/plugins/uqp-gateway-plugin-23-SNAPSHOT.jar"],
-    "uqp-adapter": ["/app/uqp-adapter.jar"],
     "uqp-console": ["/app/uqp-console.jar"],
+    "uqp-workspace": ["/app/uqp-workspace.jar"],
     "uqp-usage-meter": ["/app/uqp-usage-meter.jar"],
-    "uqp-sql-parser": ["/app/app.py"],
 }
 PLATFORM = "linux/amd64"
 CLI_BUILD = """set -e
@@ -39,7 +38,7 @@ grep -q -- --access-token /tmp/cli-help
 grep -q -- --agent /tmp/cli-help
 """
 STOCK_BUILD_SCRIPT = "uqp-platform/deploy/k8s-local/scripts/build.sh"
-STOCK_BUILD_COMPONENTS = "gateway,adapter,console,meter,parser"
+STOCK_BUILD_COMPONENTS = "gateway,console,workspace,meter"
 
 
 def run(args, *, capture=False, **kwargs):
@@ -77,7 +76,7 @@ def archive_images(path, refs):
         manifests = [row["digest"] for row in index["manifests"]]
         archive_refs = [ref for row in entries for ref in row.get("RepoTags", [])]
         if sorted(archive_refs) != sorted(refs) or len(manifests) != len(refs):
-            raise ValueError("Image archive does not contain the expected five tagged images")
+            raise ValueError("Image archive does not contain the expected tagged images")
         selected = {}
         for digest in manifests:
             algo, key = digest.split(":", 1)

@@ -167,7 +167,7 @@ export const ServingPage: React.FC = () => {
           <EmptyState
             icon="nav-serving"
             title="暂无在线推理端点"
-            description="注册推理服务 HTTP/HTTPS 地址并绑定模型版本，即可在此在线发送 JSON Payload 实时测试并记录延迟与审计日志。"
+            description="注册推理服务 HTTP/HTTPS 地址并绑定模型版本，即可在此在线发送 JSON 请求体实时测试并记录延迟与审计日志。"
             actions={
               <Button variant="primary" icon="plus" onClick={() => setCreateOpen(true)}>
                 新建推理端点
@@ -293,7 +293,7 @@ export const ServingPage: React.FC = () => {
             <div className="muted" style={{ fontSize: 12 }}>
               目标地址：<code>{testTarget.targetUrl}</code>
             </div>
-            <Field label="请求 JSON Payload">
+            <Field label="请求报文（JSON）">
               <Textarea value={payloadText} style={{ fontFamily: 'var(--db-mono)', minHeight: 110 }} onChange={(e) => setPayloadText(e.target.value)} />
             </Field>
             <div className="row" style={{ justifyContent: 'flex-end' }}>

@@ -127,4 +127,22 @@ class TableAuthorizerTest
             assertThrows(IOException.class, () -> auth.authorize("alice", List.of(SOURCE)));
         }
     }
+
+    @Test
+    void cachesNegativeGrantsAndSupportsExplicitInvalidation()
+            throws IOException
+    {
+        Access missing = new Access("lake", "a.b", "unlisted", false);
+        assertFalse(auth.authorize("alice", List.of(missing)).getFirst().allowed());
+        assertFalse(auth.authorize("alice", List.of(missing)).getFirst().allowed());
+        assertEquals(1, grantCalls.get(), "missing table grant should be negative-cached");
+
+        auth.invalidateTable("lake", "a.b", "unlisted");
+        assertFalse(auth.authorize("alice", List.of(missing)).getFirst().allowed());
+        assertEquals(2, grantCalls.get(), "invalidated table should trigger re-fetch");
+
+        auth.invalidateAccount("alice");
+        alice = "{\"roles\":[]}";
+        assertFalse(auth.authorize("alice", List.of(SOURCE)).getFirst().allowed());
+    }
 }

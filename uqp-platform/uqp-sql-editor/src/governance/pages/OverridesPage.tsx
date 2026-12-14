@@ -46,7 +46,7 @@ import {
   overrideAudience,
 } from '../lib/format';
 import { crumbsFor } from '../lib/nav';
-import { enc, query } from '../lib/url';
+import { enc, hashFor, query } from '../lib/url';
 import {
   confirmAction,
   effect,
@@ -1060,7 +1060,7 @@ export default function OverridesPage(): React.ReactElement {
       actions={
         <>
           {!platformAdmin ? (
-            <a className="btn btn-text" href="#/changes?tab=changes">
+            <a className="btn btn-text" href={hashFor('changes', { tab: 'changes' })}>
               变更记录
             </a>
           ) : null}

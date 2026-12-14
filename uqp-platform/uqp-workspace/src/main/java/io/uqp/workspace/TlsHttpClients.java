@@ -42,6 +42,19 @@ public final class TlsHttpClients
     public static SSLContext buildSslContext(Path caCertFile)
     {
         try {
+            X509TrustManager combined = combinedTrustManager(caCertFile);
+            SSLContext ctx = SSLContext.getInstance("TLS");
+            ctx.init(null, new TrustManager[] {combined}, null);
+            return ctx;
+        }
+        catch (GeneralSecurityException e) {
+            throw new IllegalStateException("Failed to initialize TLS context with CA " + caCertFile, e);
+        }
+    }
+
+    public static X509TrustManager combinedTrustManager(Path caCertFile)
+    {
+        try {
             TrustManagerFactory defaultTmf = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm());
             defaultTmf.init((KeyStore) null);
             X509TrustManager jvmTm = findX509(defaultTmf.getTrustManagers());
@@ -58,7 +71,7 @@ public final class TlsHttpClients
             customTmf.init(customStore);
             X509TrustManager customTm = findX509(customTmf.getTrustManagers());
 
-            X509TrustManager combined = new X509TrustManager()
+            return new X509TrustManager()
             {
                 @Override
                 public void checkClientTrusted(X509Certificate[] chain, String authType)
@@ -68,7 +81,13 @@ public final class TlsHttpClients
                         customTm.checkClientTrusted(chain, authType);
                     }
                     catch (CertificateException e) {
-                        jvmTm.checkClientTrusted(chain, authType);
+                        try {
+                            jvmTm.checkClientTrusted(chain, authType);
+                        }
+                        catch (CertificateException jvmEx) {
+                            jvmEx.addSuppressed(e);
+                            throw jvmEx;
+                        }
                     }
                 }
 
@@ -80,7 +99,13 @@ public final class TlsHttpClients
                         customTm.checkServerTrusted(chain, authType);
                     }
                     catch (CertificateException e) {
-                        jvmTm.checkServerTrusted(chain, authType);
+                        try {
+                            jvmTm.checkServerTrusted(chain, authType);
+                        }
+                        catch (CertificateException jvmEx) {
+                            jvmEx.addSuppressed(e);
+                            throw jvmEx;
+                        }
                     }
                 }
 
@@ -93,12 +118,9 @@ public final class TlsHttpClients
                     return all.toArray(X509Certificate[]::new);
                 }
             };
-            SSLContext ctx = SSLContext.getInstance("TLS");
-            ctx.init(null, new TrustManager[] {combined}, null);
-            return ctx;
         }
         catch (GeneralSecurityException | IOException e) {
-            throw new IllegalStateException("Failed to initialize TLS context with CA " + caCertFile, e);
+            throw new IllegalStateException("Failed to initialize trust manager with CA " + caCertFile, e);
         }
     }
 

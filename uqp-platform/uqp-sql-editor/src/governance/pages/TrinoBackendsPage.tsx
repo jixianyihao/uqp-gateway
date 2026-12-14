@@ -17,7 +17,7 @@ import {
 } from '../components/Primitives';
 import { MoreMenu } from '../components/Tip';
 import { crumbsFor } from '../lib/nav';
-import { enc } from '../lib/url';
+import { enc, hashFor } from '../lib/url';
 import { confirmAction, effect, openPanel, toast, type SheetContext } from '../store/appStore';
 
 const NAME_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
@@ -405,7 +405,7 @@ const TrinoBackendsPage: React.FC<TrinoBackendsPageProps> = ({ embedded = false,
       items.push({
         level: 'error',
         text: `资源组 ${unset.join('、')} 没选 Trino 路由组，Trino 查询会被拒绝`,
-        action: { label: '去资源组', href: '#/resources?tab=groups' },
+        action: { label: '去资源组', href: hashFor('resources', { tab: 'groups' }) },
       });
     }
     if (data.backends.length) {

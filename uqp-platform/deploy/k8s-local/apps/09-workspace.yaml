@@ -136,7 +136,7 @@ spec:
             - name: UQP_LOGIN_RATE_LIMIT_PER_MIN
               value: "30"
             - name: UQP_OUTBOUND_ALLOWLIST
-              value: ".uqp.svc.cluster.local"
+              value: "uqp-mock-enterprise.uqp.svc.cluster.local,uqp-airflow.uqp.svc.cluster.local,uqp-jupyter.uqp.svc.cluster.local"
             - name: UQP_RESULT_CACHE_TTL_SEC
               value: "60"
             - name: UQP_RETENTION_DAYS
@@ -145,6 +145,18 @@ spec:
               value: "180"
             - name: UQP_PREVIEW_MAX_ROWS
               value: "2000"
+            - name: UQP_GOVERNANCE_REQUIRE_DDL_APPROVAL
+              value: "true"
+            - name: UQP_GOVERNANCE_REQUIRE_ETL_APPROVAL
+              value: "true"
+            - name: UQP_GOVERNANCE_EXPORT_FREE_ROWS
+              value: "1000"
+            - name: UQP_GOVERNANCE_ENFORCE_SOD
+              value: "true"
+            - name: UQP_GOVERNANCE_APPROVAL_TTL_HOURS
+              value: "24"
+            - name: UQP_GOVERNANCE_SANDBOX_SCHEMAS
+              value: "sandbox,tmp,temp,dev"
             - name: UQP_SPILL_DIR
               value: "/tmp/ws-results"
             - name: JAVA_TOOL_OPTIONS

@@ -166,42 +166,132 @@ final class BdSqlText
         return out.toString();
     }
 
-    /** Mirrors Workspace SavedQueryParameters. Local bookmarks keep their legacy template syntax. */
+    /** Mirrors Workspace SavedQueryParameters using a single-pass SQL lexer. Local bookmarks keep their legacy template syntax. */
     static String bindWorkspace(String sql, Map<String, String> values)
     {
         Set<String> used = new HashSet<>();
-        Matcher matches = PLACEHOLDER.matcher(sql);
-        StringBuilder out = new StringBuilder();
-        while (matches.find()) {
-            String name = matches.group(1);
-            String value = values.get(name);
-            if (value == null) {
-                throw new IllegalArgumentException("缺少工作台查询参数 " + name + "，请用 --var 名称=值 提供");
+        StringBuilder out = new StringBuilder(sql.length());
+        int i = 0;
+        int n = sql.length();
+        while (i < n) {
+            char c = sql.charAt(i);
+            if (c == '-' && i + 1 < n && sql.charAt(i + 1) == '-') {
+                int end = i + 2;
+                while (end < n && sql.charAt(end) != '\n' && sql.charAt(end) != '\r') {
+                    end++;
+                }
+                out.append(sql, i, end);
+                i = end;
+                continue;
             }
-            if (value.length() > 1024 || value.chars().anyMatch(Character::isISOControl) || value.contains(";")
-                    || value.contains("--") || value.contains("/*") || value.contains("*/")) {
-                throw new IllegalArgumentException("参数 " + name + " 包含不允许的字符或长度超过 1024");
+            if (c == '/' && i + 1 < n && sql.charAt(i + 1) == '*') {
+                int end = sql.indexOf("*/", i + 2);
+                int stop = end < 0 ? n : end + 2;
+                out.append(sql, i, stop);
+                i = stop;
+                continue;
             }
-            boolean quoted = matches.start() > 0 && matches.end() < sql.length()
-                    && sql.charAt(matches.start() - 1) == '\'' && sql.charAt(matches.end()) == '\'';
-            if (!quoted && !WORKSPACE_NUMBER.matcher(value).matches()) {
-                throw new IllegalArgumentException("参数 " + name + " 只允许数字，文本占位符须单独置于一对单引号内");
+            if (c == '"') {
+                int end = i + 1;
+                while (end < n) {
+                    if (sql.charAt(end) == '"') {
+                        if (end + 1 < n && sql.charAt(end + 1) == '"') {
+                            end += 2;
+                            continue;
+                        }
+                        end++;
+                        break;
+                    }
+                    end++;
+                }
+                String ident = sql.substring(i, end);
+                if (PLACEHOLDER.matcher(ident).find()) {
+                    throw new IllegalArgumentException("双引号标识符内不允许使用参数占位符");
+                }
+                out.append(ident);
+                i = end;
+                continue;
             }
-            used.add(name);
-            // Keep a signed number separate from surrounding operators, especially a preceding minus.
-            String replacement = quoted ? value.replace("'", "''") : " " + value + " ";
-            matches.appendReplacement(out, Matcher.quoteReplacement(replacement));
-            if (out.length() > MAX_WORKSPACE_SQL_LENGTH) {
-                throw new IllegalArgumentException("替换后的查询过长");
+            if (c == '\'') {
+                int end = i + 1;
+                boolean closed = false;
+                while (end < n) {
+                    if (sql.charAt(end) == '\'') {
+                        if (end + 1 < n && sql.charAt(end + 1) == '\'') {
+                            end += 2;
+                            continue;
+                        }
+                        closed = true;
+                        end++;
+                        break;
+                    }
+                    end++;
+                }
+                String literal = sql.substring(i, end);
+                if (closed) {
+                    String inner = literal.substring(1, literal.length() - 1);
+                    Matcher full = PLACEHOLDER.matcher(inner);
+                    if (full.matches()) {
+                        String name = full.group(1);
+                        String value = readWorkspaceVar(values, name);
+                        used.add(name);
+                        out.append('\'').append(value.replace("'", "''")).append('\'');
+                        if (out.length() > MAX_WORKSPACE_SQL_LENGTH) {
+                            throw new IllegalArgumentException("替换后的查询过长");
+                        }
+                        i = end;
+                        continue;
+                    }
+                    if (PLACEHOLDER.matcher(inner).find()) {
+                        throw new IllegalArgumentException("文本占位符须单独置于一对单引号内，不可与其他字符拼接");
+                    }
+                }
+                out.append(literal);
+                i = end;
+                continue;
             }
+            if (c == '$' && i + 1 < n && sql.charAt(i + 1) == '{') {
+                Matcher m = PLACEHOLDER.matcher(sql);
+                m.region(i, n);
+                if (m.lookingAt()) {
+                    String name = m.group(1);
+                    String value = readWorkspaceVar(values, name);
+                    if (!WORKSPACE_NUMBER.matcher(value).matches()) {
+                        throw new IllegalArgumentException("参数 " + name + " 只允许数字，文本占位符须单独置于一对单引号内");
+                    }
+                    used.add(name);
+                    // Keep a signed number separate from surrounding operators, especially a preceding minus.
+                    out.append(' ').append(value).append(' ');
+                    if (out.length() > MAX_WORKSPACE_SQL_LENGTH) {
+                        throw new IllegalArgumentException("替换后的查询过长");
+                    }
+                    i = m.end();
+                    continue;
+                }
+            }
+            out.append(c);
+            i++;
         }
         if (used.size() != values.size()) {
             throw new IllegalArgumentException("存在查询未使用的 --var 参数");
         }
-        if (matches.appendTail(out).length() > MAX_WORKSPACE_SQL_LENGTH) {
+        if (out.length() > MAX_WORKSPACE_SQL_LENGTH) {
             throw new IllegalArgumentException("替换后的查询过长");
         }
         return out.toString();
+    }
+
+    private static String readWorkspaceVar(Map<String, String> values, String name)
+    {
+        String value = values.get(name);
+        if (value == null) {
+            throw new IllegalArgumentException("缺少工作台查询参数 " + name + "，请用 --var 名称=值 提供");
+        }
+        if (value.length() > 1024 || value.chars().anyMatch(Character::isISOControl) || value.contains(";")
+                || value.contains("--") || value.contains("/*") || value.contains("*/")) {
+            throw new IllegalArgumentException("参数 " + name + " 包含不允许的字符或长度超过 1024");
+        }
+        return value;
     }
 
     private static void validateVariableValue(String name, String value, boolean insideSingleQuotes)

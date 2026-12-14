@@ -460,4 +460,4 @@ E 编号是规格书中的分类。HTTP 状态为工作台接口的参考语义�
 
 ### 8.3  依据与配套材料
 
-[Console 角色矩阵](../concepts.md#8-角色与权限矩阵)、[企业权限接口](../unified-query-gateway-design.md)。配套工作簿支持按权限编号和企业数据角色查阅。
+[Console 角色矩阵](../design.md#22-四类审批流与-console-管理员矩阵)、[企业权限接口](../design.md#permissions)。配套工作簿支持按权限编号和企业数据角色查阅。

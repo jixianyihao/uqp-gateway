@@ -371,7 +371,7 @@ export const NotebooksPage: React.FC = () => {
                           {jpExec.status === 'SUCCEEDED' ? '执行成功' : '执行报错'}
                         </Tag>
                         <span className="muted" style={{ fontSize: 12 }}>
-                          Kernel ID: {jpExec.kernelId} · 耗时 {jpExec.durationMs} ms
+                          内核编号：{jpExec.kernelId} · 耗时 {jpExec.durationMs} ms
                         </span>
                       </div>
                       <pre

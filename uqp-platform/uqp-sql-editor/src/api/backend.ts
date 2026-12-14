@@ -3,16 +3,19 @@ import { httpWorkspaceBackend } from './httpBackend';
 import { mockWorkspaceBackend } from './mockBackend';
 import type { CatalogMeta, WorkspaceBackend } from './WorkspaceBackend';
 
+function isMockAllowed(): boolean {
+  const env = typeof import.meta !== 'undefined' ? (import.meta as { env?: Record<string, unknown> }).env : undefined;
+  return env?.MODE === 'test' || env?.VITE_MOCK_MODE === 'true';
+}
+
 function detectDefaultBackend(): WorkspaceBackend {
-  // 单元测试（Vitest）或显式声明 ?mock=1 / VITE_MOCK_MODE=true 时走本地模拟引擎；
-  // 其余生产及联调场景一律直连真实同源后端 /ws/api/v1/**。
-  const isVitest = typeof import.meta !== 'undefined' && (import.meta as { env?: Record<string, unknown> }).env?.MODE === 'test';
-  const explicitEnvMock =
-    typeof import.meta !== 'undefined' && (import.meta as { env?: Record<string, unknown> }).env?.VITE_MOCK_MODE === 'true';
-  const explicitQueryMock =
-    typeof window !== 'undefined' && new URLSearchParams(window.location.search).get('mock') === '1';
-  if (isVitest || explicitEnvMock || explicitQueryMock) {
-    return mockWorkspaceBackend;
+  // 仅在单元测试（Vitest）或显式构建期启用 VITE_MOCK_MODE=true 时允许使用本地模拟后端；
+  // 生产与联调构建中完全禁止通过 URL ?mock=1 激活模拟模式，一律直连同源真实后端 /ws/api/v1/**。
+  if (isMockAllowed() && mockWorkspaceBackend) {
+    const env = (import.meta as { env?: Record<string, unknown> }).env;
+    if (env?.MODE === 'test' || env?.VITE_MOCK_MODE === 'true') {
+      return mockWorkspaceBackend;
+    }
   }
   return httpWorkspaceBackend;
 }

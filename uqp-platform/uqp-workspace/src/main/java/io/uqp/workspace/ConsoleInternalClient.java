@@ -134,6 +134,32 @@ public final class ConsoleInternalClient
         return root;
     }
 
+    public List<Map<String, Object>> fetchServiceAccounts(String tenant)
+            throws IOException
+    {
+        String qs = "?tenant=" + URLEncoder.encode(tenant, StandardCharsets.UTF_8).replace("+", "%20");
+        HttpResponse<String> resp = get("/internal/v1/workspace/service-accounts" + qs);
+        if (resp.statusCode() != 200) {
+            return List.of();
+        }
+        JsonNode root = WorkspaceJson.tryParse(resp.body());
+        if (root == null || !root.path("serviceAccounts").isArray()) {
+            return List.of();
+        }
+        List<Map<String, Object>> list = new ArrayList<>();
+        for (JsonNode n : root.path("serviceAccounts")) {
+            Map<String, Object> m = new LinkedHashMap<>();
+            m.put("account", n.path("account").asText(""));
+            m.put("ownerId", n.path("ownerId").asText(""));
+            m.put("workload", n.path("workload").asText("ETL"));
+            m.put("status", n.path("status").asText("ACTIVE"));
+            if (!String.valueOf(m.get("account")).isBlank()) {
+                list.add(m);
+            }
+        }
+        return list;
+    }
+
     private HttpResponse<String> get(String pathAndQuery)
             throws IOException
     {

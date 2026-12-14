@@ -10,6 +10,8 @@ import io.uqp.workspace.auth.OidcAuthService;
 import io.uqp.workspace.auth.SecurityGuards;
 import io.uqp.workspace.auth.WorkspaceAuth;
 import io.uqp.workspace.auth.WorkspaceAuth.AuthenticatedUser;
+import io.uqp.workspace.domain.governance.ApprovalService;
+import io.uqp.workspace.domain.governance.PrincipalStore;
 import io.uqp.workspace.gateway.TrinoStatementBridge;
 import io.uqp.workspace.gateway.TrinoStatementBridge.ColumnInfo;
 import io.uqp.workspace.gateway.TrinoStatementBridge.DownloadPayload;
@@ -62,6 +64,9 @@ public final class WorkspaceRoutes
     private final SecurityGuards securityGuards;
     private final ResourceAclService aclService;
     private final RuntimeInfo runtimeInfo;
+    private final PrincipalStore principalStore;
+    private final ApprovalService approvalService;
+    private final String defaultOidcIssuer;
 
     public WorkspaceRoutes(
             WorkspaceAuth auth,
@@ -108,6 +113,26 @@ public final class WorkspaceRoutes
             ResourceAclService aclService,
             RuntimeInfo runtimeInfo)
     {
+        this(auth, store, bridge, consoleClient, gatewayPublicUrl, consolePublicUrl, governanceProxyEnabled,
+                oidcAuth, securityGuards, aclService, runtimeInfo, null, null, "corp-oidc");
+    }
+
+    public WorkspaceRoutes(
+            WorkspaceAuth auth,
+            WorkspaceStore store,
+            TrinoStatementBridge bridge,
+            ConsoleInternalClient consoleClient,
+            String gatewayPublicUrl,
+            String consolePublicUrl,
+            boolean governanceProxyEnabled,
+            OidcAuthService oidcAuth,
+            SecurityGuards securityGuards,
+            ResourceAclService aclService,
+            RuntimeInfo runtimeInfo,
+            PrincipalStore principalStore,
+            ApprovalService approvalService,
+            String defaultOidcIssuer)
+    {
         this.auth = auth;
         this.store = store;
         this.bridge = bridge;
@@ -119,6 +144,9 @@ public final class WorkspaceRoutes
         this.securityGuards = securityGuards;
         this.aclService = aclService;
         this.runtimeInfo = runtimeInfo == null ? RuntimeInfo.DEFAULT : runtimeInfo;
+        this.principalStore = principalStore;
+        this.approvalService = approvalService;
+        this.defaultOidcIssuer = (defaultOidcIssuer == null || defaultOidcIssuer.isBlank()) ? "corp-oidc" : defaultOidcIssuer.trim();
     }
 
     public void register(JavalinDefaultRoutingApi app)
@@ -222,8 +250,24 @@ public final class WorkspaceRoutes
         String state = ctx.queryParam("state");
         OidcAuthService.CallbackOutcome outcome = oidcAuth.handleCallback(code, state);
         AuthenticatedUser user = outcome.user();
+        String pid = null;
+        String sub = user.account();
+        if (principalStore != null) {
+            OidcAuthService.OAuthProfile p = outcome.profile();
+            Map<String, Object> upserted = principalStore.upsertUserPrincipal(
+                    user.tenant(),
+                    p != null ? p.issuer() : defaultOidcIssuer,
+                    p != null ? p.sub() : user.account(),
+                    p != null ? p.clientId() : "",
+                    user.account(),
+                    p != null ? p.displayName() : user.account(),
+                    p != null ? p.email() : "",
+                    user.identity().deptPath());
+            pid = String.valueOf(upserted.get("id"));
+            sub = String.valueOf(upserted.get("oauthSub"));
+        }
         store.audit(user.tenant(), user.account(), "OIDC_LOGIN", "session", user.sid(), clientIp(ctx),
-                Map.of("role", user.identity().role()));
+                Map.of("role", user.identity().role()), pid, sub, null);
         ctx.header("Set-Cookie", auth.setCookieHeader(user.cookie()));
         ctx.redirect(outcome.redirectAfter());
     }
@@ -242,7 +286,17 @@ public final class WorkspaceRoutes
             throw WorkspaceApiException.badRequest("EMPTY_TOKEN", "请粘贴企业 SSO Token 后登录");
         }
         AuthenticatedUser user = auth.loginWithSsoToken(token);
-        store.audit(user.tenant(), user.account(), "LOGIN", "session", user.sid(), clientIp(ctx), Map.of("role", user.identity().role()));
+        String pid = null;
+        String sub = user.account();
+        if (principalStore != null) {
+            Map<String, Object> upserted = principalStore.upsertUserPrincipal(
+                    user.tenant(), defaultOidcIssuer, user.account(), "", user.account(), user.account(), "",
+                    user.identity().deptPath());
+            pid = String.valueOf(upserted.get("id"));
+            sub = String.valueOf(upserted.get("oauthSub"));
+        }
+        store.audit(user.tenant(), user.account(), "LOGIN", "session", user.sid(), clientIp(ctx),
+                Map.of("role", user.identity().role()), pid, sub, null);
         ctx.header("Set-Cookie", auth.setCookieHeader(user.cookie()));
         ctx.status(200).json(sessionPayload(user));
     }
@@ -341,7 +395,17 @@ public final class WorkspaceRoutes
     {
         String cookie = ctx.cookie(WorkspaceAuth.COOKIE_NAME);
         try {
-            auth.verifyCookie(cookie).ifPresent(s -> store.audit("public", s.account(), "LOGOUT", "session", s.sid(), clientIp(ctx), Map.of()));
+            auth.verifyCookie(cookie).ifPresent(s -> {
+                String tenant = "unknown";
+                if (consoleClient != null) {
+                    try {
+                        tenant = consoleClient.fetchIdentity(s.account()).tenant();
+                    }
+                    catch (Exception ignored) {
+                    }
+                }
+                store.audit(tenant, s.account(), "LOGOUT", "session", s.sid(), clientIp(ctx), Map.of());
+            });
         }
         catch (RuntimeException ignored) {
         }
@@ -377,6 +441,12 @@ public final class WorkspaceRoutes
         payload.put("sparkEtlEnabled", runtimeInfo.sparkEtlEnabled());
         payload.put("oidcEnabled", runtimeInfo.oidcEnabled());
         payload.put("allowTokenLogin", runtimeInfo.allowTokenLogin());
+        if (principalStore != null) {
+            payload.put("principal", principalStore.ensureUserPrincipal(user, defaultOidcIssuer));
+        }
+        if (approvalService != null) {
+            payload.put("governance", approvalService.publicConfig());
+        }
         ctx.status(200).json(payload);
     }
 
@@ -466,6 +536,10 @@ public final class WorkspaceRoutes
         String ssoToken = auth.requireUserSsoToken(user);
         JsonNode body = parseBody(ctx);
         String sql = body.path("sql").asText("");
+        JsonNode parameters = body.get("parameters");
+        if (parameters != null && !parameters.isNull() && (!parameters.isObject() || !parameters.isEmpty())) {
+            sql = SavedQueryParameters.bind(sql, parameters);
+        }
         String cid = textOrNull(body, "cid");
         String engine = body.path("engine").asText("TRINO");
         String catalog = body.path("catalog").asText("");
@@ -475,6 +549,9 @@ public final class WorkspaceRoutes
         boolean readOnly = body.path("readOnly").asBoolean(false);
         boolean bypassCache = body.path("bypassCache").asBoolean(false);
         int limit = body.path("limit").asInt(1000);
+        if (!readOnly && approvalService != null) {
+            approvalService.enforceDdlGate(sql, schema);
+        }
 
         ExecutionSession session = bridge.submit(
                 user.tenant(), user.account(), ssoToken, clientIp(ctx), user.identity().dedicatedEndpoint(),
@@ -516,67 +593,93 @@ public final class WorkspaceRoutes
             throw WorkspaceApiException.badRequest("INVALID_FORMAT", "导出格式仅支持 csv、json 或 tsv");
         }
 
+        // Count rows up front so the export approval threshold gate runs BEFORE emitting payload bytes.
+        long totalRows = 0;
+        try (BufferedReader counter = new BufferedReader(new InputStreamReader(new ByteArrayInputStream(spill.jsonlBytes()), StandardCharsets.UTF_8))) {
+            String line;
+            while ((line = counter.readLine()) != null) {
+                if (!line.isBlank()) {
+                    totalRows++;
+                }
+            }
+        }
+        String consumedApprovalId = approvalService != null
+                ? approvalService.enforceAndConsumeExportGate(user, spill.id(), format, totalRows, ctx.queryParam("approvalId"))
+                : null;
+
         List<ColumnInfo> cols = spill.columns();
         StringBuilder out = new StringBuilder();
         long exportedRows = 0;
-
-        if ("csv".equals(format)) {
-            // UTF-8 BOM for Windows Excel Chinese compatibility
-            out.append('\uFEFF');
-            out.append(joinCsv(cols.stream().map(c -> (Object) c.name()).toList())).append("\r\n");
-            try (BufferedReader reader = new BufferedReader(new InputStreamReader(new ByteArrayInputStream(spill.jsonlBytes()), StandardCharsets.UTF_8))) {
-                String line;
-                while ((line = reader.readLine()) != null) {
-                    JsonNode row = WorkspaceJson.tryParse(line);
-                    if (row != null && row.isArray()) {
-                        List<Object> vals = new ArrayList<>();
-                        row.forEach(n -> vals.add(n.isNull() ? null : (n.isTextual() ? n.asText() : n.toString())));
-                        out.append(joinCsv(vals)).append("\r\n");
-                        exportedRows += 1;
-                    }
-                }
-            }
-            ctx.contentType("text/csv; charset=utf-8");
-        }
-        else if ("tsv".equals(format)) {
-            out.append(String.join("\t", cols.stream().map(ColumnInfo::name).toList())).append("\n");
-            try (BufferedReader reader = new BufferedReader(new InputStreamReader(new ByteArrayInputStream(spill.jsonlBytes()), StandardCharsets.UTF_8))) {
-                String line;
-                while ((line = reader.readLine()) != null) {
-                    JsonNode row = WorkspaceJson.tryParse(line);
-                    if (row != null && row.isArray()) {
-                        List<String> vals = new ArrayList<>();
-                        row.forEach(n -> vals.add(n.isNull() ? "" : (n.isTextual() ? n.asText() : n.toString()).replaceAll("[\\t\\r\\n]", " ")));
-                        out.append(String.join("\t", vals)).append("\n");
-                        exportedRows += 1;
-                    }
-                }
-            }
-            ctx.contentType("text/tab-separated-values; charset=utf-8");
-        }
-        else {
-            List<Map<String, Object>> objects = new ArrayList<>();
-            try (BufferedReader reader = new BufferedReader(new InputStreamReader(new ByteArrayInputStream(spill.jsonlBytes()), StandardCharsets.UTF_8))) {
-                String line;
-                while ((line = reader.readLine()) != null) {
-                    JsonNode row = WorkspaceJson.tryParse(line);
-                    if (row != null && row.isArray()) {
-                        Map<String, Object> obj = new LinkedHashMap<>();
-                        for (int i = 0; i < cols.size(); i++) {
-                            JsonNode cell = i < row.size() ? row.get(i) : null;
-                            obj.put(cols.get(i).name(), cell == null || cell.isNull() ? null : WorkspaceJson.MAPPER.convertValue(cell, Object.class));
+        try {
+            if ("csv".equals(format)) {
+                // UTF-8 BOM for Windows Excel Chinese compatibility
+                out.append('\uFEFF');
+                out.append(joinCsv(cols.stream().map(c -> (Object) c.name()).toList())).append("\r\n");
+                try (BufferedReader reader = new BufferedReader(new InputStreamReader(new ByteArrayInputStream(spill.jsonlBytes()), StandardCharsets.UTF_8))) {
+                    String line;
+                    while ((line = reader.readLine()) != null) {
+                        JsonNode row = WorkspaceJson.tryParse(line);
+                        if (row != null && row.isArray()) {
+                            List<Object> vals = new ArrayList<>();
+                            row.forEach(n -> vals.add(n.isNull() ? null : (n.isTextual() ? n.asText() : n.toString())));
+                            out.append(joinCsv(vals)).append("\r\n");
+                            exportedRows += 1;
                         }
-                        objects.add(obj);
-                        exportedRows += 1;
                     }
                 }
+                ctx.contentType("text/csv; charset=utf-8");
             }
-            out.append(WorkspaceJson.write(objects));
-            ctx.contentType("application/json; charset=utf-8");
+            else if ("tsv".equals(format)) {
+                out.append(String.join("\t", cols.stream().map(ColumnInfo::name).toList())).append("\n");
+                try (BufferedReader reader = new BufferedReader(new InputStreamReader(new ByteArrayInputStream(spill.jsonlBytes()), StandardCharsets.UTF_8))) {
+                    String line;
+                    while ((line = reader.readLine()) != null) {
+                        JsonNode row = WorkspaceJson.tryParse(line);
+                        if (row != null && row.isArray()) {
+                            List<String> vals = new ArrayList<>();
+                            row.forEach(n -> vals.add(n.isNull() ? "" : (n.isTextual() ? n.asText() : n.toString()).replaceAll("[\\t\\r\\n]", " ")));
+                            out.append(String.join("\t", vals)).append("\n");
+                            exportedRows += 1;
+                        }
+                    }
+                }
+                ctx.contentType("text/tab-separated-values; charset=utf-8");
+            }
+            else {
+                List<Map<String, Object>> objects = new ArrayList<>();
+                try (BufferedReader reader = new BufferedReader(new InputStreamReader(new ByteArrayInputStream(spill.jsonlBytes()), StandardCharsets.UTF_8))) {
+                    String line;
+                    while ((line = reader.readLine()) != null) {
+                        JsonNode row = WorkspaceJson.tryParse(line);
+                        if (row != null && row.isArray()) {
+                            Map<String, Object> obj = new LinkedHashMap<>();
+                            for (int i = 0; i < cols.size(); i++) {
+                                JsonNode cell = i < row.size() ? row.get(i) : null;
+                                obj.put(cols.get(i).name(), cell == null || cell.isNull() ? null : WorkspaceJson.MAPPER.convertValue(cell, Object.class));
+                            }
+                            objects.add(obj);
+                            exportedRows += 1;
+                        }
+                    }
+                }
+                out.append(WorkspaceJson.write(objects));
+                ctx.contentType("application/json; charset=utf-8");
+            }
+            if (approvalService != null && consumedApprovalId != null) {
+                approvalService.finishExportApproval(user.tenant(), consumedApprovalId, true, exportedRows, format, null);
+            }
+        }
+        catch (IOException | RuntimeException e) {
+            if (approvalService != null && consumedApprovalId != null) {
+                approvalService.finishExportApproval(user.tenant(), consumedApprovalId, false, exportedRows, format, e.getMessage());
+            }
+            throw e;
         }
 
+        String pid = principalStore == null ? null : principalStore.findPrincipalIdForAccount(user.tenant(), user.account());
         store.audit(user.tenant(), user.account(), "EXPORT_RESULT", "statement", spill.id(), clientIp(ctx),
-                Map.of("format", format, "exportedRows", exportedRows, "cid", spill.cid() == null ? "" : spill.cid()));
+                Map.of("format", format, "exportedRows", exportedRows, "cid", spill.cid() == null ? "" : spill.cid()),
+                pid, user.account(), consumedApprovalId);
         ctx.header("Content-Disposition", "attachment; filename=\"uqp-" + spill.id() + "." + format + "\"");
         ctx.header("Cache-Control", "no-store");
         ctx.status(200).result(out.toString().getBytes(StandardCharsets.UTF_8));
@@ -904,10 +1007,9 @@ public final class WorkspaceRoutes
         }
     }
 
-    private static String clientIp(Context ctx)
+    private String clientIp(Context ctx)
     {
-        String xri = ctx.header("X-Real-IP");
-        return (xri != null && !xri.isBlank()) ? xri.trim() : ctx.ip();
+        return securityGuards != null ? securityGuards.resolveClientIp(ctx) : ctx.ip();
     }
 
     private static String joinCsv(List<Object> cells)

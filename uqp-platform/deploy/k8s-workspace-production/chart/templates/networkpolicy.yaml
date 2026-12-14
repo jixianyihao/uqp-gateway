@@ -1,5 +1,6 @@
 {{- $np := .Values.networkPolicy | default dict -}}
 {{- if ne $np.enabled false }}
+{{- $egressEnabled := ne $np.egressEnabled false -}}
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -15,6 +16,9 @@ spec:
       app: uqp-workspace
   policyTypes:
     - Ingress
+    {{- if $egressEnabled }}
+    - Egress
+    {{- end }}
   ingress:
     - ports:
         - port: 8443
@@ -30,4 +34,37 @@ spec:
             matchLabels:
 {{ toYaml . | indent 14 }}
         {{- end }}
+  {{- if $egressEnabled }}
+  egress:
+    # CoreDNS / cluster DNS resolution
+    - ports:
+        - port: 53
+          protocol: UDP
+        - port: 53
+          protocol: TCP
+    # Strictly scoped upstream ports: HTTPS/ControlPlane/Gateway/OIDC/S3 (443, 8443), PostgreSQL (5432),
+    # Redis/Sentinel (6379, 26379), Spark Connect (15002), Airflow/Jupyter/AuthZ (8080, 8888, 9000)
+    - ports:
+        - port: 443
+          protocol: TCP
+        - port: 8443
+          protocol: TCP
+        - port: 5432
+          protocol: TCP
+        - port: 6379
+          protocol: TCP
+        - port: 26379
+          protocol: TCP
+        - port: 15002
+          protocol: TCP
+        - port: 8080
+          protocol: TCP
+        - port: 8888
+          protocol: TCP
+        - port: 9000
+          protocol: TCP
+    {{- range $rule := ($np.egressRules | default (list)) }}
+    - {{ toYaml $rule | nindent 6 }}
+    {{- end }}
+  {{- end }}
 {{- end }}

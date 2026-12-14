@@ -77,7 +77,7 @@
       {{- $_ = set $obj.spec "replicas" (index $.Values.replicas $name) -}}
       {{- $pod := $obj.spec.template.spec -}}
       {{- $container := first $pod.containers -}}
-      {{- include "uqp.configurePodEnvironment" (dict "pod" $pod "values" $.Values "redisCa" $core.redisCa "jvmOptions" (index ($.Values.jvmOptions | default dict) $name)) -}}
+      {{- include "uqp.configurePodEnvironment" (dict "pod" $pod "name" $name "values" $.Values "redisCa" $core.redisCa "jvmOptions" (index ($.Values.jvmOptions | default dict) $name)) -}}
       {{- $_ = set $container "image" (include "uqp.image" (index $.Values.images $container.image)) -}}
       {{- with index $.Values.resources $name -}}
         {{- $_ = set $container "resources" (mergeOverwrite (deepCopy $container.resources) .) -}}
@@ -91,6 +91,13 @@
         {{- range . -}}{{- $refs = append $refs (dict "name" .) -}}{{- end -}}
         {{- $_ = set $pod "imagePullSecrets" $refs -}}
       {{- end -}}
+    {{- else if and (eq $obj.kind "NetworkPolicy") ($.Values.networkPolicyEgress | default dict).enabled -}}
+      {{- $egress := list (dict "ports" (list (dict "port" 53 "protocol" "UDP") (dict "port" 53 "protocol" "TCP"))) (dict "ports" (list (dict "port" 443 "protocol" "TCP") (dict "port" 8443 "protocol" "TCP") (dict "port" 5432 "protocol" "TCP") (dict "port" 6379 "protocol" "TCP") (dict "port" 26379 "protocol" "TCP") (dict "port" 9092 "protocol" "TCP") (dict "port" 8080 "protocol" "TCP"))) -}}
+      {{- range $r := (($.Values.networkPolicyEgress | default dict).extraRules | default (list)) -}}
+        {{- $egress = append $egress (deepCopy $r) -}}
+      {{- end -}}
+      {{- $_ = set $obj.spec "policyTypes" (list "Ingress" "Egress") -}}
+      {{- $_ = set $obj.spec "egress" $egress -}}
     {{- end }}
 ---
 {{ toYaml $obj }}

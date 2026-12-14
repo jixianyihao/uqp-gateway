@@ -8,7 +8,7 @@
 
 {{/* Hard runtime guard: uqp-workspace MUST NEVER mount uqp-console or uqp_gateway Secrets. */}}
 {{- define "uqp-workspace.assertIsolatedSecret" -}}
-{{- $forbidden := list "uqp-postgres-secret" "uqp-console-master-key" "uqp-console-sign-private" "uqp-console-trino-rg" "uqp-internal-tokens" -}}
+{{- $forbidden := list "uqp-postgres-secret" "uqp-console-master-key" "uqp-console-sign-private" "uqp-console-trino-rg" "uqp-internal-tokens" "uqp-forward-sign-private" "uqp-redis-secret" "uqp-gateway-tls" "uqp-console-tls" "uqp-kafka-gateway" "uqp-kafka-meter" "uqp-trino-secret" -}}
 {{- if has . $forbidden -}}
   {{- fail (printf "uqp-workspace MUST NOT mount core control-plane/gateway Secret %q; provision a dedicated workspace Secret for strict database & secret isolation" .) -}}
 {{- end -}}

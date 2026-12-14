@@ -29,6 +29,11 @@ public final class MlStore
 
     /* ==================== Experiments & Runs ==================== */
 
+    public List<Map<String, Object>> listExperiments(AuthenticatedUser user)
+    {
+        return acl.visible(user, "experiment", listExperiments(user.tenant()));
+    }
+
     public List<Map<String, Object>> listExperiments(String tenant)
     {
         return jdbi.withHandle(h -> h.createQuery("""
@@ -36,6 +41,13 @@ public final class MlStore
                         FROM ws_ml_experiment e WHERE e.tenant = :t ORDER BY e.updated_at DESC
                         """)
                 .bind("t", tenant).mapToMap().list().stream().map(MlStore::experimentRow).toList());
+    }
+
+    public Map<String, Object> requireExperiment(AuthenticatedUser user, String id, String permission)
+    {
+        Map<String, Object> exp = getExperiment(user.tenant(), id);
+        acl.requireAccess(user, "experiment", id, permission);
+        return exp;
     }
 
     public Map<String, Object> getExperiment(String tenant, String id)
@@ -70,6 +82,12 @@ public final class MlStore
         return getExperiment(tenant, id);
     }
 
+    public Map<String, Object> updateExperiment(AuthenticatedUser user, String id, JsonNode body)
+    {
+        acl.requireAccess(user, "experiment", id, "EDITOR");
+        return updateExperiment(user.tenant(), id, body);
+    }
+
     public Map<String, Object> updateExperiment(String tenant, String id, JsonNode body)
     {
         Instant now = Instant.now();
@@ -93,11 +111,17 @@ public final class MlStore
         return getExperiment(tenant, id);
     }
 
+    public Map<String, Object> logMlRun(AuthenticatedUser user, String experimentId, JsonNode body)
+    {
+        acl.requireAccess(user, "experiment", experimentId, "EDITOR");
+        return logMlRun(user.tenant(), user.account(), experimentId, body);
+    }
+
     public Map<String, Object> logMlRun(String tenant, String owner, String experimentId, JsonNode body)
     {
         String runId = newId("mlr");
         Instant now = Instant.now();
-        jdbi.useHandle(h -> {
+        jdbi.useTransaction(h -> {
             requireExists(h, "ws_ml_experiment", experimentId, tenant, "实验不存在或不属于当前租户");
             h.createUpdate("""
                             INSERT INTO ws_ml_run (id, experiment_id, tenant, run_name, owner, status, params_json, metrics_json, tags_json, artifact_uri, duration_ms, started_at, finished_at)
@@ -119,9 +143,23 @@ public final class MlStore
         return getExperiment(tenant, experimentId);
     }
 
+    public void deleteExperiment(AuthenticatedUser user, String id)
+    {
+        acl.requireAccess(user, "experiment", id, "OWNER");
+        deleteExperiment(user.tenant(), id);
+    }
+
     public void deleteExperiment(String tenant, String id)
     {
-        deleteById(jdbi, "ws_ml_experiment", tenant, id, "实验不存在或不属于当前租户");
+        jdbi.useTransaction(h -> {
+            h.createUpdate("DELETE FROM ws_acl WHERE tenant = :t AND resource_kind = 'experiment' AND resource_id = :id")
+                    .bind("t", tenant).bind("id", id).execute();
+            int n = h.createUpdate("DELETE FROM ws_ml_experiment WHERE id = :id AND tenant = :t")
+                    .bind("id", id).bind("t", tenant).execute();
+            if (n == 0) {
+                throw WorkspaceApiException.notFound("实验不存在或不属于当前租户");
+            }
+        });
     }
 
     /* ==================== Feature Tables ==================== */
@@ -225,10 +263,22 @@ public final class MlStore
 
     /* ==================== Registered Models & Versions ==================== */
 
+    public List<Map<String, Object>> listModels(AuthenticatedUser user)
+    {
+        return acl.visible(user, "model", listModels(user.tenant()));
+    }
+
     public List<Map<String, Object>> listModels(String tenant)
     {
         return jdbi.withHandle(h -> h.createQuery("SELECT * FROM ws_registered_model WHERE tenant = :t ORDER BY updated_at DESC")
                 .bind("t", tenant).mapToMap().list().stream().map(MlStore::modelRow).toList());
+    }
+
+    public Map<String, Object> requireModel(AuthenticatedUser user, String id, String permission)
+    {
+        Map<String, Object> model = getModel(user.tenant(), id);
+        acl.requireAccess(user, "model", id, permission);
+        return model;
     }
 
     public Map<String, Object> getModel(String tenant, String id)
@@ -250,7 +300,7 @@ public final class MlStore
         String name = requireName(body.path("name").asText(""), "模型名称");
         String id = newId("mdl");
         Instant now = Instant.now();
-        jdbi.useHandle(h -> {
+        jdbi.useTransaction(h -> {
             int dup = h.createQuery("SELECT COUNT(*) FROM ws_registered_model WHERE tenant = :t AND name = :n")
                     .bind("t", tenant).bind("n", name).mapTo(Integer.class).one();
             if (dup > 0) {
@@ -285,6 +335,12 @@ public final class MlStore
         return getModel(tenant, id);
     }
 
+    public Map<String, Object> updateModel(AuthenticatedUser user, String id, JsonNode body)
+    {
+        acl.requireAccess(user, "model", id, "EDITOR");
+        return updateModel(user.tenant(), id, body);
+    }
+
     public Map<String, Object> updateModel(String tenant, String id, JsonNode body)
     {
         Instant now = Instant.now();
@@ -314,11 +370,17 @@ public final class MlStore
         return getModel(tenant, id);
     }
 
+    public Map<String, Object> addModelVersion(AuthenticatedUser user, String modelId, JsonNode body)
+    {
+        acl.requireAccess(user, "model", modelId, "EDITOR");
+        return addModelVersion(user.tenant(), user.account(), modelId, body);
+    }
+
     public Map<String, Object> addModelVersion(String tenant, String owner, String modelId, JsonNode body)
     {
         Instant now = Instant.now();
-        jdbi.useHandle(h -> {
-            int nextVer = h.createQuery("SELECT latest_version + 1 FROM ws_registered_model WHERE id = :id AND tenant = :t")
+        jdbi.useTransaction(h -> {
+            int nextVer = h.createQuery("SELECT latest_version + 1 FROM ws_registered_model WHERE id = :id AND tenant = :t FOR UPDATE")
                     .bind("id", modelId).bind("t", tenant).mapTo(Integer.class).findOne()
                     .orElseThrow(() -> WorkspaceApiException.notFound("注册模型不存在或不属于当前租户"));
             h.createUpdate("""
@@ -338,6 +400,12 @@ public final class MlStore
         return getModel(tenant, modelId);
     }
 
+    public Map<String, Object> transitionModelVersionStage(AuthenticatedUser user, String modelId, String versionId, String stage)
+    {
+        acl.requireAccess(user, "model", modelId, "EDITOR");
+        return transitionModelVersionStage(user.tenant(), modelId, versionId, stage);
+    }
+
     public Map<String, Object> transitionModelVersionStage(String tenant, String modelId, String versionId, String stage)
     {
         String st = nonBlank(stage, "DEVELOPMENT").toUpperCase();
@@ -345,7 +413,7 @@ public final class MlStore
             throw WorkspaceApiException.badRequest("INVALID_STAGE", "无效的模型阶段：" + stage);
         }
         Instant now = Instant.now();
-        jdbi.useHandle(h -> {
+        jdbi.useTransaction(h -> {
             int n = h.createUpdate("UPDATE ws_model_version SET stage = :st, updated_at = :now WHERE id = :vid AND model_id = :mid AND tenant = :t")
                     .bind("st", st).bind("now", ts(now)).bind("vid", versionId).bind("mid", modelId).bind("t", tenant).execute();
             if (n == 0) {
@@ -357,17 +425,42 @@ public final class MlStore
         return getModel(tenant, modelId);
     }
 
+    public void deleteModel(AuthenticatedUser user, String id)
+    {
+        acl.requireAccess(user, "model", id, "OWNER");
+        deleteModel(user.tenant(), id);
+    }
+
     public void deleteModel(String tenant, String id)
     {
-        deleteById(jdbi, "ws_registered_model", tenant, id, "注册模型不存在或不属于当前租户");
+        jdbi.useTransaction(h -> {
+            h.createUpdate("DELETE FROM ws_acl WHERE tenant = :t AND resource_kind = 'model' AND resource_id = :id")
+                    .bind("t", tenant).bind("id", id).execute();
+            int n = h.createUpdate("DELETE FROM ws_registered_model WHERE id = :id AND tenant = :t")
+                    .bind("id", id).bind("t", tenant).execute();
+            if (n == 0) {
+                throw WorkspaceApiException.notFound("注册模型不存在或不属于当前租户");
+            }
+        });
     }
 
     /* ==================== Serving Endpoints & Logs ==================== */
+
+    public List<Map<String, Object>> listServingEndpoints(AuthenticatedUser user)
+    {
+        return acl.visible(user, "serving_endpoint", listServingEndpoints(user.tenant()));
+    }
 
     public List<Map<String, Object>> listServingEndpoints(String tenant)
     {
         return jdbi.withHandle(h -> h.createQuery("SELECT * FROM ws_serving_endpoint WHERE tenant = :t ORDER BY updated_at DESC")
                 .bind("t", tenant).mapToMap().list().stream().map(MlStore::servingRow).toList());
+    }
+
+    public Map<String, Object> requireServingEndpointInternal(AuthenticatedUser user, String id, String permission)
+    {
+        acl.requireAccess(user, "serving_endpoint", id, permission);
+        return getServingEndpointInternal(user.tenant(), id);
     }
 
     public Map<String, Object> getServingEndpointInternal(String tenant, String id)
@@ -406,7 +499,7 @@ public final class MlStore
     {
         Instant now = Instant.now();
         String epStatus = (statusCode >= 200 && statusCode < 400) ? "READY" : "DEGRADED";
-        jdbi.useHandle(h -> {
+        jdbi.useTransaction(h -> {
             h.createUpdate("""
                             INSERT INTO ws_serving_invoke_log (endpoint_id, tenant, account, status_code, latency_ms, request_preview, response_preview, error_message, created_at)
                             VALUES (:eid, :t, :acc, :sc, :ms, :req, :resp, :err, :now)
@@ -425,28 +518,54 @@ public final class MlStore
         });
     }
 
-    public List<Map<String, Object>> listServingLogs(String tenant, String endpointId, int limit)
+    public List<Map<String, Object>> listServingLogs(AuthenticatedUser user, String endpointId, int limit)
     {
-        return jdbi.withHandle(h -> h.createQuery(
-                        "SELECT * FROM ws_serving_invoke_log WHERE endpoint_id = :eid AND tenant = :t ORDER BY created_at DESC LIMIT :lim")
-                .bind("eid", endpointId).bind("t", tenant).bind("lim", clamp(limit, 1, 100)).mapToMap().list().stream().map(r -> {
-                    Map<String, Object> m = new LinkedHashMap<>();
-                    m.put("id", r.get("id"));
-                    m.put("endpointId", r.get("endpoint_id"));
-                    m.put("account", r.get("account"));
-                    m.put("statusCode", r.get("status_code"));
-                    m.put("latencyMs", r.get("latency_ms"));
-                    m.put("requestPreview", r.get("request_preview"));
-                    m.put("responsePreview", r.get("response_preview"));
-                    m.put("errorMessage", r.get("error_message"));
-                    m.put("createdAt", toInstant(r.get("created_at")));
-                    return m;
-                }).toList());
+        acl.requireAccess(user, "serving_endpoint", endpointId, "VIEWER");
+        Map<String, Object> ep = getServingEndpointInternal(user.tenant(), endpointId);
+        boolean canSeeMetadataForAll = io.uqp.workspace.support.RouteSupport.isTenantAdmin(user)
+                || user.account().equals(ep.get("owner"));
+        return jdbi.withHandle(h -> {
+            String sql = canSeeMetadataForAll
+                    ? "SELECT * FROM ws_serving_invoke_log WHERE endpoint_id = :eid AND tenant = :t ORDER BY created_at DESC LIMIT :lim"
+                    : "SELECT * FROM ws_serving_invoke_log WHERE endpoint_id = :eid AND tenant = :t AND account = :acc ORDER BY created_at DESC LIMIT :lim";
+            var q = h.createQuery(sql).bind("eid", endpointId).bind("t", user.tenant()).bind("lim", clamp(limit, 1, 100));
+            if (!canSeeMetadataForAll) {
+                q.bind("acc", user.account());
+            }
+            return q.mapToMap().list().stream().map(r -> {
+                boolean own = user.account().equals(r.get("account"));
+                Map<String, Object> m = new LinkedHashMap<>();
+                m.put("id", r.get("id"));
+                m.put("endpointId", r.get("endpoint_id"));
+                m.put("account", r.get("account"));
+                m.put("statusCode", r.get("status_code"));
+                m.put("latencyMs", r.get("latency_ms"));
+                m.put("requestPreview", own ? r.get("request_preview") : "[redacted]");
+                m.put("responsePreview", own ? r.get("response_preview") : "[redacted]");
+                m.put("errorMessage", own ? r.get("error_message") : null);
+                m.put("createdAt", toInstant(r.get("created_at")));
+                return m;
+            }).toList();
+        });
+    }
+
+    public void deleteServingEndpoint(AuthenticatedUser user, String id)
+    {
+        acl.requireAccess(user, "serving_endpoint", id, "OWNER");
+        deleteServingEndpoint(user.tenant(), id);
     }
 
     public void deleteServingEndpoint(String tenant, String id)
     {
-        deleteById(jdbi, "ws_serving_endpoint", tenant, id, "模型在线服务端点不存在或不属于当前租户");
+        jdbi.useTransaction(h -> {
+            h.createUpdate("DELETE FROM ws_acl WHERE tenant = :t AND resource_kind = 'serving_endpoint' AND resource_id = :id")
+                    .bind("t", tenant).bind("id", id).execute();
+            int n = h.createUpdate("DELETE FROM ws_serving_endpoint WHERE id = :id AND tenant = :t")
+                    .bind("id", id).bind("t", tenant).execute();
+            if (n == 0) {
+                throw WorkspaceApiException.notFound("模型在线服务端点不存在或不属于当前租户");
+            }
+        });
     }
 
     /* ==================== Row Mappers ==================== */

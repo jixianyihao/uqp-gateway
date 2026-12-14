@@ -34,6 +34,31 @@ export function queryFile(query: SavedQuery): WorkspaceFile {
   };
 }
 
+/** 统一生成前端 Warehouse 唯一标识：cid-<cid>-<catalog>（无 catalog 时退化为 cid-<cid>）。 */
+export function warehouseIdOf(cid: string, catalog?: string | null): string {
+  const cleanCid = String(cid ?? '').trim();
+  const cleanCatalog = String(catalog ?? '').trim();
+  if (!cleanCid) return '';
+  return cleanCatalog ? `cid-${cleanCid}-${cleanCatalog}` : `cid-${cleanCid}`;
+}
+
+/** 根据 warehouseId（兼容精确 ID 与旧版 cid-<cid>）及可选 catalog 解析匹配的 Warehouse。 */
+export function findWarehouse(
+  warehouses: Warehouse[],
+  warehouseId: string | null | undefined,
+  catalog?: string | null,
+): Warehouse | undefined {
+  if (!warehouseId) return undefined;
+  const exact = warehouses.find((w) => w.id === warehouseId);
+  if (exact) return exact;
+  if (catalog) {
+    const byCidCatalog = warehouses.find((w) => `cid-${w.cid}` === warehouseId && w.tags.catalog === catalog);
+    if (byCidCatalog) return byCidCatalog;
+  }
+  const byCid = warehouses.filter((w) => `cid-${w.cid}` === warehouseId);
+  return byCid.length === 1 ? byCid[0] : byCid[0];
+}
+
 // 一个 cid 可挂多个 Catalog。兼容旧响应的 cid-<id> 和编辑器保存的完整标识。
 export function queryWarehouse(
   query: Pick<SavedQuery, 'cid' | 'catalog' | 'warehouseId'>,

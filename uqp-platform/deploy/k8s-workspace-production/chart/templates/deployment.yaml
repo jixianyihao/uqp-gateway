@@ -38,6 +38,38 @@
 {{- end -}}
 {{- $security := .Values.security | default dict -}}
 {{- $query := .Values.query | default dict -}}
+{{- $gov := .Values.governance | default dict -}}
+{{- $oaSecret := "" -}}
+{{- if $gov.oaWebhookSecretName -}}
+  {{- $oaSecret = include "uqp-workspace.assertIsolatedSecret" $gov.oaWebhookSecretName -}}
+{{- end -}}
+{{- $gitRelease := .Values.gitRelease | default dict -}}
+{{- $gitReleaseSecret := "" -}}
+{{- if omit $gitRelease "enabled" "secretName" -}}
+  {{- fail "gitRelease accepts only enabled and secretName. Store the configuration and Airflow token in the dedicated Secret" -}}
+{{- end -}}
+{{- if eq $gitRelease.enabled true -}}
+  {{- $gitReleaseSecret = include "uqp-workspace.assertIsolatedSecret" (required "gitRelease.enabled requires gitRelease.secretName" ($gitRelease.secretName | default "" | trim)) -}}
+  {{- $otherSecrets := list $dbSecret $redisSecret $tlsSecret $sessionSecret $consoleTokenSecret $tokenCryptoSecret $sparkTokenSecret $airflowAuthSecret $jupyterTokenSecret $oidcSecret $spillS3Secret $oaSecret -}}
+  {{- range (.Values.ingress | default dict).tls -}}
+    {{- $otherSecrets = append $otherSecrets .secretName -}}
+  {{- end -}}
+  {{- if has $gitReleaseSecret (concat $otherSecrets (.Values.imagePullSecrets | default list)) -}}
+    {{- fail "gitRelease.secretName must reference a dedicated Secret not used elsewhere in this chart" -}}
+  {{- end -}}
+{{- end -}}
+{{- $authz := .Values.authz | default dict -}}
+{{- if and $spark.url (not $authz.url) -}}
+  {{- fail "sparkConnect.url requires authz.url so Spark ETL enforces unified TableAuthorizer permissions" -}}
+{{- end -}}
+{{- if $oidc.enabled -}}
+  {{- if or (not $oidc.clientId) (and (not $oidc.issuerUrl) (or (not $oidc.authorizeUrl) (not $oidc.tokenUrl))) -}}
+    {{- fail "sso.oidc.enabled requires clientId and either issuerUrl or both authorizeUrl and tokenUrl" -}}
+  {{- end -}}
+{{- end -}}
+{{- if and (eq ($spill.mode | default "local") "s3") (or (not $spill.s3Endpoint) (not $spill.s3Bucket)) -}}
+  {{- fail "spill.mode=s3 requires spill.s3Endpoint and spill.s3Bucket" -}}
+{{- end -}}
 {{- $sentinel := (.Values.redis | default dict).sentinel | default dict -}}
 {{- with $sentinel -}}
   {{- $hosts := dict -}}
@@ -214,14 +246,32 @@ spec:
             - name: UQP_ALLOW_TOKEN_LOGIN
               value: {{ ternary "true" "false" ((.Values.sso | default dict).allowTokenLogin | default false) | quote }}
             {{- if $oidc.enabled }}
-            - name: UQP_OIDC_ENABLED
-              value: "true"
+            {{- if $oidc.issuerUrl }}
             - name: UQP_OIDC_ISSUER_URL
               value: {{ $oidc.issuerUrl | quote }}
+            {{- end }}
+            {{- if $oidc.authorizeUrl }}
+            - name: UQP_OIDC_AUTHORIZE_URL
+              value: {{ $oidc.authorizeUrl | quote }}
+            {{- end }}
+            {{- if $oidc.tokenUrl }}
+            - name: UQP_OIDC_TOKEN_URL
+              value: {{ $oidc.tokenUrl | quote }}
+            {{- end }}
+            {{- if $oidc.userinfoUrl }}
+            - name: UQP_OIDC_USERINFO_URL
+              value: {{ $oidc.userinfoUrl | quote }}
+            {{- end }}
+            {{- if $oidc.scopes }}
+            - name: UQP_OIDC_SCOPES
+              value: {{ $oidc.scopes | quote }}
+            {{- end }}
             - name: UQP_OIDC_CLIENT_ID
               value: {{ $oidc.clientId | quote }}
+            {{- if $oidc.redirectUri }}
             - name: UQP_OIDC_REDIRECT_URI
               value: {{ $oidc.redirectUri | quote }}
+            {{- end }}
             {{- if $oidcSecret }}
             - name: UQP_OIDC_CLIENT_SECRET
               valueFrom:
@@ -230,18 +280,18 @@ spec:
                   key: client-secret
             {{- end }}
             {{- end }}
-            {{- if (.Values.authz | default dict).url }}
+            {{- if $authz.url }}
             - name: UQP_AUTHZ_URL
-              value: {{ .Values.authz.url | quote }}
+              value: {{ $authz.url | quote }}
             {{- end }}
             {{- if $spark.url }}
             - name: UQP_SPARK_CONNECT_URL
               value: {{ $spark.url | quote }}
             - name: UQP_SPARK_CATALOG_PERMISSIONS
               value: {{ $spark.catalogPermissions | default "spark_catalog=spark,spark=spark" | quote }}
-            - name: UQP_SPARK_MAX_CONCURRENCY
+            - name: UQP_SPARK_CONNECT_MAX_CONCURRENCY
               value: {{ ($spark.maxConcurrency | default 4) | toString | quote }}
-            - name: UQP_SPARK_ARROW_MEMORY_MB
+            - name: UQP_ARROW_MEMORY_MB
               value: {{ ($spark.arrowMemoryMb | default 128) | toString | quote }}
             {{- if $sparkTokenSecret }}
             - name: UQP_SPARK_CONNECT_TOKEN_FILE
@@ -270,7 +320,21 @@ spec:
                   key: api-password
             {{- end }}
             {{- end }}
+            {{- if $gitReleaseSecret }}
+            - name: UQP_GIT_RELEASE_CONFIG
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $gitReleaseSecret | quote }}
+                  key: config-json
+            - name: UQP_AIRFLOW3_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $gitReleaseSecret | quote }}
+                  key: airflow-token
+            {{- end }}
             {{- if $jupyter.url }}
+            - name: UQP_JUPYTER_MODE
+              value: {{ ($jupyter.mode | default "hub") | quote }}
             - name: UQP_JUPYTER_URL
               value: {{ $jupyter.url | quote }}
             {{- if $jupyter.publicUrl }}
@@ -292,6 +356,14 @@ spec:
               value: {{ $spill.s3Endpoint | quote }}
             - name: UQP_SPILL_S3_BUCKET
               value: {{ $spill.s3Bucket | quote }}
+            {{- if $spill.s3Region }}
+            - name: UQP_SPILL_S3_REGION
+              value: {{ $spill.s3Region | quote }}
+            {{- end }}
+            {{- if $spill.s3Prefix }}
+            - name: UQP_SPILL_S3_PREFIX
+              value: {{ $spill.s3Prefix | quote }}
+            {{- end }}
             {{- if $spillS3Secret }}
             - name: UQP_SPILL_S3_ACCESS_KEY
               valueFrom:
@@ -309,6 +381,8 @@ spec:
               value: {{ ternary "true" "false" ($security.cliQueriesEnabled | default false) | quote }}
             - name: UQP_CSRF_ENFORCE_ORIGIN
               value: {{ ternary "true" "false" (ne $security.csrfEnforceOrigin false) | quote }}
+            - name: UQP_TRUST_PROXY_HEADERS
+              value: {{ ternary "true" "false" ($security.trustProxyHeaders | default false) | quote }}
             - name: UQP_LOGIN_RATE_LIMIT_PER_MIN
               value: {{ ($security.loginRateLimitPerMin | default 30) | toString | quote }}
             {{- if $security.outboundAllowlist }}
@@ -319,12 +393,43 @@ spec:
               value: {{ ($query.previewMaxRows | default 2000) | toString | quote }}
             - name: UQP_EXEC_IDLE_TIMEOUT_SEC
               value: {{ ($query.execIdleTimeoutSec | default 300) | toString | quote }}
+            {{- $cacheTtl := 60 -}}
+            {{- if and (hasKey $query "resultCacheTtlSec") (not (kindIs "invalid" (index $query "resultCacheTtlSec"))) -}}
+              {{- $cacheTtl = index $query "resultCacheTtlSec" -}}
+            {{- end }}
             - name: UQP_RESULT_CACHE_TTL_SEC
-              value: {{ (get $query "resultCacheTtlSec" | toString) | default "60" | quote }}
+              value: {{ $cacheTtl | toString | quote }}
             - name: UQP_RETENTION_DAYS
               value: {{ ($query.retentionDays | default 90) | toString | quote }}
             - name: UQP_AUDIT_RETENTION_DAYS
               value: {{ ($query.auditRetentionDays | default 180) | toString | quote }}
+            - name: UQP_GOVERNANCE_REQUIRE_DDL_APPROVAL
+              value: {{ ternary "true" "false" (ne $gov.requireDdlApproval false) | quote }}
+            - name: UQP_GOVERNANCE_REQUIRE_ETL_APPROVAL
+              value: {{ ternary "true" "false" (ne $gov.requireEtlApproval false) | quote }}
+            {{- $exportFree := 1000 -}}
+            {{- if and (hasKey $gov "exportFreeRowLimit") (not (kindIs "invalid" (index $gov "exportFreeRowLimit"))) -}}
+              {{- $exportFree = index $gov "exportFreeRowLimit" -}}
+            {{- end }}
+            - name: UQP_GOVERNANCE_EXPORT_FREE_ROWS
+              value: {{ $exportFree | toString | quote }}
+            - name: UQP_GOVERNANCE_ENFORCE_SOD
+              value: {{ ternary "true" "false" (ne $gov.enforceSoD false) | quote }}
+            - name: UQP_GOVERNANCE_APPROVAL_TTL_HOURS
+              value: {{ ($gov.approvalTtlHours | default 24) | toString | quote }}
+            - name: UQP_GOVERNANCE_SANDBOX_SCHEMAS
+              value: {{ ($gov.sandboxSchemas | default "sandbox,tmp,temp,dev") | quote }}
+            {{- if $gov.oaWebhookUrl }}
+            - name: UQP_GOVERNANCE_OA_WEBHOOK_URL
+              value: {{ $gov.oaWebhookUrl | quote }}
+            {{- end }}
+            {{- if $oaSecret }}
+            - name: UQP_GOVERNANCE_OA_WEBHOOK_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $oaSecret | quote }}
+                  key: webhook-secret
+            {{- end }}
             - name: UQP_SPILL_DIR
               value: "/tmp/ws-results"
             - name: JAVA_TOOL_OPTIONS
@@ -352,8 +457,7 @@ spec:
               readOnly: true
             {{- end }}
             - name: console-token
-              mountPath: /etc/uqp/console-token/workspace
-              subPath: workspace
+              mountPath: /etc/uqp/console-token
               readOnly: true
             {{- if $sparkTokenSecret }}
             - name: scs-token
@@ -421,6 +525,9 @@ spec:
           secret:
             secretName: {{ $consoleTokenSecret | quote }}
             defaultMode: 0440
+            items:
+              - key: workspace
+                path: workspace
         {{- if $sparkTokenSecret }}
         - name: scs-token
           secret:

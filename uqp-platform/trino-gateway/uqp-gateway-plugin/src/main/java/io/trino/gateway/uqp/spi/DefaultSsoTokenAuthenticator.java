@@ -16,6 +16,7 @@ package io.trino.gateway.uqp.spi;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import io.airlift.log.Logger;
+import io.trino.gateway.uqp.config.PemTrust;
 import io.trino.gateway.uqp.config.UqpConfig;
 import io.trino.gateway.uqp.spi.UqpSpis.PersonTokenValidation;
 import io.trino.gateway.uqp.spi.UqpSpis.TokenAuthenticator;
@@ -47,7 +48,7 @@ public class DefaultSsoTokenAuthenticator
     public DefaultSsoTokenAuthenticator(UqpConfig config)
     {
         this.config = requireNonNull(config, "config is null");
-        this.httpClient = HttpClient.newBuilder().connectTimeout(config.ssoTimeout()).build();
+        this.httpClient = PemTrust.configureTls(HttpClient.newBuilder().connectTimeout(config.ssoTimeout()), PemTrust.DEFAULT_CA_BUNDLE).build();
     }
 
     @Override

@@ -120,7 +120,7 @@ public final class MlService
 
     public Map<String, Object> invokeServingEndpoint(AuthenticatedUser user, String endpointId, JsonNode payload)
     {
-        Map<String, Object> ep = store.getServingEndpointInternal(user.tenant(), endpointId);
+        Map<String, Object> ep = store.requireServingEndpointInternal(user, endpointId, "VIEWER");
         URI uri = OutboundUrlGuard.validate(str(ep.get("target_url")));
         String authHeader = auth.decryptSecret(str(ep.get("auth_header_enc")));
         String bodyStr = WorkspaceJson.write(payload == null ? Map.of() : payload);

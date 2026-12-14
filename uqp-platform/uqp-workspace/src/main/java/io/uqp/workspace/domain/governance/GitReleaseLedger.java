@@ -1,0 +1,210 @@
+package io.uqp.workspace.domain.governance;
+
+import com.fasterxml.jackson.databind.JsonNode;
+import io.uqp.workspace.WorkspaceApiException;
+import io.uqp.workspace.WorkspaceJson;
+import io.uqp.workspace.auth.WorkspaceAuth.AuthenticatedUser;
+import io.uqp.workspace.domain.engineering.Airflow3Client;
+import io.uqp.workspace.support.JobAccess;
+import org.jdbi.v3.core.Jdbi;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+
+import static io.uqp.workspace.support.StoreSupport.newId;
+import static io.uqp.workspace.support.StoreSupport.str;
+
+/** One open request per job. Leases cover remote calls without holding a JDBC connection. */
+final class GitReleaseLedger
+{
+    private static final Logger log = LoggerFactory.getLogger(GitReleaseLedger.class);
+
+    record Item(String tenant, String id, String job, String requester, String sha, JsonNode payload,
+            Map<String, Object> result, String lease) {}
+
+    private final Jdbi db;
+    private String afterRunId = "";
+
+    GitReleaseLedger(Jdbi db)
+    {
+        this.db = db;
+    }
+
+    Map<String, String> selected(String tenant, String job)
+    {
+        return db.withHandle(h -> h.createQuery("""
+                        SELECT payload_json FROM ws_approval
+                        WHERE tenant=:t AND git_job_id=:j AND status IN ('GIT_PENDING','EXECUTED')
+                        ORDER BY created_at DESC LIMIT 1
+                        """).bind("t", tenant).bind("j", job).mapTo(String.class).findOne()
+                .map(WorkspaceJson::tryParse)
+                .map(p -> Map.of("repositoryId", p.path("repositoryId").asText(), "directory", p.path("directory").asText()))
+                .orElse(Map.of()));
+    }
+
+    void create(AuthenticatedUser user, String principalId, String id, String title, String reason,
+            Map<String, Object> payload, String digest)
+    {
+        String job = str(payload.get("jobId"));
+        db.useTransaction(h -> {
+            Map<String, Object> row = JobAccess.lockJob(h, user, job, JobAccess.Action.EDIT);
+            if (!Boolean.TRUE.equals(row.get("run_allowed"))) {
+                throw WorkspaceApiException.forbidden("JOB_FORBIDDEN", "发布作业需要编辑及运行权限");
+            }
+            if (!str(row.get("project_id")).equals(str(payload.get("projectId")))) {
+                throw new WorkspaceApiException(409, "JOB_CHANGED", "作业归属已变化，请刷新后重新提交");
+            }
+            String last = h.createQuery("""
+                            SELECT payload_json FROM ws_approval
+                            WHERE tenant=:t AND git_job_id=:j AND status='EXECUTED'
+                            ORDER BY created_at DESC LIMIT 1
+                            """).bind("t", user.tenant()).bind("j", job).mapTo(String.class).findOne().orElse(null);
+            if (last != null) {
+                JsonNode prior = WorkspaceJson.tryParse(last);
+                for (String key : List.of("repositoryId", "project", "branch", "path", "bundle", "dagId")) {
+                    if (!prior.path(key).asText().equals(str(payload.get(key)))) {
+                        throw new WorkspaceApiException(409, "GIT_TARGET_LOCKED", "已有计划绑定该仓库和目录，请先办理调度迁移");
+                    }
+                }
+            }
+            int n = h.createUpdate("""
+                            INSERT INTO ws_approval (id,tenant,kind,title,reason,risk_level,status,requester_principal_id,
+                              requester_account,target_summary,payload_json,payload_sha256,result_json,git_job_id)
+                            VALUES (:id,:t,'ETL_RELEASE',:title,:reason,'HIGH','GIT_PENDING',:pid,:acct,:summary,:payload,:sha,:result,:j)
+                            ON CONFLICT DO NOTHING
+                            """)
+                    .bind("id", id).bind("t", user.tenant()).bind("title", title).bind("reason", reason)
+                    .bind("pid", principalId).bind("acct", user.account()).bind("j", job)
+                    .bind("summary", payload.get("project") + " / " + payload.get("path"))
+                    .bind("payload", ApprovalStore.canonicalJson(payload)).bind("sha", digest)
+                    .bind("result", WorkspaceJson.write(Map.of("phase", "SUBMITTING", "dagId", payload.get("dagId"), "path", payload.get("path"))))
+                    .execute();
+            if (n != 1) throw new WorkspaceApiException(409, "GIT_REVIEW_OPEN", "该作业已有待处理的 Git 发布单，请同步原单");
+        });
+    }
+
+    List<Map<String, Object>> pending()
+    {
+        return db.withHandle(h -> h.createQuery("""
+                        SELECT id,tenant FROM ws_approval WHERE status='GIT_PENDING' AND git_job_id IS NOT NULL
+                        AND (sync_until IS NULL OR sync_until < NOW())
+                        AND CAST(result_json AS jsonb)->>'phase' IN ('REVIEWING','WAITING_AIRFLOW')
+                        ORDER BY updated_at LIMIT 40
+                        """).mapToMap().list());
+    }
+
+    void refreshRuns(Airflow3Client airflow)
+    {
+        record ActiveRun(String tenant, String job, String id, String release, String payload, String sha) {}
+
+        // The single refresh worker advances past slow or unreachable runs, then wraps at the end.
+        int batchSize = 40;
+        List<ActiveRun> runs = db.withHandle(h -> h.createQuery("""
+                        SELECT r.tenant,r.job_id,r.id,r.git_release_id,a.payload_json,a.payload_sha256
+                        FROM ws_job_run r
+                        JOIN ws_job j ON j.tenant=r.tenant AND j.id=r.job_id
+                        JOIN ws_approval a ON a.tenant=r.tenant AND a.id=r.git_release_id AND a.git_job_id=r.job_id
+                        WHERE r.git_release_id IS NOT NULL AND r.status='RUNNING'
+                          AND r.started_at < NOW() - INTERVAL '10 seconds'
+                          AND a.kind='ETL_RELEASE' AND a.status='EXECUTED'
+                          AND r.id > :after
+                        ORDER BY r.id LIMIT :limit
+                        """).bind("after", afterRunId).bind("limit", batchSize)
+                .map((rs, ctx) -> new ActiveRun(rs.getString(1), rs.getString(2), rs.getString(3),
+                        rs.getString(4), rs.getString(5), rs.getString(6))).list());
+        afterRunId = runs.size() == batchSize ? runs.getLast().id() : "";
+        for (ActiveRun run : runs) {
+            if (Thread.currentThread().isInterrupted()) return;
+            try {
+                JsonNode snapshot = WorkspaceJson.tryParse(run.payload());
+                if (snapshot == null || !run.tenant().equals(snapshot.path("tenant").textValue())
+                        || !run.job().equals(snapshot.path("jobId").textValue())
+                        || !ApprovalStore.sha256Hex(run.payload()).equals(run.sha())) {
+                    log.warn("Ignoring invalid Git release snapshot for run {}", run.id());
+                    continue;
+                }
+                // The job may already have a newer release. Only read the originally submitted run.
+                String state = airflow.getDagRun(snapshot.path("dagId").textValue(), "uqp_" + run.id()).state();
+                if (!state.equals("success") && !state.equals("failed")) continue;
+                String status = state.equals("success") ? "SUCCEEDED" : "FAILED";
+                db.useTransaction(h -> {
+                    int changed = h.createUpdate("""
+                                    UPDATE ws_job_run SET status=:status,finished_at=NOW(),
+                                        duration_ms=GREATEST(duration_ms,CAST(EXTRACT(EPOCH FROM (NOW()-started_at))*1000 AS BIGINT)),
+                                        task_results_json=COALESCE((
+                                            SELECT CAST(jsonb_agg((task - 'error') || jsonb_build_object(
+                                                'status',CAST(:status AS TEXT),'airflowState',CAST(:state AS TEXT)) ORDER BY ord) AS TEXT)
+                                            FROM jsonb_array_elements(CAST(task_results_json AS jsonb)) WITH ORDINALITY AS tasks(task,ord)
+                                        ),'[]')
+                                    WHERE tenant=:t AND job_id=:job AND id=:id AND git_release_id=:release AND status='RUNNING'
+                                    """).bind("t", run.tenant()).bind("job", run.job()).bind("id", run.id())
+                            .bind("release", run.release()).bind("state", state).bind("status", status).execute();
+                    if (changed == 1) {
+                        // Match the run-then-job lock order in EngineeringStore. A concurrent start
+                        // must commit before the next statement selects the most recent run.
+                        h.createQuery("SELECT id FROM ws_job WHERE tenant=:t AND id=:job FOR UPDATE")
+                                .bind("t", run.tenant()).bind("job", run.job()).mapTo(String.class).one();
+                        h.createUpdate("""
+                                        UPDATE ws_job SET last_run_status=:status,updated_at=NOW()
+                                        WHERE tenant=:t AND id=:job AND :id=(
+                                            SELECT id FROM ws_job_run WHERE tenant=:t AND job_id=:job
+                                            ORDER BY started_at DESC,id DESC LIMIT 1)
+                                        """).bind("t", run.tenant()).bind("job", run.job()).bind("id", run.id())
+                                .bind("status", status).execute();
+                    }
+                });
+            }
+            catch (RuntimeException error) {
+                log.warn("Airflow run refresh failed for {} ({})", run.id(), error.getClass().getSimpleName());
+            }
+        }
+    }
+
+    Item claim(String tenant, String id)
+    {
+        String lease = newId("sync");
+        return db.withHandle(h -> h.createQuery("""
+                        UPDATE ws_approval SET sync_lease=:lease, sync_until=NOW()+INTERVAL '3 minutes',updated_at=NOW()
+                        WHERE id=:id AND tenant=:tenant AND git_job_id IS NOT NULL AND status='GIT_PENDING'
+                          AND (sync_until IS NULL OR sync_until < NOW())
+                        RETURNING git_job_id,requester_account,payload_json,payload_sha256,result_json
+                        """).bind("lease", lease).bind("id", id).bind("tenant", tenant)
+                .map((rs, ctx) -> new Item(tenant, id, rs.getString(1), rs.getString(2), rs.getString(4),
+                        WorkspaceJson.tryParse(rs.getString(3)), WorkspaceJson.MAPPER.convertValue(
+                                WorkspaceJson.tryParse(rs.getString(5)), new com.fasterxml.jackson.core.type.TypeReference<LinkedHashMap<String, Object>>() {}), lease))
+                .findOne().orElse(null));
+    }
+
+    void finish(Item item, String phase)
+    {
+        boolean published = phase.equals("PUBLISHED");
+        String status = published ? "EXECUTED" : phase.equals("CLOSED") ? "REJECTED" : "GIT_PENDING";
+        item.result.put("phase", phase);
+        db.useTransaction(h -> {
+            if (published) {
+                int bound = h.createUpdate("""
+                                UPDATE ws_job SET approved_approval_id=:id, approved_payload_sha256=:sha,
+                                    service_principal_id=:sp,updated_at=NOW()
+                                WHERE tenant=:t AND id=:job AND COALESCE(project_id, '')=:project
+                                """).bind("id", item.id).bind("sha", item.sha)
+                        .bind("sp", item.payload.path("servicePrincipalId").asText())
+                        .bind("project", item.payload.path("projectId").asText(""))
+                        .bind("t", item.tenant).bind("job", item.job).execute();
+                if (bound != 1) throw new WorkspaceApiException(409, "JOB_CHANGED", "发布期间作业归属已变化，需核对调度状态");
+            }
+            int n = h.createUpdate("""
+                            UPDATE ws_approval SET result_json=:result,status=:status,sync_lease=NULL,sync_until=NULL,
+                                approver_account=:reviewer,updated_at=NOW(),
+                                decided_at=CASE WHEN :terminal THEN NOW() ELSE decided_at END,
+                                executed_at=CASE WHEN :published THEN NOW() ELSE executed_at END
+                            WHERE tenant=:t AND id=:id AND status='GIT_PENDING' AND sync_lease=:lease
+                            """).bind("status", status).bind("result", WorkspaceJson.write(item.result))
+                    .bind("reviewer", str(item.result.get("reviewer"))).bind("terminal", !status.equals("GIT_PENDING"))
+                    .bind("published", published).bind("t", item.tenant).bind("id", item.id).bind("lease", item.lease).execute();
+            if (n != 1) throw new WorkspaceApiException(409, "RELEASE_SYNC_LOST", "发布单状态已更新，请刷新后确认");
+        });
+    }
+}

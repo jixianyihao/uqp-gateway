@@ -235,11 +235,24 @@ public final class AirflowClient
             }
             run = getDagRun(dagId, dagRunId);
         }
-        List<Map<String, Object>> tasks = includeLogs ? listTaskInstances(dagId, dagRunId) : List.of();
-        for (Map<String, Object> ti : tasks) {
-            String tid = String.valueOf(ti.get("taskId"));
-            int tries = ti.get("tryNumber") instanceof Number n ? n.intValue() : 1;
-            ti.put("log", truncate(getTaskLog(dagId, dagRunId, tid, tries), 8000));
+        List<Map<String, Object>> tasks = List.of();
+        if (includeLogs) {
+            try {
+                tasks = listTaskInstances(dagId, dagRunId);
+                for (Map<String, Object> ti : tasks) {
+                    String tid = String.valueOf(ti.get("taskId"));
+                    int tries = ti.get("tryNumber") instanceof Number n ? n.intValue() : 1;
+                    try {
+                        ti.put("log", truncate(getTaskLog(dagId, dagRunId, tid, tries), 8000));
+                    }
+                    catch (RuntimeException e) {
+                        ti.put("log", "(日志拉取暂不可用：" + e.getMessage() + ")");
+                    }
+                }
+            }
+            catch (RuntimeException ignored) {
+                tasks = List.of();
+            }
         }
         Map<String, Object> result = new LinkedHashMap<>(run);
         result.put("taskInstances", tasks);

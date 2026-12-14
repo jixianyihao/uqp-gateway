@@ -112,6 +112,7 @@ class JobAccessTest
             String path = ex.getRequestURI().getPath();
             String user = path.substring(path.lastIndexOf('/') + 1);
             reply(ex, 200, WorkspaceJson.write(Map.of("account", user, "tenant", user.equals("other") ? "hr" : "sales",
+                    "sparkQuota", user.equals("zero_spark") ? 0 : 2,
                     "adminTenants", user.equals("lead") ? List.of("sales") : List.of(), "platformAdmin", user.equals("root"))));
         });
         upstream.createContext("/internal/v1/workspace/quota", ex -> reply(ex, 200, "{}"));

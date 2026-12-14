@@ -43,3 +43,11 @@ monitoring:
     enabled: false
   interval: "30s"
   labels: {}
+
+# Optional OIDC Authorization Code + PKCE configuration for standalone uqp-console.
+consoleOidc: {}
+
+# Optional Egress NetworkPolicy rules for uqp-gateway, uqp-console, and uqp-usage-meter.
+networkPolicyEgress:
+  enabled: false
+  extraRules: []

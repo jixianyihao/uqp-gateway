@@ -1,6 +1,7 @@
 package io.uqp.console.api;
 
 import io.uqp.console.ConsoleMetrics;
+import io.uqp.console.auth.ConsoleOidcService;
 import io.uqp.console.auth.ConsoleUser;
 import io.uqp.console.auth.ConsoleUsers;
 import io.uqp.console.auth.SessionService;
@@ -57,6 +58,7 @@ public final class SessionHandler
     private final int maxLoginAttempts;
     private final int maxTrackedIps;
     private final Predicate<Session> revokedCheck;
+    private final ConsoleOidcService oidc;
     private final ConcurrentHashMap<String, Deque<Long>> attemptsByIp = new ConcurrentHashMap<>();
 
     public SessionHandler(SessionService sessions, ConsoleUsers users, SsoClient sso, int reloadSeconds, ZoneOffset dayOffset)
@@ -85,7 +87,21 @@ public final class SessionHandler
             Jdbi jdbi)
     {
         this(sessions, users, sso, reloadSeconds, dayOffset, metrics, Clock.systemUTC(), DEFAULT_MAX_LOGIN_ATTEMPTS, DEFAULT_MAX_TRACKED_IPS,
-                s -> SessionService.isRevoked(jdbi, s));
+                s -> SessionService.isRevoked(jdbi, s), null);
+    }
+
+    public SessionHandler(
+            SessionService sessions,
+            ConsoleUsers users,
+            SsoClient sso,
+            int reloadSeconds,
+            ZoneOffset dayOffset,
+            ConsoleMetrics metrics,
+            Jdbi jdbi,
+            ConsoleOidcService oidc)
+    {
+        this(sessions, users, sso, reloadSeconds, dayOffset, metrics, Clock.systemUTC(), DEFAULT_MAX_LOGIN_ATTEMPTS, DEFAULT_MAX_TRACKED_IPS,
+                s -> SessionService.isRevoked(jdbi, s), oidc);
     }
 
     public SessionHandler(
@@ -127,6 +143,22 @@ public final class SessionHandler
             int maxTrackedIps,
             Predicate<Session> revokedCheck)
     {
+        this(sessions, users, sso, reloadSeconds, dayOffset, metrics, clock, maxLoginAttempts, maxTrackedIps, revokedCheck, null);
+    }
+
+    SessionHandler(
+            SessionService sessions,
+            ConsoleUsers users,
+            SsoClient sso,
+            int reloadSeconds,
+            ZoneOffset dayOffset,
+            ConsoleMetrics metrics,
+            Clock clock,
+            int maxLoginAttempts,
+            int maxTrackedIps,
+            Predicate<Session> revokedCheck,
+            ConsoleOidcService oidc)
+    {
         this.sessions = sessions;
         this.users = users;
         this.sso = sso;
@@ -137,13 +169,17 @@ public final class SessionHandler
         this.maxLoginAttempts = maxLoginAttempts;
         this.maxTrackedIps = maxTrackedIps;
         this.revokedCheck = revokedCheck == null ? _ -> false : revokedCheck;
+        this.oidc = oidc;
     }
 
     public void register(Router router)
     {
         router.post("/api/v1/session", PUBLIC, this::login)
                 .get("/api/v1/session", PUBLIC, this::current)
-                .delete("/api/v1/session", PUBLIC, this::logout);
+                .delete("/api/v1/session", PUBLIC, this::logout)
+                .get("/api/v1/auth/config", PUBLIC, this::authConfig)
+                .get("/api/v1/auth/oidc/login", PUBLIC, this::oidcLogin)
+                .get("/api/v1/auth/oidc/callback", PUBLIC, this::oidcCallback);
     }
 
     private record LoginInput(
@@ -155,6 +191,9 @@ public final class SessionHandler
             throws IOException
     {
         enforceRateLimit(req.ip());
+        if (oidc != null && !oidc.allowTokenLogin()) {
+            throw ApiException.forbidden("TOKEN_LOGIN_DISABLED", "管理员已禁用直接粘贴 Token 登录，请使用企业 OIDC 单点登录");
+        }
         String token = Validation.bind(req.json(), LoginInput.class).token();
         SsoClient.Introspection result;
         try {
@@ -193,6 +232,40 @@ public final class SessionHandler
     private Object logout(Request req)
     {
         return Response.noContent().header("Set-Cookie", SessionService.clearCookieHeader());
+    }
+
+    private Object authConfig(Request req)
+    {
+        return oidc == null ? Map.of("oidcEnabled", false, "allowTokenLogin", true) : oidc.configPayload();
+    }
+
+    private Object oidcLogin(Request req)
+    {
+        if (oidc == null || !oidc.isEnabled()) {
+            throw new ApiException(400, "OIDC_NOT_CONFIGURED", "尚未启用标准 OIDC 单点登录");
+        }
+        String host = req.header("Host");
+        String origin = (host == null || host.isBlank()) ? "" : "https://" + host.trim();
+        String url = oidc.beginLogin(origin, req.query("next"));
+        return Response.redirect(url);
+    }
+
+    private Object oidcCallback(Request req)
+    {
+        enforceRateLimit(req.ip());
+        if (oidc == null || !oidc.isEnabled()) {
+            throw new ApiException(400, "OIDC_NOT_CONFIGURED", "尚未启用标准 OIDC 单点登录");
+        }
+        ConsoleOidcService.CallbackOutcome outcome = oidc.handleCallback(req.query("code"), req.query("state"));
+        ConsoleUser user = users.of(outcome.account());
+        if (!user.hasRole()) {
+            log.warn("Console OIDC login refused for {}: neither a platform admin nor a tenant admin", outcome.account());
+            throw ApiException.forbidden("NOT_ADMIN", notAdminMessage(outcome.account()));
+        }
+        Session session = sessions.start(outcome.account());
+        log.info("Console OIDC login: {} ({})", session.account(), user.platformAdmin() ? "platform admin" : "admin of " + user.tenants());
+        return Response.redirect(outcome.redirectAfter())
+                .header("Set-Cookie", sessions.setCookieHeader(session));
     }
 
     void enforceRateLimit(String rawIp)

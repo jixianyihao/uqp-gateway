@@ -58,6 +58,9 @@ export const WarehousesPage: React.FC = () => {
   const tenantId = useAppStore((s) => s.tenantId);
   const tenants = useAppStore((s) => s.tenants);
   const userRole = useAppStore((s) => s.userRole);
+  const capabilities = useAppStore((s) => s.capabilities);
+  const gatewayPublicUrl = useAppStore((s) => s.gatewayPublicUrl);
+  const consolePublicUrl = useAppStore((s) => s.consolePublicUrl);
   const navigate = useAppStore((s) => s.navigate);
   const newTab = useAppStore((s) => s.newTab);
   const refreshWorkspaceData = useAppStore((s) => s.refreshWorkspaceData);
@@ -127,7 +130,7 @@ export const WarehousesPage: React.FC = () => {
     else toast.error('复制失败', '当前浏览器不允许访问剪贴板。');
   };
 
-  const gatewayEndpoint = quota?.dedicatedEndpoint || 'https://uqp-gateway.internal:8443';
+  const gatewayEndpoint = quota?.dedicatedEndpoint || gatewayPublicUrl || 'https://uqp-gateway.internal:8443';
 
   return (
     <div className="db-page">
@@ -160,13 +163,21 @@ export const WarehousesPage: React.FC = () => {
           >
             刷新状态
           </Button>
-          {userRole === 'platform_admin' ? (
+          {userRole === 'platform_admin' && capabilities.governance ? (
             <Button variant="primary" icon="settings" onClick={() => navigate('gov-datasources')}>
               平台数据源管理
             </Button>
-          ) : userRole === 'tenant_admin' ? (
+          ) : userRole === 'tenant_admin' && capabilities.governance ? (
             <Button variant="primary" icon="sliders" onClick={() => navigate('gov-my-resources')}>
               租户资源与配额
+            </Button>
+          ) : (userRole === 'platform_admin' || userRole === 'tenant_admin') && consolePublicUrl ? (
+            <Button
+              variant="primary"
+              icon="settings"
+              onClick={() => window.open(consolePublicUrl, '_blank', 'noopener,noreferrer')}
+            >
+              前往独立控制台
             </Button>
           ) : null}
         </div>

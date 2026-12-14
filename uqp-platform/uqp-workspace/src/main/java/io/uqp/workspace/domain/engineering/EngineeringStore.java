@@ -4,6 +4,7 @@ import com.fasterxml.jackson.databind.JsonNode;
 import io.uqp.workspace.WorkspaceApiException;
 import io.uqp.workspace.WorkspaceJson;
 import io.uqp.workspace.auth.WorkspaceAuth.AuthenticatedUser;
+import io.uqp.workspace.domain.governance.EtlRelease;
 import io.uqp.workspace.support.JobAccess;
 import io.uqp.workspace.support.JobAccess.Action;
 import io.uqp.workspace.support.ResourceAclService;
@@ -42,6 +43,34 @@ public final class EngineeringStore
     public Map<String, Object> getJob(AuthenticatedUser user, String id, Action action)
     {
         return jdbi.withHandle(h -> jobRow(JobAccess.requireJob(h, user, id, action)));
+    }
+
+    public Map<String, Object> requirePublishableJob(AuthenticatedUser user, String id)
+    {
+        return requirePublishable(getJob(user, id, Action.EDIT));
+    }
+
+    private static Map<String, Object> requirePublishable(Map<String, Object> job)
+    {
+        if (!Boolean.TRUE.equals(job.get("canRun"))) {
+            throw WorkspaceApiException.forbidden("JOB_FORBIDDEN", "发布作业需同时具备编辑和运行权限");
+        }
+        return job;
+    }
+
+    Map<String, Object> prepareRun(AuthenticatedUser user, String id, boolean enterprise)
+    {
+        return jdbi.withHandle(h -> runRow(JobAccess.requireJob(h, user, id, enterprise ? Action.DISPATCH : Action.RUN)));
+    }
+
+    // Internal use only. The definition is needed to verify the release, never returned to the operator.
+    private static Map<String, Object> runRow(Map<String, Object> row)
+    {
+        Map<String, Object> job = jobRow(row);
+        if (row.get("approved_approval_id") != null) {
+            job.put("tasks", parseJsonOr(row.get("tasks_json"), List.of()));
+        }
+        return job;
     }
 
     public Map<String, Object> createJob(AuthenticatedUser user, JsonNode body)
@@ -83,6 +112,13 @@ public final class EngineeringStore
                     && !(Boolean.TRUE.equals(existing.get("creator")) && body.path("tasks").isArray() && !body.path("tasks").isEmpty())) {
                 throw WorkspaceApiException.forbidden("JOB_FORBIDDEN", "无权修改作业或引用的查询已不可用");
             }
+            boolean publishedGit = existing.get("approved_approval_id") != null && h.createQuery("""
+                            SELECT EXISTS (SELECT 1 FROM ws_approval WHERE tenant=:t AND git_job_id=:j
+                                AND id=:id AND status='EXECUTED')
+                            """).bind("t", tenant).bind("j", id).bind("id", existing.get("approved_approval_id"))
+                    .mapTo(Boolean.class).one();
+            boolean invalidateApproval = !publishedGit && (body.has("tasks") || body.has("scheduleCron")
+                    || body.has("timezone") || body.has("maxRetries") || body.has("timeoutSec") || body.has("servicePrincipalId"));
             h.createUpdate("""
                             UPDATE ws_job SET
                               name = COALESCE(:name, name),
@@ -95,6 +131,9 @@ public final class EngineeringStore
                               timeout_sec = COALESCE(:to, timeout_sec),
                               tags_json = COALESCE(:tags, tags_json),
                               tasks_json = COALESCE(:tasks, tasks_json),
+                              service_principal_id = COALESCE(:spId, service_principal_id),
+                              approved_approval_id = CASE WHEN :inv THEN NULL ELSE approved_approval_id END,
+                              approved_payload_sha256 = CASE WHEN :inv THEN NULL ELSE approved_payload_sha256 END,
                               updated_at = :now
                             WHERE id = :id AND tenant = :t
                             """)
@@ -108,6 +147,8 @@ public final class EngineeringStore
                     .bind("to", body.has("timeoutSec") ? clamp(body.path("timeoutSec").asInt(300), 10, 3600) : null)
                     .bind("tags", body.has("tags") ? toJsonArray(body.get("tags")) : null)
                     .bind("tasks", body.has("tasks") ? toJsonArray(body.get("tasks")) : null)
+                    .bind("spId", !publishedGit && body.has("servicePrincipalId") ? blankToNull(body.path("servicePrincipalId").asText("")) : null)
+                    .bind("inv", invalidateApproval)
                     .bind("now", ts(now)).bind("id", id).bind("t", tenant).execute();
             return jobRow(JobAccess.requireJob(h, user, id, Action.EDIT));
         });
@@ -117,6 +158,7 @@ public final class EngineeringStore
     {
         jdbi.useTransaction(h -> {
             JobAccess.lockJob(h, user, id, Action.MANAGE);
+            JobAccess.requireNoGitSchedule(h, user.tenant(), id);
             h.createUpdate("DELETE FROM ws_acl WHERE tenant=:t AND resource_kind='job' AND resource_id=:id")
                     .bind("t", user.tenant()).bind("id", id).execute();
             h.createUpdate("DELETE FROM ws_job WHERE tenant=:t AND id=:id")
@@ -124,22 +166,26 @@ public final class EngineeringStore
         });
     }
 
-    String insertJobRunStart(AuthenticatedUser user, String jobId, Map<String, Object> prepared, String triggerType)
+    String insertJobRunStart(AuthenticatedUser user, String jobId, Map<String, Object> prepared, String triggerType,
+            boolean released, String gitReleaseId)
     {
         String tenant = user.tenant();
         String runId = newId("run");
         Instant now = Instant.now();
         jdbi.useTransaction(h -> {
-            Map<String, Object> current = jobRow(JobAccess.lockJob(h, user, jobId, Action.RUN));
-            for (String field : List.of("tasks", "name", "projectId", "maxRetries", "timeoutSec", "canViewLogs")) {
+            Map<String, Object> current = runRow(JobAccess.lockJob(h, user, jobId, released ? Action.DISPATCH : Action.RUN));
+            for (String field : List.of("tasks", "name", "projectId", "maxRetries", "timeoutSec", "canViewLogs",
+                    "scheduleCron", "timezone", "servicePrincipalId", "approvedApprovalId", "approvedPayloadSha256")) {
                 if (!Objects.equals(current.get(field), prepared.get(field))) {
                     throw new WorkspaceApiException(409, "JOB_CHANGED", "作业或授权已变化，请刷新后重新运行");
                 }
             }
             h.createUpdate("""
-                            INSERT INTO ws_job_run (id, job_id, job_name, tenant, trigger_type, triggered_by, status, started_at, task_results_json)
-                            VALUES (:id, :jid, :jname, :t, :tr, :by, 'RUNNING', :now, '[]')
+                            INSERT INTO ws_job_run (id, job_id, job_name, tenant, trigger_type, triggered_by, status,
+                                started_at, task_results_json, git_release_id)
+                            VALUES (:id, :jid, :jname, :t, :tr, :by, 'RUNNING', :now, '[]', :release)
                             """)
+                    .bind("release", gitReleaseId)
                     .bind("id", runId).bind("jid", jobId).bind("jname", current.get("name")).bind("t", tenant)
                     .bind("tr", triggerType).bind("by", user.account()).bind("now", ts(now)).execute();
             h.createUpdate("UPDATE ws_job SET last_run_status = 'RUNNING', last_run_at = :now WHERE id = :jid AND tenant = :t")
@@ -148,19 +194,37 @@ public final class EngineeringStore
         return runId;
     }
 
+    void updateJobRunProgress(String tenant, String jobId, String runId, long durationMs, List<Map<String, Object>> taskResults)
+    {
+        Instant now = Instant.now();
+        jdbi.useTransaction(h -> {
+            int changed = h.createUpdate("""
+                            UPDATE ws_job_run SET status = 'RUNNING', duration_ms = :dur, task_results_json = :tr
+                            WHERE id = :id AND tenant = :t AND job_id = :job AND status = 'RUNNING'
+                            """)
+                    .bind("job", jobId).bind("dur", Math.max(0L, durationMs))
+                    .bind("tr", WorkspaceJson.write(taskResults))
+                    .bind("id", runId).bind("t", tenant).execute();
+            if (changed == 0) return;
+            h.createUpdate("UPDATE ws_job SET last_run_status = 'RUNNING', updated_at = :now WHERE id = :jid AND tenant = :t")
+                    .bind("now", ts(now)).bind("jid", jobId).bind("t", tenant).execute();
+        });
+    }
+
     void finishJobRun(String tenant, String jobId, String runId, String status, long durationMs,
             List<Map<String, Object>> taskResults, String errorMessage)
     {
         Instant now = Instant.now();
         jdbi.useTransaction(h -> {
-            h.createUpdate("""
+            int changed = h.createUpdate("""
                             UPDATE ws_job_run SET status = :st, finished_at = :now, duration_ms = :dur,
                                    task_results_json = :tr, error_message = :err
-                            WHERE id = :id AND tenant = :t AND job_id = :job
+                            WHERE id = :id AND tenant = :t AND job_id = :job AND status = 'RUNNING'
                             """)
                     .bind("job", jobId).bind("st", status).bind("now", ts(now)).bind("dur", Math.max(0L, durationMs))
                     .bind("tr", WorkspaceJson.write(taskResults)).bind("err", errorMessage)
                     .bind("id", runId).bind("t", tenant).execute();
+            if (changed == 0) return;
             h.createUpdate("UPDATE ws_job SET last_run_status = :st, last_run_at = :now, updated_at = :now WHERE id = :jid AND tenant = :t")
                     .bind("st", status).bind("now", ts(now)).bind("jid", jobId).bind("t", tenant).execute();
         });
@@ -208,10 +272,22 @@ public final class EngineeringStore
 
     /* ==================== Visual Data Prep ==================== */
 
+    public List<Map<String, Object>> listPrepFlows(AuthenticatedUser user)
+    {
+        return acl.visible(user, "prep_flow", listPrepFlows(user.tenant()));
+    }
+
     public List<Map<String, Object>> listPrepFlows(String tenant)
     {
         return jdbi.withHandle(h -> h.createQuery("SELECT * FROM ws_prep_flow WHERE tenant = :t ORDER BY updated_at DESC")
                 .bind("t", tenant).mapToMap().list().stream().map(EngineeringStore::prepFlowRow).toList());
+    }
+
+    public Map<String, Object> requirePrepFlow(AuthenticatedUser user, String id, String permission)
+    {
+        Map<String, Object> flow = getPrepFlow(user.tenant(), id);
+        acl.requireAccess(user, "prep_flow", id, permission);
+        return flow;
     }
 
     public Map<String, Object> getPrepFlow(String tenant, String id)
@@ -245,6 +321,12 @@ public final class EngineeringStore
                 .bind("steps", toJsonArray(body.get("steps")))
                 .bind("sql", nonNull(compiledSql)).bind("now", ts(now)).execute());
         return getPrepFlow(tenant, id);
+    }
+
+    public Map<String, Object> updatePrepFlow(AuthenticatedUser user, String id, JsonNode body, String compiledSql)
+    {
+        requirePrepFlow(user, id, "EDITOR");
+        return updatePrepFlow(user.tenant(), id, body, compiledSql);
     }
 
     public Map<String, Object> updatePrepFlow(String tenant, String id, JsonNode body, String compiledSql)
@@ -288,9 +370,23 @@ public final class EngineeringStore
         return getPrepFlow(tenant, id);
     }
 
+    public void deletePrepFlow(AuthenticatedUser user, String id)
+    {
+        requirePrepFlow(user, id, "OWNER");
+        deletePrepFlow(user.tenant(), id);
+    }
+
     public void deletePrepFlow(String tenant, String id)
     {
-        deleteById(jdbi, "ws_prep_flow", tenant, id, "数据准备流不存在或不属于当前租户");
+        jdbi.useTransaction(h -> {
+            h.createUpdate("DELETE FROM ws_acl WHERE tenant = :t AND resource_kind = 'prep_flow' AND resource_id = :id")
+                    .bind("t", tenant).bind("id", id).execute();
+            int n = h.createUpdate("DELETE FROM ws_prep_flow WHERE id = :id AND tenant = :t")
+                    .bind("id", id).bind("t", tenant).execute();
+            if (n == 0) {
+                throw WorkspaceApiException.notFound("数据准备流不存在或不属于当前租户");
+            }
+        });
     }
 
     /* ==================== Data Ingestion ==================== */
@@ -357,6 +453,63 @@ public final class EngineeringStore
         return response;
     }
 
+    public void markJobApproved(AuthenticatedUser user, String jobId, String approvalId, String payloadSha256,
+            String servicePrincipalId, String expectedDefinition)
+    {
+        String tenant = user.tenant();
+        jdbi.useTransaction(h -> {
+            Map<String, Object> current = requirePublishable(jobRow(JobAccess.lockJob(h, user, jobId, Action.EDIT)));
+            JobAccess.requireNoGitSchedule(h, tenant, jobId);
+            if (!EtlRelease.definitionHash(current).equals(expectedDefinition)) {
+                throw new WorkspaceApiException(409, "JOB_CHANGED", "生效前作业定义已变化，请重新提审");
+            }
+            int n = h.createUpdate("""
+                            UPDATE ws_job SET
+                              service_principal_id = :spId,
+                              approved_approval_id = :aprId,
+                              approved_payload_sha256 = :sha,
+                              updated_at = :now
+                            WHERE id = :id AND tenant = :t
+                            """)
+                    .bind("spId", servicePrincipalId)
+                    .bind("aprId", approvalId)
+                    .bind("sha", payloadSha256)
+                    .bind("now", ts(Instant.now()))
+                    .bind("id", jobId)
+                    .bind("t", tenant)
+                    .execute();
+            if (n == 0) {
+                throw WorkspaceApiException.notFound("作业不存在或不属于当前租户");
+            }
+        });
+    }
+
+    public Map<String, Object> markPipelineApproved(String tenant, String pipelineId, String approvalId, String payloadSha256, String servicePrincipalId)
+    {
+        jdbi.useHandle(h -> {
+            int n = h.createUpdate("""
+                            UPDATE ws_ingestion_pipeline SET
+                              service_principal_id = :spId,
+                              approved_approval_id = :aprId,
+                              approved_payload_sha256 = :sha,
+                              status = 'APPROVED',
+                              updated_at = :now
+                            WHERE id = :id AND tenant = :t
+                            """)
+                    .bind("spId", servicePrincipalId)
+                    .bind("aprId", approvalId)
+                    .bind("sha", payloadSha256)
+                    .bind("now", ts(Instant.now()))
+                    .bind("id", pipelineId)
+                    .bind("t", tenant)
+                    .execute();
+            if (n == 0) {
+                throw WorkspaceApiException.notFound("数据接入管道不存在或不属于当前租户");
+            }
+        });
+        return getIngestionPipeline(tenant, "", pipelineId);
+    }
+
     public void deleteIngestionPipeline(AuthenticatedUser user, String id)
     {
         requirePipeline(user, id, "OWNER");
@@ -382,12 +535,15 @@ public final class EngineeringStore
         m.put("tags", parseJsonOr(r.get("tags_json"), List.of()));
         m.put("projectId", r.get("project_id"));
         m.put("canEdit", r.get("edit_allowed"));
-        m.put("canRun", r.get("run_allowed"));
+        m.put("canRun", Boolean.TRUE.equals(r.get("run_allowed")) || Boolean.TRUE.equals(r.get("release_run_allowed")));
         m.put("canViewLogs", r.get("log_allowed"));
         m.put("canDelete", r.get("manage_allowed"));
         m.put("canManageAcl", r.get("manage_allowed"));
         m.put("canBindProject", r.get("creator"));
         m.put("tasks", Boolean.TRUE.equals(r.get("edit_allowed")) ? parseJsonOr(r.get("tasks_json"), List.of()) : List.of());
+        m.put("servicePrincipalId", r.get("service_principal_id"));
+        m.put("approvedApprovalId", r.get("approved_approval_id"));
+        m.put("approvedPayloadSha256", r.get("approved_payload_sha256"));
         m.put("lastRunStatus", r.get("last_run_status"));
         m.put("lastRunAt", toInstant(r.get("last_run_at")));
         m.put("createdAt", toInstant(r.get("created_at")));
@@ -468,6 +624,9 @@ public final class EngineeringStore
         m.put("targetSchema", r.get("target_schema"));
         m.put("targetTable", r.get("target_table"));
         m.put("scheduleCron", r.get("schedule_cron"));
+        m.put("servicePrincipalId", r.get("service_principal_id"));
+        m.put("approvedApprovalId", r.get("approved_approval_id"));
+        m.put("approvedPayloadSha256", r.get("approved_payload_sha256"));
         m.put("status", r.get("status"));
         m.put("lastRunAt", toInstant(r.get("last_run_at")));
         m.put("lastRows", null);

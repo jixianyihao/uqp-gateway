@@ -285,6 +285,12 @@ public class UqpAnalyticConfigStore
     static final String OPTIONAL_TENANT_QUERY_CEILING_QUERY = "SELECT tenant, trino_max_run_time_sec, spark_max_run_time_sec FROM uqp_tenant_query_ceiling";
     static final String OPTIONAL_TENANT_GATEWAY_TABLE = "uqp_tenant_gateway";
     static final String OPTIONAL_TENANT_GATEWAY_QUERY = "SELECT tenant, mode, gateway_name, endpoint_url FROM uqp_tenant_gateway";
+    /** Retired All-in-Trino tables: still read when present, but a missing table (SQLState 42P01) does not block readiness. */
+    static final Set<String> RETIRED_OPTIONAL_TABLES = Set.of(
+            "uqp_adapter_group",
+            "uqp_adapter_cap",
+            "uqp_guard_rule",
+            "uqp_spark_pool");
 
     // Per table: its rows, or no entry and an error when the query failed (missing table, timeout, SQL error)
     private static Fetched queryTables(Handle handle)
@@ -305,6 +311,16 @@ public class UqpAnalyticConfigStore
         return new Fetched(rows, errors);
     }
 
+    private static boolean isUndefinedTableError(Throwable e)
+    {
+        for (Throwable cur = e; cur != null; cur = cur.getCause()) {
+            if (cur instanceof java.sql.SQLException sqlEx && "42P01".equals(sqlEx.getSQLState())) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     private static void queryOptionalOrRequired(
             Handle handle,
             String table,
@@ -323,7 +339,10 @@ public class UqpAnalyticConfigStore
             handle.releaseSavepoint(sp);
         }
         catch (RuntimeException e) {
-            if (recordError) {
+            if (RETIRED_OPTIONAL_TABLES.contains(table) && isUndefinedTableError(e)) {
+                rows.put(table, List.of());
+            }
+            else if (recordError) {
                 errors.put(table, String.valueOf(e.getMessage()));
             }
             try {

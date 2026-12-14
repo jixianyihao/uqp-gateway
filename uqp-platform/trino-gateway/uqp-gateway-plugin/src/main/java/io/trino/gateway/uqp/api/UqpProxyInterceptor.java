@@ -122,7 +122,7 @@ public class UqpProxyInterceptor
     private static final List<String> CONTEXT_FIELDS = List.of(
             "entry", "gatewayInstance", "account", "accountType", "employeeId", "deptPath", "owner", "tenant", "workload", "level", "jti",
             "clientIp", "source", "method", "path", "cid", "engine", "catalog", "schema", "resourceGroup", "forwardGroup", "sql", "sqlHash");
-    private static final Set<String> METADATA_STATEMENTS = Set.of("SHOW", "DESCRIBE", "SHOWSTATS");
+    private static final Set<String> METADATA_STATEMENTS = Set.of("SHOW", "DESCRIBE");
 
     private final UqpConfig config;
     private final UqpAuthService authService;

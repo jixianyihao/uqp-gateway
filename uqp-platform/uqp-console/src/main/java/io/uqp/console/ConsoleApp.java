@@ -24,6 +24,7 @@ import io.uqp.console.api.TrinoRoutingHandler;
 import io.uqp.console.api.UsageHandler;
 import io.uqp.console.api.WorkspaceInternalHandler;
 import io.uqp.console.auth.AccessGuard;
+import io.uqp.console.auth.ConsoleOidcService;
 import io.uqp.console.auth.ConsoleUsers;
 import io.uqp.console.auth.InternalTokens;
 import io.uqp.console.auth.SessionService;
@@ -85,11 +86,9 @@ public final class ConsoleApp
         // Fails fast without the certificate: the console serves HTTPS only (Secret uqp-console-tls).
         Consumer<JavalinConfig> https = WebServer.https(config.tlsCertFile(), config.tlsKeyFile(), config.port());
         InternalTokens internalTokens = new InternalTokens(config.internalTokensDir(), Clock.systemUTC());
-        for (InternalTokens.Caller caller : InternalTokens.Caller.values()) {
-            if (!internalTokens.present(caller)) {
-                log.warn("No internal token in {}/{}: the {} endpoints answer 401 until Secret uqp-internal-tokens is mounted",
-                        config.internalTokensDir(), caller.file(), caller.file());
-            }
+        if (!internalTokens.present(InternalTokens.Caller.WORKSPACE)) {
+            log.warn("No internal token in {}/{}: the workspace internal endpoints answer 401 until Secret uqp-internal-tokens is mounted",
+                    config.internalTokensDir(), InternalTokens.Caller.WORKSPACE.file());
         }
 
         HikariDataSource dataSource = dataSource("uqp-console", config.dbUrl(), config.dbUser(), config.dbPassword(), 10, true);
@@ -107,25 +106,22 @@ public final class ConsoleApp
         // Trino's resource-group database, with the console's own account (rows of trino_rg only). The console still
         // starts when it cannot be reached; the backstop page then says so and saving retries the write.
         HikariDataSource trinoRgSource = dataSource("uqp-console-trino-rg", config.trinoRgDbUrl(), config.trinoRgDbUser(), config.trinoRgDbPassword(), 2, false);
-        HttpClient plainHttp = HttpClient.newBuilder()
-                .connectTimeout(Duration.ofSeconds(3))
-                .followRedirects(HttpClient.Redirect.NEVER)
-                .build();
-        TrinoBackstopWriter backstop = new TrinoBackstopWriter(jdbi, Jdbi.create(trinoRgSource), null, 10, new TrinoInfoClient(plainHttp));
+        HttpClient tlsHttp = GatewayClient.httpClient(config.caCertFile());
+        TrinoBackstopWriter backstop = new TrinoBackstopWriter(jdbi, Jdbi.create(trinoRgSource), null, 10, new TrinoInfoClient(tlsHttp));
         Thread.ofVirtual().name("trino-backstop-reconcile").start(backstop::reconcileAll);
 
         ServiceTokenService tokens = new ServiceTokenService(config.signKeyDir(), config.signKid());
-        GatewayClient gateway = new GatewayClient(config.gatewayAnalyticUrl(), GatewayClient.httpClient(config.caCertFile()), tokens);
+        GatewayClient gateway = new GatewayClient(config.gatewayAnalyticUrl(), tlsHttp, tokens);
         java.util.function.Supplier<byte[]> sessionKey = sessionKeySupplier(config, crypto);
         SessionService sessions = new SessionService(sessionKey, config.admins(), Clock.systemUTC());
         ConsoleUsers users = new ConsoleUsers(jdbi, sessions::isPlatformAdmin);
         AccessGuard guard = new AccessGuard(sessions, internalTokens, users::of, s -> SessionService.isRevoked(jdbi, s));
-        SsoClient sso = new SsoClient(config.ssoIntrospectUrl(), config.ssoAudience(), plainHttp);
-        EnterpriseDirectory directory = new EnterpriseDirectory(config.hrUrl(), config.authzUrl(), plainHttp);
+        SsoClient sso = new SsoClient(config.ssoIntrospectUrl(), config.ssoAudience(), tlsHttp);
+        EnterpriseDirectory directory = new EnterpriseDirectory(config.hrUrl(), config.authzUrl(), tlsHttp);
 
         ConsoleMetrics metrics = new ConsoleMetrics();
         Javalin server = WebServer.create(guard::check,
-                router -> routes(router, config, jdbi, crypto, tokens, gateway, sessions, sso, directory, backstop, internalTokens, plainHttp, metrics),
+                router -> routes(router, config, jdbi, crypto, tokens, gateway, sessions, sso, directory, backstop, internalTokens, tlsHttp, metrics),
                 https,
                 metrics);
         server.start();
@@ -204,7 +200,9 @@ public final class ConsoleApp
         TenantHandler tenantHandler = new TenantHandler(jdbi, audit, groups, directory);
         QuotaOverrideHandler quotaOverrides = new QuotaOverrideHandler(jdbi, audit);
         ProtectionHandler protection = new ProtectionHandler(jdbi, audit);
-        new SessionHandler(sessions, new ConsoleUsers(jdbi, sessions::isPlatformAdmin), sso, config.configReloadSeconds(), config.usageDayOffset(), activeMetrics, jdbi).register(router);
+        ConsoleOidcService oidcService = new ConsoleOidcService(
+                config.oidc(), sso, plainHttp != null ? plainHttp : GatewayClient.httpClient(config.caCertFile()));
+        new SessionHandler(sessions, new ConsoleUsers(jdbi, sessions::isPlatformAdmin), sso, config.configReloadSeconds(), config.usageDayOffset(), activeMetrics, jdbi, oidcService).register(router);
         new OverviewHandler(jdbi, gateway, config.configReloadSeconds()).register(router);
         new SystemHealthHandler(jdbi, gateway, config.configReloadSeconds(), config.usageDayOffset()).register(router);
         tenantHandler.register(router, restorers);

@@ -34,7 +34,7 @@ import {
   METER_LABEL,
 } from '../lib/format';
 import { crumbsFor } from '../lib/nav';
-import { enc, query } from '../lib/url';
+import { enc, hashFor, query } from '../lib/url';
 import {
   go,
   openModal,
@@ -1038,7 +1038,7 @@ export default function UsagePage(): React.ReactElement {
     setInitErr(null);
     try {
       const [rg, sp, sa] = (await Promise.all([
-        api.get(`/api/v1/resource-groups${query(tenantQuery())}`),
+        api.get(`/api/v1/resource-groups${query(tenantQuery(tenant))}`),
         // Spark Engine 的总并发是平台的事，租户管理员看不到。
         platformAdmin
           ? api.get('/api/v1/spark-pools').catch((e: unknown) => {
@@ -1046,7 +1046,7 @@ export default function UsagePage(): React.ReactElement {
               return null;
             })
           : null,
-        api.get(`/api/v1/service-accounts${query(tenantQuery())}`).catch((e: unknown) => {
+        api.get(`/api/v1/service-accounts${query(tenantQuery(tenant))}`).catch((e: unknown) => {
           if (e instanceof ApiError && e.handled) throw e;
           return null;
         }),
@@ -1139,7 +1139,7 @@ export default function UsagePage(): React.ReactElement {
   const loadLog = useCallback(async () => {
     const seq = ++logSeqRef.current;
     try {
-      const d = (await api.get(`/api/v1/usage/reset-log${query({ ...tenantQuery(), limit: 100 })}`)) as {
+      const d = (await api.get(`/api/v1/usage/reset-log${query({ ...tenantQuery(tenant), limit: 100 })}`)) as {
         entries?: ResetLogEntry[];
       };
       if (!aliveRef.current || seq !== logSeqRef.current) return;
@@ -1204,7 +1204,7 @@ export default function UsagePage(): React.ReactElement {
         ),
       },
       { label: '操作人', render: (e) => fmtOperator(e.operator) },
-      showTenantColumn()
+      showTenantColumn(tenant)
         ? { label: '租户', priority: 3, render: (e) => (e.tenant ? tenantName(e.tenant) : '—') }
         : null,
       { label: '操作内容', render: (e) => describeAction(e) },
@@ -1359,7 +1359,7 @@ export default function UsagePage(): React.ReactElement {
           {applied
             .map((o) => `${o.account ? `账号 ${o.account}` : '全组'}，到 ${fmtClock(o.expiresAt)}`)
             .join('；')}{' '}
-          <a href={platformAdmin ? '#/tenants' : '#/my-resources'}>查看</a>
+          <a href={hashFor(platformAdmin ? 'tenants' : 'my-resources')}>查看</a>
         </span>,
       ]);
     }

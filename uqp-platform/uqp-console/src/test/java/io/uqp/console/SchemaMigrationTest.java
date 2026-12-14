@@ -235,8 +235,8 @@ class SchemaMigrationTest
         Jdbi jdbi = Jdbi.create(db);
         assertEquals(11, SchemaMigration.migrate(db, crypto, true).migrationsExecuted);
 
-        Map<String, Integer> expected = new TreeMap<>(Map.of("uqp_adapter_group", 3, "uqp_datasource", 3, "uqp_datasource_secret", 3, "uqp_service_account", 4,
-                "uqp_serving_grant", 2, "uqp_resource_group", 2, "uqp_rg_rule", 1, "uqp_spark_pool", 1, "uqp_guard_rule", 3, "uqp_allowed_network", 2));
+        Map<String, Integer> expected = new TreeMap<>(Map.of("uqp_adapter_group", 0, "uqp_datasource", 1, "uqp_datasource_secret", 3, "uqp_service_account", 3,
+                "uqp_serving_grant", 0, "uqp_resource_group", 2, "uqp_rg_rule", 1, "uqp_spark_pool", 1, "uqp_guard_rule", 0, "uqp_allowed_network", 1));
         Map<String, Integer> actual = new TreeMap<>();
         expected.keySet().forEach(t -> actual.put(t, count(jdbi, "SELECT COUNT(*) FROM " + t)));
         assertEquals(expected, actual);
@@ -247,12 +247,12 @@ class SchemaMigrationTest
 
         // Deleted and changed demo records stay as the console left them.
         jdbi.useHandle(h -> {
-            h.execute("DELETE FROM uqp_datasource WHERE cid = '30'");
+            h.execute("DELETE FROM uqp_service_account WHERE account = 'svc_agent_demo'");
             h.execute("DELETE FROM uqp_datasource_secret WHERE cid = '30'");
             h.execute("UPDATE uqp_spark_pool SET max_concurrency = 3 WHERE name = 'pool-a'");
         });
         assertEquals(0, SchemaMigration.migrate(db, crypto, true).migrationsExecuted);
-        assertEquals(0, count(jdbi, "SELECT (SELECT COUNT(*) FROM uqp_datasource WHERE cid = '30') + (SELECT COUNT(*) FROM uqp_datasource_secret WHERE cid = '30')"));
+        assertEquals(0, count(jdbi, "SELECT (SELECT COUNT(*) FROM uqp_service_account WHERE account = 'svc_agent_demo') + (SELECT COUNT(*) FROM uqp_datasource_secret WHERE cid = '30')"));
         assertEquals(3, count(jdbi, "SELECT max_concurrency FROM uqp_spark_pool WHERE name = 'pool-a'"));
 
         // The same database still starts without UQP_SEED_DEMO, and again with it.

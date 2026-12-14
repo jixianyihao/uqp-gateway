@@ -60,8 +60,10 @@ public final class RetentionCleaner
                 Map<String, Integer> deleted = new LinkedHashMap<>();
                 deleted.put("ws_query_execution", deleteOlder(h, "ws_query_execution", "started_at", cutoff));
                 deleted.put("ws_job_run", deleteOlder(h, "ws_job_run", "started_at", cutoff));
-                deleted.put("ws_alert_event", deleteOlder(h, "ws_alert_event", "triggered_at", cutoff));
-                deleted.put("ws_serving_log", deleteOlder(h, "ws_serving_log", "created_at", cutoff));
+                deleted.put("ws_alert_event", deleteOlder(h, "ws_alert_event", "created_at", cutoff));
+                deleted.put("ws_serving_invoke_log", deleteOlder(h, "ws_serving_invoke_log", "created_at", cutoff));
+                deleted.put("ws_ai_usage_log", deleteOlder(h, "ws_ai_usage_log", "created_at", cutoff));
+                deleted.put("ws_genie_message", deleteOlder(h, "ws_genie_message", "created_at", cutoff));
                 deleted.put("ws_audit_log", deleteOlder(h, "ws_audit_log", "created_at", auditCutoff));
                 int total = deleted.values().stream().mapToInt(Integer::intValue).sum();
                 if (total > 0) {
@@ -97,6 +99,7 @@ public final class RetentionCleaner
                     .execute();
         }
         catch (RuntimeException e) {
+            log.warn("Retention delete failed for {}.{}: {}", table, col, e.getMessage());
             return 0;
         }
     }

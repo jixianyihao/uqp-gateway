@@ -7,7 +7,7 @@
         <groupId>io.airlift</groupId>
         <artifactId>airbase</artifactId>
         <version>423</version>
-        <relativePath/>
+        <relativePath />
     </parent>
 
     <groupId>io.trino.gateway</groupId>

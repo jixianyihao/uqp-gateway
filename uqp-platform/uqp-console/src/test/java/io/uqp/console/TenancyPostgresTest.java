@@ -944,7 +944,7 @@ class TenancyPostgresTest
     {
         Answer ds = li("GET", "/api/v1/datasources", null);
         ok(ds);
-        assertTrue(ds.json().path("datasources").size() >= 3);
+        assertTrue(ds.json().path("datasources").size() >= 1);
         ds.json().path("datasources").forEach(d -> assertEquals(List.of("cid", "name", "engine"), List.copyOf(Json.MAPPER.convertValue(d, Map.class).keySet())));
         assertTrue(root("GET", "/api/v1/datasources", null).json().path("datasources").path(0).has("secrets"));
         refused(li("POST", "/api/v1/datasources", bi("cid", "77", "name", "x", "engine", "MYSQL")), 403, "PLATFORM_ADMIN_ONLY");
@@ -977,7 +977,11 @@ class TenancyPostgresTest
         String cid = "78";
         jdbi.useHandle(h -> h.execute("""
                 INSERT INTO uqp_adapter_group (name, group_slug, kind, entry, stateful_set, headless_service)
-                VALUES ('spark-web', 'sparkweb', 'SPARK', 'serving', 'spark-web', 'spark-web')
+                VALUES ('db-analytic-g1', 'dbanalyticg1', 'DB', 'analytic', 'uqp-db-analytic-g1', 'uqp-db-analytic-g1'),
+                       ('db-serving-g1', 'dbservingg1', 'DB', 'serving', 'uqp-db-serving-g1', 'uqp-db-serving-g1'),
+                       ('spark-pool-a', 'sparkpoola', 'SPARK', 'analytic', 'uqp-spark-pool-a', 'uqp-spark-pool-a'),
+                       ('spark-web', 'sparkweb', 'SPARK', 'serving', 'spark-web', 'spark-web')
+                ON CONFLICT (name) DO NOTHING
                 """));
         assertEquals("adapterGroupAnalytic", root("POST", path, bi("cid", cid, "name", "routing", "engine", "MYSQL", "adapterGroupAnalytic", "spark-pool-a")).field());
         assertEquals("adapterGroupAnalytic", root("POST", path, bi("cid", cid, "name", "routing", "engine", "MYSQL", "adapterGroupAnalytic", "db-serving-g1")).field());
@@ -1512,36 +1516,17 @@ class TenancyPostgresTest
         ok(reqCancel);
         ok(li("POST", "/api/v1/approvals/" + reqCancel.json().path("id").asLong() + "/cancel", null));
 
-        // Pool-scoped adapter credential isolation: db-bi-1 belongs to bi (bound to datasource 48 analytic).
-        jdbi.useHandle(h -> h.execute("""
-                INSERT INTO uqp_adapter_group (name, group_slug, kind, entry, stateful_set, headless_service, owner_tenant)
-                VALUES ('db-bi-1', 'dbbi1', 'DB', 'analytic', 'uqp-db-bi-1', 'uqp-db-bi-1', 'bi')
-                ON CONFLICT (name) DO UPDATE SET owner_tenant = 'bi'
-                """));
-        ok(root("PUT", "/api/v1/datasources", bi("cid", "48", "adapterGroupAnalytic", "db-bi-1", "authorizedTenants", List.of("public"))));
-        // Dedicated pool token denied when owner_tenant is not granted.
-        HttpResponse<String> denied = CLIENT.send(HttpRequest.newBuilder(URI.create(base + "/internal/v1/datasources/48/connection?usage=analytic"))
+        // Retired DB/Spark adapter credential endpoint is removed in All-in-Trino: even a legacy adapter token gets 404 NOT_FOUND.
+        HttpResponse<String> retired = CLIENT.send(HttpRequest.newBuilder(URI.create(base + "/internal/v1/datasources/48/connection?usage=analytic"))
                 .header("Authorization", "Bearer bi-pool-token").GET().build(), HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
-        assertEquals(403, denied.statusCode(), denied.body());
-        assertEquals("POOL_DATASOURCE_DENIED", Json.tryParse(denied.body()).path("code").asText());
+        assertEquals(404, retired.statusCode(), retired.body());
+        assertEquals("NOT_FOUND", Json.tryParse(retired.body()).path("code").asText());
 
-        // Grant datasource 48 to bi -> now bi-pool-token succeeds for analytic (200) but is still denied for serving (403, bound to db-serving-g1).
-        ok(root("PUT", "/api/v1/datasources", bi("cid", "48", "authorizedTenants", List.of("public", "bi"))));
-        HttpResponse<String> allowed = CLIENT.send(HttpRequest.newBuilder(URI.create(base + "/internal/v1/datasources/48/connection?usage=analytic"))
-                .header("Authorization", "Bearer bi-pool-token").GET().build(), HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
-        assertEquals(200, allowed.statusCode(), allowed.body());
-        HttpResponse<String> wrongUsage = CLIENT.send(HttpRequest.newBuilder(URI.create(base + "/internal/v1/datasources/48/connection?usage=serving"))
-                .header("Authorization", "Bearer bi-pool-token").GET().build(), HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
-        assertEquals(403, wrongUsage.statusCode(), wrongUsage.body());
-        assertEquals("POOL_DATASOURCE_DENIED", Json.tryParse(wrongUsage.body()).path("code").asText());
-
-        // Shared adapter token spoofing a shared X-Uqp-Adapter-Pool header still cannot read dedicated analytic credential.
-        HttpResponse<String> spoofedShared = CLIENT.send(HttpRequest.newBuilder(URI.create(base + "/internal/v1/datasources/48/connection?usage=analytic"))
-                .header("Authorization", "Bearer shared-adapter-token")
-                .header("X-Uqp-Adapter-Pool", "db-analytic-g1")
-                .GET().build(), HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
-        assertEquals(403, spoofedShared.statusCode(), spoofedShared.body());
-        assertEquals("POOL_TOKEN_REQUIRED", Json.tryParse(spoofedShared.body()).path("code").asText());
+        // Live /internal/v1/workspace/** rejects wrong-scope internal tokens with 403 WRONG_TOKEN_SCOPE.
+        HttpResponse<String> wrongCaller = CLIENT.send(HttpRequest.newBuilder(URI.create(base + "/internal/v1/workspace/identity/" + LI))
+                .header("Authorization", "Bearer shared-adapter-token").GET().build(), HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+        assertEquals(403, wrongCaller.statusCode(), wrongCaller.body());
+        assertEquals("WRONG_TOKEN_SCOPE", Json.tryParse(wrongCaller.body()).path("code").asText());
 
         // Emergency person revocation (uqp_person_revocation) immediately invalidates previously issued console cookies.
         Instant issuedBefore = Instant.now().minusSeconds(5).truncatedTo(ChronoUnit.SECONDS);

@@ -72,8 +72,8 @@ public final class JupyterInstanceClient
                 boolean running = resp.statusCode() == 200 && userNode != null && !userNode.path("server").asText("").isEmpty();
                 out.put("healthy", resp.statusCode() == 200 || resp.statusCode() == 404);
                 out.put("state", running ? "RUNNING" : "STOPPED");
-                out.put("kernels", List.of());
-                out.put("files", List.of());
+                out.put("kernels", running ? listKernels(account) : List.of());
+                out.put("files", running ? listFiles(account, "") : List.of());
                 return out;
             }
             HttpResponse<String> apiResp = send("GET", "/api/status", null);
@@ -84,8 +84,8 @@ public final class JupyterInstanceClient
                 JsonNode st = WorkspaceJson.tryParse(apiResp.body());
                 out.put("connections", st != null ? st.path("connections").asInt(0) : 0);
                 out.put("started", st != null ? st.path("started").asText("") : "");
-                out.put("kernels", listKernels());
-                out.put("files", listFiles(""));
+                out.put("kernels", listKernels(account));
+                out.put("files", listFiles(account, ""));
             }
             else {
                 out.put("kernels", List.of());
@@ -113,9 +113,9 @@ public final class JupyterInstanceClient
             return status(tenant, account);
         }
         // In JupyterLab instance mode, ensure at least one live Python 3 / PySpark kernel is started
-        List<Map<String, Object>> kernels = listKernels();
+        List<Map<String, Object>> kernels = listKernels(account);
         if (kernels.isEmpty()) {
-            createKernel("python3");
+            createKernel(account, "python3");
         }
         return status(tenant, account);
     }
@@ -124,27 +124,37 @@ public final class JupyterInstanceClient
     {
         requireEnabled();
         if (config.isHub()) {
-            send("DELETE", "/hub/api/users/" + encode(account) + "/server", null);
+            if (kernelId != null && !kernelId.isBlank()) {
+                send("DELETE", apiPrefix(account) + "/api/kernels/" + encode(kernelId.trim()), null);
+            }
+            else {
+                send("DELETE", "/hub/api/users/" + encode(account) + "/server", null);
+            }
             return status(tenant, account);
         }
-        if (kernelId != null && !kernelId.isBlank()) {
-            send("DELETE", "/api/kernels/" + encode(kernelId.trim()), null);
+        if (kernelId == null || kernelId.isBlank()) {
+            throw WorkspaceApiException.badRequest("KERNEL_ID_REQUIRED", "共享 JupyterLab 模式下必须指定要停止的 kernelId，避免误停其他成员会话");
         }
-        else {
-            for (Map<String, Object> k : listKernels()) {
-                send("DELETE", "/api/kernels/" + encode(String.valueOf(k.get("id"))), null);
-            }
-        }
+        send("DELETE", "/api/kernels/" + encode(kernelId.trim()), null);
         return status(tenant, account);
     }
 
     public List<Map<String, Object>> listFiles(String path)
     {
-        if (!isEnabled() || config.isHub()) {
+        return listFiles("", path);
+    }
+
+    public List<Map<String, Object>> listFiles(String account, String path)
+    {
+        if (!isEnabled()) {
             return List.of();
         }
-        String p = (path == null || path.isBlank()) ? "" : "/" + path.replaceAll("^/+", "");
-        HttpResponse<String> resp = send("GET", "/api/contents" + p, null);
+        if (config.isHub() && (account == null || account.isBlank())) {
+            return List.of();
+        }
+        String cleanPath = sanitizeRelativePath(path);
+        String p = cleanPath.isEmpty() ? "" : "/" + cleanPath;
+        HttpResponse<String> resp = send("GET", apiPrefix(account) + "/api/contents" + p, null);
         if (resp.statusCode() != 200) {
             return List.of();
         }
@@ -172,7 +182,7 @@ public final class JupyterInstanceClient
         if (code == null || code.isBlank()) {
             throw WorkspaceApiException.badRequest("EMPTY_CODE", "执行代码不能为空");
         }
-        String activeKernel = (kernelId != null && !kernelId.isBlank()) ? kernelId.trim() : ensureKernelId();
+        String activeKernel = (kernelId != null && !kernelId.isBlank()) ? kernelId.trim() : ensureKernelId(account);
         long t0 = System.currentTimeMillis();
         String msgId = UUID.randomUUID().toString();
         String sessionId = UUID.randomUUID().toString();
@@ -183,7 +193,7 @@ public final class JupyterInstanceClient
         String[] errorBox = new String[1];
         CompletableFuture<Void> done = new CompletableFuture<>();
 
-        URI wsUri = buildKernelWsUri(activeKernel);
+        URI wsUri = buildKernelWsUri(account, activeKernel);
         WebSocket.Builder wsBuilder = http.newWebSocketBuilder().connectTimeout(Duration.ofSeconds(10));
         if (config.token() != null && !config.token().isBlank()) {
             wsBuilder.header("Authorization", "token " + config.token());
@@ -315,9 +325,9 @@ public final class JupyterInstanceClient
         }
     }
 
-    private List<Map<String, Object>> listKernels()
+    private List<Map<String, Object>> listKernels(String account)
     {
-        HttpResponse<String> resp = send("GET", "/api/kernels", null);
+        HttpResponse<String> resp = send("GET", apiPrefix(account) + "/api/kernels", null);
         if (resp.statusCode() != 200) return List.of();
         JsonNode arr = WorkspaceJson.tryParse(resp.body());
         List<Map<String, Object>> out = new ArrayList<>();
@@ -334,18 +344,18 @@ public final class JupyterInstanceClient
         return out;
     }
 
-    private String ensureKernelId()
+    private String ensureKernelId(String account)
     {
-        List<Map<String, Object>> existing = listKernels();
+        List<Map<String, Object>> existing = listKernels(account);
         if (!existing.isEmpty()) {
             return String.valueOf(existing.getFirst().get("id"));
         }
-        return createKernel("python3");
+        return createKernel(account, "python3");
     }
 
-    private String createKernel(String name)
+    private String createKernel(String account, String name)
     {
-        HttpResponse<String> resp = send("POST", "/api/kernels", WorkspaceJson.write(Map.of("name", name)));
+        HttpResponse<String> resp = send("POST", apiPrefix(account) + "/api/kernels", WorkspaceJson.write(Map.of("name", name)));
         if (resp.statusCode() < 200 || resp.statusCode() >= 300) {
             throw new WorkspaceApiException(502, "JUPYTER_KERNEL_CREATE_FAILED", "创建 Jupyter Kernel 失败（HTTP " + resp.statusCode() + "）");
         }
@@ -363,22 +373,56 @@ public final class JupyterInstanceClient
         if (config.isHub()) {
             return config.publicUrl() + "/user/" + encode(account) + "/lab";
         }
-        if (config.token() != null && !config.token().isBlank()) {
-            return config.publicUrl() + "/lab?token=" + encode(config.token());
-        }
+        // Never leak shared admin/API tokens in browser URLs (Referer/history/multi-tenant exposure).
         return config.publicUrl() + "/lab";
     }
 
-    private URI buildKernelWsUri(String kernelId)
+    private URI buildKernelWsUri(String account, String kernelId)
     {
         String base = config.url();
         String wsBase = base.startsWith("https://") ? "wss://" + base.substring("https://".length())
                 : (base.startsWith("http://") ? "ws://" + base.substring("http://".length()) : base);
-        String suffix = "/api/kernels/" + encode(kernelId) + "/channels";
-        if (config.token() != null && !config.token().isBlank()) {
-            suffix += "?token=" + encode(config.token());
-        }
+        String suffix = apiPrefix(account) + "/api/kernels/" + encode(kernelId) + "/channels";
         return URI.create(wsBase + suffix);
+    }
+
+    private String apiPrefix(String account)
+    {
+        if (config.isHub()) {
+            if (account == null || account.isBlank()) {
+                throw WorkspaceApiException.badRequest("INVALID_ACCOUNT", "JupyterHub 模式缺少用户账号");
+            }
+            return "/user/" + encode(account);
+        }
+        return "";
+    }
+
+    private static String sanitizeRelativePath(String raw)
+    {
+        if (raw == null || raw.isBlank()) {
+            return "";
+        }
+        if (raw.indexOf(0) >= 0 || raw.contains("\\")) {
+            throw WorkspaceApiException.badRequest("INVALID_PATH", "Jupyter 目录路径包含非法字符");
+        }
+        String trimmed = raw.replaceAll("^/+", "").replaceAll("/+$", "");
+        if (trimmed.isEmpty()) {
+            return "";
+        }
+        StringBuilder out = new StringBuilder();
+        for (String seg : trimmed.split("/")) {
+            if (seg.isEmpty() || ".".equals(seg)) {
+                continue;
+            }
+            if ("..".equals(seg)) {
+                throw WorkspaceApiException.badRequest("INVALID_PATH", "禁止越权目录遍历路径");
+            }
+            if (!out.isEmpty()) {
+                out.append('/');
+            }
+            out.append(encode(seg));
+        }
+        return out.toString();
     }
 
     private void requireEnabled()

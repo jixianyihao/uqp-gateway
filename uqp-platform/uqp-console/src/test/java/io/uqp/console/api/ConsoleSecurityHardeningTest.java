@@ -360,4 +360,105 @@ class ConsoleSecurityHardeningTest
             }
         }
     }
+
+    @Test
+    void consoleOidcServiceSupportsPkceStateReplayProtectionAndRedirectSanitization()
+            throws Exception
+    {
+        var cfg = new io.uqp.console.ConsoleConfig.OidcConfig(
+                "https://idp.example.com",
+                "https://idp.example.com/oauth2/authorize",
+                "https://idp.example.com/oauth2/token",
+                "https://idp.example.com/oauth2/userinfo",
+                "uqp-console",
+                "secret-1",
+                "https://console.example.com/api/v1/auth/oidc/callback",
+                "openid profile",
+                false);
+        var oidc = new io.uqp.console.auth.ConsoleOidcService(cfg, new SsoClient("", "uqp-gateway", CLIENT), CLIENT);
+        assertTrue(oidc.isEnabled());
+        assertFalse(oidc.allowTokenLogin());
+
+        String url = oidc.beginLogin("https://console.example.com", "https://evil.example.com/phish");
+        assertTrue(url.startsWith("https://idp.example.com/oauth2/authorize?"));
+        assertTrue(url.contains("code_challenge_method=S256"));
+        assertTrue(url.contains("nonce="));
+
+        // Open-redirect sanitization (external URL, protocol-relative, backslash)
+        assertEquals("/ui/", io.uqp.console.auth.ConsoleOidcService.sanitizeRedirect("https://evil.example.com"));
+        assertEquals("/ui/", io.uqp.console.auth.ConsoleOidcService.sanitizeRedirect("//evil.example.com"));
+        assertEquals("/ui/", io.uqp.console.auth.ConsoleOidcService.sanitizeRedirect("/\\evil.example.com"));
+        assertEquals("/ui/#/gov-tenants", io.uqp.console.auth.ConsoleOidcService.sanitizeRedirect("/ui/#/gov-tenants"));
+
+        // Invalid/replayed state rejected with 401
+        ApiException invalidState = assertThrows(ApiException.class, () -> oidc.handleCallback("code-1", "unknown-state"));
+        assertEquals(401, invalidState.status());
+
+        // When allowTokenLogin=false, POST /api/v1/session rejects token login with 403
+        SessionService sessions = new SessionService(() -> new byte[32], Set.of("root"), Clock.systemUTC());
+        SessionHandler sessionHandler = new SessionHandler(
+                sessions, new ConsoleUsers(null, "root"::equals), new SsoClient("", "uqp-gateway", CLIENT),
+                30, ZoneOffset.UTC, null, Clock.systemUTC(), 100, 64, _ -> false, oidc);
+        AccessGuard guard = new AccessGuard(sessions, new InternalTokens(tempDir, Clock.systemUTC()),
+                a -> new ConsoleUser(a, "root".equals(a), Set.of()));
+        Javalin app = WebServer.create(guard::check, sessionHandler::register, _ -> {});
+        JavalinTest.test(app, (_, client) -> {
+            HttpResponse<String> cfgResp = CLIENT.send(HttpRequest.newBuilder(URI.create(client.getOrigin() + "/api/v1/auth/config"))
+                    .GET().build(), HttpResponse.BodyHandlers.ofString());
+            assertEquals(200, cfgResp.statusCode());
+            assertTrue(Json.tryParse(cfgResp.body()).path("oidcEnabled").asBoolean());
+            assertFalse(Json.tryParse(cfgResp.body()).path("allowTokenLogin").asBoolean());
+
+            HttpResponse<String> tokenDenied = CLIENT.send(HttpRequest.newBuilder(URI.create(client.getOrigin() + "/api/v1/session"))
+                    .header("Content-Type", "application/json")
+                    .POST(HttpRequest.BodyPublishers.ofString("{\"token\":\"any\"}"))
+                    .build(), HttpResponse.BodyHandlers.ofString());
+            assertEquals(403, tokenDenied.statusCode(), tokenDenied.body());
+            assertEquals("TOKEN_LOGIN_DISABLED", Json.tryParse(tokenDenied.body()).path("code").asText());
+        });
+    }
+
+    @Test
+    void workspaceInternalHandlerFailsClosedWhenHrUnavailableAndReusesFreshCache()
+            throws Exception
+    {
+        AtomicBoolean hrDown = new AtomicBoolean(true);
+        HttpServer hr = HttpServer.create(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0), 0);
+        hr.createContext("/employees/", exchange -> {
+            if (hrDown.get()) {
+                exchange.sendResponseHeaders(503, -1);
+            }
+            else {
+                byte[] body = "{\"deptPath\":[\"corp\",\"finance\",\"risk\"]}".getBytes(StandardCharsets.UTF_8);
+                exchange.getResponseHeaders().set("Content-Type", "application/json");
+                exchange.sendResponseHeaders(200, body.length);
+                exchange.getResponseBody().write(body);
+            }
+            exchange.close();
+        });
+        hr.start();
+        try {
+            var dir = new io.uqp.console.clients.EnterpriseDirectory("http://127.0.0.1:" + hr.getAddress().getPort(), "", CLIENT);
+            WorkspaceInternalHandler handler = new WorkspaceInternalHandler(null, null, dir, null, 10, ZoneOffset.UTC);
+
+            // 1. Cold start + HR 503 -> must fail closed with 503 HR_UNAVAILABLE (never fall back to public!)
+            ApiException ex = assertThrows(ApiException.class, () -> handler.resolveDeptPath("alice"));
+            assertEquals(503, ex.status());
+            assertEquals("HR_UNAVAILABLE", ex.code());
+
+            // 2. HR recovers -> returns deptPath and populates 5-min cache
+            hrDown.set(false);
+            assertEquals(List.of("corp", "finance", "risk"), handler.resolveDeptPath("alice"));
+
+            // 3. HR fails again -> reuses recent cached deptPath for alice, while uncached bob still fails closed with 503
+            hrDown.set(true);
+            assertEquals(List.of("corp", "finance", "risk"), handler.resolveDeptPath("alice"));
+            ApiException bobEx = assertThrows(ApiException.class, () -> handler.resolveDeptPath("bob"));
+            assertEquals(503, bobEx.status());
+            assertEquals("HR_UNAVAILABLE", bobEx.code());
+        }
+        finally {
+            hr.stop(0);
+        }
+    }
 }

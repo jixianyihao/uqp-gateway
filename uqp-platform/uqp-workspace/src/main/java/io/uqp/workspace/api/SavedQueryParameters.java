@@ -22,39 +22,135 @@ final class SavedQueryParameters
             throw invalid("参数必须以名称和值组成的对象提交");
         }
         Set<String> used = new HashSet<>();
-        Matcher matches = VARIABLE.matcher(sql);
-        StringBuilder out = new StringBuilder();
-        while (matches.find()) {
-            String name = matches.group(1);
-            JsonNode value = parameters == null ? null : parameters.get(name);
-            if (value == null || !value.isTextual()) {
-                throw invalid("缺少参数 " + name + "，请填写后运行");
+        StringBuilder out = new StringBuilder(sql.length());
+        int i = 0;
+        int n = sql.length();
+        while (i < n) {
+            char c = sql.charAt(i);
+            // Skip line comments verbatim
+            if (c == '-' && i + 1 < n && sql.charAt(i + 1) == '-') {
+                int end = i + 2;
+                while (end < n && sql.charAt(end) != '\n' && sql.charAt(end) != '\r') {
+                    end++;
+                }
+                out.append(sql, i, end);
+                i = end;
+                continue;
             }
-            String text = value.asText();
-            if (text.length() > 1024 || text.chars().anyMatch(Character::isISOControl) || text.contains(";")
-                    || text.contains("--") || text.contains("/*") || text.contains("*/")) {
-                throw invalid("参数 " + name + " 包含不允许的字符或长度超过 1024");
+            // Skip block comments verbatim
+            if (c == '/' && i + 1 < n && sql.charAt(i + 1) == '*') {
+                int end = sql.indexOf("*/", i + 2);
+                int stop = end < 0 ? n : end + 2;
+                out.append(sql, i, stop);
+                i = stop;
+                continue;
             }
-            boolean quoted = matches.start() > 0 && matches.end() < sql.length()
-                    && sql.charAt(matches.start() - 1) == '\'' && sql.charAt(matches.end()) == '\'';
-            if (!quoted && !NUMBER.matcher(text).matches()) {
-                throw invalid("参数 " + name + " 只允许数字，文本占位符须单独置于一对单引号内");
+            // Double-quoted identifier: placeholders inside identifiers are forbidden
+            if (c == '"') {
+                int end = i + 1;
+                while (end < n) {
+                    if (sql.charAt(end) == '"') {
+                        if (end + 1 < n && sql.charAt(end + 1) == '"') {
+                            end += 2;
+                            continue;
+                        }
+                        end++;
+                        break;
+                    }
+                    end++;
+                }
+                String ident = sql.substring(i, end);
+                if (VARIABLE.matcher(ident).find()) {
+                    throw invalid("双引号标识符内不允许使用参数占位符");
+                }
+                out.append(ident);
+                i = end;
+                continue;
             }
-            used.add(name);
-            // Keep a signed number separate from a preceding minus, just like bd-cli.
-            String replacement = quoted ? text.replace("'", "''") : " " + text + " ";
-            matches.appendReplacement(out, Matcher.quoteReplacement(replacement));
-            if (out.length() > 262144) {
-                throw invalid("替换后的查询过长");
+            // Single-quoted string literal: allow ONLY exact '${name}' as the whole literal
+            if (c == '\'') {
+                int end = i + 1;
+                boolean closed = false;
+                while (end < n) {
+                    if (sql.charAt(end) == '\'') {
+                        if (end + 1 < n && sql.charAt(end + 1) == '\'') {
+                            end += 2;
+                            continue;
+                        }
+                        closed = true;
+                        end++;
+                        break;
+                    }
+                    end++;
+                }
+                String literal = sql.substring(i, end);
+                if (closed) {
+                    String inner = literal.substring(1, literal.length() - 1);
+                    Matcher full = VARIABLE.matcher(inner);
+                    if (full.matches()) {
+                        String name = full.group(1);
+                        String text = readValidParam(parameters, name);
+                        used.add(name);
+                        out.append('\'').append(text.replace("'", "''")).append('\'');
+                        checkLength(out.length());
+                        i = end;
+                        continue;
+                    }
+                    if (VARIABLE.matcher(inner).find()) {
+                        throw invalid("文本占位符须单独置于一对单引号内，不可与其他字符拼接");
+                    }
+                }
+                out.append(literal);
+                i = end;
+                continue;
             }
+            // Unquoted placeholder: numeric only
+            if (c == '$' && i + 1 < n && sql.charAt(i + 1) == '{') {
+                Matcher m = VARIABLE.matcher(sql);
+                m.region(i, n);
+                if (m.lookingAt()) {
+                    String name = m.group(1);
+                    String text = readValidParam(parameters, name);
+                    if (!NUMBER.matcher(text).matches()) {
+                        throw invalid("参数 " + name + " 只允许数字，文本占位符须单独置于一对单引号内");
+                    }
+                    used.add(name);
+                    // Keep a signed number separate from a preceding minus, just like bd-cli.
+                    out.append(' ').append(text).append(' ');
+                    checkLength(out.length());
+                    i = m.end();
+                    continue;
+                }
+            }
+            out.append(c);
+            i++;
         }
         if (parameters != null && parameters.size() != used.size()) {
             throw invalid("存在查询未使用的参数，请刷新后重试");
         }
-        if (matches.appendTail(out).length() > 262144) {
+        checkLength(out.length());
+        return out.toString();
+    }
+
+    private static String readValidParam(JsonNode parameters, String name)
+    {
+        JsonNode value = parameters == null ? null : parameters.get(name);
+        if (value == null || !value.isTextual()) {
+            throw invalid("缺少参数 " + name + "，请填写后运行");
+        }
+        String text = value.asText();
+        if (text.length() > 1024 || text.chars().anyMatch(Character::isISOControl) || text.contains(";")
+                || text.contains("--") || text.contains("/*") || text.contains("*/")) {
+            throw invalid("参数 " + name + " 包含不允许的字符或长度超过 1024");
+        }
+        return text;
+    }
+
+    private static void checkLength(int len)
+    {
+        if (len > 262144) {
             throw invalid("替换后的查询过长");
         }
-        return out.toString();
     }
 
     private static WorkspaceApiException invalid(String message)

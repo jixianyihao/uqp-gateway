@@ -9,93 +9,94 @@ description: >-
 
 # UQP 企业级湖仓数据平台 · 智能体问数与查询复用
 
-智能体通过 `bd-cli --agent` 用提问者的身份执行只读分析。SQL 由 UQP 分析网关提交给 Trino。即使数据来自 MySQL 等外部系统，也要使用已登记的 Trino Catalog 和 Trino SQL。不要直连底层数据库或改用其他账号。
-
-要在 Workspace 中继续分析，可将查询定义保存到工作台。获取和保存定义走 Workspace 接口，重新运行仍由网关检查当前用户的表权限。交互式 Spark 开发使用 Workspace 的 Spark Connect 通道，批量 Spark 作业由企业 Airflow 调度到 Kubernetes。
+智能体通过 `bd-cli --agent` 以**提问者本人身份**经分析网关执行只读 Trino SQL。外部数据库须使用已登记的 Trino Catalog 与 Trino SQL，不得直连底层库或切换其他账号。交互式 Spark 开发走 Workspace Spark Connect，批处理走企业 Airflow，均不通过切换 `bd-cli` 方言调用。
 
 ---
 
-## 1. 运行方式与环境约定
+## 1. 标准 6 步查数工作流
 
-由运行环境为当前用户注入 `BD_CLI_TOKEN` 和 `BD_CLI_SERVER`，也可使用个人配置文件 `~/.bd-cli/config`。使用私有 CA 时，通过 `BD_CLI_CA_FILE` 提供现场 PEM 文件。多用户环境按账号隔离凭证和 `BD_CLI_HOME`，避免混用历史、书签与结果文件。不要把令牌写入命令示例、聊天或日志。[连接变量与信任配置](./references/dialects-and-errors.md#2-bd-cli-环境变量与常用选项)
+1. **确认可用 Trino 目录**（选项一律放在子命令后；当前网关仅返回 `engine=TRINO`）：
+   ```bash
+   bd-cli catalogs --output-format JSON
+   ```
+   一条查询仅能使用同一 `cid` 下的目录；多目录 `cid` 显式传 `--catalog`。
 
-本机 Kubernetes 演示环境在命名空间 `uqp` 的 `deploy/uqp-client` 中预装了 `bd-cli`，并已配置分析网关、工作台地址和 CA。先确认演示会话已获得本人的凭证。子命令的选项放在名称之后，例如 `bd-cli catalogs --output-format JSON`。
+2. **检索历史或 Workspace 已有查询**：
+   ```bash
+   bd-cli history top --output-format JSON --limit 10
+   bd-cli history --search orders --output-format JSON --limit 10
+   bd-cli rerun <历史ID> --dry-run && bd-cli rerun <历史ID> --agent
+   ```
 
----
+3. **探查表结构**（能见表名不代表有读权，查数据需源表 `READ`）：
+   ```bash
+   bd-cli --agent --catalog tpch --execute "SHOW SCHEMAS FROM tpch"
+   bd-cli --agent --catalog tpch --execute "SHOW TABLES FROM tpch.tiny"
+   bd-cli --agent --catalog tpch --execute "DESCRIBE tpch.tiny.orders"
+   ```
 
-## 2. 标准 6 步查数工作流
+4. **执行只读 SQL**（每次 `--execute` 一条 SQL，善用分区过滤与 `LIMIT`）：
+   ```bash
+   bd-cli --agent --catalog tpch --schema tiny --execute "SELECT orderstatus, count(*) AS orders FROM tpch.tiny.orders GROUP BY orderstatus"
+   ```
+   依次输出 JSONL 行数据与末行摘要：
+   ```json
+   {"queryId":"...","cid":"10","engine":"TRINO","elapsedMs":120,"rowCount":3,"truncated":false,"outputFile":null,"warning":null}
+   ```
 
-### 第 1 步　确认可用的 Trino 目录
-```bash
-bd-cli catalogs --output-format JSON
-```
-从 JSON 数组确认实际的 `cid` 和 `catalog`。当前网关仅返回 `engine=TRINO`、`dialect=trino` 的目录。同一 `cid` 可以包含多个目录，需要精确指定时用 `--catalog`。
+5. **核对末行 JSON 摘要**：
+   - 退出码非零时，依据摘要 `error.code` 与 `error.message` 按 §3 恢复策略处理。
+   - `truncated: true` 时禁止用前几行推断全量结果，优先下推 `COUNT`/`SUM`/`GROUP BY` 重算；确需逐行分析须先确认 `rowCount` 已知且无溢写告警再读 `outputFile`。
 
-### 第 2 步　查找可复用的查询
-
-需要复用已保存的分析时，先在 Workspace 中按 ID 核对查询定义。要找以前执行过的 SQL，可在用户自己的本地历史中检索表名和分区字段。
-
-```bash
-bd-cli history top --output-format JSON --limit 10
-bd-cli history --search orders --output-format JSON --limit 10
-```
-
-用 `bd-cli rerun <历史ID> --dry-run` 检查 SQL 和数据源，确认后用 `bd-cli rerun <历史ID> --agent` 只读重跑。
-
-### 第 3 步　按 Trino 目录探查表结构
-
-假设目录中有 `tpch` 且其下有 `tiny`，可按以下方式确认示例表和字段。现场运行时换成实际可用的名称。
-
-```bash
-bd-cli --agent --catalog tpch --execute "SHOW SCHEMAS FROM tpch"
-bd-cli --agent --catalog tpch --execute "SHOW TABLES FROM tpch.tiny"
-bd-cli --agent --catalog tpch --execute "DESCRIBE tpch.tiny.orders"
-```
-
-能看到表名不代表能读表。查询、预览或统计业务数据时，当前账号须具备所有源表的 `READ`。详见[Trino 目录与只读查询](./references/dialects-and-errors.md#1-trino-目录与只读查询)。
-
-### 第 4 步　使用 `--agent` 模式执行查询
-
-```bash
-bd-cli --agent --catalog tpch --schema tiny --execute "SELECT orderstatus, count(*) AS orders FROM tpch.tiny.orders GROUP BY orderstatus"
-```
-`--agent` 使用只读模式，每次 `--execute` 提交一条 SQL。用分区过滤和 `LIMIT` 控制预览范围。命令依次输出 JSONL 数据和末行摘要。[输出选项、默认上限与溢写配置](./references/dialects-and-errors.md#2-bd-cli-环境变量与常用选项)
-
-```json
-{"queryId":"...","cid":"10","engine":"TRINO","elapsedMs":120,"rowCount":3,"truncated":false,"outputFile":null,"warning":null}
-```
-
-### 第 5 步　核对末行 JSON 摘要
-
-- 若进程退出码非零，检查摘要的 `error.code` 和 `error.message`，按[错误恢复策略](./references/dialects-and-errors.md#3-错误码与恢复策略)处理。
-- 若 `truncated: true`，不能用 stdout 的前几行推断全量结果。优先在 SQL 中使用 `COUNT`、`SUM` 或 `GROUP BY` 重新计算。
-- 若需要逐行分析，先确认 `rowCount` 已知，且 `warning` 未报告溢写上限或保存失败，再读取 `outputFile`。否则缩小查询范围或改用 SQL 聚合。
-
-### 第 6 步　在 Workspace 交付可复用的分析
-
-用户要求创建分析、保存查询或在工作台查看时，先确认 Workspace 已启用 CLI 查询接口，并已配置 `BD_CLI_WORKSPACE_URL` 和提问者的个人凭证。验证指标口径和结果完整性后，保存最终只读查询、标题和统计口径。日常试探、失败的查询、原始对话和结果文件不自动上传。
-
-```bash
-bd-cli save 订单状态分布 --workspace --agent --catalog tpch --schema tiny --sql 'SELECT orderstatus, count(*) AS orders FROM tpch.tiny.orders GROUP BY orderstatus' --desc '按订单状态计数，每行一笔订单'
-bd-cli workspace list --agent
-```
-
-确认保存成功且 JSON 的 `target` 为 `workspace` 后，把返回的 `url` 和业务结论一起交给用户。复用时将保存结果的 `id` 代入 `bd-cli workspace get <查询ID> --sql --agent` 查看最新定义，再用 `bd-cli run <查询ID> --workspace --agent` 只读重跑。
-
-命令行操作不能代替数据授权。遇到地址缺失、拒绝访问或写入失败时，分别说明查数和保存的结果，不要改用其他账号或悄悄退回本地。重试保持同一组参数和 `--request-id`。用户只要求临时查数时无需创建资产。
-
-### 仅保留本地书签
-```bash
-# 从历史保存，或直接写参数化 SQL（用单引号包裹，占位符为 ${变量}，避免 shell 展开）
-bd-cli save daily_region --local --catalog tpch --schema tiny --sql 'SELECT regionkey, name FROM tpch.tiny.region WHERE regionkey = ${rk}' --desc "按区域查名称"
-
-# 先 dry-run 检查变量替换结果，再执行
-bd-cli run daily_region --local --var rk=1 --dry-run
-bd-cli run daily_region --local --var rk=1 --agent
-```
+6. **按需保存至 Workspace 或本地书签**：
+   - 仅当用户明确要求创建分析或保存到工作台时上传最终已验证的只读 SQL（日常试探、失败语句、原对话与结果文件不自动上传）：
+     ```bash
+     bd-cli save 订单状态分布 --workspace --agent --catalog tpch --schema tiny --sql 'SELECT orderstatus, count(*) AS orders FROM tpch.tiny.orders GROUP BY orderstatus' --desc '按订单状态计数'
+     bd-cli workspace list --agent
+     bd-cli workspace get <查询ID> --sql --agent
+     bd-cli run <查询ID> --workspace --agent
+     ```
+   - 确认返回 `target: "workspace"` 后把 `url` 与结论一并交付；保存失败时分别说明查数与保存结果，勿悄悄退回本地或换账号，重试保持同参数与 `--request-id`。
+   - 仅建本地参数化书签（用单引号防 shell 展开）：
+     ```bash
+     bd-cli save daily_region --local --catalog tpch --schema tiny --sql 'SELECT regionkey, name FROM tpch.tiny.region WHERE regionkey = ${rk}' --desc "按区域查名称"
+     bd-cli run daily_region --local --var rk=1 --dry-run && bd-cli run daily_region --local --var rk=1 --agent
+     ```
 
 ---
 
-## 3. 详细参考
+## 2. 环境变量、常用选项与子命令速查
 
-Trino SQL、常用参数、错误码及处理方法见[命令行参考](./references/dialects-and-errors.md)。
+**环境变量**（优先级：命令行 > 配置文件 > 环境变量；严禁把令牌写入示例或日志，多用户隔离凭证与 `BD_CLI_HOME`）：
+
+| 变量 | 说明 |
+| --- | --- |
+| `BD_CLI_SERVER` / `BD_CLI_TOKEN` | 分析网关 HTTPS 地址与个人凭据（Workspace CLI 接口拒绝服务账号） |
+| `BD_CLI_WORKSPACE_URL` | Workspace HTTPS 根地址（配置后 `save`/`run` 默认走工作台，`--local` 走本地） |
+| `BD_CLI_CA_FILE` | 私有 CA PEM 路径（与 JVM 默认信任库合用；省略时自动读 `/etc/uqp/ca/ca.crt`） |
+| `BD_CLI_HOME` / `BD_CLI_CONFIG` | 本地状态目录（默认 `~/.bd-cli`，含 `history.db` 与 `tmp/*.jsonl`）/ 配置文件路径 |
+| `BD_CLI_MAX_SPILL_BYTES` | `--agent` 溢写文件上限（默认 `16 MiB`，超限自动取消查询并置 `rowCount: null`） |
+
+**常用选项与输出规则**：
+- `--agent`：强制只读（`source=bd-cli-agent`），JSONL + 末行摘要；默认上限 `200` 行 / 单格 `500` 字符 / stdout `65536` 字节（可用 `--max-rows`、`--max-cell-chars`、`--max-output-bytes` 覆盖，`0` 不限），超限溢写 `$BD_CLI_HOME/tmp/<queryId>.jsonl`（权限 `0600`，留 24h）或用 `--output-file <path>` 另存。
+- `--cid <cid>`（不可与 `--catalog` 同用）、`--schema <db>`、`--read-only`、`--session-id <id>`。
+- **JSON 列名与复杂类型**：重复列名自 `_2` 起避让冲突（如 `id, id, id_2` → `id, id_3, id_2`）；`ARRAY`/`ROW` 输出为 JSON 数组；纯标量键 `MAP` 为 JSON 对象，复合键 `MAP` 为 `[[k, v], ...]`。
+- **子命令**：`catalogs`、`history [--cid] [--status ok|fail] [--search] [--limit]`、`history top [--table] [--days]`、`history export|import <file>`、`save <name> [--from <id> | --sql '...'] [--workspace|--local] [--request-id]`、`workspace list`、`workspace get <id> [--sql]`、`run <id|name> [--workspace|--local] [--var k=v] [--dry-run]`、`rerun <id> [--dry-run]`。
+
+---
+
+## 3. 错误码与恢复策略
+
+以退出码及末行摘要 `error.code` / `error.message` 为准（Trino 协议可能在 HTTP 200 响应体内返回失败）：
+
+| 错误码 / 状态 | 含义 | 智能体处理方式 |
+| --- | --- | --- |
+| `TABLE_DENIED` / `PERMISSION_DENIED` | 当前账号缺表权限 | 停止重试，按返回说明缺失的表 `READ` 权限并引导去权限中心申请 |
+| `AUTHZ_UNAVAILABLE` | 权限中心不可用 | 暂停并报告服务异常，切勿判为用户缺权或绕道 |
+| `READ_ONLY_MODE` | 只读入口收到写语句 | 保持只读；分析改写为查询，写表说明应走有权限的数据开发流程 |
+| `TRINO_ONLY` / `CATALOG_NOT_FOUND` / `CATALOG_MISSING` | 非 Trino 或目录缺失/停用 | 重跑 `bd-cli catalogs --output-format JSON` 核对可用 Trino 目录 |
+| `SYNTAX_ERROR` / `PARSE_INCOMPLETE` / `UNSUPPORTED_STATEMENT` / `SQL_TOO_LONG` | 语法错、解析不完整或语句不支持/超长 | 补齐 `catalog.schema.table` 或简化为单条受支持的 Trino 只读 SQL |
+| `CROSS_DATASOURCE` / `SESSION_PROPERTY_DENIED` | 跨 `cid` 或覆盖受管会话属性 | 按数据源分拆查询，或移除受限 `--session` 参数 |
+| `CONCURRENCY_GROUP` / `CONCURRENCY_ACCOUNT` / `TENANT_QUOTA_FULL`（429） | 并发占位已满 | 按 `Retry-After` 等待后有限重试，避免并发重提 |
+| 累计用量超限（429） | 账号或资源组用量到顶 | 停止重试，向用户汇报当前用量、上限与 `resetAt` |
+| `401` / `TLS_ERROR` / `CONNECT_ERROR` | 凭据失效、CA 不受信任或服务不可达 | 停止重试，核对本人凭证、`BD_CLI_SERVER`/`BD_CLI_WORKSPACE_URL` 与 `BD_CLI_CA_FILE` |

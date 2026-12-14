@@ -18,6 +18,7 @@ import { lakehouseApi } from '../api/lakehouseApi';
 import type { AclEntry } from '../api/WorkspaceBackend';
 import { copyText, formatDateTime, formatRelativeTime } from '../lib/format';
 import { buildRouteHash } from '../lib/router';
+import { findWarehouse } from '../store/savedQueries';
 import { nextScheduleRun, useAppStore } from '../store/appStore';
 import { CURRENT_USER } from '../store/seed';
 import type { QuerySchedule } from '../store/types';
@@ -139,29 +140,41 @@ const ScheduleModal: React.FC<{ tabId: string; onClose: () => void }> = ({ tabId
           : cadence === 'weekly'
             ? `${Number(mm) || 0} ${Number(hh) || 8} * * 1`
             : `${Number(mm) || 0} ${Number(hh) || 8} * * *`;
-      const wh = useAppStore.getState().warehouses.find((w) => w.id === tab.warehouseId);
+      const wh = findWarehouse(useAppStore.getState().warehouses, tab.warehouseId, tab.catalog);
+      const jobPayload = {
+        name: `定时调度 · ${query.name}`,
+        description: `由 SQL 编辑器创建的定时作业（${CADENCE_CN[cadence]} ${time}）`,
+        scheduleCron: cron,
+        timezone,
+        enabled: !paused,
+        tags: ['SQL调度'],
+        tasks: [
+          {
+            name: query.name,
+            queryId: query.id,
+            sql: tab.sql || query.sql,
+            cid: wh?.cid ?? '',
+            engine: wh?.engine ?? 'TRINO',
+            catalog: tab.catalog || query.catalog,
+            schema: tab.schema || query.schema,
+            readOnly: tab.readOnly,
+          },
+        ],
+      };
       try {
-        await lakehouseApi.createJob({
-          name: `定时调度 · ${query.name}`,
-          description: `由 SQL 编辑器创建的定时作业（${CADENCE_CN[cadence]} ${time}）`,
-          scheduleCron: cron,
-          timezone,
-          enabled: !paused,
-          tags: ['SQL调度'],
-          tasks: [
-            {
-              name: query.name,
-              queryId: query.id,
-              sql: tab.sql || query.sql,
-              cid: wh?.cid ?? '',
-              engine: wh?.engine ?? 'TRINO',
-              catalog: tab.catalog || query.catalog,
-              schema: tab.schema || query.schema,
-              readOnly: tab.readOnly,
-            },
-          ],
-        });
-        toast.success('已持久化至作业调度中心', `${query.name} · Cron: ${cron}（可在「作业调度」立即运行）`);
+        const existingJobs = await lakehouseApi.listJobs().catch(() => []);
+        const matched = existingJobs.find(
+          (j) =>
+            j.name === jobPayload.name ||
+            (Array.isArray(j.tasks) && j.tasks.some((t) => (t as { queryId?: string }).queryId === query.id)),
+        );
+        if (matched) {
+          await lakehouseApi.updateJob(matched.id, jobPayload);
+          toast.success('已更新定时调度作业', `${query.name} · Cron: ${cron}`);
+        } else {
+          await lakehouseApi.createJob(jobPayload);
+          toast.success('已持久化至作业调度中心', `${query.name} · Cron: ${cron}（可在「作业调度」立即运行）`);
+        }
         onClose();
         return;
       } catch (err) {
@@ -533,7 +546,7 @@ const QueryDetailsModal: React.FC<{ queryId: string; onClose: () => void }> = ({
   const openQueryInTab = useAppStore((s) => s.openQueryInTab);
   const query = queries.find((item) => item.id === queryId);
   if (!query) return null;
-  const warehouse = warehouses.find((item) => item.id === query.warehouseId);
+  const warehouse = findWarehouse(warehouses, query.warehouseId, query.catalog);
   return (
     <Modal
       open
@@ -718,6 +731,46 @@ const FeedbackModal: React.FC<BaseModalProps> = ({ onClose }) => {
   );
 };
 
+const NewFolderModal: React.FC<{ parentId: string | null; onClose: () => void }> = ({ parentId, onClose }) => {
+  const createFolder = useAppStore((s) => s.createFolder);
+  const [name, setName] = useState('');
+  const submit = () => {
+    const trimmed = name.trim();
+    if (!trimmed) return;
+    createFolder(parentId, trimmed);
+    toast.success('已新建工作区文件夹', trimmed);
+    onClose();
+  };
+  return (
+    <Modal
+      open
+      onClose={onClose}
+      title="新建工作区文件夹"
+      footer={
+        <>
+          <Button onClick={onClose}>取消</Button>
+          <Button variant="primary" icon="folder-plus" disabled={!name.trim()} onClick={submit}>
+            创建
+          </Button>
+        </>
+      }
+    >
+      <Field label="文件夹名称" required>
+        <Input
+          autoFocus
+          value={name}
+          placeholder="请输入文件夹名称，例如：经营分析"
+          aria-label="文件夹名称"
+          onChange={(e) => setName(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter' && name.trim()) submit();
+          }}
+        />
+      </Field>
+    </Modal>
+  );
+};
+
 /** 全局弹窗：按 store.modal 的类型渲染。 */
 export const Modals: React.FC = () => {
   const modal = useAppStore((s) => s.modal);
@@ -737,6 +790,8 @@ export const Modals: React.FC = () => {
       return <DeleteQueryModal queryId={modal.queryId} onClose={close} />;
     case 'query-details':
       return <QueryDetailsModal queryId={modal.queryId} onClose={close} />;
+    case 'new-folder':
+      return <NewFolderModal parentId={modal.parentId} onClose={close} />;
     case 'keyboard-shortcuts':
       return <ShortcutsModal onClose={close} />;
     case 'feedback':

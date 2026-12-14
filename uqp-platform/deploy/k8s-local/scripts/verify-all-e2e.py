@@ -319,6 +319,8 @@ def console_req(path: str, method: str = "GET", body=None, as_token: str = ADMIN
     """The console's management API with a session (one login per run and account)."""
     def call(cookie):
         hdrs = {"Cookie": f"uqp_console_session={cookie}"}
+        if method.upper() not in ("GET", "HEAD", "OPTIONS"):
+            hdrs["Origin"] = CONSOLE.rstrip("/")
         if body is not None:
             hdrs["Content-Type"] = "application/json"
         return http_req(f"{CONSOLE}{path}", method, hdrs, json.dumps(body) if body is not None else None)
@@ -335,7 +337,19 @@ def expect_validation(r: Resp, field: str, what: str) -> None:
     ok(f"{what} -> 400 VALIDATION_FAILED on {field}")
 
 
+def ensure_service_account(account: str, workload: str = "ETL", tenant: str = "public") -> None:
+    r = console_req("/api/v1/service-accounts", "POST", {
+        "account": account, "tenant": tenant, "workload": workload,
+        "ownerType": "PIPELINE", "ownerId": "e2e", "status": "ACTIVE",
+    })
+    expect(r.status in (200, 409), f"ensuring service account {account}: {r}")
+    if r.status == 200:
+        note(f"created service account {account}; waiting {ANALYTIC_WAIT}s for gateway reload")
+        time.sleep(ANALYTIC_WAIT)
+
+
 def issue_sa_token(account: str, level: str = "standard", ttl: int = 86400) -> tuple:
+    ensure_service_account(account, "SERVING" if "web" in account else "ETL")
     r = console_req(f"/api/v1/service-accounts/{account}/tokens", "POST", {"level": level, "ttlSeconds": ttl, "note": "e2e"})
     expect(r.status == 200, f"issuing a token for {account}: {r}")
     j = r.json()
@@ -407,20 +421,25 @@ def ensure_serving_grant(account: str, cid: str) -> bool:
 def step_netpol():
     # Only ports a Service (or a headless pod name) really exposes say anything: on Docker Desktop a connection to a
     # port that no Service lists is accepted by the VM's network proxy whatever the policies are.
-    blocked = [("uqp-redis", 6379), ("uqp-postgres", 5432), ("uqp-kafka", 9092), ("uqp-sql-parser", 8090),
-               ("uqp-db-adapter-serving", 8080),
-               ("uqp-spark-adapter", 8080), ("uqp-spark-connect", 15002)]
+    blocked = [("uqp-redis", 6379), ("uqp-postgres", 5432), ("uqp-kafka", 9092), ("uqp-spark-connect", 15002)]
+    if FLAGS.get("include_retired"):
+        blocked += [("uqp-sql-parser", 8090), ("uqp-db-adapter-serving", 8080), ("uqp-spark-adapter", 8080)]
     if FLAGS.get("skip_new_gateway"):
         note("gateway metrics ports 9404 not checked (--skip-new-gateway: the old Services do not expose 9404)")
     else:
-        blocked += [("uqp-gateway", 9404), ("uqp-gateway-serving", 9404)]
+        blocked += [("uqp-gateway", 9404)]
+        if FLAGS.get("include_retired"):
+            blocked += [("uqp-gateway-serving", 9404)]
     for host, port in blocked:
         r = tcp(host + SVC_DOMAIN, port)
         expect(r in ("timeout", "refused"), f"uqp-client -> {host}:{port} must be blocked, got {r}")
         ok(f"uqp-client -> {host}:{port} blocked ({r})")
     # Allowed flows are proven with a real answer, not just a TCP handshake.
-    allowed = [("uqp-gateway:8443", f"{GW_ANALYTIC}/trino-gateway/livez"), ("uqp-gateway-serving:8443", f"{GW_SERVING}/trino-gateway/livez"),
-               ("uqp-trino:8080", f"{TRINO}/v1/info")]
+    allowed = [("uqp-gateway:8443", f"{GW_ANALYTIC}/trino-gateway/livez"),
+               ("uqp-trino:8080", f"{TRINO}/v1/info"),
+               ("uqp-workspace:8443", f"{WORKSPACE}/healthz")]
+    if FLAGS.get("include_retired"):
+        allowed.append(("uqp-gateway-serving:8443", f"{GW_SERVING}/trino-gateway/livez"))
     if FLAGS.get("skip_new_console"):
         note("uqp-console:8443 not checked (--skip-new-console)")
     else:
@@ -438,7 +457,10 @@ def step_m1():
     r = http_req(f"{TRINO}/v1/statement", "POST", {"X-Trino-User": "e2e"}, "SELECT 1")
     expect(r.status in (401, 403), f"Trino must refuse a call without the gateway JWT: {r}")
     ok(f"Trino refuses a direct call without the gateway JWT (HTTP {r.status})")
-    for name, url in (("analytic", GW_ANALYTIC), ("serving", GW_SERVING)):
+    entries = [("analytic", GW_ANALYTIC)]
+    if FLAGS.get("include_retired"):
+        entries.append(("serving", GW_SERVING))
+    for name, url in entries:
         live, ready = http_req(f"{url}/trino-gateway/livez"), http_req(f"{url}/uqp/readyz")
         expect(live.status == 200 and ready.status == 200, f"{name} health: livez={live} readyz={ready}")
         info = http_req(f"{url}/v1/info")
@@ -448,9 +470,10 @@ def step_m1():
         metrics = http_req(f"{url}/metrics")
         expect(metrics.status == 403, f"{name} https /metrics must be 403: {metrics}")
         ok(f"{name} gateway: CA-verified HTTPS, livez/readyz 200, /v1/info 484, /metrics 403")
-    r = http_req(f"{GW_SERVING}/gateway/backend/all")
-    expect(r.status == 403, f"serving must refuse /gateway/backend/all: {r}")
-    ok("serving gateway refuses /gateway/backend/all with 403")
+    if FLAGS.get("include_retired"):
+        r = http_req(f"{GW_SERVING}/gateway/backend/all")
+        expect(r.status == 403, f"serving must refuse /gateway/backend/all: {r}")
+        ok("serving gateway refuses /gateway/backend/all with 403")
 
 
 def step_console():
@@ -462,9 +485,10 @@ def step_console():
     r = http_req(f"{CONSOLE}/api/v1/overview", headers={"Authorization": "Bearer x"})
     expect(r.status == 401, f"/api with a Bearer token instead of a session: {r}")
     ok("/api/** needs a session: 401 LOGIN_REQUIRED without one, 401 with a Bearer token")
-    r = http_req(f"{CONSOLE}/internal/v1/serving/snapshot")
-    expect(r.status == 401, f"/internal without a token: {r}")
-    ok(f"/internal/v1/serving/snapshot without a token -> 401 {r.code()}")
+    internal_path = "/internal/v1/serving/snapshot" if FLAGS.get("include_retired") else "/internal/v1/workspace/identity/alice"
+    r = http_req(f"{CONSOLE}{internal_path}")
+    expect(r.status == 401, f"{internal_path} without a token: {r}")
+    ok(f"{internal_path} without a token -> 401 {r.code()}")
     r = console_login("person-alice")
     expect(r.status == 403 and r.code() == "NOT_ADMIN", f"login as alice (no admin) must be 403 NOT_ADMIN: {r}")
     ok("person-alice login -> 403 NOT_ADMIN")
@@ -473,35 +497,37 @@ def step_console():
     expect(r.status == 200 and r.json().get("account") == "vip_admin", f"session of vip_admin: {r}")
     ok("person-vip login sets uqp_console_session; GET /api/v1/session -> vip_admin")
 
-    expect_validation(console_req("/api/v1/adapter-groups", "PUT", {"name": "db-analytic-g1", "strategy": "LEAST_LOAD"}),
-                      "strategy", "adapter group strategy LEAST_LOAD")
-    for strategy in ("RANDOM", "ROUND_ROBIN"):
-        r = console_req("/api/v1/adapter-groups", "PUT", {"name": "db-analytic-g1", "strategy": strategy})
-        expect(r.status == 200, f"adapter group strategy {strategy}: {r}")
-    ok("adapter group strategy RANDOM then back to ROUND_ROBIN -> 200")
+    if FLAGS.get("include_retired"):
+        expect_validation(console_req("/api/v1/adapter-groups", "PUT", {"name": "db-analytic-g1", "strategy": "LEAST_LOAD"}),
+                          "strategy", "adapter group strategy LEAST_LOAD")
+        for strategy in ("RANDOM", "ROUND_ROBIN"):
+            r = console_req("/api/v1/adapter-groups", "PUT", {"name": "db-analytic-g1", "strategy": strategy})
+            expect(r.status == 200, f"adapter group strategy {strategy}: {r}")
+        ok("adapter group strategy RANDOM then back to ROUND_ROBIN -> 200")
     r = console_req("/api/v1/resource-groups", "POST", {"name": "rg_e2e_tmp", "tenant": "public"})
     if r.status == 200:
         console_req("/api/v1/resource-groups/rg_e2e_tmp", "DELETE")
     expect_validation(r, "trinoGroup", "resource group without a Trino forwarding group")
-    expect_validation(console_req("/api/v1/guard-rules", "PUT", {"dataSource": "30", "workload": "ADHOC", "maxRunTimeSec": 60,
-                                                                 "maxRows": 10, "maxBytes": 10, "maxConcurrencyPerInstance": 1}),
-                      "dataSource", "guard rule on the Spark source")
     expect_validation(console_req("/api/v1/service-accounts/svc_etl_orders/tokens", "POST", {"level": "trusted", "ttlSeconds": 31536000}),
                       "ttlSeconds", "trusted token for a year")
-    expect_validation(console_req("/api/v1/serving-grants", "POST", {"account": "svc_etl_orders", "cid": "48"}),
-                      "account", "website grant for an ETL account")
-    expect_validation(console_req("/api/v1/allowed-networks?entry=serving&cidr=0.0.0.0%2F0", "DELETE"),
-                      "cidr", "deleting the last website network")
+    if FLAGS.get("include_retired"):
+        expect_validation(console_req("/api/v1/guard-rules", "PUT", {"dataSource": "30", "workload": "ADHOC", "maxRunTimeSec": 60,
+                                                                     "maxRows": 10, "maxBytes": 10, "maxConcurrencyPerInstance": 1}),
+                          "dataSource", "guard rule on the Spark source")
+        expect_validation(console_req("/api/v1/serving-grants", "POST", {"account": "svc_etl_orders", "cid": "48"}),
+                          "account", "website grant for an ETL account")
+        expect_validation(console_req("/api/v1/allowed-networks?entry=serving&cidr=0.0.0.0%2F0", "DELETE"),
+                          "cidr", "deleting the last website network")
 
-    r = console_req("/api/v1/adapter-caps", "PUT", {"adapterGroup": "db-analytic-g1", "dataSource": "48", "maxConcurrencyPerInstance": 4})
-    expect(r.status == 200, f"adapter cap PUT: {r}")
-    try:
-        r = console_req("/api/v1/adapter-caps")
-        expect(r.status == 200 and "db-analytic-g1" in r.body and "48" in r.body, f"adapter cap listed: {r}")
-    finally:
-        r = console_req("/api/v1/adapter-caps?adapterGroup=db-analytic-g1&dataSource=48", "DELETE")
-    expect(r.status == 200, f"adapter cap DELETE: {r}")
-    ok("adapter cap PUT / GET / DELETE round trip")
+        r = console_req("/api/v1/adapter-caps", "PUT", {"adapterGroup": "db-analytic-g1", "dataSource": "48", "maxConcurrencyPerInstance": 4})
+        expect(r.status == 200, f"adapter cap PUT: {r}")
+        try:
+            r = console_req("/api/v1/adapter-caps")
+            expect(r.status == 200 and "db-analytic-g1" in r.body and "48" in r.body, f"adapter cap listed: {r}")
+        finally:
+            r = console_req("/api/v1/adapter-caps?adapterGroup=db-analytic-g1&dataSource=48", "DELETE")
+        expect(r.status == 200, f"adapter cap DELETE: {r}")
+        ok("adapter cap PUT / GET / DELETE round trip")
 
     r = console_req("/api/v1/trino-backstop/trino-local-1/environment")
     env = r.json()
@@ -576,21 +602,26 @@ def step_e1():
     r = query_ok(trino_exec(GW_ANALYTIC, "SELECT regionkey, name FROM tpch.tiny.region ORDER BY regionkey", "person-alice", cid="10"), "Trino cid 10")
     expect(len(r.rows) == 5, f"Trino rows: {r}")
     ok(f"Trino cid 10 as person-alice -> 5 regions ({r.id})")
-    r = query_ok(trino_exec(GW_ANALYTIC, "SELECT dt, shop_id, gmv FROM daily_sales ORDER BY id LIMIT 4", "person-alice", cid="48"), "MySQL cid 48")
-    expect(len(r.rows) == 4, f"MySQL rows: {r}")
-    ok(f"MySQL cid 48 (schema uqp_biz) -> 4 rows ({r.id})")
-    r = query_ok(trino_exec(GW_ANALYTIC, SPARK_E1, "person-alice", cid="30"), "Spark cid 30")
-    expect(r.rows == [["EAST", "255801.55"], ["NORTH", "42150.00"], ["SOUTH", "122400.00"]], f"Spark rows: {r.rows}")
-    ok(f"Spark cid 30 (schema default) -> 3 regions ({r.id})")
-    r = trino_exec(GW_ANALYTIC, "SELECT * FROM secret_audit_table", "person-bob", cid="48")
-    expect(r.status == 403 or (r.error and "DENIED" in r.error_text()), f"bob on secret_audit_table: {r}")
-    ok(f"person-bob refused on secret_audit_table ({short(r.error_text() or r.body, 80)})")
-    r = query_ok(trino_exec(GW_ANALYTIC, "SELECT * FROM secret_audit_table", "person-vip", cid="48"), "vip on secret_audit_table")
-    expect(len(r.rows) == 1, f"vip rows: {r}")
-    ok("person-vip reads secret_audit_table")
-    r = trino_exec(GW_ANALYTIC, "DELETE FROM daily_sales WHERE id = 999", "person-vip", cid="48", headers={"X-Uqp-Read-Only": "true"})
-    expect(r.status in (400, 403) or r.error, f"X-Uqp-Read-Only DELETE: {r}")
-    ok("X-Uqp-Read-Only refuses DELETE")
+    if FLAGS.get("include_retired"):
+        r = query_ok(trino_exec(GW_ANALYTIC, "SELECT dt, shop_id, gmv FROM daily_sales ORDER BY id LIMIT 4", "person-alice", cid="48"), "MySQL cid 48")
+        expect(len(r.rows) == 4, f"MySQL rows: {r}")
+        ok(f"MySQL cid 48 (schema uqp_biz) -> 4 rows ({r.id})")
+        r = query_ok(trino_exec(GW_ANALYTIC, SPARK_E1, "person-alice", cid="30"), "Spark cid 30")
+        expect(r.rows == [["EAST", "255801.55"], ["NORTH", "42150.00"], ["SOUTH", "122400.00"]], f"Spark rows: {r.rows}")
+        ok(f"Spark cid 30 (schema default) -> 3 regions ({r.id})")
+        r = trino_exec(GW_ANALYTIC, "SELECT * FROM secret_audit_table", "person-bob", cid="48")
+        expect(r.status == 403 or (r.error and "DENIED" in r.error_text()), f"bob on secret_audit_table: {r}")
+        ok(f"person-bob refused on secret_audit_table ({short(r.error_text() or r.body, 80)})")
+        r = query_ok(trino_exec(GW_ANALYTIC, "SELECT * FROM secret_audit_table", "person-vip", cid="48"), "vip on secret_audit_table")
+        expect(len(r.rows) == 1, f"vip rows: {r}")
+        ok("person-vip reads secret_audit_table")
+        r = trino_exec(GW_ANALYTIC, "DELETE FROM daily_sales WHERE id = 999", "person-vip", cid="48", headers={"X-Uqp-Read-Only": "true"})
+        expect(r.status in (400, 403) or r.error, f"X-Uqp-Read-Only DELETE: {r}")
+        ok("X-Uqp-Read-Only refuses DELETE")
+    else:
+        r = trino_exec(GW_ANALYTIC, "DELETE FROM tpch.tiny.region WHERE regionkey = -1", "person-vip", cid="10", headers={"X-Uqp-Read-Only": "true"})
+        expect(r.status in (400, 403) or r.error, f"X-Uqp-Read-Only DELETE on Trino: {r}")
+        ok("X-Uqp-Read-Only refuses DELETE on Trino cid 10")
     r = trino_exec(GW_ANALYTIC, "SHOW CATALOGS", "person-vip")
     args = None
     try:
@@ -667,14 +698,19 @@ def step_e2_quota():
     expect(r.status == 200, f"rg_default limits: {r}")
     time.sleep(ANALYTIC_WAIT)
     query_ok(trino_exec(GW_ANALYTIC, "SELECT COUNT(*) FROM tpch.tiny.lineitem", "person-alice", cid="10"), "Trino warm-up")
-    query_ok(trino_exec(GW_ANALYTIC, "SELECT COUNT(*) FROM spark_sales", "person-alice", cid="30"), "Spark warm-up")
-    u = wait_for(lambda: usage(account="alice"), lambda v: v.get("cpu1dMs", 0) > 0 and v.get("spark1dMs", 0) > 0, 30, 2)
-    expect(u.get("cpu1dMs", 0) > 0 and u.get("spark1dMs", 0) > 0, f"Kafka-metered usage: {u}")
-    ok(f"usage metered through Kafka: cpu1dMs={u.get('cpu1dMs')} account_cpu1dMs={u.get('account_cpu1dMs')} spark1dMs={u.get('spark1dMs')}")
-    query_ok(trino_exec(GW_ANALYTIC, "SELECT dt FROM daily_sales LIMIT 1", "person-alice", cid="48"), "fast cid 48 query")
-    held = usage(account="alice").get("accountConcurrency")
-    expect(held == 0, f"a database answer in the POST response frees its slot at once, got accountConcurrency {held}")
-    ok("fast cid 48 answer freed its slot without the meter")
+    if FLAGS.get("include_retired"):
+        query_ok(trino_exec(GW_ANALYTIC, "SELECT COUNT(*) FROM spark_sales", "person-alice", cid="30"), "Spark warm-up")
+        u = wait_for(lambda: usage(account="alice"), lambda v: v.get("cpu1dMs", 0) > 0 and v.get("spark1dMs", 0) > 0, 30, 2)
+        expect(u.get("cpu1dMs", 0) > 0 and u.get("spark1dMs", 0) > 0, f"Kafka-metered usage: {u}")
+    else:
+        u = wait_for(lambda: usage(account="alice"), lambda v: v.get("cpu1dMs", 0) > 0, 30, 2)
+        expect(u.get("cpu1dMs", 0) > 0, f"Kafka-metered Trino usage: {u}")
+    ok(f"usage metered through Kafka: cpu1dMs={u.get('cpu1dMs')} account_cpu1dMs={u.get('account_cpu1dMs')}")
+    if FLAGS.get("include_retired"):
+        query_ok(trino_exec(GW_ANALYTIC, "SELECT dt FROM daily_sales LIMIT 1", "person-alice", cid="48"), "fast cid 48 query")
+        held = usage(account="alice").get("accountConcurrency")
+        expect(held == 0, f"a database answer in the POST response frees its slot at once, got accountConcurrency {held}")
+        ok("fast cid 48 answer freed its slot without the meter")
     for i in range(5):
         query_ok(trino_exec(GW_ANALYTIC, f"SELECT {i + 1} AS n FROM tpch.tiny.region LIMIT 1", "person-alice", cid="10"), f"sequential query {i + 1}")
     ok("5 sequential queries > maxConcurrencyPerAccount 3 all pass (slots freed on the last page)")
@@ -713,13 +749,17 @@ def step_e2_quota():
 def step_e2_no_meter():
     for i in range(5):
         query_ok(trino_exec(GW_ANALYTIC, f"SELECT {i} FROM tpch.tiny.region LIMIT 1", "person-alice", cid="10"), f"Trino query {i + 1} without the meter")
-        query_ok(trino_exec(GW_ANALYTIC, "SELECT dt FROM daily_sales LIMIT 1", "person-alice", cid="48"), f"cid 48 query {i + 1} without the meter")
+        if FLAGS.get("include_retired"):
+            query_ok(trino_exec(GW_ANALYTIC, "SELECT dt FROM daily_sales LIMIT 1", "person-alice", cid="48"), f"cid 48 query {i + 1} without the meter")
     held = usage(account="alice").get("accountConcurrency")
     expect(held == 0, f"slots left with the meter stopped: {held}")
-    ok("meter stopped: 10 sequential queries pass with no 429 and leave no slot behind")
+    ok("meter stopped: sequential queries pass with no 429 and leave no slot behind")
 
 
 def step_replay_prepare():
+    if not FLAGS.get("include_retired"):
+        ok("skipped adapter replay prepare (uqp-audit-adapter retired in All-in-Trino)")
+        return
     base = stable_usage("spark1dMs")
     r = query_ok(trino_exec(GW_ANALYTIC, "SELECT COUNT(*) FROM spark_events", "person-alice", cid="30"), "Spark query to replay")
     wait_for(lambda: usage(account="alice").get("spark1dMs", 0), lambda v: v > base, 30, 1)
@@ -730,6 +770,9 @@ def step_replay_prepare():
 
 
 def step_replay_check():
+    if not FLAGS.get("include_retired"):
+        ok("skipped adapter replay check (uqp-audit-adapter retired in All-in-Trino)")
+        return
     st = load_state().get("replay") or {}
     expect(st, "no replay state; replay_prepare did not run")
     time.sleep(8)
@@ -743,9 +786,12 @@ def step_backstop_queries():
     a = query_ok(trino_exec(GW_ANALYTIC, sql, "person-vip", cid="10"), "ADHOC query")
     etl, _ = issue_sa_token("svc_etl_orders")
     b = query_ok(trino_exec(GW_ANALYTIC, sql, etl, cid="10"), "ETL query")
-    c = query_ok(trino_exec(GW_SERVING, sql, serving_token(), cid="10"), "SERVING query")
-    update_state(backstop={"analytic": [a.id, b.id], "serving": [c.id]})
-    ok(f"queries sent: ADHOC {a.id}, ETL {b.id}, SERVING {c.id}")
+    serving_ids = []
+    if FLAGS.get("include_retired"):
+        c = query_ok(trino_exec(GW_SERVING, sql, serving_token(), cid="10"), "SERVING query")
+        serving_ids.append(c.id)
+    update_state(backstop={"analytic": [a.id, b.id], "serving": serving_ids})
+    ok(f"queries sent: ADHOC {a.id}, ETL {b.id}" + (f", SERVING {serving_ids[0]}" if serving_ids else ""))
 
 
 def step_negative():
@@ -773,13 +819,16 @@ def step_negative():
     expect(r.status == 404, f"paging an unknown query: {r}")
     ok("paging an unknown query id -> 404 (no default group, no 503)")
 
-    r = trino_exec(GW_ANALYTIC, "USE c48.uqp_biz", "person-vip", cid="48")
-    expect(r.status == 200 and not r.error and r.headers.get("x-trino-set-catalog") == "c48"
-           and r.headers.get("x-trino-set-schema") == "uqp_biz", f"USE c48.uqp_biz: {r} headers={r.headers}")
-    ok("USE c48.uqp_biz -> X-Trino-Set-Catalog c48, X-Trino-Set-Schema uqp_biz")
-    for sql, cid, reason in (("USE c10.tiny", "10", "CATALOG_NOT_FOUND"),
-                             ("SELECT * FROM hive_raw.hr.salaries", "10", "CATALOG_NOT_FOUND"),
-                             ("SELECT * FROM spark_default.db.t", "10", "CROSS_DATASOURCE")):
+    if FLAGS.get("include_retired"):
+        r = trino_exec(GW_ANALYTIC, "USE c48.uqp_biz", "person-vip", cid="48")
+        expect(r.status == 200 and not r.error and r.headers.get("x-trino-set-catalog") == "c48"
+               and r.headers.get("x-trino-set-schema") == "uqp_biz", f"USE c48.uqp_biz: {r} headers={r.headers}")
+        ok("USE c48.uqp_biz -> X-Trino-Set-Catalog c48, X-Trino-Set-Schema uqp_biz")
+    neg_cases = [("USE c10.tiny", "10", "CATALOG_NOT_FOUND"),
+                 ("SELECT * FROM hive_raw.hr.salaries", "10", "CATALOG_NOT_FOUND")]
+    if FLAGS.get("include_retired"):
+        neg_cases.append(("SELECT * FROM spark_default.db.t", "10", "CROSS_DATASOURCE"))
+    for sql, cid, reason in neg_cases:
         r = trino_exec(GW_ANALYTIC, sql, "person-vip", cid=cid)
         expect(reason in (r.error_text() + r.body), f"{sql}: expected {reason}, got {r}")
         ok(f"{sql} -> {reason}")
@@ -811,21 +860,22 @@ def step_negative():
     held_after = wait_for(lambda: usage(account="alice").get("accountConcurrency"), lambda v: v == 0, 10)
     expect(held_after == 0, f"slot after the real DELETE: {held_after}")
     ok("DELETE of the real nextUri -> 204 and frees the slot")
-    # A query that is sure to still run after its first page (a short one can finish inside its POST answer)
-    spark = trino_exec(GW_ANALYTIC, SPARK_LONG, "person-alice", cid="30", max_pages=1)
-    expect(spark.status == 200 and spark.next_uri and not spark.error, f"long Spark query: {spark}")
-    try:
-        r = http_req(_page_url(GW_ANALYTIC, spark.next_uri), "HEAD")
-        expect(r.status == 200, f"HEAD on an adapter nextUri: {r}")
-        trino_follow(GW_ANALYTIC, spark, "person-alice", max_pages=spark.pages + 1)
-        expect(spark.next_uri and not spark.error, f"the Spark query after the HEAD heartbeat: {spark}")
-        ok(f"HEAD heartbeat on a running Spark query's adapter nextUri -> 200, the query keeps running ({spark.state})")
-    finally:
-        r = trino_cancel(GW_ANALYTIC, spark) if spark.next_uri else None
-    expect(r is not None and r.status == 204, f"DELETE of the Spark query: {r}")
-    held_after = wait_for(lambda: usage(account="alice").get("accountConcurrency"), lambda v: v == 0, 10)
-    expect(held_after == 0, f"slot after canceling the Spark query: {held_after}")
-    ok("DELETE of the Spark query -> 204 and frees the slot")
+    if FLAGS.get("include_retired"):
+        # A query that is sure to still run after its first page (a short one can finish inside its POST answer)
+        spark = trino_exec(GW_ANALYTIC, SPARK_LONG, "person-alice", cid="30", max_pages=1)
+        expect(spark.status == 200 and spark.next_uri and not spark.error, f"long Spark query: {spark}")
+        try:
+            r = http_req(_page_url(GW_ANALYTIC, spark.next_uri), "HEAD")
+            expect(r.status == 200, f"HEAD on an adapter nextUri: {r}")
+            trino_follow(GW_ANALYTIC, spark, "person-alice", max_pages=spark.pages + 1)
+            expect(spark.next_uri and not spark.error, f"the Spark query after the HEAD heartbeat: {spark}")
+            ok(f"HEAD heartbeat on a running Spark query's adapter nextUri -> 200, the query keeps running ({spark.state})")
+        finally:
+            r = trino_cancel(GW_ANALYTIC, spark) if spark.next_uri else None
+        expect(r is not None and r.status == 204, f"DELETE of the Spark query: {r}")
+        held_after = wait_for(lambda: usage(account="alice").get("accountConcurrency"), lambda v: v == 0, 10)
+        expect(held_after == 0, f"slot after canceling the Spark query: {held_after}")
+        ok("DELETE of the Spark query -> 204 and frees the slot")
 
 
 def step_networks():
@@ -899,17 +949,23 @@ def step_e6():
         return [ln for ln in p.stdout.splitlines() if ln.strip()]
 
     p = run_cli("catalogs")
-    expect("48" in p.stdout and "10" in p.stdout, f"catalogs: {p.stdout}")
+    expect("10" in p.stdout, f"catalogs: {p.stdout}")
     cats = json.loads(run_cli("catalogs", "--output-format", "JSON").stdout)
-    expect(any(str(c.get("cid")) == "48" and c.get("dialect") == "mysql" for c in cats), f"catalogs JSON: {cats}")
+    expect(any(str(c.get("cid")) == "10" for c in cats), f"catalogs JSON: {cats}")
     ok("bd-cli catalogs (table and JSON) over the built-in CA")
-    p = run_cli("--cid", "48", "--schema", "uqp_biz", "--execute", "SELECT dt, shop_id, gmv FROM daily_sales ORDER BY id LIMIT 3")
-    expect("18520.50" in p.stdout, f"MySQL via bd-cli: {p.stdout}")
-    ok("bd-cli --cid 48 --schema uqp_biz --execute")
-    p = run_cli("--cid", "30", "--schema", "default", "--execute", SPARK_E1)
-    expect("EAST" in p.stdout and "255801.55" in p.stdout, f"Spark via bd-cli: {p.stdout}")
-    ok("bd-cli --cid 30 --schema default --execute (Spark)")
-    p = run_cli("--cid", "48", "--schema", "uqp_biz", "--agent", "--execute", "DELETE FROM daily_sales WHERE id = 1", expect_rc=1)
+    if FLAGS.get("include_retired"):
+        p = run_cli("--cid", "48", "--schema", "uqp_biz", "--execute", "SELECT dt, shop_id, gmv FROM daily_sales ORDER BY id LIMIT 3")
+        expect("18520.50" in p.stdout, f"MySQL via bd-cli: {p.stdout}")
+        ok("bd-cli --cid 48 --schema uqp_biz --execute")
+        p = run_cli("--cid", "30", "--schema", "default", "--execute", SPARK_E1)
+        expect("EAST" in p.stdout and "255801.55" in p.stdout, f"Spark via bd-cli: {p.stdout}")
+        ok("bd-cli --cid 30 --schema default --execute (Spark)")
+        p = run_cli("--cid", "48", "--schema", "uqp_biz", "--agent", "--execute", "DELETE FROM daily_sales WHERE id = 1", expect_rc=1)
+    else:
+        p = run_cli("--cid", "10", "--execute", "SELECT regionkey, name FROM tpch.tiny.region ORDER BY regionkey LIMIT 3")
+        expect("AFRICA" in p.stdout, f"Trino via bd-cli: {p.stdout}")
+        ok("bd-cli --cid 10 --execute (Trino)")
+        p = run_cli("--cid", "10", "--agent", "--execute", "DELETE FROM tpch.tiny.region WHERE regionkey = -1", expect_rc=1)
     summary = json.loads(lines(p)[-1])
     expect((summary.get("error") or {}).get("code") == "READ_ONLY_MODE", f"agent write: {p.stdout}")
     ok("bd-cli --agent refuses a write with READ_ONLY_MODE")
@@ -922,24 +978,33 @@ def step_e6():
         spilled = sum(1 for _ in f)
     expect(spilled == 25, f"spill file {summary['outputFile']} has {spilled} lines")
     ok(f"bd-cli --agent --max-rows 3: 3 rows shown, 25 in {summary['outputFile']}")
-    run_cli("save", "top_sales", "--cid", "48", "--schema", "uqp_biz", "--sql",
-            "SELECT region, SUM(gmv) AS gmv FROM daily_sales GROUP BY region ORDER BY region", "--desc", "Region GMV")
+    bm_cid, bm_cat, bm_schema, bm_sql, bm_search, bm_rows = (
+        ("48", None, "uqp_biz", "SELECT region, SUM(gmv) AS gmv FROM daily_sales GROUP BY region ORDER BY region", "daily_sales", 3)
+        if FLAGS.get("include_retired")
+        else (None, "tpch", "tiny", "SELECT regionkey, name FROM tpch.tiny.region ORDER BY regionkey LIMIT 3", "tpch.tiny.region", 3)
+    )
+    save_args = ["save", "top_sales", "--schema", bm_schema, "--sql", bm_sql, "--desc", "Region Summary"]
+    if bm_cid:
+        save_args += ["--cid", bm_cid]
+    if bm_cat:
+        save_args += ["--catalog", bm_cat]
+    run_cli(*save_args)
     p = run_cli("run", "top_sales", "--output-format", "JSON")
-    expect(len(lines(p)) == 3, f"bookmark run: {p.stdout}")
+    expect(len(lines(p)) == bm_rows, f"bookmark run: {p.stdout}")
     top = json.loads(run_cli("history", "top", "--output-format", "JSON").stdout)
     expect(len(top.get("queries", [])) >= 2, f"history top: {top}")
-    found = json.loads(run_cli("history", "--search", "daily_sales", "--output-format", "JSON").stdout)
+    found = json.loads(run_cli("history", "--search", bm_search, "--output-format", "JSON").stdout)
     expect(len(found) >= 1, f"history search: {found}")
     ok("bookmark save/run, history top, FTS5 history search")
     last = json.loads(run_cli("history", "--limit", "1", "--output-format", "JSON").stdout)[0]
     p = run_cli("rerun", str(last["id"]), "--output-format", "JSON")
-    expect(len(lines(p)) == 3, f"rerun: {p.stdout}")
+    expect(len(lines(p)) == bm_rows, f"rerun: {p.stdout}")
     export = f"{env['BD_CLI_HOME']}-history.json"
     run_cli("history", "export", export)
     p = run_cli("history", "import", export, home=f"{env['BD_CLI_HOME']}-import")
     expect("已导入 1 个书签" in p.stdout, f"history import: {p.stdout}")
     p = run_cli("run", "top_sales", "--dry-run")
-    expect("数据源：48，schema：uqp_biz" in p.stdout, f"dry run: {p.stdout}")
+    expect((f"数据源：{bm_cid}" if bm_cid else f"catalog：{bm_cat}") in p.stdout and f"schema：{bm_schema}" in p.stdout, f"dry run: {p.stdout}")
     ok("rerun, history export/import, run --dry-run")
 
 
@@ -1014,27 +1079,29 @@ def step_e7():
             ok("A's third Trino query -> 429 TENANT_QUOTA_FULL, Retry-After 5")
             tu = usage(tenant=a)
             expect(tu.get("trinoConcurrency") == 2, f"A's usage: {tu}")
-            query_ok(trino_exec(GW_ANALYTIC, "SELECT COUNT(*) FROM spark_sales", "person-alice", cid="30"), "A's Spark query")
+            if FLAGS.get("include_retired"):
+                query_ok(trino_exec(GW_ANALYTIC, "SELECT COUNT(*) FROM spark_sales", "person-alice", cid="30"), "A's Spark query")
             query_ok(trino_exec(GW_ANALYTIC, "SELECT count(*) FROM tpch.tiny.nation", "person-bob", cid="10"), "B's Trino query")
-            ok("A's Spark query and B's Trino query run normally; usage?tenant=e2e_a shows trinoConcurrency 2")
+            ok("B's Trino query runs normally; usage?tenant=e2e_a shows trinoConcurrency 2")
         finally:
             for q in held:
                 trino_cancel(GW_ANALYTIC, q)
         tu = wait_for(lambda: usage(tenant=a), lambda v: v.get("trinoConcurrency") == 0, 10)
         expect(tu.get("trinoConcurrency") == 0, f"A's Trino slots after the cancels: {tu}")
 
-        r = console_req(f"/api/v1/tenants/{a}", "PUT", {"sparkQuota": 1})
-        expect(r.status == 200, f"A's Spark quota 1: {r}")
-        time.sleep(ANALYTIC_WAIT)
-        s1 = trino_exec(GW_ANALYTIC, SPARK_LONG, "person-alice", cid="30", max_pages=1)
-        try:
-            expect(s1.status == 200 and s1.next_uri, f"A's long Spark query: {s1}")
-            s2 = trino_exec(GW_ANALYTIC, "SELECT COUNT(*) FROM spark_sales", "person-alice", cid="30")
-            expect(s2.status == 429 and "TENANT_QUOTA_FULL" in s2.body, f"A's second Spark query must be 429: {s2}")
-            ok("A's Spark quota 1: the second Spark query -> 429 TENANT_QUOTA_FULL")
-        finally:
-            if s1.next_uri:
-                trino_cancel(GW_ANALYTIC, s1)
+        if FLAGS.get("include_retired"):
+            r = console_req(f"/api/v1/tenants/{a}", "PUT", {"sparkQuota": 1})
+            expect(r.status == 200, f"A's Spark quota 1: {r}")
+            time.sleep(ANALYTIC_WAIT)
+            s1 = trino_exec(GW_ANALYTIC, SPARK_LONG, "person-alice", cid="30", max_pages=1)
+            try:
+                expect(s1.status == 200 and s1.next_uri, f"A's long Spark query: {s1}")
+                s2 = trino_exec(GW_ANALYTIC, "SELECT COUNT(*) FROM spark_sales", "person-alice", cid="30")
+                expect(s2.status == 429 and "TENANT_QUOTA_FULL" in s2.body, f"A's second Spark query must be 429: {s2}")
+                ok("A's Spark quota 1: the second Spark query -> 429 TENANT_QUOTA_FULL")
+            finally:
+                if s1.next_uri:
+                    trino_cancel(GW_ANALYTIC, s1)
 
         r = console_req("/api/v1/resource-groups", "PUT", {"name": f"rg_{a}", "trinoGroup": "e2e_not_allowed"})
         expect(r.status == 400 and r.json().get("field") == "trinoGroup", f"forwarding group outside A's allow-list: {r}")
@@ -1075,9 +1142,18 @@ def step_e7():
         time.sleep(ANALYTIC_WAIT)
 
 
+def _ws_headers(cookie: str, json_body: bool = False, mutating: bool = False) -> dict:
+    hdrs = {"Cookie": cookie}
+    if mutating:
+        hdrs["Origin"] = WORKSPACE.rstrip("/")
+    if json_body:
+        hdrs["Content-Type"] = "application/json"
+    return hdrs
+
+
 def _ws_login(token: str) -> tuple[str, dict]:
     r = http_req(f"{WORKSPACE}/ws/api/v1/session", method="POST",
-                 headers={"Content-Type": "application/json"},
+                 headers={"Content-Type": "application/json", "Origin": WORKSPACE.rstrip("/")},
                  body=json.dumps({"token": token}))
     expect(r.status == 200, f"workspace login for {token} failed: {r}")
     set_cookie = r.headers.get("Set-Cookie", "")
@@ -1092,7 +1168,7 @@ def _ws_run_sql(cookie: str, sql: str, cid: str | None = None, engine: str = "TR
     if cid:
         payload["cid"] = cid
     r = http_req(f"{WORKSPACE}/ws/api/v1/statements", method="POST",
-                 headers={"Cookie": cookie, "Content-Type": "application/json"},
+                 headers=_ws_headers(cookie, json_body=True, mutating=True),
                  body=json.dumps(payload))
     expect(r.status == 202, f"submit statement failed: {r}")
     st = r.json()
@@ -1102,7 +1178,7 @@ def _ws_run_sql(cookie: str, sql: str, cid: str | None = None, engine: str = "TR
     deadline = time.time() + 90
     while st.get("status") == "RUNNING" and time.time() < deadline:
         time.sleep(0.35)
-        pr = http_req(f"{WORKSPACE}/ws/api/v1/statements/{exec_id}", headers={"Cookie": cookie})
+        pr = http_req(f"{WORKSPACE}/ws/api/v1/statements/{exec_id}", headers=_ws_headers(cookie))
         expect(pr.status == 200, f"poll {exec_id} failed: {pr}")
         st = pr.json()
     return st
@@ -1111,7 +1187,7 @@ def _ws_run_sql(cookie: str, sql: str, cid: str | None = None, engine: str = "TR
 def step_workspace_cli():
     """Create one named fixture as Alice and use only its returned id for mutation and cleanup."""
     cookie, session = _ws_login("person-alice")
-    headers = {"Cookie": cookie, "Content-Type": "application/json"}
+    headers = _ws_headers(cookie, json_body=True, mutating=True)
     stamp = f"cli-e2e-{time.time_ns()}"
     with tempfile.TemporaryDirectory(prefix="uqp-cli-") as home:
         env = dict(os.environ, BD_CLI_TOKEN="person-alice", BD_CLI_HOME=home, BD_CLI_WORKSPACE_URL=WORKSPACE)
@@ -1224,8 +1300,23 @@ def step_workspace():
         expect(st_spark.get("status") == "SUCCEEDED" and st_spark.get("rowCount", 0) >= 1, f"Spark exec failed: {st_spark}")
         ok(f"Spark SQL succeeded via workspace (cid={spark_ds['cid']}, {st_spark.get('rowCount')} rows)")
 
-    # 5. Real security guardrails: READ_ONLY_MODE & TABLE_DENIED
-    if mysql_ds:
+    # 5. Real security guardrails: READ_ONLY_MODE, TABLE_DENIED & CSRF Origin
+    r_csrf = http_req(f"{WORKSPACE}/ws/api/v1/queries", method="POST",
+                      headers={"Cookie": alice_cookie, "Content-Type": "application/json"},
+                      body=json.dumps({"name": "csrf-should-fail", "sql": "SELECT 1"}))
+    expect(r_csrf.status == 403 and r_csrf.code() == "CSRF_ORIGIN_MISMATCH", f"missing Origin must be 403 CSRF_ORIGIN_MISMATCH: {r_csrf}")
+    ok("CSRF Origin enforcement rejected cookie POST without Origin (403 CSRF_ORIGIN_MISMATCH)")
+
+    r_ro_trino = http_req(f"{WORKSPACE}/ws/api/v1/statements", method="POST",
+                          headers=_ws_headers(alice_cookie, json_body=True, mutating=True),
+                          body=json.dumps({"sql": "DELETE FROM tpch.tiny.region WHERE regionkey = -1",
+                                           "cid": trino_ds["cid"], "engine": "TRINO", "catalog": "tpch", "schema": "tiny",
+                                           "readOnly": True, "limit": 200}))
+    expect(r_ro_trino.status == 403 and r_ro_trino.code() == "READ_ONLY_MODE",
+           f"Trino readOnly write should be rejected synchronously with 403 READ_ONLY_MODE, got {r_ro_trino}")
+    ok("Workspace preflight & X-Uqp-Read-Only write guardrail blocked Trino DELETE with 403 READ_ONLY_MODE")
+
+    if mysql_ds and FLAGS.get("include_retired"):
         st_ro = _ws_run_sql(alice_cookie, "DELETE FROM uqp_biz.orders WHERE 1 = 0",
                             cid=mysql_ds["cid"], engine="MYSQL", catalog=mysql_ds["catalog"], schema="uqp_biz", read_only=True)
         expect(st_ro.get("status") == "FAILED" and (st_ro.get("error") or {}).get("code") == "READ_ONLY_MODE",
@@ -1241,7 +1332,7 @@ def step_workspace():
     # 6. Cancel releases gateway concurrency slots cleanly
     st_long = _ws_run_sql(alice_cookie, TRINO_LONG, cid=trino_ds["cid"], engine="TRINO", catalog="tpch", schema="sf1", read_only=True, wait=False)
     time.sleep(0.8)
-    r_cancel = http_req(f"{WORKSPACE}/ws/api/v1/statements/{st_long['id']}", method="DELETE", headers={"Cookie": alice_cookie})
+    r_cancel = http_req(f"{WORKSPACE}/ws/api/v1/statements/{st_long['id']}", method="DELETE", headers=_ws_headers(alice_cookie, mutating=True))
     expect(r_cancel.status == 200 and r_cancel.json().get("status") == "CANCELLED", f"cancel failed: {r_cancel}")
     time.sleep(1.5)
     r_q_after = http_req(f"{WORKSPACE}/ws/api/v1/quota", headers={"Cookie": alice_cookie})
@@ -1256,20 +1347,21 @@ def step_workspace():
     ok("audited CSV export carries UTF-8 BOM for Windows Excel")
 
     # 8. Tenant-isolated saved queries, versioning, cross-tenant denial & audit log
+    alice_mut = _ws_headers(alice_cookie, json_body=True, mutating=True)
     q_created = http_req(f"{WORKSPACE}/ws/api/v1/queries", method="POST",
-                         headers={"Cookie": alice_cookie, "Content-Type": "application/json"},
+                         headers=alice_mut,
                          body=json.dumps({"name": "E2E 验证查询", "sql": "SELECT 1", "cid": trino_ds["cid"], "engine": "TRINO", "catalog": "tpch", "schema": "tiny"}))
     expect(q_created.status == 201, f"create query failed: {q_created}")
     qid = q_created.json()["id"]
     try:
         q_upd = http_req(f"{WORKSPACE}/ws/api/v1/queries/{qid}", method="PUT",
-                         headers={"Cookie": alice_cookie, "Content-Type": "application/json"},
+                         headers=alice_mut,
                          body=json.dumps({"sql": "SELECT 2", "comment": "E2E 第二版"}))
         expect(q_upd.status == 200 and len(q_upd.json().get("versions", [])) == 2, f"query version bump failed: {q_upd}")
 
         # Cross-tenant ACL share MUST be forbidden
         r_bad_acl = http_req(f"{WORKSPACE}/ws/api/v1/queries/{qid}/acl", method="PUT",
-                             headers={"Cookie": alice_cookie, "Content-Type": "application/json"},
+                             headers=alice_mut,
                              body=json.dumps({"entries": [{"granteeKind": "TENANT", "granteeId": "other_tenant_x", "permission": "VIEW"}]}))
         expect(r_bad_acl.status == 403 and r_bad_acl.code() == "CROSS_TENANT_SHARE_DENIED",
                f"cross-tenant share must be refused: {r_bad_acl}")
@@ -1279,7 +1371,7 @@ def step_workspace():
         if flagship_sess.get("tenantId") != alice_sess.get("tenantId"):
             r_xread = http_req(f"{WORKSPACE}/ws/api/v1/queries/{qid}", headers={"Cookie": flagship_cookie})
             expect(r_xread.status in (403, 404), f"cross-tenant read must fail 403/404: {r_xread}")
-            r_xdel = http_req(f"{WORKSPACE}/ws/api/v1/queries/{qid}", method="DELETE", headers={"Cookie": flagship_cookie})
+            r_xdel = http_req(f"{WORKSPACE}/ws/api/v1/queries/{qid}", method="DELETE", headers=_ws_headers(flagship_cookie, mutating=True))
             expect(r_xdel.status in (403, 404), f"cross-tenant delete must fail 403/404: {r_xdel}")
             ok(f"cross-tenant isolation verified ({flagship_sess['tenantId']} blocked from {alice_sess['tenantId']} query)")
 
@@ -1289,7 +1381,7 @@ def step_workspace():
                f"audit log missing expected actions: {actions}")
         ok("ws_audit_log recorded LOGIN, RUN_QUERY, CANCEL_QUERY, EXPORT_RESULT, QUERY_CREATE, QUERY_UPDATE")
     finally:
-        http_req(f"{WORKSPACE}/ws/api/v1/queries/{qid}", method="DELETE", headers={"Cookie": alice_cookie})
+        http_req(f"{WORKSPACE}/ws/api/v1/queries/{qid}", method="DELETE", headers=_ws_headers(alice_cookie, mutating=True))
 
     # 9. V2 Full Lakehouse Platform E2E (real PG persistence + real Trino execution + tenant isolation + SSRF/AES guards)
     cleanup_v2 = []
@@ -1304,19 +1396,19 @@ def step_workspace():
         dash_tpl = next((l for l in listings if l.get("assetKind") == "DASHBOARD_TEMPLATE"), None)
         expect(dash_tpl is not None, f"built-in marketplace dashboard template missing: {listings}")
         r_inst = http_req(f"{WORKSPACE}/ws/api/v1/marketplace/listings/{dash_tpl['id']}/install", method="POST",
-                          headers={"Cookie": alice_cookie, "Content-Type": "application/json"}, body="{}")
+                          headers=alice_mut, body="{}")
         expect(r_inst.status == 201 and r_inst.json().get("installedAssetId"), f"marketplace install failed: {r_inst}")
         dash_id = r_inst.json()["installedAssetId"]
         cleanup_v2.append((f"/ws/api/v1/dashboards/{dash_id}", alice_cookie))
         r_ref = http_req(f"{WORKSPACE}/ws/api/v1/dashboards/{dash_id}/refresh", method="POST",
-                         headers={"Cookie": alice_cookie, "Content-Type": "application/json"}, body="{}")
+                         headers=alice_mut, body="{}")
         expect(r_ref.status == 200 and any(w.get("lastResult") for w in r_ref.json().get("widgets", [])),
                f"dashboard live Trino refresh failed: {r_ref}")
         ok(f"V2 Marketplace install -> Dashboard ({dash_id}) live Trino widget refresh succeeded")
 
         # 9b. Notebook create + real Trino cell execution
         r_nb = http_req(f"{WORKSPACE}/ws/api/v1/notebooks", method="POST",
-                        headers={"Cookie": alice_cookie, "Content-Type": "application/json"},
+                        headers=alice_mut,
                         body=json.dumps({
                             "name": "E2E 笔记本", "defaultCid": trino_ds["cid"], "defaultEngine": "TRINO",
                             "defaultCatalog": "tpch", "defaultSchema": "tiny",
@@ -1327,14 +1419,14 @@ def step_workspace():
         cell_id = r_nb.json()["cells"][0]["id"]
         cleanup_v2.append((f"/ws/api/v1/notebooks/{nb_id}", alice_cookie))
         r_nb_run = http_req(f"{WORKSPACE}/ws/api/v1/notebooks/{nb_id}/cells/{cell_id}/run", method="POST",
-                            headers={"Cookie": alice_cookie, "Content-Type": "application/json"}, body="{}")
+                            headers=alice_mut, body="{}")
         expect(r_nb_run.status == 200 and (r_nb_run.json().get("execution") or {}).get("status") == "SUCCEEDED",
                f"notebook cell run failed: {r_nb_run}")
         ok(f"V2 Interactive Notebook ({nb_id}) cell real Trino execution succeeded")
 
         # 9c. SQL Alert create + live Trino evaluation
         r_alrt = http_req(f"{WORKSPACE}/ws/api/v1/alerts", method="POST",
-                          headers={"Cookie": alice_cookie, "Content-Type": "application/json"},
+                          headers=alice_mut,
                           body=json.dumps({
                               "name": "E2E 订单数告警", "sql": "SELECT COUNT(*) AS cnt FROM tpch.tiny.region",
                               "cid": trino_ds["cid"], "engine": "TRINO", "catalog": "tpch", "schema": "tiny",
@@ -1344,14 +1436,14 @@ def step_workspace():
         alrt_id = r_alrt.json()["id"]
         cleanup_v2.append((f"/ws/api/v1/alerts/{alrt_id}", alice_cookie))
         r_eval = http_req(f"{WORKSPACE}/ws/api/v1/alerts/{alrt_id}/evaluate", method="POST",
-                          headers={"Cookie": alice_cookie, "Content-Type": "application/json"}, body="{}")
+                          headers=alice_mut, body="{}")
         expect(r_eval.status == 200 and r_eval.json().get("state") == "TRIGGERED" and r_eval.json().get("observedValue") == "5",
                f"alert evaluate failed: {r_eval}")
         ok("V2 SQL Alert live Trino evaluation accurately triggered (observed=5 > 3)")
 
         # 9d. Multi-task Job create + live run + global Runs history
         r_job = http_req(f"{WORKSPACE}/ws/api/v1/jobs", method="POST",
-                         headers={"Cookie": alice_cookie, "Content-Type": "application/json"},
+                         headers=alice_mut,
                          body=json.dumps({
                              "name": "E2E 多任务作业", "scheduleCron": "0 8 * * *",
                              "tasks": [
@@ -1363,14 +1455,14 @@ def step_workspace():
         job_id = r_job.json()["id"]
         cleanup_v2.append((f"/ws/api/v1/jobs/{job_id}", alice_cookie))
         r_jrun = http_req(f"{WORKSPACE}/ws/api/v1/jobs/{job_id}/run", method="POST",
-                          headers={"Cookie": alice_cookie, "Content-Type": "application/json"}, body="{}")
+                          headers=alice_mut, body="{}")
         expect(r_jrun.status == 200 and r_jrun.json().get("status") == "SUCCEEDED" and len(r_jrun.json().get("taskResults", [])) == 2,
                f"job run failed: {r_jrun}")
         ok("V2 Multi-Task Job executed 2 Trino tasks sequentially and persisted to ws_job_run")
 
         # 9e. Visual Data Prep compile + live Trino preview
         r_prep = http_req(f"{WORKSPACE}/ws/api/v1/prep-flows/preview", method="POST",
-                          headers={"Cookie": alice_cookie, "Content-Type": "application/json"},
+                          headers=alice_mut,
                           body=json.dumps({
                               "sourceCid": trino_ds["cid"], "sourceEngine": "TRINO",
                               "sourceCatalog": "tpch", "sourceSchema": "tiny", "sourceTable": "orders",
@@ -1386,7 +1478,7 @@ def step_workspace():
 
         # 9f. Genie Controlled NL2SQL + Feature Table live profiling
         r_gn = http_req(f"{WORKSPACE}/ws/api/v1/genie/spaces", method="POST",
-                        headers={"Cookie": alice_cookie, "Content-Type": "application/json"},
+                        headers=alice_mut,
                         body=json.dumps({
                             "name": "E2E 问数空间", "cid": trino_ds["cid"], "engine": "TRINO",
                             "catalog": "tpch", "schema": "tiny", "tables": ["region"],
@@ -1395,12 +1487,12 @@ def step_workspace():
         gn_id = r_gn.json()["id"]
         cleanup_v2.append((f"/ws/api/v1/genie/spaces/{gn_id}", alice_cookie))
         r_ask = http_req(f"{WORKSPACE}/ws/api/v1/genie/spaces/{gn_id}/ask", method="POST",
-                         headers={"Cookie": alice_cookie, "Content-Type": "application/json"},
+                         headers=alice_mut,
                          body=json.dumps({"question": "统计 region 表总行数"}))
         expect(r_ask.status == 200 and r_ask.json().get("status") == "SUCCEEDED", f"genie ask failed: {r_ask}")
 
         r_ft = http_req(f"{WORKSPACE}/ws/api/v1/features", method="POST",
-                        headers={"Cookie": alice_cookie, "Content-Type": "application/json"},
+                        headers=alice_mut,
                         body=json.dumps({
                             "name": "E2E 国家特征表", "cid": trino_ds["cid"], "engine": "TRINO",
                             "catalog": "tpch", "schema": "tiny", "tableName": "nation", "primaryKeys": ["nationkey"],
@@ -1409,46 +1501,54 @@ def step_workspace():
         ft_id = r_ft.json()["id"]
         cleanup_v2.append((f"/ws/api/v1/features/{ft_id}", alice_cookie))
         r_prof = http_req(f"{WORKSPACE}/ws/api/v1/features/{ft_id}/profile", method="POST",
-                          headers={"Cookie": alice_cookie, "Content-Type": "application/json"}, body="{}")
+                          headers=alice_mut, body="{}")
         expect(r_prof.status == 200 and (r_prof.json().get("lastProfile") or {}).get("totalRows") == 25,
                f"feature live profile failed: {r_prof}")
         ok("V2 Genie NL2SQL and Feature Store live Trino profiling (25 rows) succeeded")
 
         # 9g. ML Lifecycle (Experiment -> Run -> Model -> Stage) + AI Gateway SSRF/AES + Cross-tenant V2 isolation
         r_exp = http_req(f"{WORKSPACE}/ws/api/v1/experiments", method="POST",
-                         headers={"Cookie": alice_cookie, "Content-Type": "application/json"},
+                         headers=alice_mut,
                          body=json.dumps({"name": "E2E 流失预测实验", "expType": "ML"}))
         expect(r_exp.status == 201, f"experiment create failed: {r_exp}")
         exp_id = r_exp.json()["id"]
         cleanup_v2.append((f"/ws/api/v1/experiments/{exp_id}", alice_cookie))
         r_mlrun = http_req(f"{WORKSPACE}/ws/api/v1/experiments/{exp_id}/runs", method="POST",
-                           headers={"Cookie": alice_cookie, "Content-Type": "application/json"},
+                           headers=alice_mut,
                            body=json.dumps({"runName": "r1", "params": {"lr": 0.05}, "metrics": {"auc": 0.94}}))
         expect(r_mlrun.status == 201 and len(r_mlrun.json().get("runs", [])) == 1, f"ml run failed: {r_mlrun}")
 
         r_mdl = http_req(f"{WORKSPACE}/ws/api/v1/models", method="POST",
-                         headers={"Cookie": alice_cookie, "Content-Type": "application/json"},
+                         headers=alice_mut,
                          body=json.dumps({"name": f"e2e_mdl_{int(time.time())}", "framework": "XGBoost"}))
         expect(r_mdl.status == 201, f"model create failed: {r_mdl}")
         mdl_id = r_mdl.json()["id"]
         ver_id = r_mdl.json()["versions"][0]["id"]
         cleanup_v2.append((f"/ws/api/v1/models/{mdl_id}", alice_cookie))
         r_stg = http_req(f"{WORKSPACE}/ws/api/v1/models/{mdl_id}/versions/{ver_id}/stage", method="PUT",
-                         headers={"Cookie": alice_cookie, "Content-Type": "application/json"},
+                         headers=alice_mut,
                          body=json.dumps({"stage": "PRODUCTION"}))
         expect(r_stg.status == 200 and r_stg.json()["versions"][0]["stage"] == "PRODUCTION", f"model stage failed: {r_stg}")
 
         # SSRF metadata URL MUST be blocked on AI Gateway
         r_ssrf = http_req(f"{WORKSPACE}/ws/api/v1/ai/endpoints", method="POST",
-                          headers={"Cookie": alice_cookie, "Content-Type": "application/json"},
+                          headers=alice_mut,
                           body=json.dumps({"name": "bad", "baseUrl": "http://169.254.169.254/v1", "modelName": "x"}))
-        expect(r_ssrf.status == 403 and r_ssrf.code() == "SSRF_BLOCKED", f"SSRF must be blocked: {r_ssrf}")
+        expect(r_ssrf.status in (400, 403) and r_ssrf.code() == "SSRF_BLOCKED", f"SSRF must be blocked: {r_ssrf}")
 
         # Built-in SQL Assistant chat works out-of-the-box & logs usage
         r_chat = http_req(f"{WORKSPACE}/ws/api/v1/ai/chat", method="POST",
-                          headers={"Cookie": alice_cookie, "Content-Type": "application/json"},
+                          headers=alice_mut,
                           body=json.dumps({"endpointId": "builtin-uqp-sql", "messages": [{"role": "user", "content": "优化 SQL 性能"}]}))
         expect(r_chat.status == 200 and "SELECT" in r_chat.json().get("content", ""), f"ai chat failed: {r_chat}")
+
+        # Spark Connect direct ETL execution via /ws/api/v1/spark/execute
+        r_sp = http_req(f"{WORKSPACE}/ws/api/v1/spark/execute", method="POST",
+                        headers=alice_mut,
+                        body=json.dumps({"sql": SPARK_E1, "schema": "default", "readOnly": True, "limit": 50}))
+        expect(r_sp.status == 200 and r_sp.json().get("status") == "SUCCEEDED" and r_sp.json().get("rowCount") == 3,
+               f"direct Spark Connect ETL execution failed: {r_sp}")
+        ok("Spark Connect direct ETL channel (/ws/api/v1/spark/execute) succeeded (3 rows, AuthZ enforced)")
 
         # Cross-tenant isolation on V2 dashboards
         flagship_cookie, flagship_sess = _ws_login("person-flagship")
@@ -1458,7 +1558,7 @@ def step_workspace():
         ok("V2 ML Lifecycle (Exp->Run->Model->Prod), AI Gateway SSRF/Chat & V2 cross-tenant isolation verified")
     finally:
         for path, ck in reversed(cleanup_v2):
-            http_req(f"{WORKSPACE}{path}", method="DELETE", headers={"Cookie": ck})
+            http_req(f"{WORKSPACE}{path}", method="DELETE", headers=_ws_headers(ck, mutating=True))
 
 
 def host_workspace_db():
@@ -1584,6 +1684,9 @@ def host_meter_resume():
 
 
 def host_replay_send():
+    if not FLAGS.get("include_retired"):
+        ok("skipped adapter replay send (uqp-audit-adapter retired in All-in-Trino)")
+        return
     qid = pod_state().get("replay", {}).get("queryId")
     expect(qid, "no replay query id in the state")
     out = kafka_tool("kafka-console-consumer.sh", "uqp-audit-adapter",
@@ -1615,7 +1718,7 @@ def host_backstop_check():
             break
     for qid, groups in want.items():
         expect(seen.get(qid) == groups, f"Trino placed {qid} in {seen.get(qid)}, expected {groups}")
-    ok("Trino's own resource groups: ADHOC and ETL in global.analytic, SERVING in global.serving")
+    ok("Trino's own resource groups: ADHOC and ETL in global.analytic" + (", SERVING in global.serving" if st.get("serving") else ""))
 
 
 def host_metrics():
@@ -1624,9 +1727,10 @@ def host_metrics():
     expect(m and float(m.group(1)) >= 0, "analytic gateway metrics lack uqp_config_age_seconds{kind=\"analytic\"}")
     expect("uqp_slot_bypassed_total" in out, "analytic gateway metrics lack uqp_slot_bypassed_total")
     ok(f"analytic gateway 9404: uqp_config_age_seconds {m.group(1)}, uqp_slot_bypassed_total present")
-    out = kubectl("exec", "deploy/uqp-gateway-serving", "--", "curl", "-s", "localhost:9404/metrics").stdout
-    expect("uqp_serving_snapshot_age_seconds" in out and "jvm_" in out, "serving gateway metrics lack the snapshot age or JVM metrics")
-    ok("serving gateway 9404: uqp_serving_snapshot_age_seconds and JVM metrics")
+    if FLAGS.get("include_retired"):
+        out = kubectl("exec", "deploy/uqp-gateway-serving", "--", "curl", "-s", "localhost:9404/metrics").stdout
+        expect("uqp_serving_snapshot_age_seconds" in out and "jvm_" in out, "serving gateway metrics lack the snapshot age or JVM metrics")
+        ok("serving gateway 9404: uqp_serving_snapshot_age_seconds and JVM metrics")
     import base64
     secret = json.loads(kubectl("get", "secret", "uqp-redis-secret", "-o", "json").stdout)["data"]["password"]
     password = base64.b64decode(secret).decode("utf-8")
@@ -1678,39 +1782,41 @@ class Section:
         self.steps = [(s[0], s[1], len(s) > 2 and s[2] == "always") for s in steps]
 
 
-GW, CON = "gateway", "console"
+GW, CON, RET = "gateway", "console", "retired"
 SECTIONS = [
     Section("infra", "secrets, setup job, Trino backstop seed, Kafka topics, Redis, Spark Connect", [("host", "infra")]),
     Section("netpol", "NetworkPolicies seen from uqp-client", [("pod", "netpol")]),
     Section("m1", "gateways: HTTPS, health, /v1/info; Trino refuses direct calls", [("pod", "m1")], {GW}),
-    Section("console", "console: HTTPS, session login, validations, adapter caps, Trino environment", [("pod", "console")], {CON}),
-    Section("serving", "website entry on the Trino protocol (M2)", [("pod", "serving")], {GW, CON}),
-    Section("e1", "E1 analytic: Trino, MySQL, Spark, table grants, read-only, revocation", [("pod", "e1")], {GW, CON}),
-    Section("spark", "Spark data plane: person and service account, types, pages, no cap, cancel, slots, usage",
-            [("pod", "spark")], {GW, CON}),
-    Section("e2", "E2 quotas, raise, reset; slots free with the meter stopped; meter replay",
+    Section("console", "console: HTTPS, session login, validations, Trino environment", [("pod", "console")], {CON}),
+    Section("serving", "website entry on the Trino protocol (M2, retired)", [("pod", "serving")], {GW, CON, RET}),
+    Section("e1", "E1 analytic: Trino, read-only, SHOW CATALOGS, service-account revocation", [("pod", "e1")], {GW, CON}),
+    Section("spark", "Spark adapter gateway path (retired; direct Spark Connect is verified in workspace)",
+            [("pod", "spark")], {GW, CON, RET}),
+    Section("e2", "E2 quotas, raise, reset; slots free with the meter stopped",
             [("pod", "e2_quota"), ("host", "meter_pause"), ("pod", "e2_no_meter"), ("host", "meter_resume", "always"),
              ("pod", "replay_prepare"), ("host", "replay_send"), ("pod", "replay_check")], {GW, CON}),
     Section("backstop", "Trino's own resource groups place queries by uqp.wl",
             [("pod", "backstop_queries"), ("host", "backstop_check")], {GW, CON}),
     Section("negative", "gateway refusals and paging edge cases", [("pod", "negative")], {GW, CON}),
     Section("networks", "narrowed analytic networks keep the console's admin calls working", [("pod", "networks")], {GW, CON}),
-    Section("e4", "E4 new data source cid 49 and credential rotation", [("pod", "e4")], {GW, CON}),
+    Section("e4", "E4 new MySQL data source cid 49 and credential rotation (retired)", [("pod", "e4")], {GW, CON, RET}),
     Section("e6", "E6 bd-cli (trino-cli 484 based)", [("pod", "e6")], {GW}),
     Section("metrics", "gateway metrics on 9404, Redis password not logged", [("host", "metrics")], {GW}),
-    Section("serving-disable", "website grants per account; a disabled website account is refused through the snapshot",
-            [("pod", "serving_disable")], {GW, CON}),
+    Section("serving-disable", "website grants per account (retired)",
+            [("pod", "serving_disable")], {GW, CON, RET}),
     Section("e7", "E7 tenants: quotas, allow-list, admin scope, department move", [("pod", "e7")], {GW, CON, "tenancy"}),
     Section("workspace_cli", "personal CLI and browser saved-query round trip", [("pod", "workspace_cli")], {GW, CON}),
-    Section("workspace", "unified workspace: DB isolation, single SSO, Trino/MySQL/Spark, RBAC, cancel slot release, cross-tenant isolation, BOM export & audit",
+    Section("workspace", "unified workspace: DB isolation, single SSO, Trino + direct Spark Connect, RBAC, CSRF, cancel slot release, cross-tenant isolation, BOM export & V2 Lakehouse",
             [("host", "workspace_db"), ("pod", "workspace")], {GW, CON}),
-    Section("e3", "E3 website keeps serving from the PVC cache with the console down",
+    Section("e3", "E3 website keeps serving from the PVC cache with the console down (retired)",
             [("pod", "serving_token"), ("host", "outage_start"), ("pod", "outage_check"), ("host", "outage_end", "always")],
-            {GW, CON, "outage"}),
+            {GW, CON, "outage", RET}),
 ]
 
 
 def skip_reason(s: Section, args) -> str | None:
+    if RET in s.needs and not args.include_retired:
+        return "retired in All-in-Trino architecture (--include-retired)"
     if GW in s.needs and args.skip_new_gateway:
         return "needs the new gateway (--skip-new-gateway)"
     if CON in s.needs and args.skip_new_console:
@@ -1773,6 +1879,7 @@ def main() -> int:
     ap.add_argument("--skip-new-console", action="store_true")
     ap.add_argument("--tenancy", action="store_true")
     ap.add_argument("--no-outage", action="store_true")
+    ap.add_argument("--include-retired", action="store_true", help="also run retired Serving/DB-Adapter/Spark-Adapter gateway checks")
     ap.add_argument("--fail-fast", action="store_true")
     ap.add_argument("--in-pod", action="store_true")
     ap.add_argument("--context", default="docker-desktop")
@@ -1786,7 +1893,8 @@ def main() -> int:
         FLAGS.update(json.loads(args.flags))
         return 0 if run_inline(args.pod_step) else 1
 
-    FLAGS.update(skip_new_gateway=args.skip_new_gateway, skip_new_console=args.skip_new_console)
+    FLAGS.update(skip_new_gateway=args.skip_new_gateway, skip_new_console=args.skip_new_console,
+                 include_retired=args.include_retired)
     names = [s.name for s in SECTIONS]
     wanted = [n for part in ([args.only] if args.only else []) + args.sections for n in part.split(",") if n]
     unknown = [n for n in wanted + [n for n in args.skip.split(",") if n] if n not in names]

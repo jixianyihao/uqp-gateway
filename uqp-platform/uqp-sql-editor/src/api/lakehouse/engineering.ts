@@ -34,6 +34,9 @@ export interface JobItem {
   tasks: JobTaskDef[];
   lastRunStatus?: string | null;
   lastRunAt?: string | null;
+  servicePrincipalId?: string | null;
+  approvedApprovalId?: string | null;
+  approvedPayloadSha256?: string | null;
   createdAt: string;
   updatedAt: string;
 }
@@ -216,6 +219,9 @@ export interface IngestionPipelineItem {
   lastRunAt?: string | null;
   lastRows: number | null;
   lastMessage: string | null;
+  servicePrincipalId?: string | null;
+  approvedApprovalId?: string | null;
+  approvedPayloadSha256?: string | null;
   createdAt: string;
   updatedAt: string;
 }
@@ -264,5 +270,7 @@ export const engineeringApi = {
     lhRequest<IngestionPipelineItem>('POST', '/ws/api/v1/ingestion/pipelines', body),
   probeIngestionPipeline: (id: string) =>
     lhRequest<IngestionPipelineItem>('POST', `/ws/api/v1/ingestion/pipelines/${enc(id)}/probe`, {}),
+  triggerIngestionPipeline: (id: string) =>
+    lhRequest<Record<string, unknown>>('POST', `/ws/api/v1/ingestion/pipelines/${enc(id)}/trigger`, {}),
   deleteIngestionPipeline: (id: string) => lhRequest<void>('DELETE', `/ws/api/v1/ingestion/pipelines/${enc(id)}`),
 };

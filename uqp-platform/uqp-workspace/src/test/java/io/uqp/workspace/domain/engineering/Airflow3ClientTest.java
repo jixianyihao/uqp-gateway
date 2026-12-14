@@ -1,0 +1,197 @@
+package io.uqp.workspace.domain.engineering;
+
+import com.sun.net.httpserver.HttpServer;
+import io.uqp.workspace.WorkspaceApiException;
+import io.uqp.workspace.WorkspaceJson;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+
+import java.io.IOException;
+import java.net.CookieManager;
+import java.net.InetSocketAddress;
+import java.net.http.HttpClient;
+import java.nio.charset.StandardCharsets;
+import java.util.List;
+import java.util.Map;
+import java.util.Queue;
+import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.CopyOnWriteArrayList;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+class Airflow3ClientTest
+{
+    private static final String SHA = "ab".repeat(32);
+    private static final String PATH = "/airflow/api/v2/dags/warehouse.daily";
+    private static final String DAG = """
+            {"dag_id":"warehouse.daily","is_paused":false,"is_stale":false,"has_import_errors":false,
+             "bundle_name":"sales-git","bundle_version":"commit-a",
+             "tags":[{"name":"sales"},{"name":"uqp-sha256:%s","dag_id":"warehouse.daily"}]}
+            """.formatted(SHA);
+    private static final String RUN = """
+            {"dag_id":"warehouse.daily","dag_run_id":"uqp_123","state":"queued","bundle_version":"commit-a",
+             "dag_versions":[{"dag_id":"warehouse.daily","bundle_name":"sales-git"}]}
+            """;
+
+    private record Response(int status, String body) {}
+
+    private final Queue<Response> responses = new ConcurrentLinkedQueue<>();
+    private final List<String> calls = new CopyOnWriteArrayList<>();
+    private final List<String> bodies = new CopyOnWriteArrayList<>();
+    private final HttpClient http = HttpClient.newHttpClient();
+    private HttpServer server;
+    private String url;
+    private Airflow3Client client;
+
+    @BeforeEach
+    void start() throws IOException
+    {
+        server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/", exchange -> {
+            try (exchange) {
+                calls.add(exchange.getRequestMethod() + " " + exchange.getRequestURI());
+                bodies.add(new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8));
+                Response response = responses.poll();
+                if (!List.of("Bearer service.token").equals(exchange.getRequestHeaders().get("Authorization"))) {
+                    response = new Response(401, "invalid credentials");
+                }
+                if (response == null) {
+                    response = new Response(500, "unexpected request");
+                }
+                byte[] data = response.body().getBytes(StandardCharsets.UTF_8);
+                exchange.getResponseHeaders().set("Content-Type", "application/json");
+                exchange.sendResponseHeaders(response.status(), data.length);
+                exchange.getResponseBody().write(data);
+            }
+        });
+        server.start();
+        url = "http://127.0.0.1:" + server.getAddress().getPort() + "/airflow/";
+        client = new Airflow3Client(url, "service.token", http);
+    }
+
+    @AfterEach
+    void stop()
+    {
+        server.stop(0);
+        http.close();
+    }
+
+    @Test
+    void verifiesReleaseBeforeOneTriggerAndReadsOnlyThatRun()
+    {
+        responses.add(new Response(200, DAG));
+        responses.add(new Response(200, RUN));
+        responses.add(new Response(200, RUN.replace("queued", "success")));
+        Airflow3Client.Run run = trigger();
+        assertEquals(new Airflow3Client.Run("warehouse.daily", "uqp_123", "queued", "commit-a"), run);
+        assertEquals("success", client.getDagRun(run.dagId(), run.dagRunId()).state());
+        assertEquals(List.of("GET " + PATH, "POST " + PATH + "/dagRuns", "GET " + PATH + "/dagRuns/uqp_123"), calls);
+        assertEquals(WorkspaceJson.tryParse("""
+                {"dag_run_id":"uqp_123","logical_date":null,"conf":{"jobId":"123"}}
+                """), WorkspaceJson.tryParse(bodies.get(1)));
+        assertTrue(bodies.getFirst().isEmpty());
+        assertTrue(bodies.getLast().isEmpty());
+    }
+
+    @Test
+    void pausedDagCanBeInspectedButIsNeverUnpausedOrTriggered()
+    {
+        Response paused = new Response(200, DAG.replaceFirst("false", "true").replace("\"commit-a\"", "null"));
+        responses.add(paused);
+        responses.add(paused);
+        assertEquals(new Airflow3Client.Dag("warehouse.daily", "sales-git", "", true),
+                client.verifyDag("warehouse.daily", "sales-git", SHA));
+        assertEquals("AIRFLOW_DAG_PAUSED", assertThrows(WorkspaceApiException.class, this::trigger).code());
+        assertEquals(List.of("GET " + PATH, "GET " + PATH), calls);
+    }
+
+    @Test
+    void rejectsUnloadedMismatchedOrAmbiguousReleaseWithoutPosting()
+    {
+        responses.add(new Response(404, "{}"));
+        assertEquals(409, assertThrows(WorkspaceApiException.class, this::trigger).status());
+        for (String response : List.of(
+                DAG.replace("warehouse.daily", "other.dag"),
+                DAG.replace("sales-git", "hr-git"),
+                DAG.replace("\"sales-git\"", "null"),
+                DAG.replace("uqp-sha256:", "old:"),
+                DAG.replace(SHA, SHA + "0"),
+                DAG.replace("sales\"", "uqp-sha256:" + "0".repeat(64) + "\""),
+                DAG.replace("\"is_stale\":false", "\"is_stale\":true"),
+                DAG.replace("\"has_import_errors\":false", "\"has_import_errors\":true"),
+                DAG.replace("\"is_paused\":false", "\"is_paused\":\"false\""),
+                DAG.replace("\"is_paused\":false,", ""),
+                "invalid")) {
+            responses.add(new Response(200, response));
+            assertThrows(WorkspaceApiException.class, this::trigger);
+        }
+        assertTrue(calls.stream().allMatch(("GET " + PATH)::equals));
+    }
+
+    @Test
+    void rejectsUnverifiedRunIdentityOrStateOnBothPostAndGet()
+    {
+        for (String response : List.of(
+                RUN.replace("warehouse.daily", "other.dag"),
+                RUN.replace("\"dag_id\":\"warehouse.daily\",", ""),
+                RUN.replace("uqp_123", "uqp_456"),
+                RUN.replace("\"dag_run_id\":\"uqp_123\",", ""),
+                RUN.replace("queued", "unknown"),
+                RUN.replace("\"state\":\"queued\",", ""))) {
+            responses.add(new Response(200, DAG));
+            responses.add(new Response(200, response));
+            responses.add(new Response(200, response));
+            assertEquals("AIRFLOW_RUN_UNVERIFIED", assertThrows(WorkspaceApiException.class, this::trigger).code());
+            assertEquals("AIRFLOW_RUN_UNVERIFIED", assertThrows(WorkspaceApiException.class,
+                    () -> client.getDagRun("warehouse.daily", "uqp_123")).code());
+        }
+    }
+
+    @Test
+    void neverResubmitsAfterConflictVersionDriftOrUncertainOutcome()
+    {
+        for (Response response : List.of(
+                new Response(200, RUN.replace("commit-a", "commit-b")),
+                new Response(200, RUN.replace("sales-git", "hr-git")),
+                new Response(409, "private payload"),
+                new Response(503, "private payload"))) {
+            calls.clear();
+            responses.add(new Response(200, DAG));
+            responses.add(response);
+            WorkspaceApiException error = assertThrows(WorkspaceApiException.class, this::trigger);
+            assertEquals(response.status() == 409 ? 409 : 502, error.status());
+            assertFalse(error.getMessage().contains("private payload"));
+            assertEquals(List.of("GET " + PATH, "POST " + PATH + "/dagRuns"), calls);
+        }
+    }
+
+    @Test
+    void rejectsUnsafeConfigurationAndInvalidIdentifiersLocally()
+    {
+        try (HttpClient redirecting = HttpClient.newBuilder().followRedirects(HttpClient.Redirect.NORMAL).build();
+                HttpClient cookies = HttpClient.newBuilder().cookieHandler(new CookieManager()).build()) {
+            for (Airflow3Client disabled : List.of(
+                    new Airflow3Client(url, "", http),
+                    new Airflow3Client(url, "token\r\nOther: value", http),
+                    new Airflow3Client(url.replace("://", "://user:pass@"), "service.token", http),
+                    new Airflow3Client(url, "service.token", redirecting),
+                    new Airflow3Client(url, "service.token", cookies))) {
+                assertFalse(disabled.isEnabled());
+                assertEquals(503, assertThrows(WorkspaceApiException.class, () -> disabled.getDagRun("dag", "run")).status());
+            }
+        }
+        assertThrows(WorkspaceApiException.class, () -> client.verifyDag("dag", "sales-git", SHA.toUpperCase()));
+        assertThrows(WorkspaceApiException.class, () -> client.getDagRun("../dag", "run"));
+        assertThrows(WorkspaceApiException.class, () -> client.triggerDagRun("dag", "sales-git", SHA, "..", null));
+        assertTrue(calls.isEmpty());
+    }
+
+    private Airflow3Client.Run trigger()
+    {
+        return client.triggerDagRun("warehouse.daily", "sales-git", SHA, "uqp_123", Map.of("jobId", "123"));
+    }
+}

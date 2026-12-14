@@ -127,7 +127,7 @@ export const FeaturesPage: React.FC = () => {
     <div className="db-page">
       <header className="db-page__header">
         <div className="db-page__title-group">
-          <h1 className="db-page__title">特征库 (Feature Store)</h1>
+          <h1 className="db-page__title">特征库</h1>
           <p className="db-page__subtitle">将湖仓真实数据表注册为标准机器学习特征表，支持主键/时间键治理、一键直连网关计算字段完整率画像及生成特征 Join SQL。</p>
         </div>
         <div className="db-page__actions">

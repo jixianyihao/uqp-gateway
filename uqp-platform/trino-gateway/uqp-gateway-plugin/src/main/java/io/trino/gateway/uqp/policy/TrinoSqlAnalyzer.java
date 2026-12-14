@@ -19,19 +19,27 @@ import com.google.common.annotations.VisibleForTesting;
 import io.trino.sql.parser.ParsingException;
 import io.trino.sql.parser.SqlParser;
 import jakarta.annotation.Nullable;
+import io.trino.sql.tree.AddColumn;
 import io.trino.sql.tree.AstVisitor;
 import io.trino.sql.tree.Call;
+import io.trino.sql.tree.CallArgument;
+import io.trino.sql.tree.Comment;
+import io.trino.sql.tree.CreateBranch;
 import io.trino.sql.tree.CreateTable;
 import io.trino.sql.tree.CreateTableAsSelect;
 import io.trino.sql.tree.CreateView;
 import io.trino.sql.tree.Delete;
 import io.trino.sql.tree.DescribeInput;
 import io.trino.sql.tree.DescribeOutput;
+import io.trino.sql.tree.DropBranch;
+import io.trino.sql.tree.DropColumn;
 import io.trino.sql.tree.DropTable;
 import io.trino.sql.tree.DropView;
 import io.trino.sql.tree.Explain;
 import io.trino.sql.tree.ExplainAnalyze;
+import io.trino.sql.tree.FastForwardBranch;
 import io.trino.sql.tree.FunctionCall;
+import io.trino.sql.tree.Identifier;
 import io.trino.sql.tree.Insert;
 import io.trino.sql.tree.Join;
 import io.trino.sql.tree.LambdaExpression;
@@ -42,9 +50,13 @@ import io.trino.sql.tree.PatternRecognitionRelation;
 import io.trino.sql.tree.Property;
 import io.trino.sql.tree.QualifiedName;
 import io.trino.sql.tree.Query;
+import io.trino.sql.tree.RenameColumn;
+import io.trino.sql.tree.RenameTable;
 import io.trino.sql.tree.ResetSession;
 import io.trino.sql.tree.SessionProperty;
+import io.trino.sql.tree.SetColumnType;
 import io.trino.sql.tree.SetPath;
+import io.trino.sql.tree.SetProperties;
 import io.trino.sql.tree.SetSession;
 import io.trino.sql.tree.ShowBranches;
 import io.trino.sql.tree.ShowCatalogs;
@@ -59,7 +71,9 @@ import io.trino.sql.tree.ShowSession;
 import io.trino.sql.tree.ShowStats;
 import io.trino.sql.tree.ShowTables;
 import io.trino.sql.tree.Statement;
+import io.trino.sql.tree.StringLiteral;
 import io.trino.sql.tree.Table;
+import io.trino.sql.tree.TableExecute;
 import io.trino.sql.tree.TableFunctionInvocation;
 import io.trino.sql.tree.TruncateTable;
 import io.trino.sql.tree.Unnest;
@@ -96,8 +110,22 @@ public final class TrinoSqlAnalyzer
             .expireAfterWrite(Duration.ofMinutes(15))
             .build();
     private static final AtomicLong PARSE_INVOCATIONS = new AtomicLong();
-    // Table properties that point a new table at existing files (Hive external_location; Iceberg and Delta location)
-    private static final Set<String> LOCATION_PROPERTIES = Set.of("location", "external_location");
+    // Table properties that point a table at arbitrary storage paths (Hive/Iceberg/Delta)
+    private static final Set<String> LOCATION_PROPERTIES = Set.of(
+            "location",
+            "external_location",
+            "write.data.path",
+            "write.metadata.path",
+            "write.folder-storage.path",
+            "write.object-storage.path");
+    private static final Set<String> ALLOWED_TABLE_EXECUTE_PROCS = Set.of(
+            "optimize",
+            "optimize_manifests",
+            "expire_snapshots",
+            "remove_orphan_files");
+    private static final Set<String> ALLOWED_ICEBERG_SYSTEM_CALLS = Set.of(
+            "rollback_to_snapshot",
+            "set_current_snapshot");
 
     public record RawTableRef(String catalog, String schema, String table, boolean write) {}
 
@@ -388,8 +416,20 @@ public final class TrinoSqlAnalyzer
                 || stmt instanceof DescribeOutput) {
             return new AnalysisResult(true, null, null, stmt.getClass().getSimpleName().toUpperCase(Locale.ENGLISH), true, true, null, null, List.of(), List.of(), false);
         }
-        if (stmt instanceof Call || stmt instanceof SetPath) {
-            return err("UNSUPPORTED_STATEMENT", "网关不支持 " + stmt.getClass().getSimpleName() + " 语句");
+        if (stmt instanceof SetPath) {
+            return err("UNSUPPORTED_STATEMENT", "网关不支持 SetPath 语句");
+        }
+        if (stmt instanceof Call call) {
+            QualifiedName callTarget = extractAllowedSystemCallTarget(call);
+            if (callTarget == null) {
+                return err("UNSUPPORTED_STATEMENT", "网关仅支持受控的 Iceberg 快照回滚过程（rollback_to_snapshot / set_current_snapshot），不支持 " + call.getName());
+            }
+            ScopeVisitor callVisitor = new ScopeVisitor(sessionCatalog, sessionSchema);
+            callVisitor.recordName(callTarget, true);
+            if (callVisitor.errorCode != null) {
+                return err(callVisitor.errorCode, callVisitor.errorMessage);
+            }
+            return new AnalysisResult(true, null, null, "CALL", false, false, null, null, List.copyOf(callVisitor.tables), List.of(), false);
         }
 
         // EXPLAIN ANALYZE runs the statement, so both forms are checked as the statement itself
@@ -402,6 +442,7 @@ public final class TrinoSqlAnalyzer
         }
 
         QualifiedName writeTarget;
+        QualifiedName extraWriteTarget = null;
         List<Property> properties = List.of();
         try {
             switch (target) {
@@ -423,6 +464,49 @@ public final class TrinoSqlAnalyzer
                 // The target may be aliased (MERGE INTO t AS x ...); getTargetTable unwraps the alias
                 case Merge mrg -> writeTarget = mrg.getTargetTable().getName();
                 case TruncateTable tt -> writeTarget = tt.getTableName();
+                case AddColumn ac -> writeTarget = ac.getName();
+                case DropColumn dc -> writeTarget = dc.getTable();
+                case RenameColumn rc -> writeTarget = rc.getTable();
+                case SetColumnType sct -> writeTarget = sct.getTableName();
+                case RenameTable rt -> {
+                    writeTarget = rt.getSource();
+                    extraWriteTarget = rt.getTarget();
+                }
+                case Comment cm -> {
+                    if (cm.getType() == Comment.Type.TABLE) {
+                        writeTarget = cm.getName();
+                    }
+                    else if (cm.getType() == Comment.Type.COLUMN) {
+                        List<Identifier> origParts = cm.getName().getOriginalParts();
+                        if (origParts.size() < 2) {
+                            return err("PARSE_INCOMPLETE", "无法确定 COMMENT ON COLUMN 对应的目标表");
+                        }
+                        writeTarget = QualifiedName.of(origParts.subList(0, origParts.size() - 1));
+                    }
+                    else {
+                        return err("UNSUPPORTED_STATEMENT", "网关仅支持表和列的 COMMENT 语句");
+                    }
+                }
+                case SetProperties sp -> {
+                    if (sp.getType() != SetProperties.Type.TABLE) {
+                        return err("UNSUPPORTED_STATEMENT", "网关仅支持表级别的 SET PROPERTIES");
+                    }
+                    writeTarget = sp.getName();
+                    properties = sp.getProperties();
+                }
+                case TableExecute te -> {
+                    String proc = te.getProcedureName().getValue().toLowerCase(Locale.ENGLISH);
+                    if (!ALLOWED_TABLE_EXECUTE_PROCS.contains(proc)) {
+                        return err("UNSUPPORTED_STATEMENT", "网关不支持表维护过程：" + te.getProcedureName().getValue());
+                    }
+                    writeTarget = te.getTable().getName();
+                }
+                case CreateBranch cb -> {
+                    writeTarget = cb.getTableName();
+                    properties = cb.getProperties();
+                }
+                case DropBranch db -> writeTarget = db.getTableName();
+                case FastForwardBranch ffb -> writeTarget = ffb.getTableName();
                 default -> {
                     return err("UNSUPPORTED_STATEMENT", "网关不支持这类语句：" + target.getClass().getSimpleName().toUpperCase(Locale.ENGLISH));
                 }
@@ -438,12 +522,15 @@ public final class TrinoSqlAnalyzer
             return err("PARSE_INCOMPLETE", "无法确定这条写语句的目标表");
         }
         if (setsLocation(properties)) {
-            return err("UNSUPPORTED_STATEMENT", "建表不能指定存储位置（location / external_location）：新表会直接读写这个位置上已有的数据");
+            return err("UNSUPPORTED_STATEMENT", "表变更不能指定或修改存储路径属性（location / external_location / write.*.path）");
         }
 
         ScopeVisitor visitor = new ScopeVisitor(sessionCatalog, sessionSchema);
         if (writeTarget != null) {
             visitor.recordName(writeTarget, true);
+        }
+        if (extraWriteTarget != null) {
+            visitor.recordName(extraWriteTarget, true);
         }
         visitor.process(target, null);
         if (visitor.errorCode != null) {
@@ -532,7 +619,57 @@ public final class TrinoSqlAnalyzer
 
     private static boolean setsLocation(List<Property> properties)
     {
-        return properties.stream().anyMatch(p -> LOCATION_PROPERTIES.contains(p.getName().getValue().toLowerCase(Locale.ENGLISH)));
+        return properties.stream().anyMatch(p -> {
+            String key = p.getName().getValue().toLowerCase(Locale.ENGLISH);
+            return LOCATION_PROPERTIES.contains(key) || key.contains("location") || key.endsWith(".path");
+        });
+    }
+
+    /**
+     * Parses only whitelisted Iceberg snapshot rollback system procedures:
+     * {@code CALL <catalog>.system.rollback_to_snapshot('schema', 'table', snapshot_id)}
+     * (positional or named {@code schema => ..., table => ...}). Returns {@code null} on any ambiguity.
+     */
+    @Nullable
+    private static QualifiedName extractAllowedSystemCallTarget(Call call)
+    {
+        List<String> nameParts = call.getName().getParts();
+        if (nameParts.size() != 3 || !"system".equalsIgnoreCase(nameParts.get(1))) {
+            return null;
+        }
+        String proc = nameParts.get(2).toLowerCase(Locale.ENGLISH);
+        if (!ALLOWED_ICEBERG_SYSTEM_CALLS.contains(proc)) {
+            return null;
+        }
+        String catalog = nameParts.get(0);
+        String schema = null;
+        String table = null;
+        List<CallArgument> args = call.getArguments();
+        boolean allPositional = args.stream().allMatch(a -> a.getName().isEmpty());
+        if (allPositional && args.size() >= 2) {
+            if (args.get(0).getValue() instanceof StringLiteral s0 && args.get(1).getValue() instanceof StringLiteral s1) {
+                schema = s0.getValue().trim();
+                table = s1.getValue().trim();
+            }
+        }
+        else {
+            for (CallArgument arg : args) {
+                if (arg.getName().isEmpty() || !(arg.getValue() instanceof StringLiteral lit)) {
+                    continue;
+                }
+                String argName = arg.getName().get().getValue().toLowerCase(Locale.ENGLISH);
+                if ("schema".equals(argName) || "schema_name".equals(argName)) {
+                    schema = lit.getValue().trim();
+                }
+                else if ("table".equals(argName) || "table_name".equals(argName)) {
+                    table = lit.getValue().trim();
+                }
+            }
+        }
+        if (schema == null || schema.isEmpty() || table == null || table.isEmpty()) {
+            return null;
+        }
+        return QualifiedName.of(catalog, schema, table);
     }
 
     private static AnalysisResult err(String code, String msg)

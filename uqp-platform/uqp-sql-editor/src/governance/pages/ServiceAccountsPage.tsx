@@ -1358,7 +1358,7 @@ export default function ServiceAccountsPage({ embedded = false }: { embedded?: b
 
   const load = useCallback(async () => {
     try {
-      const d = (await api.get(`/api/v1/service-accounts${query(tenantQuery())}`)) as {
+      const d = (await api.get(`/api/v1/service-accounts${query(tenantQuery(tenant))}`)) as {
         serviceAccounts?: ServiceAccount[];
       };
       setList(d.serviceAccounts || []);
@@ -1437,7 +1437,7 @@ export default function ServiceAccountsPage({ embedded = false }: { embedded?: b
           />
         ),
       },
-      showTenantColumn() ? { label: '租户', priority: 3, render: (a) => tenantName(a.tenant) } : null,
+      showTenantColumn(tenant) ? { label: '租户', priority: 3, render: (a) => tenantName(a.tenant) } : null,
       {
         label: '负载类型',
         render: (a) => <span className="nowrap">{label(WORKLOAD_LABEL, a.workload)}</span>,

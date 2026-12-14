@@ -14,12 +14,14 @@ function focusables(root: HTMLElement): HTMLElement[] {
 const LayerItem: React.FC<{ layer: LayerEntry; isTop: boolean }> = ({ layer, isTop }) => {
   const boxRef = useRef<HTMLDivElement>(null);
 
+  const isDangerConfirm = layer.kind === 'confirm' && Boolean(layer.danger);
+
   useEffect(() => {
     const box = boxRef.current;
     if (!box) return;
     const raf = requestAnimationFrame(() => {
       if (layer.kind === 'confirm') {
-        const target = box.querySelector<HTMLElement>(layer.danger ? '.confirm-cancel' : '.confirm-ok') || box;
+        const target = box.querySelector<HTMLElement>(isDangerConfirm ? '.confirm-cancel' : '.confirm-ok') || box;
         target.focus();
       } else {
         const field = box.querySelector<HTMLElement>(
@@ -30,7 +32,7 @@ const LayerItem: React.FC<{ layer: LayerEntry; isTop: boolean }> = ({ layer, isT
       }
     });
     return () => cancelAnimationFrame(raf);
-  }, [layer.id, layer.kind]);
+  }, [layer.id, layer.kind, isDangerConfirm]);
 
   if (layer.kind === 'confirm') {
     const titleId = `title-${layer.id}`;

@@ -113,7 +113,7 @@ export const PlaygroundPage: React.FC = () => {
       <header className="db-page__header">
         <div className="db-page__title-group">
           <h1 className="db-page__title">大模型演练场</h1>
-          <p className="db-page__subtitle">在线调试 System Prompt、温度与最大 Token 参数，对比内置助手与 AI 网关已注册的企业大模型并自动持久化会话历史。</p>
+          <p className="db-page__subtitle">在线调试系统提示词、温度与最大 Token 参数，对比内置助手与 AI 网关已注册的企业大模型并自动持久化会话历史。</p>
         </div>
         <div className="db-page__actions">
           <Button icon="nav-ai-gateway" onClick={() => navigate('ai-gateway')}>
@@ -148,7 +148,7 @@ export const PlaygroundPage: React.FC = () => {
                     onChange={setEndpointId}
                   />
                 </Field>
-                <Field label="系统提示词 (System Prompt)">
+                <Field label="系统提示词">
                   <Textarea value={systemPrompt} style={{ minHeight: 74 }} onChange={(e) => setSystemPrompt(e.target.value)} />
                 </Field>
                 <div className="db-form-grid">

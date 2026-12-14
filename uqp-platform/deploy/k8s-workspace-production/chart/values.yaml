@@ -75,6 +75,10 @@ sso:
   oidc:
     enabled: false
     issuerUrl: ""
+    authorizeUrl: ""
+    tokenUrl: ""
+    userinfoUrl: ""
+    scopes: "openid profile email"
     clientId: ""
     clientSecretName: ""
     redirectUri: ""
@@ -99,8 +103,17 @@ airflow:
   defaultDagId: "uqp_workspace_runner"
   publicUrl: ""
 
+# Optional Git releases with Airflow 3, independent of the legacy Airflow integration.
+gitRelease:
+  enabled: false
+  # Pre-create a dedicated Secret with config-json (release settings) and airflow-token.
+  # The enterprise deployment supplies its own Git integration.
+  secretName: ""
+
 # Independent real JupyterHub / JupyterLab instance manager.
 jupyter:
+  # Production defaults to multi-tenant JupyterHub ("hub"); "lab" is single-instance only.
+  mode: "hub"
   url: ""
   tokenSecretName: ""
   publicUrl: ""
@@ -110,6 +123,8 @@ spill:
   mode: "local"
   s3Endpoint: ""
   s3Bucket: ""
+  s3Region: "us-east-1"
+  s3Prefix: "uqp-spills/"
   s3SecretName: ""
 
 # Production security hardening controls.
@@ -117,6 +132,7 @@ security:
   # Personal Bearer access to /ws/api/v1/cli/queries is independent of sso.allowTokenLogin.
   cliQueriesEnabled: false
   csrfEnforceOrigin: true
+  trustProxyHeaders: false
   loginRateLimitPerMin: 30
   outboundAllowlist: ""
 
@@ -126,6 +142,18 @@ query:
   resultCacheTtlSec: 60
   retentionDays: 90
   auditRetentionDays: 180
+
+# Production data governance & unified approval gate (Table DDL/Iceberg, Ingestion, Export, ETL Release).
+governance:
+  requireDdlApproval: true
+  requireEtlApproval: true
+  exportFreeRowLimit: 1000
+  enforceSoD: true
+  approvalTtlHours: 24
+  sandboxSchemas: "sandbox,tmp,temp,dev"
+  oaWebhookUrl: ""
+  # Optional isolated Secret containing key: webhook-secret (HMAC-SHA256 signing & OA callback verification).
+  oaWebhookSecretName: ""
 
 service:
   type: ClusterIP
@@ -140,11 +168,14 @@ ingress:
 
 networkPolicy:
   enabled: true
+  egressEnabled: true
   # Namespace labels allowed to reach uqp-workspace:8443 (e.g. Ingress Controller / API Gateway namespaces).
   clientNamespaceLabels:
     - uqp.io/workspace-client: "true"
   monitoringNamespaceLabel:
     uqp.io/monitoring-client: "true"
+  # Optional extra egress rules merged into the Workspace Egress NetworkPolicy.
+  egressRules: []
 
 monitoring:
   podMonitor:

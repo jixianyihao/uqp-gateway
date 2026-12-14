@@ -65,6 +65,9 @@ public final class NetworkHandler
             if (key.length != 2) {
                 throw ApiException.conflict("NOT_RESTORABLE", "这条记录的编号看不懂：" + id);
             }
+            if (!"analytic".equalsIgnoreCase(key[0])) {
+                throw ApiException.conflict("NOT_RESTORABLE", "已退役入口不再支持撤销恢复：" + key[0]);
+            }
             boolean present = h.createQuery("SELECT 1 FROM uqp_allowed_network WHERE entry = :e AND cidr = :c")
                     .bind("e", key[0]).bind("c", key[1]).mapTo(Integer.class).findOne().isPresent();
             if (value == null && present) {

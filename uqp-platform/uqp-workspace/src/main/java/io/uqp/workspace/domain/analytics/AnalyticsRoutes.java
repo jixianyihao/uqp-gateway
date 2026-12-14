@@ -186,12 +186,12 @@ public final class AnalyticsRoutes
 
     private void jupyterFiles(Context ctx)
     {
-        requireUser(auth, ctx);
+        AuthenticatedUser u = requireUser(auth, ctx);
         if (jupyter == null || !jupyter.isEnabled()) {
             ctx.json(Map.of("files", java.util.List.of()));
             return;
         }
-        ctx.json(Map.of("files", jupyter.listFiles(ctx.queryParam("path"))));
+        ctx.json(Map.of("files", jupyter.listFiles(u.account(), ctx.queryParam("path"))));
     }
 
     private void requireJupyter()

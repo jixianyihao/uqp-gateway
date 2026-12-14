@@ -245,6 +245,55 @@ class TestTrinoSqlAnalyzer
     }
 
     @Test
+    void supportsControlledIcebergSchemaPartitionMaintenanceAndRollbackDdl()
+    {
+        // Schema evolution
+        AnalysisResult addCol = analyze("ALTER TABLE lake.sales.orders ADD COLUMN channel varchar");
+        assertThat(addCol.ok()).isTrue();
+        assertThat(addCol.readOnly()).isFalse();
+        assertThat(tables(addCol)).containsExactly("lake.sales.orders:W");
+
+        assertThat(tables(analyze("ALTER TABLE orders DROP COLUMN note"))).containsExactly("lake.sales.orders:W");
+        assertThat(tables(analyze("ALTER TABLE orders RENAME COLUMN amt TO amount"))).containsExactly("lake.sales.orders:W");
+        assertThat(tables(analyze("ALTER TABLE orders ALTER COLUMN amount SET DATA TYPE double"))).containsExactly("lake.sales.orders:W");
+        assertThat(tables(analyze("COMMENT ON TABLE orders IS '订单主表'"))).containsExactly("lake.sales.orders:W");
+        assertThat(tables(analyze("COMMENT ON COLUMN orders.amount IS '金额'"))).containsExactly("lake.sales.orders:W");
+
+        // Rename requires WRITE on both source and target
+        AnalysisResult rename = analyze("ALTER TABLE lake.sales.orders RENAME TO lake.archive.orders_v1");
+        assertThat(rename.ok()).isTrue();
+        assertThat(tables(rename)).containsExactlyInAnyOrder("lake.sales.orders:W", "lake.archive.orders_v1:W");
+
+        // Iceberg partition & property evolution
+        AnalysisResult props = analyze("ALTER TABLE lake.sales.orders SET PROPERTIES partitioning = ARRAY['day(created_at)'], format_version = 2");
+        assertThat(props.ok()).isTrue();
+        assertThat(tables(props)).containsExactly("lake.sales.orders:W");
+        // Location & path properties stay strictly rejected
+        assertRejected("ALTER TABLE lake.sales.orders SET PROPERTIES location = 's3://bucket/evil'", "UNSUPPORTED_STATEMENT");
+        assertRejected("ALTER TABLE lake.sales.orders SET PROPERTIES \"write.data.path\" = 's3://bucket/evil'", "UNSUPPORTED_STATEMENT");
+
+        // Iceberg maintenance & branches & snapshot rollback
+        AnalysisResult opt = analyze("ALTER TABLE lake.sales.orders EXECUTE optimize(file_size_threshold => '100MB')");
+        assertThat(opt.ok()).isTrue();
+        assertThat(tables(opt)).contains("lake.sales.orders:W");
+        assertThat(tables(analyze("ALTER TABLE lake.sales.orders EXECUTE expire_snapshots(retention_threshold => '7d')")))
+                .contains("lake.sales.orders:W");
+        assertRejected("ALTER TABLE lake.sales.orders EXECUTE unknown_proc()", "UNSUPPORTED_STATEMENT");
+
+        assertThat(tables(analyze("CREATE BRANCH audit_branch IN TABLE lake.sales.orders"))).containsExactly("lake.sales.orders:W");
+        assertThat(tables(analyze("DROP BRANCH audit_branch IN TABLE lake.sales.orders"))).containsExactly("lake.sales.orders:W");
+
+        AnalysisResult rollback = analyze("CALL lake.system.rollback_to_snapshot('sales', 'orders', 123456789)");
+        assertThat(rollback.ok()).isTrue();
+        assertThat(rollback.readOnly()).isFalse();
+        assertThat(tables(rollback)).containsExactly("lake.sales.orders:W");
+        AnalysisResult rollbackNamed = analyze("CALL lake.system.rollback_to_snapshot(schema_name => 'sales', table_name => 'orders', snapshot_id => 123456789)");
+        assertThat(rollbackNamed.ok()).isTrue();
+        assertThat(tables(rollbackNamed)).containsExactly("lake.sales.orders:W");
+        assertRejected("CALL lake.system.register_table('sales', 'evil', 's3://bucket/evil')", "UNSUPPORTED_STATEMENT");
+    }
+
+    @Test
     void analyzeCachedReusesResultAndRespectsSessionContext()
     {
         TrinoSqlAnalyzer.clearCacheForTesting();

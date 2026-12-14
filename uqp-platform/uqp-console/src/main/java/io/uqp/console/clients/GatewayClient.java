@@ -167,7 +167,7 @@ public final class GatewayClient
         return body.length() <= MAX_BODY_IN_ERROR ? body : body.substring(0, MAX_BODY_IN_ERROR) + "...";
     }
 
-    /** An HTTP client that trusts the platform CA when its file is present, else the JVM defaults. */
+    /** An HTTP client that trusts BOTH the platform CA bundle (when present) and the JVM default CAs. */
     public static HttpClient httpClient(Path caCertFile)
     {
         HttpClient.Builder builder = HttpClient.newBuilder()
@@ -179,16 +179,69 @@ public final class GatewayClient
                 if (certs.isEmpty()) {
                     throw new IllegalStateException("CA bundle contains no X.509 certificates");
                 }
+                TrustManagerFactory defaultTmf = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm());
+                defaultTmf.init((KeyStore) null);
+                javax.net.ssl.X509TrustManager jvmTm = findX509(defaultTmf.getTrustManagers());
+
                 KeyStore trust = KeyStore.getInstance(KeyStore.getDefaultType());
                 trust.load(null, null);
                 int idx = 0;
                 for (Certificate ca : certs) {
                     trust.setCertificateEntry("uqp-ca-" + idx++, ca);
                 }
-                TrustManagerFactory tmf = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm());
-                tmf.init(trust);
+                TrustManagerFactory customTmf = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm());
+                customTmf.init(trust);
+                javax.net.ssl.X509TrustManager customTm = findX509(customTmf.getTrustManagers());
+
+                javax.net.ssl.X509TrustManager combined = new javax.net.ssl.X509TrustManager()
+                {
+                    @Override
+                    public void checkClientTrusted(java.security.cert.X509Certificate[] chain, String authType)
+                            throws java.security.cert.CertificateException
+                    {
+                        try {
+                            customTm.checkClientTrusted(chain, authType);
+                        }
+                        catch (java.security.cert.CertificateException e) {
+                            try {
+                                jvmTm.checkClientTrusted(chain, authType);
+                            }
+                            catch (java.security.cert.CertificateException jvmEx) {
+                                jvmEx.addSuppressed(e);
+                                throw jvmEx;
+                            }
+                        }
+                    }
+
+                    @Override
+                    public void checkServerTrusted(java.security.cert.X509Certificate[] chain, String authType)
+                            throws java.security.cert.CertificateException
+                    {
+                        try {
+                            customTm.checkServerTrusted(chain, authType);
+                        }
+                        catch (java.security.cert.CertificateException e) {
+                            try {
+                                jvmTm.checkServerTrusted(chain, authType);
+                            }
+                            catch (java.security.cert.CertificateException jvmEx) {
+                                jvmEx.addSuppressed(e);
+                                throw jvmEx;
+                            }
+                        }
+                    }
+
+                    @Override
+                    public java.security.cert.X509Certificate[] getAcceptedIssuers()
+                    {
+                        java.util.List<java.security.cert.X509Certificate> all = new java.util.ArrayList<>();
+                        all.addAll(java.util.Arrays.asList(customTm.getAcceptedIssuers()));
+                        all.addAll(java.util.Arrays.asList(jvmTm.getAcceptedIssuers()));
+                        return all.toArray(java.security.cert.X509Certificate[]::new);
+                    }
+                };
                 SSLContext ssl = SSLContext.getInstance("TLS");
-                ssl.init(null, tmf.getTrustManagers(), null);
+                ssl.init(null, new javax.net.ssl.TrustManager[] {combined}, null);
                 builder.sslContext(ssl);
             }
             catch (Exception e) {
@@ -196,5 +249,15 @@ public final class GatewayClient
             }
         }
         return builder.build();
+    }
+
+    private static javax.net.ssl.X509TrustManager findX509(javax.net.ssl.TrustManager[] managers)
+    {
+        for (javax.net.ssl.TrustManager tm : managers) {
+            if (tm instanceof javax.net.ssl.X509TrustManager x) {
+                return x;
+            }
+        }
+        throw new IllegalStateException("No X509TrustManager available");
     }
 }

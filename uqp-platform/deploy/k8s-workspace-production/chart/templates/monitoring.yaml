@@ -26,7 +26,7 @@ spec:
       {{- $tls := $podMonitor.tls | default dict }}
       {{- $caMap := $tls.caConfigMap | default "" }}
       {{- $caKey := $tls.caConfigMapKey | default "ca.crt" }}
-      {{- $insecure := not $caMap }}
+      {{- $insecure := false }}
       {{- if hasKey $tls "insecureSkipVerify" }}
         {{- $insecure = $tls.insecureSkipVerify }}
       {{- end }}

@@ -5,6 +5,7 @@ import { api, ApiError } from '../api/client';
 import { Btn, Card, Facts, KpiRow, PageLayout, Status, Tabs } from '../components/Primitives';
 import { fmtSec } from '../lib/format';
 import { crumbsFor } from '../lib/nav';
+import { hashFor } from '../lib/url';
 import { replaceParams, useAppStore, zoneLabel } from '../store/appStore';
 import NetworksPage from './NetworksPage';
 
@@ -188,10 +189,10 @@ export default function SystemPage(): React.ReactElement {
           <Card title="快捷入口">
             <Facts
               pairs={[
-                ['Trino 路由', <a href="#/trino-routing">路由策略与试算</a>],
-                ['审批与变更', <a href="#/changes?tab=approvals">审批管理与变更记录</a>],
-                ['资源池管理', <a href="#/resources">资源池管理</a>],
-                ['查询安全红线', <a href="#/query-guards">单查询上限与保护规则</a>],
+                ['Trino 路由', <a href={hashFor('trino-routing')}>路由策略与试算</a>],
+                ['审批与变更', <a href={hashFor('changes', { tab: 'approvals' })}>审批管理与变更记录</a>],
+                ['资源池管理', <a href={hashFor('resources')}>资源池管理</a>],
+                ['查询安全红线', <a href={hashFor('query-guards')}>单查询上限与保护规则</a>],
                 [
                   '入口允许网段',
                   <Btn kind="text" onClick={() => selectTab('networks', true)}>

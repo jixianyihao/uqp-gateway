@@ -35,6 +35,10 @@ import static io.uqp.console.http.Router.Access.WORKSPACE_TOKEN;
 public final class WorkspaceInternalHandler
 {
     private static final Logger log = LoggerFactory.getLogger(WorkspaceInternalHandler.class);
+    private static final long DEPT_CACHE_TTL_MS = 5 * 60_000L;
+    private static final int MAX_DEPT_CACHE_ENTRIES = 4096;
+
+    private record CachedDept(List<String> deptPath, long cachedAtMs) {}
 
     private final Jdbi jdbi;
     private final ConsoleUsers users;
@@ -42,6 +46,7 @@ public final class WorkspaceInternalHandler
     private final GatewayClient gateway;
     private final int reloadSeconds;
     private final ZoneOffset dayOffset;
+    private final java.util.concurrent.ConcurrentHashMap<String, CachedDept> lastGoodDeptCache = new java.util.concurrent.ConcurrentHashMap<>();
 
     public WorkspaceInternalHandler(
             Jdbi jdbi,
@@ -62,7 +67,34 @@ public final class WorkspaceInternalHandler
     public void register(Router router)
     {
         router.get("/internal/v1/workspace/identity/{account}", WORKSPACE_TOKEN, this::identity)
-                .get("/internal/v1/workspace/quota", WORKSPACE_TOKEN, this::quota);
+                .get("/internal/v1/workspace/quota", WORKSPACE_TOKEN, this::quota)
+                .get("/internal/v1/workspace/service-accounts", WORKSPACE_TOKEN, this::serviceAccounts);
+    }
+
+    List<String> resolveDeptPath(String trimmed)
+    {
+        if (directory == null) {
+            return List.of();
+        }
+        long now = System.currentTimeMillis();
+        try {
+            List<String> deptPath = directory.deptPath(trimmed).orElse(List.of());
+            if (lastGoodDeptCache.size() >= MAX_DEPT_CACHE_ENTRIES) {
+                lastGoodDeptCache.entrySet().removeIf(e -> now - e.getValue().cachedAtMs() > DEPT_CACHE_TTL_MS);
+            }
+            lastGoodDeptCache.put(trimmed, new CachedDept(deptPath, now));
+            return deptPath;
+        }
+        catch (IOException e) {
+            CachedDept cached = lastGoodDeptCache.get(trimmed);
+            if (cached != null && now - cached.cachedAtMs() <= DEPT_CACHE_TTL_MS) {
+                log.warn("HR deptPath lookup failed for {}; reusing recent cached deptPath ({}ms old): {}",
+                        trimmed, now - cached.cachedAtMs(), e.toString());
+                return cached.deptPath();
+            }
+            log.warn("HR deptPath lookup failed for {} with no fresh cache (fail-closed 503): {}", trimmed, e.toString());
+            throw new ApiException(503, "HR_UNAVAILABLE", "企业 HR 组织架构服务暂不可用，出于多租户隔离保护拒绝降级归属到公共租户");
+        }
     }
 
     private Object identity(Request req)
@@ -72,17 +104,7 @@ public final class WorkspaceInternalHandler
             throw ApiException.invalid("account", "账号不能为空");
         }
         String trimmed = account.trim();
-
-        List<String> deptPath = List.of();
-        if (directory != null) {
-            try {
-                deptPath = directory.deptPath(trimmed).orElse(List.of());
-            }
-            catch (IOException e) {
-                log.warn("HR deptPath lookup failed for {}: {}", trimmed, e.toString());
-            }
-        }
-        final List<String> resolvedDeptPath = deptPath;
+        final List<String> resolvedDeptPath = resolveDeptPath(trimmed);
 
         ConsoleUser consoleUser = users.of(trimmed);
         List<Map<String, Object>> visibleTenants = consoleUser.hasRole() ? users.visibleTenants(consoleUser) : List.of();
@@ -251,5 +273,37 @@ public final class WorkspaceInternalHandler
         }
         out.put("liveUsageAvailable", liveAvailable);
         return Response.json(200, out).header("Cache-Control", "no-store");
+    }
+
+    private Object serviceAccounts(Request req)
+    {
+        String tenant = req.query("tenant");
+        if (tenant == null || tenant.isBlank()) {
+            throw ApiException.invalid("tenant", "tenant 不能为空");
+        }
+        String t = tenant.trim();
+        List<Map<String, Object>> items = jdbi.withHandle(h -> h.createQuery("""
+                        SELECT account, tenant, owner_type, owner_id, dept_id, workload, status
+                        FROM uqp_service_account
+                        WHERE tenant = :t
+                        ORDER BY account ASC
+                        """)
+                .bind("t", t)
+                .mapToMap()
+                .list()
+                .stream()
+                .map(r -> {
+                    Map<String, Object> m = new LinkedHashMap<>();
+                    m.put("account", String.valueOf(r.get("account")));
+                    m.put("tenant", String.valueOf(r.get("tenant")));
+                    m.put("ownerType", r.get("owner_type") == null ? "" : String.valueOf(r.get("owner_type")));
+                    m.put("ownerId", r.get("owner_id") == null ? "" : String.valueOf(r.get("owner_id")));
+                    m.put("deptId", r.get("dept_id") == null ? "" : String.valueOf(r.get("dept_id")));
+                    m.put("workload", r.get("workload") == null ? "ETL" : String.valueOf(r.get("workload")));
+                    m.put("status", r.get("status") == null ? "ACTIVE" : String.valueOf(r.get("status")));
+                    return m;
+                })
+                .toList());
+        return Response.json(200, Map.of("tenant", t, "serviceAccounts", items)).header("Cache-Control", "no-store");
     }
 }

@@ -50,7 +50,8 @@ public record WorkspaceConfig(
         OidcConfig oidc,
         SecurityConfig security,
         SpillConfig spill,
-        QueryOpsConfig queryOps)
+        QueryOpsConfig queryOps,
+        GovernanceConfig governance)
 {
     public record SparkConnectConfig(String url, Path tokenFile, int maxConcurrency, int arrowMemoryMb, Map<String, String> catalogPermissions)
     {
@@ -135,9 +136,14 @@ public record WorkspaceConfig(
         }
     }
 
-    public record SecurityConfig(boolean csrfEnforceOrigin, int loginRateLimitPerMin, Set<String> outboundAllowlist, boolean cliQueriesEnabled)
+    public record SecurityConfig(boolean csrfEnforceOrigin, int loginRateLimitPerMin, Set<String> outboundAllowlist, boolean cliQueriesEnabled, boolean trustProxyHeaders)
     {
-        public static final SecurityConfig DEFAULT = new SecurityConfig(true, 30, Set.of(), false);
+        public static final SecurityConfig DEFAULT = new SecurityConfig(true, 30, Set.of(), false, false);
+
+        public SecurityConfig(boolean csrfEnforceOrigin, int loginRateLimitPerMin, Set<String> outboundAllowlist, boolean cliQueriesEnabled)
+        {
+            this(csrfEnforceOrigin, loginRateLimitPerMin, outboundAllowlist, cliQueriesEnabled, false);
+        }
     }
 
     public record SpillConfig(
@@ -159,6 +165,82 @@ public record WorkspaceConfig(
     public record QueryOpsConfig(int resultCacheTtlSec, int retentionDays, int auditRetentionDays)
     {
         public static final QueryOpsConfig DEFAULT = new QueryOpsConfig(60, 90, 180);
+    }
+
+    public record GovernanceConfig(
+            boolean requireDdlApproval,
+            boolean requireEtlApproval,
+            long exportFreeRowLimit,
+            boolean enforceSoD,
+            int approvalTtlHours,
+            Set<String> sandboxSchemaPrefixes,
+            String oaWebhookUrl,
+            String oaWebhookSecret)
+    {
+        public static final GovernanceConfig DEFAULT = new GovernanceConfig(
+                false, false, 1000L, true, 24, Set.of("sandbox", "tmp", "temp", "dev"), "", "");
+
+        public GovernanceConfig
+        {
+            sandboxSchemaPrefixes = sandboxSchemaPrefixes == null ? Set.of() : Set.copyOf(sandboxSchemaPrefixes);
+            oaWebhookUrl = oaWebhookUrl == null ? "" : oaWebhookUrl.strip();
+            oaWebhookSecret = oaWebhookSecret == null ? "" : oaWebhookSecret.strip();
+        }
+
+        public boolean isSandboxSchema(String schema)
+        {
+            if (schema == null || schema.isBlank()) {
+                return false;
+            }
+            String s = schema.trim().toLowerCase(Locale.ROOT);
+            for (String prefix : sandboxSchemaPrefixes) {
+                String p = prefix.trim().toLowerCase(Locale.ROOT);
+                if (!p.isEmpty() && (s.equals(p) || s.startsWith(p + "_") || s.startsWith(p))) {
+                    return true;
+                }
+            }
+            return false;
+        }
+    }
+
+    public WorkspaceConfig(
+            int port,
+            Path tlsCertFile,
+            Path tlsKeyFile,
+            Path caCertFile,
+            String dbUrl,
+            String dbUser,
+            String dbPassword,
+            String redisUri,
+            Path sessionKeyFile,
+            Path tokenCryptoKeyFile,
+            String consoleUrl,
+            Path consoleWorkspaceTokenFile,
+            String gatewayAnalyticUrl,
+            Set<String> allowedDedicatedGatewayHosts,
+            String ssoIntrospectUrl,
+            String ssoAudience,
+            int previewMaxRows,
+            int execIdleTimeoutSec,
+            Path spillDir,
+            String gatewayPublicUrl,
+            String consolePublicUrl,
+            boolean consoleProxyEnabled,
+            String podName,
+            SparkConnectConfig sparkConnect,
+            AirflowConfig airflow,
+            JupyterConfig jupyter,
+            String authzUrl,
+            OidcConfig oidc,
+            SecurityConfig security,
+            SpillConfig spill,
+            QueryOpsConfig queryOps)
+    {
+        this(port, tlsCertFile, tlsKeyFile, caCertFile, dbUrl, dbUser, dbPassword, redisUri, sessionKeyFile,
+                tokenCryptoKeyFile, consoleUrl, consoleWorkspaceTokenFile, gatewayAnalyticUrl,
+                allowedDedicatedGatewayHosts, ssoIntrospectUrl, ssoAudience, previewMaxRows, execIdleTimeoutSec,
+                spillDir, gatewayPublicUrl, consolePublicUrl, consoleProxyEnabled, podName,
+                sparkConnect, airflow, jupyter, authzUrl, oidc, security, spill, queryOps, GovernanceConfig.DEFAULT);
     }
 
     public WorkspaceConfig(
@@ -264,7 +346,8 @@ public record WorkspaceConfig(
                 Boolean.parseBoolean(get(env, "UQP_CSRF_ENFORCE_ORIGIN", "true")),
                 Math.max(1, Integer.parseInt(get(env, "UQP_LOGIN_RATE_LIMIT_PER_MIN", "30"))),
                 parseCsv(get(env, "UQP_OUTBOUND_ALLOWLIST", "")),
-                Boolean.parseBoolean(get(env, "UQP_WORKSPACE_CLI_QUERIES_ENABLED", "false")));
+                Boolean.parseBoolean(get(env, "UQP_WORKSPACE_CLI_QUERIES_ENABLED", "false")),
+                Boolean.parseBoolean(get(env, "UQP_TRUST_PROXY_HEADERS", "false")));
 
         SpillConfig spill = new SpillConfig(
                 get(env, "UQP_SPILL_MODE", "local"),
@@ -280,6 +363,22 @@ public record WorkspaceConfig(
                 Math.max(0, Integer.parseInt(get(env, "UQP_RESULT_CACHE_TTL_SEC", "60"))),
                 Math.max(1, Integer.parseInt(get(env, "UQP_RETENTION_DAYS", "90"))),
                 Math.max(1, Integer.parseInt(get(env, "UQP_AUDIT_RETENTION_DAYS", "180"))));
+
+        Set<String> sandboxPrefixes = parseCsv(get(env, "UQP_GOVERNANCE_SANDBOX_SCHEMAS", "sandbox,tmp,temp,dev"));
+        String oaSecret = get(env, "UQP_GOVERNANCE_OA_WEBHOOK_SECRET", "");
+        String oaSecretFile = get(env, "UQP_GOVERNANCE_OA_WEBHOOK_SECRET_FILE", null);
+        if (oaSecret.isBlank() && oaSecretFile != null && Files.isRegularFile(Path.of(oaSecretFile))) {
+            oaSecret = Files.readString(Path.of(oaSecretFile), StandardCharsets.UTF_8).trim();
+        }
+        GovernanceConfig governance = new GovernanceConfig(
+                Boolean.parseBoolean(get(env, "UQP_GOVERNANCE_REQUIRE_DDL_APPROVAL", "true")),
+                Boolean.parseBoolean(get(env, "UQP_GOVERNANCE_REQUIRE_ETL_APPROVAL", "true")),
+                Math.max(0L, Long.parseLong(get(env, "UQP_GOVERNANCE_EXPORT_FREE_ROWS", "1000"))),
+                Boolean.parseBoolean(get(env, "UQP_GOVERNANCE_ENFORCE_SOD", "true")),
+                Math.max(1, Integer.parseInt(get(env, "UQP_GOVERNANCE_APPROVAL_TTL_HOURS", "24"))),
+                sandboxPrefixes,
+                trimSlash(get(env, "UQP_GOVERNANCE_OA_WEBHOOK_URL", "")),
+                oaSecret);
 
         return new WorkspaceConfig(
                 Integer.parseInt(get(env, "UQP_WORKSPACE_PORT", "8443")),
@@ -312,7 +411,8 @@ public record WorkspaceConfig(
                 oidc,
                 security,
                 spill,
-                queryOps);
+                queryOps,
+                governance);
     }
 
     @Override
@@ -321,7 +421,9 @@ public record WorkspaceConfig(
         return "WorkspaceConfig[pod=" + podName + ", port=" + port + ", dbUrl=" + dbUrl + ", dbUser=" + dbUser
                 + ", consoleUrl=" + consoleUrl + ", gatewayAnalyticUrl=" + gatewayAnalyticUrl
                 + ", sparkConnect=" + sparkConnect.enabled() + ", airflow=" + airflow.enabled()
-                + ", jupyter=" + jupyter.enabled() + ", oidc=" + oidc.enabled() + ", spillMode=" + spill.mode() + "]";
+                + ", jupyter=" + jupyter.enabled() + ", oidc=" + oidc.enabled() + ", spillMode=" + spill.mode()
+                + ", ddlApproval=" + governance.requireDdlApproval() + ", etlApproval=" + governance.requireEtlApproval()
+                + ", exportFreeRows=" + governance.exportFreeRowLimit() + "]";
     }
 
     private static Set<String> parseCsv(String raw)

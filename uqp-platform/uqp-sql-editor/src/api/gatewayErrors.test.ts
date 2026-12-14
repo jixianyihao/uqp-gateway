@@ -76,4 +76,22 @@ describe('UQP gateway error Chinese guidance mapping', () => {
     expect(outage.retryable).toBe(true);
     expect(outage.title).toContain('503');
   });
+
+  it('maps production data governance approval gate errors cleanly', () => {
+    const ddl = describeGatewayError({ code: 'DDL_APPROVAL_REQUIRED', message: 'need ddl approval', statementIndex: 0, line: 1, column: 1 });
+    expect(ddl.title).toContain('表变更需经审批');
+    expect(ddl.suggestion).toContain('Iceberg');
+
+    const exp = describeGatewayError({ code: 'EXPORT_APPROVAL_REQUIRED', message: 'too many rows', statementIndex: 0, line: 0, column: 0 });
+    expect(exp.actionRoute).toBe('approvals');
+
+    const etl = describeGatewayError({ code: 'ETL_APPROVAL_REQUIRED', message: 'etl not approved', statementIndex: 0, line: 0, column: 0 });
+    expect(etl.actionRoute).toBe('approvals');
+
+    const sod = describeGatewayError({ code: 'SELF_APPROVAL_DENIED', message: 'sod', statementIndex: 0, line: 0, column: 0 });
+    expect(sod.title).toContain('职责分离');
+
+    const tam = describeGatewayError({ code: 'PAYLOAD_MISMATCH', message: 'sha mismatch', statementIndex: 0, line: 0, column: 0 });
+    expect(tam.title).toContain('防篡改');
+  });
 });

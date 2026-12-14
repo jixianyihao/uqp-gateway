@@ -1,4 +1,4 @@
-// 平台模型说明的数据源，与仓库 docs/concepts.md 保持完全一致。
+// 平台模型说明的数据源，与仓库 docs/design.md §2 术语表保持完全一致。
 
 export interface GuideSection {
   id: string;

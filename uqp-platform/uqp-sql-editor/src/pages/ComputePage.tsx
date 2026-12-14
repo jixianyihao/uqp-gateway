@@ -3,12 +3,15 @@ import { lakehouseApi, type ComputeOverview } from '../api/lakehouseApi';
 import { Alert, Button, EmptyState, KeyValueList, Spinner, Tabs, Tag, toast } from '../components';
 import { formatDateTime, formatDuration } from '../lib/format';
 import { useAppStore } from '../store/appStore';
+import { warehouseIdOf } from '../store/savedQueries';
 import { KpiStrip, RunStatusTag, safeErrMsg } from './lakehouse/shared';
 
 export const ComputePage: React.FC = () => {
   const navigate = useAppStore((s) => s.navigate);
+  const newTab = useAppStore((s) => s.newTab);
   const tenantId = useAppStore((s) => s.tenantId);
   const userRole = useAppStore((s) => s.userRole);
+  const capabilities = useAppStore((s) => s.capabilities);
   const gatewayPublicUrl = useAppStore((s) => s.gatewayPublicUrl);
   const consolePublicUrl = useAppStore((s) => s.consolePublicUrl);
 
@@ -43,9 +46,13 @@ export const ComputePage: React.FC = () => {
           <p className="db-page__subtitle">查看当前租户的计算目录、配额、网关地址、已登记的推理端点和作业负载。</p>
         </div>
         <div className="db-page__actions">
-          {isAdmin ? (
+          {isAdmin && capabilities.governance ? (
             <Button icon="settings" onClick={() => navigate(userRole === 'platform_admin' ? 'gov-resources' : 'gov-my-resources')}>
               管理资源池与配额
+            </Button>
+          ) : isAdmin && consolePublicUrl ? (
+            <Button icon="settings" onClick={() => window.open(consolePublicUrl, '_blank', 'noopener,noreferrer')}>
+              前往独立控制台
             </Button>
           ) : null}
           <Button variant="primary" icon="refresh" onClick={() => void load()}>
@@ -134,7 +141,19 @@ export const ComputePage: React.FC = () => {
                       <Tag tone="success">在线可用</Tag>
                     </td>
                     <td style={{ textAlign: 'right' }}>
-                      <Button size="small" onClick={() => navigate('sql-editor')}>
+                      <Button
+                        size="small"
+                        onClick={() =>
+                          newTab({
+                            title: `${c.name} 查询`,
+                            sql: `-- 数据源：${c.name}（cid=${c.cid} · ${c.engine}）\n${c.engine === 'TRINO' && c.catalog ? `SHOW SCHEMAS FROM "${c.catalog}";\n` : 'SHOW DATABASES;\n'}`,
+                            warehouseId: warehouseIdOf(c.cid, c.catalog),
+                            catalog: c.catalog,
+                            schema: '',
+                            readOnly: true,
+                          })
+                        }
+                      >
                         前往查询
                       </Button>
                     </td>

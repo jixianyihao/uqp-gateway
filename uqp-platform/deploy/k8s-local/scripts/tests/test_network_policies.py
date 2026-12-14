@@ -1,4 +1,4 @@
-"""Static checks of infra/10-network-policies.yaml against the flows the platform needs (no cluster involved)."""
+"""Static checks of infra/10-network-policies.yaml against the flows the All-in-Trino Lakehouse platform needs."""
 import re
 from pathlib import Path
 
@@ -7,59 +7,71 @@ import yaml
 
 K8S = Path(__file__).resolve().parents[2]
 POLICIES = K8S / "infra" / "10-network-policies.yaml"
-# Service URLs configured in application manifests must be allowed by the target workload's NetworkPolicy.
-OWNED = ["apps/01-gateway-analytic.yaml", "apps/02-gateway-serving.yaml", "apps/04-db-adapters.yaml",
-         "apps/05-spark-adapter.yaml", "apps/06-sql-parser.yaml", "apps/07-usage-meter.yaml", "apps/08-client.yaml",
-         "apps/09-workspace.yaml",
-         "infra/04-trino.yaml", "infra/08-postgres-setup.yaml", "infra/09-kafka-topics.yaml"]
+# Service URLs configured in application/infra manifests must be allowed by the target workload's NetworkPolicy.
+OWNED = [
+    "apps/01-gateway-analytic.yaml",
+    "apps/03-console.yaml",
+    "apps/07-usage-meter.yaml",
+    "apps/08-client.yaml",
+    "apps/09-workspace.yaml",
+    "infra/04-trino.yaml",
+    "infra/08-postgres-setup.yaml",
+    "infra/09-kafka-topics.yaml",
+    "infra/11-airflow.yaml",
+    "infra/12-jupyter.yaml",
+]
 SERVICE_URL = re.compile(r"(uqp-[a-z0-9-]+)\.uqp\.svc\.cluster\.local:(\d+)")
 
-# (source app, target app, port) the platform needs; some come from the console's tables, not from manifests.
+# (source app, target app, port) the platform needs; some come from console tables or runtime configs.
 REQUIRED = [
-    ("uqp-client", "uqp-gateway", 8443), ("uqp-client", "uqp-gateway-serving", 8443),
-    ("uqp-client", "uqp-console", 8443), ("uqp-client", "uqp-workspace", 8443), ("uqp-client", "uqp-trino", 8080),
-    ("uqp-workspace", "uqp-console", 8443), ("uqp-workspace", "uqp-gateway", 8443),
-    ("uqp-workspace", "uqp-postgres", 5432), ("uqp-workspace", "uqp-redis", 6379),
-    ("uqp-console", "uqp-gateway", 8443), ("uqp-console", "uqp-postgres", 5432),
+    ("uqp-client", "uqp-gateway", 8443),
+    ("uqp-client", "uqp-console", 8443),
+    ("uqp-client", "uqp-workspace", 8443),
+    ("uqp-client", "uqp-trino", 8080),
+    ("uqp-client", "uqp-airflow", 8080),
+    ("uqp-client", "uqp-jupyter", 8888),
+    ("uqp-workspace", "uqp-console", 8443),
+    ("uqp-workspace", "uqp-gateway", 8443),
+    ("uqp-workspace", "uqp-postgres", 5432),
+    ("uqp-workspace", "uqp-redis", 6379),
+    ("uqp-workspace", "uqp-spark-connect", 15002),
+    ("uqp-workspace", "uqp-airflow", 8080),
+    ("uqp-workspace", "uqp-jupyter", 8888),
+    ("uqp-console", "uqp-gateway", 8443),
+    ("uqp-console", "uqp-postgres", 5432),
     ("uqp-console", "uqp-trino", 8080),  # GET /v1/info when a Trino cluster is registered
-    ("uqp-gateway-serving", "uqp-console", 8443),
-    ("uqp-db-adapter-analytic", "uqp-console", 8443), ("uqp-db-adapter-serving", "uqp-console", 8443),
-    ("uqp-gateway", "uqp-db-adapter-analytic", 8080), ("uqp-gateway", "uqp-spark-adapter", 8080),
-    ("uqp-gateway-serving", "uqp-db-adapter-serving", 8080),
-    ("uqp-gateway", "uqp-trino", 8080), ("uqp-gateway-serving", "uqp-trino", 8080),
-    ("uqp-spark-adapter", "uqp-spark-connect", 15002),
-    ("uqp-gateway", "uqp-redis", 6379), ("uqp-usage-meter", "uqp-redis", 6379),
-    ("uqp-gateway", "uqp-sql-parser", 8090), ("uqp-gateway", "uqp-postgres", 5432),
-    ("uqp-trino", "uqp-postgres", 5432), ("uqp-postgres-setup", "uqp-postgres", 5432),
-    *[(src, "uqp-kafka", 9092) for src in ("uqp-gateway", "uqp-gateway-serving", "uqp-db-adapter-analytic",
-                                            "uqp-db-adapter-serving", "uqp-spark-adapter", "uqp-trino",
-                                            "uqp-usage-meter", "uqp-kafka-topics", "uqp-kafka")],
+    ("uqp-gateway", "uqp-trino", 8080),
+    ("uqp-gateway", "uqp-redis", 6379),
+    ("uqp-gateway", "uqp-postgres", 5432),
+    ("uqp-usage-meter", "uqp-redis", 6379),
+    ("uqp-trino", "uqp-postgres", 5432),
+    ("uqp-postgres-setup", "uqp-postgres", 5432),
+    ("uqp-airflow", "uqp-postgres", 5432),
+    ("uqp-airflow", "uqp-gateway", 8443),
+    ("uqp-airflow", "uqp-workspace", 8443),
+    ("uqp-airflow", "uqp-spark-connect", 15002),
+    ("uqp-jupyter", "uqp-gateway", 8443),
+    ("uqp-jupyter", "uqp-spark-connect", 15002),
+    *[(src, "uqp-kafka", 9092) for src in ("uqp-gateway", "uqp-trino", "uqp-usage-meter", "uqp-kafka-topics", "uqp-kafka")],
 ]
 # Flows that must stay closed: end-user pods reaching platform internals, and callers outside their scope.
 FORBIDDEN = [
-    ("uqp-client", "uqp-redis", 6379), ("uqp-client", "uqp-postgres", 5432), ("uqp-client", "uqp-kafka", 9092),
-    ("uqp-client", "uqp-sql-parser", 8090), ("uqp-client", "uqp-db-adapter-serving", 8080),
-    ("uqp-client", "uqp-spark-adapter", 8080), ("uqp-client", "uqp-spark-connect", 15002),
-    ("uqp-client", "uqp-gateway", 9404), ("uqp-client", "uqp-gateway-serving", 9404),
-    ("uqp-spark-adapter", "uqp-console", 8443), ("uqp-usage-meter", "uqp-console", 8443),
-    ("uqp-gateway-serving", "uqp-postgres", 5432),
-    ("uqp-gateway-serving", "uqp-redis", 6379),
-    ("uqp-gateway-serving", "uqp-sql-parser", 8090),
-    ("uqp-db-adapter-analytic", "uqp-redis", 6379),
-    ("uqp-db-adapter-serving", "uqp-redis", 6379),
-    ("uqp-spark-adapter", "uqp-redis", 6379),
-    ("uqp-trino", "uqp-console", 8443),
-    ("uqp-gateway-serving", "uqp-db-adapter-analytic", 8080),
-    ("uqp-gateway-serving", "uqp-spark-adapter", 8080),
-    ("uqp-gateway", "uqp-db-adapter-serving", 8080),
+    ("uqp-client", "uqp-redis", 6379),
+    ("uqp-client", "uqp-postgres", 5432),
+    ("uqp-client", "uqp-kafka", 9092),
+    ("uqp-client", "uqp-spark-connect", 15002),
+    ("uqp-client", "uqp-gateway", 9404),
     ("uqp-client", "uqp-usage-meter", 8081),
+    ("uqp-usage-meter", "uqp-console", 8443),
+    ("uqp-trino", "uqp-console", 8443),
     ("uqp-gateway", "uqp-usage-meter", 8081),
     ("uqp-workspace", "uqp-kafka", 9092),
-    ("uqp-workspace", "uqp-sql-parser", 8090),
     ("uqp-workspace", "uqp-trino", 8080),
-    ("uqp-workspace", "uqp-spark-connect", 15002),
-    ("uqp-workspace", "uqp-db-adapter-analytic", 8080),
-    ("uqp-workspace", "uqp-db-adapter-serving", 8080),
+    ("uqp-airflow", "uqp-console", 8443),
+    ("uqp-airflow", "uqp-redis", 6379),
+    ("uqp-jupyter", "uqp-console", 8443),
+    ("uqp-jupyter", "uqp-postgres", 5432),
+    ("uqp-jupyter", "uqp-redis", 6379),
 ]
 
 
@@ -129,13 +141,16 @@ def test_every_service_url_in_our_manifests_is_allowed(policies):
                 continue
             src = d["spec"]["template"]["metadata"]["labels"]["app"]
             text = yaml.safe_dump(d, width=1_000_000)
-            # ConfigMaps the workload mounts (gateway config.yaml, Trino catalogs, job scripts)
             mounted = {v["configMap"]["name"] for v in d["spec"]["template"]["spec"].get("volumes") or [] if "configMap" in v}
             for f in [*K8S.glob("apps/*.yaml"), *K8S.glob("infra/*.yaml")]:
                 text += "".join(yaml.safe_dump(c, width=1_000_000) for c in docs(f)
                                 if c.get("kind") == "ConfigMap" and c["metadata"]["name"] in mounted)
             for host, port in SERVICE_URL.findall(text):
                 assert host in svc, f"{name}: unknown service {host}"
+                if src == "uqp-workspace" and svc[host] == "uqp-workspace" and int(port) == 8443:
+                    # UQP_AIRFLOW_DEMO_CALLBACK_URL is handed to uqp-airflow, which calls back into uqp-workspace:8443.
+                    assert allowed(policies, "uqp-airflow", "uqp-workspace", 8443)
+                    continue
                 assert allowed(policies, src, svc[host], int(port)), f"{src} -> {host}:{port} is blocked"
                 checked += 1
-    assert checked >= 15  # the scan found the URLs at all
+    assert checked >= 15

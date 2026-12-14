@@ -357,6 +357,29 @@ class TestUqpAnalyticConfigStore
     }
 
     @Test
+    void retiredTablesMissingInPostgresDoNotBlockReadiness()
+    {
+        Handle handle = mock(Handle.class);
+        when(handle.createQuery(anyString())).thenAnswer(inv -> {
+            String sql = inv.getArgument(0);
+            if (sql.contains("uqp_adapter_group") || sql.contains("uqp_adapter_cap")
+                    || sql.contains("uqp_guard_rule") || sql.contains("uqp_spark_pool")) {
+                throw new IllegalStateException("missing retired table", new java.sql.SQLException("relation does not exist", "42P01"));
+            }
+            return emptyQuery();
+        });
+        when(handle.inTransaction(eq(TransactionIsolationLevel.REPEATABLE_READ), any()))
+                .thenAnswer(inv -> inv.<HandleCallback<?, ?>>getArgument(1).withHandle(handle));
+
+        UqpAnalyticConfigStore.Fetched fetched = UqpAnalyticConfigStore.readTables(handle);
+        assertThat(fetched.errors()).isEmpty();
+        assertThat(fetched.rows().get("uqp_adapter_group")).isEmpty();
+        assertThat(fetched.rows().get("uqp_adapter_cap")).isEmpty();
+        assertThat(fetched.rows().get("uqp_guard_rule")).isEmpty();
+        assertThat(fetched.rows().get("uqp_spark_pool")).isEmpty();
+    }
+
+    @Test
     void theConnectionIsWritableAgainWhenTheTransactionFails()
     {
         Handle handle = mock(Handle.class);

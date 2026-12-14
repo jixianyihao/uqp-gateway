@@ -72,11 +72,19 @@ public interface SpillStorage
             }
         }
 
+        private Path spillPath(String execId)
+        {
+            if (execId == null || !execId.matches("[A-Za-z0-9_-]{1,64}")) {
+                throw new IllegalArgumentException("Invalid execution id for spill storage");
+            }
+            return dir.resolve(execId + ".jsonl").normalize();
+        }
+
         @Override
         public void put(String execId, byte[] jsonlBytes)
                 throws IOException
         {
-            Path path = dir.resolve(execId + ".jsonl");
+            Path path = spillPath(execId);
             Files.write(path, jsonlBytes);
             if (redis != null && jsonlBytes.length > 0 && jsonlBytes.length <= REDIS_MIRROR_MAX_BYTES) {
                 try {
@@ -92,7 +100,7 @@ public interface SpillStorage
         public Optional<byte[]> get(String execId)
                 throws IOException
         {
-            Path path = dir.resolve(execId + ".jsonl");
+            Path path = spillPath(execId);
             if (Files.isRegularFile(path)) {
                 return Optional.of(Files.readAllBytes(path));
             }
@@ -113,7 +121,10 @@ public interface SpillStorage
         @Override
         public boolean exists(String execId)
         {
-            if (Files.isRegularFile(dir.resolve(execId + ".jsonl"))) {
+            if (execId == null || !execId.matches("[A-Za-z0-9_-]{1,64}")) {
+                return false;
+            }
+            if (Files.isRegularFile(spillPath(execId))) {
                 return true;
             }
             if (redis != null) {
@@ -129,8 +140,11 @@ public interface SpillStorage
         @Override
         public void delete(String execId)
         {
+            if (execId == null || !execId.matches("[A-Za-z0-9_-]{1,64}")) {
+                return;
+            }
             try {
-                Files.deleteIfExists(dir.resolve(execId + ".jsonl"));
+                Files.deleteIfExists(spillPath(execId));
             }
             catch (IOException ignored) {
             }

@@ -16,8 +16,8 @@ import {
   toast,
 } from '../components';
 import { copyText, downloadText, formatDateTime, formatDuration, formatRelativeTime } from '../lib/format';
+import { findWarehouse } from '../store/savedQueries';
 import { useAppStore } from '../store/appStore';
-import { CURRENT_USER } from '../store/seed';
 import type { HistoryEntry, HistoryStatus } from '../store/types';
 
 type TimeRange = '1h' | '24h' | '7d' | '30d' | 'all';
@@ -68,8 +68,10 @@ function sqlPreview(sql: string, max = 120): string {
 export const QueryHistoryPage: React.FC = () => {
   const history = useAppStore((s) => s.history);
   const warehouses = useAppStore((s) => s.warehouses);
+  const userAccount = useAppStore((s) => s.userAccount);
   const deleteHistory = useAppStore((s) => s.deleteHistory);
   const clearHistory = useAppStore((s) => s.clearHistory);
+  const refreshHistory = useAppStore((s) => s.refreshHistory);
   const newTab = useAppStore((s) => s.newTab);
 
   const [search, setSearch] = useState('');
@@ -96,15 +98,18 @@ export const QueryHistoryPage: React.FC = () => {
 
     return history.filter((entry) => {
       if (cutoff !== null && new Date(entry.startedAt).getTime() < cutoff) return false;
-      if (user === 'me' && entry.user !== CURRENT_USER.account) return false;
+      if (user === 'me' && userAccount && entry.user !== userAccount) return false;
       if (user && user !== 'me' && entry.user !== user) return false;
-      if (warehouse && entry.warehouseId !== warehouse) return false;
+      if (warehouse) {
+        const entryWh = findWarehouse(warehouses, entry.warehouseId, entry.catalog);
+        if ((entryWh?.id ?? entry.warehouseId) !== warehouse) return false;
+      }
       if (status !== 'all' && entry.status !== status) return false;
       if (source !== 'all' && entry.source !== source) return false;
       if (!term) return true;
       return entry.name.toLowerCase().includes(term) || entry.sql.toLowerCase().includes(term);
     });
-  }, [history, search, timeRange, user, warehouse, status, source]);
+  }, [history, warehouses, userAccount, search, timeRange, user, warehouse, status, source]);
 
   const pageCount = Math.max(1, Math.ceil(filtered.length / PAGE_SIZE));
   const currentPage = Math.min(page, pageCount);
@@ -120,19 +125,20 @@ export const QueryHistoryPage: React.FC = () => {
     setPage(1);
   };
 
-  const warehouseName = (id: string | null): string => {
-    if (!id) return '—';
-    return warehouses.find((item) => item.id === id)?.name ?? '—';
+  const warehouseName = (id: string | null, catalog?: string | null): string => {
+    const wh = findWarehouse(warehouses, id, catalog);
+    return wh?.name ?? '—';
   };
 
   const openInEditor = (entry: HistoryEntry) => {
+    const wh = findWarehouse(warehouses, entry.warehouseId, entry.catalog);
     newTab({
       title: entry.name,
       sql: entry.sql,
       savedSql: entry.sql,
-      catalog: entry.catalog,
+      catalog: entry.catalog || wh?.tags.catalog || '',
       schema: entry.schema,
-      warehouseId: entry.warehouseId,
+      warehouseId: wh?.id ?? entry.warehouseId,
     });
     setDetails(null);
     toast.info('已在 SQL 编辑器中打开', entry.name);
@@ -163,7 +169,9 @@ export const QueryHistoryPage: React.FC = () => {
             icon="refresh"
             onClick={() => {
               setPage(1);
-              toast.info('已刷新历史记录', `当前筛选条件下共 ${filtered.length} 条记录。`);
+              void refreshHistory()
+                .then(() => toast.info('已刷新历史记录', '已从服务端同步最新执行历史。'))
+                .catch((err: unknown) => toast.error('刷新失败', err instanceof Error ? err.message : '请稍后重试'));
             }}
           >
             刷新
@@ -211,7 +219,7 @@ export const QueryHistoryPage: React.FC = () => {
               options={[
                 { value: '', label: '全部账号' },
                 { value: 'me', label: '仅看本人' },
-                ...users.filter((name) => name !== CURRENT_USER.account).map((name) => ({ value: name, label: name })),
+                ...users.filter((name) => name !== userAccount).map((name) => ({ value: name, label: name })),
               ]}
             />
           </div>
@@ -321,7 +329,7 @@ export const QueryHistoryPage: React.FC = () => {
                       </td>
                       <td className="db-muted db-nowrap">{formatDuration(entry.durationMs)}</td>
                       <td className="db-muted db-nowrap">{entry.user}</td>
-                      <td className="db-muted db-nowrap">{warehouseName(entry.warehouseId)}</td>
+                      <td className="db-muted db-nowrap">{warehouseName(entry.warehouseId, entry.catalog)}</td>
                       <td>
                         <StatusIndicator status={entry.status} />
                       </td>
@@ -386,7 +394,7 @@ export const QueryHistoryPage: React.FC = () => {
                 { label: '执行耗时', value: formatDuration(details.durationMs) },
                 { label: '执行账号', value: details.user },
                 { label: '所属租户', value: details.tenantId },
-                { label: '数据源引擎', value: warehouseName(details.warehouseId) },
+                { label: '数据源引擎', value: warehouseName(details.warehouseId, details.catalog) },
                 { label: '目录与默认库', value: `${details.catalog}.${details.schema}` },
                 { label: '返回行数', value: details.rowCount.toLocaleString('zh-CN') },
                 { label: '语句数', value: details.statementCount },

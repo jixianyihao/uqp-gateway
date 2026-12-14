@@ -88,7 +88,7 @@ class LakehousePlatformTest
     @Test
     void outboundUrlGuardBlocksMetadataAndNonHttpSchemes()
     {
-        URI valid = OutboundUrlGuard.validate("https://api.openai.com/v1/chat/completions");
+        URI valid = OutboundUrlGuard.validate("https://api.openai.com/v1/chat/completions", java.util.Set.of("api.openai.com"));
         assertEquals("api.openai.com", valid.getHost());
 
         assertThrows(WorkspaceApiException.class, () ->

@@ -61,7 +61,7 @@ import {
 import { crumbsFor } from '../lib/nav';
 
 export type { DedicatedGatewayInfo };
-import { enc, query } from '../lib/url';
+import { enc, hashFor, query } from '../lib/url';
 import {
   confirmAction,
   effect,
@@ -1172,7 +1172,7 @@ const TenantWorkbenchView: React.FC<{ id: string }> = ({ id }) => {
             <div className="page-crumbs" aria-label="当前位置">
               <span className="page-crumb">计算与资源</span>
               <span className="page-crumb-sep" aria-hidden="true">›</span>
-              <a className="page-crumb page-crumb-link" href="#/tenants">租户管理</a>
+              <a className="page-crumb page-crumb-link" href={hashFor('tenants')}>租户管理</a>
             </div>
             <div className="page-title-row workbench-title-row">
               <Btn kind="secondary" className="btn-sm" onClick={() => go('tenants')}>
@@ -1199,7 +1199,7 @@ const TenantWorkbenchView: React.FC<{ id: string }> = ({ id }) => {
             <div className="page-crumbs" aria-label="当前位置">
               <span className="page-crumb">计算与资源</span>
               <span className="page-crumb-sep" aria-hidden="true">›</span>
-              <a className="page-crumb page-crumb-link" href="#/tenants">租户管理</a>
+              <a className="page-crumb page-crumb-link" href={hashFor('tenants')}>租户管理</a>
             </div>
             <div className="page-title-row workbench-title-row">
               <Btn kind="secondary" className="btn-sm" onClick={() => go('tenants')}>
@@ -1301,7 +1301,7 @@ const TenantWorkbenchView: React.FC<{ id: string }> = ({ id }) => {
           <div className="page-crumbs" aria-label="当前位置">
             <span className="page-crumb">计算与资源</span>
             <span className="page-crumb-sep" aria-hidden="true">›</span>
-            <a className="page-crumb page-crumb-link" href="#/tenants">
+            <a className="page-crumb page-crumb-link" href={hashFor('tenants')}>
               租户管理
             </a>
           </div>

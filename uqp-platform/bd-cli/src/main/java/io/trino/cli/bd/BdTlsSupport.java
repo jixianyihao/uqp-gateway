@@ -99,20 +99,24 @@ public final class BdTlsSupport
         return certificates;
     }
 
-    /** Trusts a chain if the platform CAs or the JVM default trust store do. */
+    /** Trusts a chain if any platform CA root or the JVM default trust store does. */
     static X509ExtendedTrustManager mergedTrustManager(List<X509Certificate> authorities)
             throws GeneralSecurityException, IOException
     {
         if (authorities.isEmpty()) {
             return jvmDefaultTrustManager();
         }
-        KeyStore store = KeyStore.getInstance(KeyStore.getDefaultType());
-        store.load(null, null);
+        List<X509ExtendedTrustManager> delegates = new ArrayList<>(authorities.size() + 1);
         for (int i = 0; i < authorities.size(); i++) {
-            // unique aliases: the old and the new root of a CA rotation usually share a subject
+            // Isolate each CA root in its own PKIX trust manager so two rotation roots sharing a subject
+            // never collide or suffer HashSet anchor ordering ambiguity inside PKIX path building.
+            KeyStore store = KeyStore.getInstance(KeyStore.getDefaultType());
+            store.load(null, null);
             store.setCertificateEntry("uqp-ca-" + i, authorities.get(i));
+            delegates.add(pkix(store));
         }
-        return new AnyOfTrustManager(List.of(pkix(store), jvmDefaultTrustManager()));
+        delegates.add(jvmDefaultTrustManager());
+        return new AnyOfTrustManager(delegates);
     }
 
     private static synchronized X509ExtendedTrustManager jvmDefaultTrustManager()
@@ -259,17 +263,22 @@ public final class BdTlsSupport
         private void check(TrustCheck check)
                 throws CertificateException
         {
-            CertificateException last = null;
+            CertificateException primary = null;
             for (X509ExtendedTrustManager manager : delegates) {
                 try {
                     check.run(manager);
                     return;
                 }
                 catch (CertificateException e) {
-                    last = e;
+                    if (primary == null) {
+                        primary = e;
+                    }
+                    else {
+                        primary.addSuppressed(e);
+                    }
                 }
             }
-            throw last;
+            throw primary;
         }
     }
 

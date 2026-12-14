@@ -22,16 +22,17 @@ export const LoginPage: React.FC = () => {
   const [authCfg, setAuthCfg] = useState<AuthConfigResp>({ oidcEnabled: false, allowTokenLogin: true });
 
   useEffect(() => {
-    if (consolePlane) return;
     let alive = true;
-    void fetch('/ws/api/v1/auth/config', { credentials: 'same-origin' })
+    const configUrl = consolePlane ? '/api/v1/auth/config' : '/ws/api/v1/auth/config';
+    const defaultLoginUrl = consolePlane ? '/api/v1/auth/oidc/login' : '/ws/api/v1/auth/oidc/login';
+    void fetch(configUrl, { credentials: 'same-origin', cache: 'no-store' })
       .then((r) => (r.ok ? r.json() : null))
       .then((data: AuthConfigResp | null) => {
         if (alive && data) {
           setAuthCfg({
             oidcEnabled: Boolean(data.oidcEnabled),
             allowTokenLogin: data.allowTokenLogin !== false,
-            oidcLoginUrl: data.oidcLoginUrl || '/ws/api/v1/auth/oidc/login',
+            oidcLoginUrl: data.oidcLoginUrl || defaultLoginUrl,
           });
         }
       })
@@ -141,15 +142,18 @@ export const LoginPage: React.FC = () => {
           </div>
         ) : null}
 
-        {!consolePlane && authCfg.oidcEnabled ? (
+        {authCfg.oidcEnabled ? (
           <div style={{ marginBottom: authCfg.allowTokenLogin ? 16 : 0 }}>
             <Button
               type="button"
               variant="primary"
               style={{ width: '100%' }}
               onClick={() => {
-                const next = queryReturnPath(window.location.hash);
-                window.location.href = `${authCfg.oidcLoginUrl || '/ws/api/v1/auth/oidc/login'}?next=${encodeURIComponent(next)}`;
+                const next = consolePlane
+                  ? `/ui/${window.location.hash || '#/gov-overview'}`
+                  : queryReturnPath(window.location.hash);
+                const loginBase = authCfg.oidcLoginUrl || (consolePlane ? '/api/v1/auth/oidc/login' : '/ws/api/v1/auth/oidc/login');
+                window.location.href = `${loginBase}?next=${encodeURIComponent(next)}`;
               }}
             >
               使用企业 OIDC 单点登录（PKCE）
@@ -171,7 +175,7 @@ export const LoginPage: React.FC = () => {
           </div>
         ) : null}
 
-        {consolePlane || authCfg.allowTokenLogin ? (
+        {authCfg.allowTokenLogin ? (
           <form onSubmit={(e) => void submit(e)}>
             <label
               htmlFor="uqp-sso-token"
@@ -196,7 +200,7 @@ export const LoginPage: React.FC = () => {
             <div style={{ marginTop: 18, display: 'flex', justifyContent: 'flex-end' }}>
               <Button
                 type="submit"
-                variant={!consolePlane && authCfg.oidcEnabled ? undefined : 'primary'}
+                variant={authCfg.oidcEnabled ? undefined : 'primary'}
                 loading={busy}
                 style={{ width: '100%' }}
               >

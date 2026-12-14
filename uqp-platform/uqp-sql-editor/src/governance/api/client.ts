@@ -1,4 +1,5 @@
 import { sentence, toast, useAppStore, type SessionInfo } from '../store/appStore';
+import { useAppStore as useRootAppStore } from '../../store/appStore';
 
 export class ApiError extends Error {
   status: number;
@@ -136,9 +137,14 @@ export async function request<T = Record<string, unknown>>(
       err.handled = true;
       const st = useAppStore.getState();
       if (st.account) st.showLogin('登录已过期，请重新登录。');
+      useRootAppStore.getState().handleSessionExpired('登录已过期，请重新登录。');
     } else if (res.status === 403 && code === 'NOT_ADMIN') {
       err.handled = true;
       useAppStore.getState().showNotAdmin();
+      const root = useRootAppStore.getState();
+      if (!root.capabilities.workspace) {
+        root.handleSessionExpired('当前账号无管理控制台访问权限，请使用管理员账号重新登录。');
+      }
     }
   }
   throw err;

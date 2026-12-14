@@ -52,6 +52,7 @@ const DATA_ENGINEERING_GROUP: NavGroup = {
   items: [
     { id: 'runs', label: '作业运行记录', icon: 'nav-runs' },
     { id: 'data-ingestion', label: '数据接入', icon: 'nav-data-ingestion' },
+    { id: 'approvals', label: '审批与主体', icon: 'shield' },
   ],
 };
 

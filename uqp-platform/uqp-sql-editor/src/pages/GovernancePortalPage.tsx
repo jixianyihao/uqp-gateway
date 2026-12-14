@@ -8,6 +8,7 @@ import { parseHash } from '../governance/lib/url';
 import { useAppStore as useGovStore } from '../governance/store/appStore';
 import '../governance/styles/app.css';
 import { NAV_LABEL } from '../layout/nav';
+import { isConsolePlane } from '../lib/plane';
 import { useAppStore } from '../store/appStore';
 import type { RouteId } from '../store/types';
 
@@ -104,9 +105,15 @@ export const GovernancePortalPage: React.FC<{ routeId: RouteId }> = ({ routeId }
             title="无权访问该治理页面（403）"
             description={`当前账号角色为「${ROLE_TEXT[userRole]}」，仅${isPlatformOnly ? '平台管理员' : '租户管理员或平台管理员'}可访问「${title}」。`}
             actions={
-              <Button variant="primary" onClick={() => navigate('sql-editor')}>
-                返回 SQL 编辑器
-              </Button>
+              capabilities.workspace && !isConsolePlane() ? (
+                <Button variant="primary" onClick={() => navigate('sql-editor')}>
+                  返回 SQL 编辑器
+                </Button>
+              ) : (
+                <Button variant="primary" onClick={() => navigate(userRole === 'tenant_admin' ? 'gov-my-resources' : 'gov-overview')}>
+                  {userRole === 'tenant_admin' ? '返回我的资源' : '返回治理总览'}
+                </Button>
+              )
             }
           />
         </div>

@@ -23,7 +23,8 @@ EXPECTED_SECRETS = {
     "uqp-gateway-tls", "uqp-console-tls", "uqp-workspace-tls", "uqp-relay-a-mtls", "uqp-relay-b-mtls", "uqp-forward-sign-private",
     "uqp-forward-sign-public", "uqp-console-sign-private", "uqp-console-sign-public", "uqp-console-master-key",
     "uqp-session-secret", "uqp-serving-hmac", "uqp-scs-token", "uqp-internal-tokens", "uqp-redis-secret", "uqp-postgres-secret",
-    "uqp-trino-secret", "uqp-console-trino-rg", "uqp-workspace-db-secret", "uqp-biz-mysql-secret",
+    "uqp-trino-secret", "uqp-console-trino-rg", "uqp-workspace-db-secret", "uqp-airflow-secret", "uqp-jupyter-secret",
+    "uqp-biz-mysql-secret",
 }
 # The console certificate answers to these names.
 CONSOLE_NAMES = ["DNS:uqp-console", "DNS:uqp-console.uqp", "DNS:uqp-console.uqp.svc",

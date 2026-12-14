@@ -19,6 +19,7 @@ import {
   type LimitRow,
 } from '../lib/guide';
 import { crumbsFor } from '../lib/nav';
+import { hashFor } from '../lib/url';
 import { replaceParams, useAppStore } from '../store/appStore';
 
 interface LiveCapacity {
@@ -146,7 +147,7 @@ export default function ModelGuidePage(): React.ReactElement {
         {GUIDE_SECTIONS.map((sec) => (
           <a
             key={sec.id}
-            href={`#/guide?s=${sec.id}`}
+            href={hashFor('guide', { s: sec.id })}
             className={targetSection === sec.id ? 'guide-toc-item is-active' : 'guide-toc-item'}
             onClick={(e) => {
               e.preventDefault();
@@ -456,7 +457,7 @@ export default function ModelGuidePage(): React.ReactElement {
       <section id="guide-glossary" className={sectionClass('glossary')}>
         <Card
           title="9. 术语速查"
-          sub="与 docs/concepts.md §2 术语表保持完全一致"
+          sub="与 docs/design.md §2 术语表保持完全一致"
           actions={
             <div className="guide-search-wrap">
               <input

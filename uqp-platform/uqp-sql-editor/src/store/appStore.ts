@@ -6,7 +6,7 @@ import { toast } from '../components/Toast';
 import { loadTabsDraft, saveTabsDraft } from '../lib/drafts';
 import { isConsolePlane } from '../lib/plane';
 import { parseRouteHash, syncRouteHash } from '../lib/router';
-import { queryFile, queryWarehouse } from './savedQueries';
+import { findWarehouse, queryFile, queryWarehouse, warehouseIdOf } from './savedQueries';
 import {
   CURRENT_USER,
   DEFAULT_CAPABILITIES,
@@ -145,13 +145,19 @@ function parameterValues(parameters: QueryParameter[]): Record<string, string | 
   return values;
 }
 
-/** 把 SQL 里的 :name / {{name}} 占位符解析成参数列表（忽略注释、字符串字面量及 :: 类型转换）。 */
+/** 把 SQL 里的 ${name} / '${name}' / :name / {{name}} 占位符解析成参数列表（忽略注释与双引号标识符）。 */
 export function detectParameters(sql: string): string[] {
-  const cleaned = sql.replace(/--[^\n]*|\/\*[\s\S]*?\*\/|'(?:''|[^'])*'|"(?:""|[^"])*"|`[^`]*`/g, ' ');
+  const withoutCommentsAndIdents = sql.replace(/--[^\n]*|\/\*[\s\S]*?\*\/|"(?:""|[^"])*"|`[^`]*`/g, ' ');
   const names = new Set<string>();
+  const dollarQuoted = /'\$\{([A-Za-z_][A-Za-z0-9_]*)\}'/g;
+  const dollarBare = /\$\{([A-Za-z_][A-Za-z0-9_]*)\}/g;
+  for (const match of withoutCommentsAndIdents.matchAll(dollarQuoted)) {
+    names.add(match[1]);
+  }
+  const cleaned = withoutCommentsAndIdents.replace(/'(?:''|[^'])*'/g, ' ');
   const colon = /(?<!:):([A-Za-z_][A-Za-z0-9_]*)/g;
   const braces = /\{\{\s*([A-Za-z_][A-Za-z0-9_]*)\s*\}\}/g;
-  for (const pattern of [colon, braces]) {
+  for (const pattern of [dollarBare, colon, braces]) {
     let match: RegExpExecArray | null = pattern.exec(cleaned);
     while (match !== null) {
       names.add(match[1]);
@@ -186,8 +192,10 @@ export interface AppState {
   bootstrapFromServer: () => Promise<void>;
   loginWithToken: (ssoToken: string) => Promise<void>;
   logoutSession: () => Promise<void>;
+  handleSessionExpired: (message?: string) => void;
   refreshWorkspaceData: () => Promise<void>;
   refreshSavedQueries: () => Promise<void>;
+  refreshHistory: () => Promise<void>;
   loadQueryComments: (queryId: string) => Promise<void>;
 
   tenantId: string;
@@ -410,7 +418,7 @@ export const useAppStore = create<AppState>((set, get) => {
     });
 
     const realWarehouses: Warehouse[] = sortedDatasources.map((ds) => ({
-      id: `cid-${ds.cid}-${ds.catalog}`,
+      id: warehouseIdOf(ds.cid, ds.catalog),
       cid: ds.cid,
       engine: ds.engine,
       name: `${ds.name}（${ds.catalog}）`,
@@ -495,9 +503,9 @@ export const useAppStore = create<AppState>((set, get) => {
     /* ---------- 真实认证会话、租户、角色与能力开关 ---------- */
     authStatus: isHttpMode() ? 'booting' : 'ready',
     loginMessage: '',
-    userAccount: CURRENT_USER.account,
-    userDisplayName: CURRENT_USER.name,
-    visibleGovTenants: SEED_TENANTS.map((t) => ({ id: t.id, name: t.name })),
+    userAccount: isHttpMode() ? '' : CURRENT_USER.account,
+    userDisplayName: isHttpMode() ? '' : CURRENT_USER.name,
+    visibleGovTenants: isHttpMode() ? [] : SEED_TENANTS.map((t) => ({ id: t.id, name: t.name })),
     reloadSeconds: 10,
     dayOffset: '+08:00',
     sessionExpiresAt: null,
@@ -609,6 +617,21 @@ export const useAppStore = create<AppState>((set, get) => {
         }
         throw err;
       }
+    },
+
+    handleSessionExpired: (message) => {
+      if (!isHttpMode()) return;
+      if (get().authStatus === 'login') return;
+      set({
+        authStatus: 'login',
+        loginMessage: message || '登录已过期，请重新登录。',
+      });
+    },
+
+    refreshHistory: async () => {
+      if (!isHttpMode()) return;
+      const hist = await httpWorkspaceBackend.listHistory(150);
+      set({ history: hist });
     },
 
     logoutSession: async () => {
@@ -844,12 +867,14 @@ export const useAppStore = create<AppState>((set, get) => {
       const [catalog, schema, table] = fqn.split('.');
       if (!catalog || !schema || !table) return null;
       const sql = `-- 预览数据表 ${fqn}\nSELECT *\nFROM ${fqn}\nLIMIT 100;\n`;
+      const matchedWh = get().warehouses.find((w) => w.tags.catalog === catalog);
       const id = get().newTab({
         title: table,
         sql,
         savedSql: sql,
         catalog,
         schema,
+        ...(matchedWh ? { warehouseId: matchedWh.id } : {}),
       });
       get().addRecent({ kind: 'table', refId: fqn, name: table, path: `${catalog}.${schema}` });
       return id;
@@ -916,7 +941,24 @@ export const useAppStore = create<AppState>((set, get) => {
         };
       }),
 
-    updateTab: (id, patch) => patchTab(id, patch),
+    updateTab: (id, patch) => {
+      if (patch.warehouseId !== undefined) {
+        const state = get();
+        const existing = state.tabs.find((t) => t.id === id);
+        if (existing && patch.warehouseId !== existing.warehouseId) {
+          const nextWh = findWarehouse(state.warehouses, patch.warehouseId, patch.catalog);
+          const merged: Partial<EditorTab> = {
+            ...patch,
+            ...(nextWh ? { warehouseId: nextWh.id } : {}),
+            ...(patch.catalog === undefined ? { catalog: nextWh?.tags.catalog ?? '' } : {}),
+            ...(patch.schema === undefined ? { schema: '' } : {}),
+          };
+          patchTab(id, merged);
+          return;
+        }
+      }
+      patchTab(id, patch);
+    },
 
     moveTab: (from, to) =>
       set((state) => {
@@ -1003,7 +1045,7 @@ export const useAppStore = create<AppState>((set, get) => {
         toast.error('请先选择数据源引擎', '运行前请在工具栏选择目标数据源与引擎。');
         return;
       }
-      const warehouse = state.warehouses.find((w) => w.id === tab.warehouseId);
+      const warehouse = findWarehouse(state.warehouses, tab.warehouseId, tab.catalog);
       if (!warehouse) {
         toast.error('数据源不可用', '当前选中的数据源引擎已不存在，请重新选择。');
         return;
@@ -1097,16 +1139,19 @@ export const useAppStore = create<AppState>((set, get) => {
         if (!get().tabs.some((t) => t.id === id)) return;
         const durationMs = Date.now() - startedAt;
         const message = err instanceof Error ? err.message : String(err);
+        const errCode = err instanceof WorkspaceHttpError ? err.code : 'EXECUTION_ERROR';
+        const httpStatus = err instanceof WorkspaceHttpError ? err.status : undefined;
         const latestTab = get().tabs.find((t) => t.id === id) ?? tab;
         get().setTabRun(id, {
           phase: 'error',
           durationMs,
           error: {
-            code: 'EXECUTION_ERROR',
+            code: errCode,
             message: message || '查询执行发生异常',
             statementIndex: 0,
             line: 0,
             column: 0,
+            httpStatus,
           },
         });
         pushHistory(latestTab, sql, {
@@ -1227,7 +1272,7 @@ export const useAppStore = create<AppState>((set, get) => {
     setTabParameters: (id, parameters) => patchTab(id, { parameters }),
 
     /* ---------- 查询 ---------- */
-    queries: SEED_QUERIES,
+    queries: isHttpMode() ? [] : SEED_QUERIES,
 
     createQuery: (input) => {
       const tenantId = get().tenantId;
@@ -1272,7 +1317,7 @@ export const useAppStore = create<AppState>((set, get) => {
       return query;
     },
 
-    updateQuery: (id, patch) =>
+    updateQuery: (id, patch) => {
       set((state) => ({
         queries: state.queries.map((query) => (query.id === id ? { ...query, ...patch } : query)),
         files: state.files.map((file) =>
@@ -1282,7 +1327,35 @@ export const useAppStore = create<AppState>((set, get) => {
               ? { ...file, updatedAt: nowIso(), size: patch.sql.length }
               : file,
         ),
-      })),
+        tabs:
+          patch.name !== undefined
+            ? state.tabs.map((tab) => (tab.queryId === id ? { ...tab, title: patch.name as string } : tab))
+            : state.tabs,
+      }));
+      if (isHttpMode()) {
+        const remotePatch: Record<string, unknown> = {};
+        if (patch.name !== undefined) remotePatch.name = patch.name;
+        if (patch.description !== undefined) remotePatch.description = patch.description;
+        if (patch.sql !== undefined) remotePatch.sql = patch.sql;
+        if (patch.catalog !== undefined) remotePatch.catalog = patch.catalog;
+        if (patch.schema !== undefined) remotePatch.schema = patch.schema;
+        if (patch.tags !== undefined) remotePatch.tags = patch.tags;
+        if (patch.folderId !== undefined) remotePatch.folderId = patch.folderId;
+        if (patch.cid !== undefined) remotePatch.cid = patch.cid;
+        if (Object.keys(remotePatch).length > 0) {
+          void httpWorkspaceBackend
+            .updateQuery(id, remotePatch)
+            .then((saved) => {
+              set((s) => ({
+                queries: s.queries.map((q) => (q.id === saved.id ? saved : q)),
+              }));
+            })
+            .catch((err: unknown) => {
+              toast.error('保存查询变更失败', err instanceof Error ? err.message : '请稍后重试');
+            });
+        }
+      }
+    },
 
     deleteQuery: (id) => {
       if (isHttpMode()) {
@@ -1305,21 +1378,22 @@ export const useAppStore = create<AppState>((set, get) => {
       if (!source) return null;
       const sourceFile = get().files.find((f) => f.queryId === id);
       const tenantId = get().tenantId;
+      const account = get().userAccount || CURRENT_USER.account;
       const copy: SavedQuery = {
         ...source,
         id: uid('query'),
         tenantId,
         name: `${source.name}（副本）`,
-        owner: CURRENT_USER.account,
+        owner: account,
         createdAt: nowIso(),
         updatedAt: nowIso(),
         runCount: 0,
         lastRunAt: null,
         favorite: false,
-        versions: [nextVersion([], source.sql, CURRENT_USER.account, `复制自「${source.name}」`)],
+        versions: [nextVersion([], source.sql, account, `复制自「${source.name}」`)],
       };
-      const parentId = sourceFile?.parentId ?? 'f-you-queries';
-      const parentPath = get().files.find((f) => f.id === parentId)?.path ?? '';
+      const parentId = sourceFile?.parentId ?? (isHttpMode() ? null : 'f-you-queries');
+      const parentPath = parentId ? (get().files.find((f) => f.id === parentId)?.path ?? '') : '';
       const copyFile: WorkspaceFile = {
         id: uid('file'),
         tenantId,
@@ -1327,12 +1401,40 @@ export const useAppStore = create<AppState>((set, get) => {
         type: 'query',
         parentId,
         path: `${parentPath}/${copy.name}`,
-        owner: CURRENT_USER.account,
+        owner: account,
         updatedAt: copy.updatedAt,
         size: copy.sql.length,
         queryId: copy.id,
       };
       set((state) => ({ queries: [copy, ...state.queries], files: [...state.files, copyFile] }));
+      if (isHttpMode()) {
+        const wh = queryWarehouse(source, get().warehouses);
+        void httpWorkspaceBackend
+          .createQuery({
+            name: copy.name,
+            description: source.description,
+            sql: source.sql,
+            folderId: parentId,
+            cid: source.cid ?? wh?.cid ?? null,
+            engine: wh?.engine ?? 'TRINO',
+            catalog: source.catalog,
+            schema: source.schema,
+            tags: source.tags,
+          })
+          .then((saved) => {
+            set((state) => ({
+              queries: state.queries.map((q) => (q.id === copy.id ? saved : q)),
+              files: state.files.map((f) => (f.id === copyFile.id ? queryFile(saved) : f)),
+            }));
+          })
+          .catch((err: unknown) => {
+            set((state) => ({
+              queries: state.queries.filter((q) => q.id !== copy.id),
+              files: state.files.filter((f) => f.id !== copyFile.id),
+            }));
+            toast.error('复制查询失败', err instanceof Error ? err.message : '请稍后重试');
+          });
+      }
       return copy;
     },
 
@@ -1351,18 +1453,26 @@ export const useAppStore = create<AppState>((set, get) => {
       })),
 
     /* ---------- 历史 ---------- */
-    history: SEED_HISTORY,
+    history: isHttpMode() ? [] : SEED_HISTORY,
     deleteHistory: (id) => {
       if (isHttpMode()) {
-        void httpWorkspaceBackend.deleteHistory(id).catch(() => undefined);
+        void httpWorkspaceBackend.deleteHistory(id).catch((err: unknown) => {
+          toast.error('删除历史记录失败', err instanceof Error ? err.message : '请稍后重试');
+        });
       }
       set((state) => ({ history: state.history.filter((entry) => entry.id !== id) }));
     },
-    clearHistory: () => set({ history: [] }),
+    clearHistory: () => {
+      if (isHttpMode()) {
+        const ids = get().history.map((h) => h.id);
+        void Promise.allSettled(ids.map((id) => httpWorkspaceBackend.deleteHistory(id)));
+      }
+      set({ history: [] });
+    },
 
     /* ---------- 仓库 ---------- */
-    warehouses: SEED_WAREHOUSES,
-    defaultWarehouseId: DEFAULT_WAREHOUSE_ID,
+    warehouses: isHttpMode() ? [] : SEED_WAREHOUSES,
+    defaultWarehouseId: isHttpMode() ? '' : DEFAULT_WAREHOUSE_ID,
 
     startWarehouse: async (id, options) => {
       const warehouse = get().warehouses.find((w) => w.id === id);
@@ -1449,7 +1559,7 @@ export const useAppStore = create<AppState>((set, get) => {
     setDefaultWarehouse: (id) => set({ defaultWarehouseId: id }),
 
     /* ---------- 工作区文件 ---------- */
-    files: SEED_FILES,
+    files: isHttpMode() ? [] : SEED_FILES,
 
     createFolder: (parentId, name) => {
       const parent = parentId ? get().files.find((file) => file.id === parentId) : undefined;
@@ -1497,7 +1607,9 @@ export const useAppStore = create<AppState>((set, get) => {
       return folder;
     },
 
-    renameFile: (id, name) =>
+    renameFile: (id, name) => {
+      const targetBefore = get().files.find((file) => file.id === id);
+      if (!targetBefore) return;
       set((state) => {
         const target = state.files.find((file) => file.id === id);
         if (!target) return state;
@@ -1519,9 +1631,21 @@ export const useAppStore = create<AppState>((set, get) => {
             ? state.tabs.map((tab) => (tab.queryId === target.queryId ? { ...tab, title: name } : tab))
             : state.tabs,
         };
-      }),
+      });
+      if (isHttpMode()) {
+        const req = targetBefore.queryId
+          ? httpWorkspaceBackend.updateQuery(targetBefore.queryId, { name })
+          : httpWorkspaceBackend.updateFolder(id, { name });
+        void req.catch((err: unknown) => {
+          toast.error('重命名失败', err instanceof Error ? err.message : '请稍后重试');
+          void get().refreshWorkspaceData();
+        });
+      }
+    },
 
-    deleteFile: (id) =>
+    deleteFile: (id) => {
+      const targetBefore = get().files.find((file) => file.id === id);
+      if (!targetBefore) return;
       set((state) => {
         const target = state.files.find((file) => file.id === id);
         if (!target) return state;
@@ -1551,9 +1675,21 @@ export const useAppStore = create<AppState>((set, get) => {
             (item) => !(item.kind === 'query' && removedQueryIds.has(item.refId)),
           ),
         };
-      }),
+      });
+      if (isHttpMode()) {
+        const req = targetBefore.queryId
+          ? httpWorkspaceBackend.deleteQuery(targetBefore.queryId)
+          : httpWorkspaceBackend.deleteFolder(id);
+        void req.catch((err: unknown) => {
+          toast.error('删除失败', err instanceof Error ? err.message : '请稍后重试');
+          void get().refreshWorkspaceData();
+        });
+      }
+    },
 
-    moveFile: (id, parentId) =>
+    moveFile: (id, parentId) => {
+      const targetBefore = get().files.find((file) => file.id === id);
+      if (!targetBefore || targetBefore.parentId === parentId) return;
       set((state) => {
         const target = state.files.find((file) => file.id === id);
         if (!target || target.parentId === parentId) return state;
@@ -1568,10 +1704,20 @@ export const useAppStore = create<AppState>((set, get) => {
             return file;
           }),
         };
-      }),
+      });
+      if (isHttpMode()) {
+        const req = targetBefore.queryId
+          ? httpWorkspaceBackend.updateQuery(targetBefore.queryId, { folderId: parentId })
+          : httpWorkspaceBackend.updateFolder(id, { parentId });
+        void req.catch((err: unknown) => {
+          toast.error('移动失败', err instanceof Error ? err.message : '请稍后重试');
+          void get().refreshWorkspaceData();
+        });
+      }
+    },
 
     /* ---------- 表与最近访问 ---------- */
-    favoriteTables: SEED_FAVORITE_TABLES,
+    favoriteTables: isHttpMode() ? [] : SEED_FAVORITE_TABLES,
     toggleFavoriteTable: (fqn) => {
       if (isHttpMode()) {
         void httpWorkspaceBackend.toggleFavorite('table', fqn).catch(() => undefined);
@@ -1583,7 +1729,7 @@ export const useAppStore = create<AppState>((set, get) => {
       }));
     },
 
-    recents: SEED_RECENTS,
+    recents: isHttpMode() ? [] : SEED_RECENTS,
     addRecent: (item) => {
       if (isHttpMode()) {
         void httpWorkspaceBackend.recordRecent({ kind: item.kind, refId: item.refId, name: item.name, path: item.path }).catch(() => undefined);
@@ -1599,24 +1745,26 @@ export const useAppStore = create<AppState>((set, get) => {
     clearRecents: () => set({ recents: [] }),
 
     /* ---------- 评论 ---------- */
-    comments: {
-      'q-top-customers': [
-        {
-          id: 'c-1',
-          author: 'analytics_engineering',
-          createdAt: new Date(Date.now() - 26 * 3600_000).toISOString(),
-          body: '分享给财务团队前，建议补充最近 12 个月的时间分区条件。',
-          resolved: false,
-        },
-        {
-          id: 'c-2',
-          author: CURRENT_USER.account,
-          createdAt: new Date(Date.now() - 20 * 3600_000).toISOString(),
-          body: '好的，已补充已完成订单状态过滤，下一版补上时间窗口参数。',
-          resolved: false,
-        },
-      ],
-    },
+    comments: (isHttpMode()
+      ? ({} as Record<string, Comment[]>)
+      : ({
+        'q-top-customers': [
+          {
+            id: 'c-1',
+            author: 'analytics_engineering',
+            createdAt: new Date(Date.now() - 26 * 3600_000).toISOString(),
+            body: '分享给财务团队前，建议补充最近 12 个月的时间分区条件。',
+            resolved: false,
+          },
+          {
+            id: 'c-2',
+            author: CURRENT_USER.account,
+            createdAt: new Date(Date.now() - 20 * 3600_000).toISOString(),
+            body: '好的，已补充已完成订单状态过滤，下一版补上时间窗口参数。',
+            resolved: false,
+          },
+        ],
+      } as Record<string, Comment[]>)),
     addComment: (key, body) => {
       if (isHttpMode() && key.startsWith('qry-')) {
         void httpWorkspaceBackend

@@ -14,6 +14,7 @@ import io.grpc.stub.StreamObserver;
 import io.uqp.authorization.TableAuthorizer;
 import io.uqp.authorization.TableAuthorizer.Access;
 import io.uqp.authorization.TableAuthorizer.Decision;
+import io.uqp.workspace.TlsHttpClients;
 import io.uqp.workspace.WorkspaceApiException;
 import io.uqp.workspace.WorkspaceConfig.SparkConnectConfig;
 import io.uqp.workspace.auth.WorkspaceAuth.AuthenticatedUser;
@@ -84,7 +85,23 @@ public final class SparkEtlClient
     private static final int MAX_MESSAGE_BYTES = 32 << 20;
     private static final String CLIENT_TYPE = "uqp-workspace-etl";
     private static final Metadata.Key<String> AUTHORIZATION = Metadata.Key.of("authorization", Metadata.ASCII_STRING_MARSHALLER);
-    private static final String SLOT_PREFIX = "ws:spark:slots:";
+    private static final String SLOT_PREFIX = "ws:spark:slots:z:";
+    private static final String ACQUIRE_SLOT_LUA = """
+            local key = KEYS[1]
+            local now = tonumber(ARGV[1])
+            local maxSlots = tonumber(ARGV[2])
+            local execId = ARGV[3]
+            local expiresAt = tonumber(ARGV[4])
+            local keyTtl = tonumber(ARGV[5])
+            redis.call('ZREMRANGEBYSCORE', key, '-inf', now)
+            local current = redis.call('ZCARD', key)
+            if current >= maxSlots then
+              return current
+            end
+            redis.call('ZADD', key, expiresAt, execId)
+            redis.call('EXPIRE', key, keyTtl)
+            return -1
+            """;
 
     private final SparkConnectConfig config;
     private final TableAuthorizer authorizer;
@@ -92,13 +109,18 @@ public final class SparkEtlClient
     private final ManagedChannel channel;
     private final BufferAllocator allocator;
 
-    public SparkEtlClient(SparkConnectConfig config, String authzUrl, UnifiedJedis redis, HttpClient plainHttp)
+    public SparkEtlClient(SparkConnectConfig config, String authzUrl, UnifiedJedis redis, HttpClient http)
+    {
+        this(config, authzUrl, redis, http, null);
+    }
+
+    public SparkEtlClient(SparkConnectConfig config, String authzUrl, UnifiedJedis redis, HttpClient http, Path caCertFile)
     {
         this.config = config == null ? SparkConnectConfig.DISABLED : config;
-        this.authorizer = new TableAuthorizer(plainHttp, authzUrl, Duration.ofSeconds(4), 200_000);
+        this.authorizer = new TableAuthorizer(http, authzUrl, Duration.ofSeconds(4), 200_000);
         this.redis = redis;
         if (this.config.enabled()) {
-            this.channel = openChannel(this.config.url());
+            this.channel = openChannel(this.config.url(), caCertFile);
             this.allocator = new RootAllocator((long) this.config.arrowMemoryMb() * 1024L * 1024L);
         }
         else {
@@ -131,7 +153,9 @@ public final class SparkEtlClient
         long active = 0;
         if (redis != null) {
             try {
-                active = redis.scard(SLOT_PREFIX + user.tenant());
+                String key = SLOT_PREFIX + user.tenant();
+                redis.zremrangeByScore(key, Double.NEGATIVE_INFINITY, (double) Instant.now().getEpochSecond());
+                active = redis.zcard(key);
             }
             catch (RuntimeException ignored) {
             }
@@ -152,7 +176,7 @@ public final class SparkEtlClient
         return executeSql(user, sql, schema, readOnly, maxRows, timeoutSec, (id, detail) -> {});
     }
 
-    Map<String, Object> executeSql(
+    public Map<String, Object> executeSql(
             AuthenticatedUser user,
             String sql,
             String schema,
@@ -178,14 +202,14 @@ public final class SparkEtlClient
         String execId = "spark-" + UUID.randomUUID().toString().replace("-", "").substring(0, 12);
         List<Access> accesses = checkTaskAccess(user.account(), sql, schema, readOnly, execId, audit);
         String database = SparkTableAccess.schema(schema);
-        acquireSlot(user.tenant(), execId, effectiveCap);
+        int cap = Math.max(1, Math.min(maxRows <= 0 ? 500 : maxRows, 5000));
+        int deadlineSec = Math.max(10, Math.min(timeoutSec <= 0 ? 180 : timeoutSec, 3600));
+        acquireSlot(user.tenant(), execId, effectiveCap, deadlineSec + 60);
 
         long t0 = System.currentTimeMillis();
         String sessionId = UUID.randomUUID().toString();
         UserContext sparkUser = UserContext.newBuilder().setUserId(user.account()).setUserName(user.account()).build();
         Metadata headers = buildAuthHeaders();
-        int cap = Math.max(1, Math.min(maxRows <= 0 ? 500 : maxRows, 5000));
-        int deadlineSec = Math.max(10, Math.min(timeoutSec <= 0 ? 180 : timeoutSec, 3600));
 
         try {
             SparkConnectServiceGrpc.SparkConnectServiceBlockingStub stub = SparkConnectServiceGrpc.newBlockingStub(channel)
@@ -207,30 +231,37 @@ public final class SparkEtlClient
             }
 
             Relation query = Relation.newBuilder().setSql(SQL.newBuilder().setQuery(sql.trim())).build();
-            Iterator<ExecutePlanResponse> responses = stub.withDeadlineAfter(deadlineSec, SECONDS)
-                    .executePlan(ExecutePlanRequest.newBuilder()
-                            .setSessionId(sessionId)
-                            .setOperationId(UUID.randomUUID().toString())
-                            .setUserContext(sparkUser)
-                            .setClientType(CLIENT_TYPE)
-                            .addTags("uqp-ws-" + execId)
-                            .setPlan(Plan.newBuilder().setRoot(query))
-                            .build());
-
             List<Map<String, String>> columns = new ArrayList<>();
             List<List<Object>> rows = new ArrayList<>();
             boolean truncated = false;
-            try (BufferAllocator queryAlloc = allocator.newChildAllocator("spark-" + execId, 0,
-                    Math.max(16L * 1024 * 1024, (long) config.arrowMemoryMb() * 1024 * 1024 / 2))) {
-                while (responses.hasNext()) {
-                    ExecutePlanResponse resp = responses.next();
-                    if (resp.hasArrowBatch()) {
-                        truncated = readArrowBatch(resp.getArrowBatch().getData(), queryAlloc, columns, rows, cap) || truncated;
-                        if (rows.size() >= cap) {
-                            truncated = true;
-                            break;
+            try (Context.CancellableContext queryCtx = Context.current().withCancellation();
+                    BufferAllocator queryAlloc = allocator.newChildAllocator("spark-" + execId, 0,
+                            Math.max(16L * 1024 * 1024, (long) config.arrowMemoryMb() * 1024 * 1024 / 2))) {
+                Context prev = queryCtx.attach();
+                try {
+                    Iterator<ExecutePlanResponse> responses = stub.withDeadlineAfter(deadlineSec, SECONDS)
+                            .executePlan(ExecutePlanRequest.newBuilder()
+                                    .setSessionId(sessionId)
+                                    .setOperationId(UUID.randomUUID().toString())
+                                    .setUserContext(sparkUser)
+                                    .setClientType(CLIENT_TYPE)
+                                    .addTags("uqp-ws-" + execId)
+                                    .setPlan(Plan.newBuilder().setRoot(query))
+                                    .build());
+                    while (responses.hasNext()) {
+                        ExecutePlanResponse resp = responses.next();
+                        if (resp.hasArrowBatch()) {
+                            truncated = readArrowBatch(resp.getArrowBatch().getData(), queryAlloc, columns, rows, cap) || truncated;
+                            if (rows.size() >= cap) {
+                                truncated = true;
+                                queryCtx.cancel(null);
+                                break;
+                            }
                         }
                     }
+                }
+                finally {
+                    queryCtx.detach(prev);
                 }
             }
             long durationMs = Math.max(1L, System.currentTimeMillis() - t0);
@@ -261,7 +292,7 @@ public final class SparkEtlClient
         }
     }
 
-    List<Access> checkTaskAccess(String account, String sql, String schema, boolean readOnly,
+    public List<Access> checkTaskAccess(String account, String sql, String schema, boolean readOnly,
             String id, BiConsumer<String, Map<String, Object>> audit)
     {
         List<Access> accesses = List.of();
@@ -299,26 +330,34 @@ public final class SparkEtlClient
         }
     }
 
-    private void acquireSlot(String tenant, String execId, int maxSlots)
+    private void acquireSlot(String tenant, String execId, int maxSlots, int ttlSec)
     {
         if (redis == null) {
             return;
         }
         String key = SLOT_PREFIX + tenant;
+        long now = Instant.now().getEpochSecond();
+        long expiresAt = now + Math.max(60, ttlSec);
+        long keyTtl = Math.max(120, ttlSec + 60);
         try {
-            long current = redis.scard(key);
-            if (current >= maxSlots) {
+            Object raw = redis.eval(ACQUIRE_SLOT_LUA, List.of(key), List.of(
+                    Long.toString(now),
+                    Integer.toString(maxSlots),
+                    execId,
+                    Long.toString(expiresAt),
+                    Long.toString(keyTtl)));
+            long res = raw instanceof Number n ? n.longValue() : Long.parseLong(String.valueOf(raw));
+            if (res >= 0) {
                 throw new WorkspaceApiException(429, "SPARK_ETL_CONCURRENCY_FULL",
-                        "租户 " + tenant + " 的 Spark ETL 并发槽位已满（" + current + "/" + maxSlots + "），请稍后重试");
+                        "租户 " + tenant + " 的 Spark ETL 并发槽位已满（" + res + "/" + maxSlots + "），请稍后重试");
             }
-            redis.sadd(key, execId);
-            redis.expire(key, 600);
         }
         catch (WorkspaceApiException e) {
             throw e;
         }
         catch (RuntimeException e) {
-            log.warn("Redis Spark slot acquire warning for tenant={}: {}", tenant, e.getMessage());
+            log.warn("Redis Spark slot acquire failed (fail-closed) for tenant={}: {}", tenant, e.getMessage());
+            throw new WorkspaceApiException(503, "SPARK_SLOT_UNAVAILABLE", "并发槽位协调服务（Redis）暂不可用，出于保护策略拒绝提交 Spark ETL");
         }
     }
 
@@ -328,7 +367,7 @@ public final class SparkEtlClient
             return;
         }
         try {
-            redis.srem(SLOT_PREFIX + tenant, execId);
+            redis.zrem(SLOT_PREFIX + tenant, execId);
         }
         catch (RuntimeException ignored) {
         }
@@ -444,7 +483,7 @@ public final class SparkEtlClient
         }
     }
 
-    private static ManagedChannel openChannel(String url)
+    private static ManagedChannel openChannel(String url, Path caCertFile)
     {
         if (!url.startsWith("sc://")) {
             throw new IllegalArgumentException("Spark Connect URL must start with sc://, got " + url);
@@ -455,7 +494,20 @@ public final class SparkEtlClient
         URI uri = URI.create("sc://" + authority);
         int port = uri.getPort() > 0 ? uri.getPort() : DEFAULT_PORT;
         boolean tls = slash >= 0 && rest.substring(slash).toLowerCase(Locale.ROOT).contains(";use_ssl=true");
-        ChannelCredentials creds = tls ? TlsChannelCredentials.create() : InsecureChannelCredentials.create();
+        ChannelCredentials creds;
+        if (tls) {
+            if (caCertFile != null && Files.isRegularFile(caCertFile)) {
+                creds = TlsChannelCredentials.newBuilder()
+                        .trustManager(TlsHttpClients.combinedTrustManager(caCertFile))
+                        .build();
+            }
+            else {
+                creds = TlsChannelCredentials.create();
+            }
+        }
+        else {
+            creds = InsecureChannelCredentials.create();
+        }
         return Grpc.newChannelBuilderForAddress(uri.getHost(), port, creds)
                 .maxInboundMessageSize(MAX_MESSAGE_BYTES)
                 .userAgent(CLIENT_TYPE)

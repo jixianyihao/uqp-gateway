@@ -54,6 +54,55 @@ export function describeGatewayError(error: QueryError): ErrorGuidance {
       };
     }
 
+    case 'DDL_APPROVAL_REQUIRED':
+      return {
+        code,
+        title: '生产库表变更需经审批（403）',
+        detail: baseMessage,
+        suggestion: '沙箱库（sandbox_/tmp_/temp_/dev_）可直接执行 DDL；生产库表变更（含 Iceberg 分区/属性演进、分支与回滚）请点击下方按钮提交表变更审批，由管理员批准后一键凭票执行。',
+        retryable: false,
+      };
+
+    case 'EXPORT_APPROVAL_REQUIRED':
+      return {
+        code,
+        title: '大批量数据出湖需经审批（403）',
+        detail: baseMessage,
+        suggestion: '当前结果行数超过免费直出阈值，请提交数据出湖审批，获批后在「审批与主体」凭一次性审批票据下载。',
+        retryable: false,
+        actionRoute: 'approvals',
+        actionLabel: '前往审批与主体',
+      };
+
+    case 'ETL_APPROVAL_REQUIRED':
+      return {
+        code,
+        title: '生产 ETL 作业需先通过发布审批（403）',
+        detail: baseMessage,
+        suggestion: '请在作业列表中为该生产 ETL 绑定有效 OAuth2.0 服务主体并提交发布审批，获批后方可调度运行；修改 SQL 或 Cron 后需重新审批。',
+        retryable: false,
+        actionRoute: 'approvals',
+        actionLabel: '前往审批与主体',
+      };
+
+    case 'SELF_APPROVAL_DENIED':
+      return {
+        code,
+        title: '职责分离拦截：禁止自申自批（403）',
+        detail: baseMessage,
+        suggestion: '当前已启用生产职责分离（SoD），需由同租户其他管理员或平台管理员完成审批。',
+        retryable: false,
+      };
+
+    case 'PAYLOAD_MISMATCH':
+      return {
+        code,
+        title: '审批载荷防篡改校验失败（403）',
+        detail: baseMessage,
+        suggestion: '执行内容与审批通过时的 SHA-256 载荷摘要不一致，请按最新内容重新发起审批。',
+        retryable: false,
+      };
+
     case 'TABLE_DENIED': {
       const tableList = error.deniedTables?.length ? `被拒绝表：${error.deniedTables.join('、')}。` : '';
       return {
@@ -100,7 +149,7 @@ export function describeGatewayError(error: QueryError): ErrorGuidance {
         code,
         title: 'SQL 解析不完整或缺少库名（400）',
         detail: baseMessage,
-        suggestion: '非 Trino 引擎要求表名必须写明 <db>.<table>，或在工具栏显式选定默认数据库/Schema 后再执行。',
+        suggestion: '请在 SQL 中写明完整的 <catalog>.<schema>.<table>（或 <db>.<table>），或在工具栏选定默认目录与数据库后再执行。',
         retryable: false,
       };
 
@@ -110,16 +159,16 @@ export function describeGatewayError(error: QueryError): ErrorGuidance {
         code,
         title: 'SQL 语法不符合目标引擎方言（400）',
         detail: baseMessage,
-        suggestion: '请核对当前选中数据源的引擎类型（Trino / Spark / MySQL / Doris / ClickHouse），并点击工具栏「方言提示」检查受限语法。',
+        suggestion: '请核对当前选中数据源的引擎类型（Trino 联邦分析或 Spark ETL），并检查表名引号与函数语法。',
         retryable: false,
       };
 
     case 'MULTI_STATEMENT':
       return {
         code,
-        title: '目标引擎不支持一次提交多条 SQL（400）',
+        title: '当前模式不支持一次提交多条 SQL（400）',
         detail: baseMessage,
-        suggestion: 'Spark、MySQL、Doris、ClickHouse 网关策略限定单次仅执行 1 条语句。请选中单条语句运行，或将工具栏切换为「仅运行当前语句」。',
+        suggestion: '请选中单条 SQL 语句运行，或将工具栏切换为「仅运行当前语句」。',
         retryable: false,
       };
 
@@ -128,7 +177,7 @@ export function describeGatewayError(error: QueryError): ErrorGuidance {
         code,
         title: '语句类型受网关安全策略限制（400）',
         detail: baseMessage,
-        suggestion: '网关禁止在非 Trino 引擎中执行 USE / SET / TABLE t，以及在 Spark 中执行 EXPLAIN SELECT；请通过工具栏切换数据源/Schema。',
+        suggestion: '网关禁止执行 USE / SET 或受限语句，请通过工具栏切换数据源、目录与默认库（Schema）。',
         retryable: false,
       };
 
@@ -137,7 +186,7 @@ export function describeGatewayError(error: QueryError): ErrorGuidance {
         code,
         title: '禁止访问系统库或敏感元信息视图（400）',
         detail: baseMessage,
-        suggestion: '系统已拦截对 mysql / performance_schema / sys / ClickHouse system 等系统库的访问，请改查业务库或允许的 information_schema.tables / columns。',
+        suggestion: '系统已拦截对受保护系统库或敏感元信息表的访问，请改查已授权业务库表。',
         retryable: false,
       };
 

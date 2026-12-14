@@ -9,7 +9,7 @@ SET catalogs_json = EXCLUDED.catalogs_json,
 WHERE uqp_datasource.cid = '10' AND uqp_datasource.catalogs_json NOT LIKE '%"mysql"%';
 
 -- Disable retired legacy DB/Spark proxy datasources if upgraded from an older demo database.
-UPDATE uqp_datasource SET status = 'DISABLED' WHERE cid IN ('48', '30') AND engine <> 'TRINO';
+UPDATE uqp_datasource SET status = 'INACTIVE' WHERE cid IN ('48', '30') AND engine <> 'TRINO';
 
 INSERT INTO uqp_service_account (account, owner_type, owner_id, dept_id, dept_path, workload, status) VALUES
 ('svc_etl_orders', 'PIPELINE', 'orders', 'D_DATA', '["D0","D_DATA"]', 'ETL',   'ACTIVE'),

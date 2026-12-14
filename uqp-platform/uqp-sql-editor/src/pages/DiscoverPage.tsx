@@ -81,8 +81,8 @@ export const DiscoverPage: React.FC = () => {
 
   const openAsset = (it: DiscoverItem) => {
     if (it.kind === 'query') {
-      openQueryInTab(it.id);
-      navigate('sql-editor');
+      const opened = openQueryInTab(it.id);
+      if (!opened) navigate('queries', { id: it.id });
       return;
     }
     navigate(it.route as RouteId, { id: it.id });

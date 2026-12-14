@@ -322,6 +322,22 @@ public final class BdCli
         return console.clientOptions;
     }
 
+    /** Fail fast before contacting Workspace when the caller attempts to override a saved query's target. */
+    static void rejectWorkspaceTargetOverrides(CommandSpec spec, List<String> clientArgs)
+    {
+        Console console = new Console();
+        CommandLine command = Trino.createCommandLine(console);
+        CommandLine.ParseResult parsed = command.parseArgs(clientArgs.toArray(new String[0]));
+        ClientOptions options = console.clientOptions;
+        boolean targetHeader = options.extraHeaders.stream().map(ExtraHeader::getHeader).anyMatch(header ->
+                "X-Uqp-Data-Source".equalsIgnoreCase(header) || "X-Trino-Catalog".equalsIgnoreCase(header)
+                        || "X-Trino-Schema".equalsIgnoreCase(header));
+        if (parsed.hasMatchedOption("--cid") || parsed.hasMatchedOption("--catalog")
+                || parsed.hasMatchedOption("--schema") || targetHeader) {
+            throw new ParameterException(spec.commandLine(), "工作台查询不能覆盖已保存的 cid、catalog 或 schema");
+        }
+    }
+
     /** run / rerun: runs one statement through the normal query path, on its datasource and schema unless overridden. */
     static int runStatement(String sql, String cid, String catalog, String schema, List<String> clientArgs, boolean dryRun)
     {

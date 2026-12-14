@@ -47,6 +47,7 @@ class SparkEtlAuthzTest
                 analyze("INSERT INTO dwd.orders_daily SELECT * FROM dwd.orders_daily"));
         assertEquals(List.of(SALES), analyze("DESCRIBE default.spark_sales"));
         assertEquals(List.of(), analyze("SELECT 'FROM ignored', 1; -- FROM ignored"));
+        assertEquals(List.of(SALES), analyze("SELECT 'O''Brien', 'a'' FROM secret_audit ''b' FROM default.spark_sales"));
     }
 
     @Test
@@ -98,10 +99,33 @@ class SparkEtlAuthzTest
         }
         for (String sql : List.of(" /* comment */ INSERT INTO dwd.orders_daily SELECT 1",
                 "INSERT OVERWRITE TABLE dwd.orders_daily SELECT 1", "DROP TABLE spark_sales",
-                "DELETE FROM spark_sales WHERE 1=1", "CREATE TABLE t AS SELECT 1")) {
+                "DELETE FROM spark_sales WHERE 1=1", "CREATE TABLE t AS SELECT 1",
+                "ALTER TABLE dwd.orders_daily ADD COLUMN channel STRING",
+                "ALTER TABLE dwd.orders_daily ADD PARTITION FIELD days(dt)",
+                "CALL spark_catalog.system.rollback_to_snapshot(table => 'dwd.orders_daily', snapshot_id => 123)")) {
             assertEquals("READ_ONLY_MODE", assertThrows(WorkspaceApiException.class,
                     () -> SparkTableAccess.analyze(sql, "default", SparkConnectConfig.DISABLED.catalogPermissions(), true), sql).code());
         }
+    }
+
+    @Test
+    void supportsControlledSparkIcebergDdlAndMaintenance()
+    {
+        assertEquals(List.of(TARGET), analyze("ALTER TABLE dwd.orders_daily ADD COLUMN channel VARCHAR"));
+        assertEquals(List.of(TARGET), analyze("ALTER TABLE dwd.orders_daily DROP COLUMN note"));
+        assertEquals(List.of(TARGET), analyze("ALTER TABLE dwd.orders_daily RENAME COLUMN amt TO amount"));
+        assertEquals(List.of(TARGET, new Access("spark", "dwd", "orders_v2", true)),
+                analyze("ALTER TABLE dwd.orders_daily RENAME TO dwd.orders_v2"));
+        assertEquals(List.of(TARGET), analyze("ALTER TABLE dwd.orders_daily ADD PARTITION FIELD days(created_at)"));
+        assertEquals(List.of(TARGET), analyze("ALTER TABLE dwd.orders_daily SET TBLPROPERTIES ('format-version'='2')"));
+        assertEquals(List.of(TARGET), analyze("CREATE TABLE dwd.orders_daily (id BIGINT, dt DATE) USING ICEBERG PARTITIONED BY (days(dt))"));
+        assertEquals(List.of(TARGET), analyze("CALL spark_catalog.system.rewrite_data_files(table => 'dwd.orders_daily')"));
+        assertEquals(List.of(TARGET), analyze("CALL spark_catalog.system.rollback_to_snapshot(table => 'dwd.orders_daily', snapshot_id => 99)"));
+
+        // Path-injection & unapproved system procedures remain strictly rejected
+        assertThrows(WorkspaceApiException.class, () -> analyze("ALTER TABLE dwd.orders_daily SET TBLPROPERTIES ('write.data.path'='s3://evil')"));
+        assertThrows(WorkspaceApiException.class, () -> analyze("CREATE TABLE dwd.orders_daily (id BIGINT) USING ICEBERG LOCATION 's3://evil'"));
+        assertThrows(WorkspaceApiException.class, () -> analyze("CALL spark_catalog.system.register_table('dwd.evil', 's3://evil')"));
     }
 
     @Test

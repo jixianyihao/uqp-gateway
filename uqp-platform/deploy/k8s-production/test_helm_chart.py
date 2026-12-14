@@ -294,6 +294,39 @@ class ProductionHelm(unittest.TestCase):
             if any(p["port"] == 8443 for p in r["ports"])
         )
         self.assertIn({"namespaceSelector": {"matchLabels": {"uqp.io/analytic-client": "true"}}}, gw_rule["from"])
+        console_mon = actual["PodMonitor", "uqp-console"]
+        self.assertIs(console_mon["spec"]["podMetricsEndpoints"][0]["tlsConfig"]["insecureSkipVerify"], False)
+
+    def test_console_oidc_and_optional_egress_network_policies(self):
+        ns = self.release["namespace"]
+        values = {
+            **self.release,
+            "consoleOidc": {
+                "enabled": True,
+                "issuerUrl": "https://idp.corp.local",
+                "authorizeUrl": "https://idp.corp.local/oauth2/authorize",
+                "tokenUrl": "https://idp.corp.local/oauth2/token",
+                "userinfoUrl": "https://idp.corp.local/oauth2/userinfo",
+                "scopes": "openid profile",
+                "clientId": "uqp-console",
+                "clientSecretName": "uqp-console-oidc-secret",
+                "redirectUri": "https://console.corp.local/api/v1/auth/oidc/callback",
+                "allowTokenLogin": False,
+            },
+            "networkPolicyEgress": {"enabled": True},
+        }
+        self.helm("lint", CHART, "--strict", "--namespace", ns, "-f", self.values(values))
+        actual = self.template(values, ns)
+        console_c, = actual["Deployment", CONSOLE]["spec"]["template"]["spec"]["containers"]
+        env = {e["name"]: e for e in console_c["env"]}
+        self.assertEqual(env["UQP_OIDC_CLIENT_ID"]["value"], "uqp-console")
+        self.assertEqual(env["UQP_OIDC_AUTHORIZE_URL"]["value"], "https://idp.corp.local/oauth2/authorize")
+        self.assertEqual(env["UQP_ALLOW_TOKEN_LOGIN"]["value"], "false")
+        self.assertEqual(env["UQP_OIDC_CLIENT_SECRET"]["valueFrom"]["secretKeyRef"]["name"], "uqp-console-oidc-secret")
+        for app in (GATEWAY, CONSOLE, METER):
+            np = actual["NetworkPolicy", app]
+            self.assertEqual(np["spec"]["policyTypes"], ["Ingress", "Egress"])
+            self.assertTrue(any(p["port"] == 53 for r in np["spec"]["egress"] for p in r["ports"]))
 
 
 if __name__ == "__main__":

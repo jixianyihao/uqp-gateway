@@ -62,6 +62,7 @@ public final class EngineeringRoutes
         app.get("/ws/api/v1/ingestion/pipelines", this::listIngestionPipelines);
         app.post("/ws/api/v1/ingestion/pipelines", this::createIngestionPipeline);
         app.post("/ws/api/v1/ingestion/pipelines/{id}/probe", this::probeIngestionPipeline);
+        app.post("/ws/api/v1/ingestion/pipelines/{id}/trigger", this::triggerIngestionPipeline);
         app.delete("/ws/api/v1/ingestion/pipelines/{id}", this::deleteIngestionPipeline);
     }
 
@@ -163,13 +164,13 @@ public final class EngineeringRoutes
     private void listPrepFlows(Context ctx)
     {
         AuthenticatedUser u = requireUser(auth, ctx);
-        ctx.json(Map.of("flows", store.listPrepFlows(u.tenant())));
+        ctx.json(Map.of("flows", store.listPrepFlows(u)));
     }
 
     private void getPrepFlow(Context ctx)
     {
         AuthenticatedUser u = requireUser(auth, ctx);
-        ctx.json(store.getPrepFlow(u.tenant(), ctx.pathParam("id")));
+        ctx.json(store.requirePrepFlow(u, ctx.pathParam("id"), "VIEWER"));
     }
 
     private void createPrepFlow(Context ctx)
@@ -189,10 +190,11 @@ public final class EngineeringRoutes
     private void updatePrepFlow(Context ctx)
     {
         AuthenticatedUser u = requireUser(auth, ctx);
+        String id = ctx.pathParam("id");
+        Map<String, Object> existing = store.requirePrepFlow(u, id, "EDITOR");
         JsonNode body = parseBody(ctx);
         String compiled = null;
         if (body.has("steps") || body.has("sourceTable")) {
-            Map<String, Object> existing = store.getPrepFlow(u.tenant(), ctx.pathParam("id"));
             String eng = body.has("sourceEngine") ? body.path("sourceEngine").asText("TRINO") : String.valueOf(existing.get("sourceEngine"));
             String cat = body.has("sourceCatalog") ? body.path("sourceCatalog").asText("") : String.valueOf(existing.get("sourceCatalog"));
             String sch = body.has("sourceSchema") ? body.path("sourceSchema").asText("") : String.valueOf(existing.get("sourceSchema"));
@@ -202,13 +204,13 @@ public final class EngineeringRoutes
                 compiled = PrepSqlCompiler.compile(eng, cat, sch, tbl, steps);
             }
         }
-        ctx.json(store.updatePrepFlow(u.tenant(), ctx.pathParam("id"), body, compiled));
+        ctx.json(store.updatePrepFlow(u, id, body, compiled));
     }
 
     private void deletePrepFlow(Context ctx)
     {
         AuthenticatedUser u = requireUser(auth, ctx);
-        store.deletePrepFlow(u.tenant(), ctx.pathParam("id"));
+        store.deletePrepFlow(u, ctx.pathParam("id"));
         ctx.status(204);
     }
 
@@ -247,6 +249,12 @@ public final class EngineeringRoutes
     {
         AuthenticatedUser u = requireUser(auth, ctx);
         ctx.json(service.probeIngestionPipeline(u, clientIp(ctx), ctx.pathParam("id")));
+    }
+
+    private void triggerIngestionPipeline(Context ctx)
+    {
+        AuthenticatedUser u = requireUser(auth, ctx);
+        ctx.json(service.triggerApprovedPipeline(u, clientIp(ctx), ctx.pathParam("id")));
     }
 
     private void deleteIngestionPipeline(Context ctx)

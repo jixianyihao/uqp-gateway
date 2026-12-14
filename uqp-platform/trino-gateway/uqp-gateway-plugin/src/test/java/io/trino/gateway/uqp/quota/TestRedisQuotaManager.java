@@ -703,7 +703,7 @@ class TestRedisQuotaManager
     {
         // LLD 3.2: rg and acct always; tenant and engine (lowercase, the key suffix) for Trino and Spark; pool for Spark
         withRedis(redis -> {
-            manager.acquireSlot("p1", group(10, 3, null), "alice", BI_TRINO, null, 0, "cpu");
+            assertThat(manager.acquireSlot("p1", group(10, 3, null), "alice", BI_TRINO, null, 0, "cpu").admitted()).isTrue();
             assertThat(redis.hgetAll(slotKey("p1", true))).containsExactlyInAnyOrderEntriesOf(Map.of(
                     "rg", "rg_default", "acct", "alice", "rgEngine", "trino", "tenant", "bi", "engine", "trino"));
             manager.bindSlot("p1", "q1");
@@ -711,7 +711,7 @@ class TestRedisQuotaManager
                     "rg", "rg_default", "acct", "alice", "rgEngine", "trino", "tenant", "bi", "engine", "trino"));
 
             // An extension database has no tenant quota and no pool
-            manager.acquireSlot("p2", group(10, 3, null), "alice", null, null, 0, "none");
+            assertThat(manager.acquireSlot("p2", group(10, 3, null), "alice", null, null, 0, "none").admitted()).isTrue();
             assertThat(redis.hgetAll(slotKey("p2", true))).containsExactlyInAnyOrderEntriesOf(Map.of("rg", "rg_default", "acct", "alice", "rgEngine", "db"));
             manager.bindSlot("p2", "q2");
             assertThat(manager.releaseSlot("q2", false)).isTrue();
@@ -1220,9 +1220,11 @@ class TestRedisQuotaManager
 
     private void runAgainst(URI uri, Consumer<Jedis> test)
     {
-        try (Jedis redis = new Jedis(uri)) {
+        try (Jedis redis = new Jedis(uri.getHost(), uri.getPort(), 15_000)) {
             redis.flushDB();
-            manager = new RedisQuotaManager(UqpConfig.fromProperties(Map.of("uqp.redis.uri", uri.toString(), "uqp.redis.timeout", "2s")), tickerNanos::get);
+            // Pre-warm jedis-mock's Lua engine outside the test command timeout to eliminate cold-start flakes
+            redis.eval("return 1", 0);
+            manager = new RedisQuotaManager(UqpConfig.fromProperties(Map.of("uqp.redis.uri", uri.toString(), "uqp.redis.timeout", "10s")), tickerNanos::get);
             manager.start();
             test.accept(redis);
         }

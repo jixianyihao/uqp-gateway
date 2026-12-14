@@ -78,4 +78,16 @@ class WorkspaceSecurityAndBridgeTest
             bridge.shutdown();
         }
     }
+
+    @Test
+    void stripTrailingSemicolonPreservesMultiStatementDetection()
+    {
+        assertEquals("SELECT * FROM tpch.tiny.region LIMIT 100",
+                TrinoStatementBridge.stripTrailingSemicolon("  SELECT * FROM tpch.tiny.region LIMIT 100;  \n"));
+        assertEquals("SHOW SCHEMAS FROM \"mysql\"",
+                TrinoStatementBridge.stripTrailingSemicolon("SHOW SCHEMAS FROM \"mysql\";"));
+        assertEquals("SELECT 1; DROP TABLE x",
+                TrinoStatementBridge.stripTrailingSemicolon("SELECT 1; DROP TABLE x;"));
+        assertEquals("", TrinoStatementBridge.stripTrailingSemicolon("  ;  "));
+    }
 }

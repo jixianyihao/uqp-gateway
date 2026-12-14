@@ -134,7 +134,13 @@ class WorkspaceProductionHelmTest(unittest.TestCase):
             {"ws-tls-secret", "ws-session-secret", "ws-token-crypto-secret", "ws-console-token"},
         )
         token_mount = next(m for m in container["volumeMounts"] if m["name"] == "console-token")
-        self.assertEqual(token_mount["subPath"], "workspace")
+        self.assertEqual(token_mount["mountPath"], "/etc/uqp/console-token")
+        self.assertNotIn("subPath", token_mount)
+        token_vol = next(v for v in pod["volumes"] if v["name"] == "console-token")
+        self.assertEqual(token_vol["secret"]["items"], [{"key": "workspace", "path": "workspace"}])
+        np = objs[("NetworkPolicy", "uqp-workspace")]
+        self.assertEqual(np["spec"]["policyTypes"], ["Ingress", "Egress"])
+        self.assertTrue(any(p["port"] == 53 for r in np["spec"]["egress"] for p in r["ports"]))
 
     def test_cli_queries_are_opt_in_and_independent_of_token_login(self):
         for cli_enabled in (None, False, True):
@@ -168,6 +174,13 @@ class WorkspaceProductionHelmTest(unittest.TestCase):
             ("session", "secretName", "uqp-console-sign-private"),
             ("database", "secretName", "uqp-console-trino-rg"),
             ("console", "tokenSecretName", "uqp-internal-tokens"),
+            ("session", "secretName", "uqp-forward-sign-private"),
+            ("redis", "secretName", "uqp-redis-secret"),
+            ("tls", "secretName", "uqp-gateway-tls"),
+            ("tls", "secretName", "uqp-console-tls"),
+            ("tokenCrypto", "secretName", "uqp-kafka-gateway"),
+            ("tokenCrypto", "secretName", "uqp-kafka-meter"),
+            ("tokenCrypto", "secretName", "uqp-trino-secret"),
         ]
         for section, key, secret_name in forbidden_cases:
             vals = base_values()
@@ -193,15 +206,49 @@ class WorkspaceProductionHelmTest(unittest.TestCase):
         self.assertEqual(env["UQP_AUTHZ_URL"]["value"], vals["authz"]["url"])
         self.assertEqual(env["UQP_SPARK_CATALOG_PERMISSIONS"]["value"], vals["sparkConnect"]["catalogPermissions"])
         self.assertEqual(env["UQP_RESULT_CACHE_TTL_SEC"]["value"], "0")
+        # Omitted query.resultCacheTtlSec must default to "60" and never render "<nil>".
+        vals_default = base_values()
+        vals_default["query"] = {"previewMaxRows": 1000}
+        c_def, = self.render(vals_default)[("Deployment", "uqp-workspace")]["spec"]["template"]["spec"]["containers"]
+        env_def = {e["name"]: e for e in c_def["env"]}
+        self.assertEqual(env_def["UQP_RESULT_CACHE_TTL_SEC"]["value"], "60")
+        # Spark Connect without authz.url must be rejected.
+        bad_spark = base_values()
+        bad_spark["sparkConnect"] = {"url": "sc://spark-connect.uqp-etl.svc:15002"}
+        self.helm("template", "uqp-workspace", CHART, "--namespace", "uqp-workspace", "-f", self.write_values(bad_spark), ok=False)
 
     def test_wires_airflow_jupyter_spark_oidc_s3_spill_and_security_controls(self):
         vals = base_values()
-        vals["sparkConnect"] = {"url": "sc://spark-connect.uqp-etl.svc:15002", "tokenSecretName": "ws-spark-token", "maxConcurrency": 8}
+        vals["authz"] = {"url": "https://authz.corp.local"}
+        vals["sparkConnect"] = {
+            "url": "sc://spark-connect.uqp-etl.svc:15002",
+            "tokenSecretName": "ws-spark-token",
+            "maxConcurrency": 8,
+            "arrowMemoryMb": 256,
+        }
         vals["airflow"] = {"url": "https://airflow.uqp-etl.svc:8080", "authSecretName": "ws-airflow-auth", "defaultDagId": "uqp_workspace_runner", "publicUrl": "https://airflow.corp.local"}
-        vals["jupyter"] = {"url": "https://jupyterhub.uqp-ws.svc:8888", "tokenSecretName": "ws-jupyter-token", "publicUrl": "https://jupyter.corp.local"}
-        vals["spill"] = {"mode": "s3", "s3Endpoint": "https://s3.corp.local", "s3Bucket": "uqp-ws-spills", "s3SecretName": "ws-s3-creds"}
-        vals["sso"]["oidc"] = {"enabled": True, "issuerUrl": "https://idp.corp.local", "clientId": "uqp-ws", "clientSecretName": "ws-oidc-secret", "redirectUri": "https://workspace.corp.local/auth/oidc/callback"}
-        vals["security"] = {"csrfEnforceOrigin": True, "loginRateLimitPerMin": 20, "outboundAllowlist": ".corp.local"}
+        vals["jupyter"] = {"mode": "hub", "url": "https://jupyterhub.uqp-ws.svc:8888", "tokenSecretName": "ws-jupyter-token", "publicUrl": "https://jupyter.corp.local"}
+        vals["spill"] = {
+            "mode": "s3",
+            "s3Endpoint": "https://s3.corp.local",
+            "s3Bucket": "uqp-ws-spills",
+            "s3Region": "ap-east-1",
+            "s3Prefix": "prod-spills/",
+            "s3SecretName": "ws-s3-creds",
+        }
+        vals["sso"]["oidc"] = {
+            "enabled": True,
+            "issuerUrl": "https://idp.corp.local",
+            "authorizeUrl": "https://idp.corp.local/oauth2/authorize",
+            "tokenUrl": "https://idp.corp.local/oauth2/token",
+            "userinfoUrl": "https://idp.corp.local/oauth2/userinfo",
+            "scopes": "openid profile email groups",
+            "clientId": "uqp-ws",
+            "clientSecretName": "ws-oidc-secret",
+            "redirectUri": "https://workspace.corp.local/ws/api/v1/auth/oidc/callback",
+        }
+        vals["security"] = {"csrfEnforceOrigin": True, "trustProxyHeaders": True, "loginRateLimitPerMin": 20, "outboundAllowlist": ".corp.local"}
+        vals["monitoring"] = {"podMonitor": {"enabled": True}, "prometheusRule": {"enabled": False}}
 
         self.helm("lint", CHART, "--strict", "--namespace", "uqp-workspace", "-f", self.write_values(vals))
         objs = self.render(vals)
@@ -209,12 +256,128 @@ class WorkspaceProductionHelmTest(unittest.TestCase):
         env = {e["name"]: e for e in container["env"]}
         self.assertEqual(env["UQP_AIRFLOW_URL"]["value"], "https://airflow.uqp-etl.svc:8080")
         self.assertNotIn("UQP_AIRFLOW_DEMO_CALLBACK_URL", env)
+        self.assertEqual(env["UQP_JUPYTER_MODE"]["value"], "hub")
         self.assertEqual(env["UQP_JUPYTER_URL"]["value"], "https://jupyterhub.uqp-ws.svc:8888")
         self.assertEqual(env["UQP_SPARK_CONNECT_URL"]["value"], "sc://spark-connect.uqp-etl.svc:15002")
+        self.assertEqual(env["UQP_SPARK_CONNECT_MAX_CONCURRENCY"]["value"], "8")
+        self.assertEqual(env["UQP_ARROW_MEMORY_MB"]["value"], "256")
+        self.assertNotIn("UQP_SPARK_MAX_CONCURRENCY", env)
+        self.assertNotIn("UQP_SPARK_ARROW_MEMORY_MB", env)
         self.assertEqual(env["UQP_SPILL_MODE"]["value"], "s3")
-        self.assertEqual(env["UQP_OIDC_ENABLED"]["value"], "true")
+        self.assertEqual(env["UQP_SPILL_S3_REGION"]["value"], "ap-east-1")
+        self.assertEqual(env["UQP_SPILL_S3_PREFIX"]["value"], "prod-spills/")
+        self.assertNotIn("UQP_OIDC_ENABLED", env)
+        self.assertEqual(env["UQP_OIDC_AUTHORIZE_URL"]["value"], "https://idp.corp.local/oauth2/authorize")
+        self.assertEqual(env["UQP_OIDC_TOKEN_URL"]["value"], "https://idp.corp.local/oauth2/token")
+        self.assertEqual(env["UQP_OIDC_USERINFO_URL"]["value"], "https://idp.corp.local/oauth2/userinfo")
+        self.assertEqual(env["UQP_OIDC_SCOPES"]["value"], "openid profile email groups")
         self.assertEqual(env["UQP_CSRF_ENFORCE_ORIGIN"]["value"], "true")
+        self.assertEqual(env["UQP_TRUST_PROXY_HEADERS"]["value"], "true")
         self.assertEqual(env["UQP_OUTBOUND_ALLOWLIST"]["value"], ".corp.local")
+        pm = objs[("PodMonitor", "uqp-workspace")]
+        self.assertIs(pm["spec"]["podMetricsEndpoints"][0]["tlsConfig"]["insecureSkipVerify"], False)
+        # OIDC enabled without clientId must be rejected.
+        bad_oidc = base_values()
+        bad_oidc["sso"]["oidc"] = {"enabled": True, "issuerUrl": "https://idp.corp.local"}
+        self.helm("template", "uqp-workspace", CHART, "--namespace", "uqp-workspace", "-f", self.write_values(bad_oidc), ok=False)
+
+    def test_git_release_only_adds_config_and_airflow_token_refs_when_enabled(self):
+        refs = {
+            "UQP_GIT_RELEASE_CONFIG": "config-json",
+            "UQP_AIRFLOW3_TOKEN": "airflow-token",
+        }
+        for legacy in (False, True):
+            with self.subTest(legacy=legacy):
+                vals = base_values()
+                if legacy:
+                    vals["airflow"] = {"url": "https://airflow.corp.local", "authSecretName": "ws-airflow-auth"}
+                baseline = self.render(vals)
+                dep = baseline[("Deployment", "uqp-workspace")]
+                container, = dep["spec"]["template"]["spec"]["containers"]
+                self.assertTrue(refs.keys().isdisjoint(e["name"] for e in container["env"]))
+                vals["gitRelease"] = {"enabled": False, "secretName": "ws-git-release"}
+                self.assertEqual(self.render(vals), baseline)
+
+                vals["gitRelease"]["enabled"] = True
+                self.helm("lint", CHART, "--strict", "--namespace", "uqp-workspace", "-f", self.write_values(vals))
+                enabled = self.render(vals)
+                dep = enabled[("Deployment", "uqp-workspace")]
+                container, = dep["spec"]["template"]["spec"]["containers"]
+                self.assertCountEqual(
+                    [e for e in container["env"] if e["name"] in refs],
+                    [{"name": name, "valueFrom": {"secretKeyRef": {"name": "ws-git-release", "key": key}}}
+                     for name, key in refs.items()],
+                )
+                # No other changes, including legacy Airflow, Console, volumes or network policies.
+                container["env"] = [e for e in container["env"] if e["name"] not in refs]
+                self.assertEqual(enabled, baseline)
+
+    def assert_git_release_rejected(self, vals, cases):
+        chart_without_schema = shutil.copytree(
+            CHART, self.tmp / "chart", ignore=shutil.ignore_patterns("values.schema.json")
+        )
+        for chart in (CHART, chart_without_schema):
+            args = ("template", "uqp-workspace", chart, "--namespace", "uqp-workspace", "-f")
+            vals["gitRelease"] = {"enabled": True, "secretName": "ws-git-release"}
+            self.helm(*args, self.write_values(vals))
+            for case in cases:
+                with self.subTest(git_release=case, chart=chart):
+                    vals["gitRelease"] = case
+                    self.helm(*args, self.write_values(vals), ok=False)
+
+    def test_git_release_requires_a_dedicated_secret_even_without_schema_validation(self):
+        vals = base_values()
+        vals["airflow"] = {"url": "https://airflow.corp.local", "authSecretName": "ws-airflow-auth"}
+        vals["imagePullSecrets"] = ["ws-registry-pull"]
+        vals["ingress"] = {"tls": [{"secretName": "ws-ingress-tls"}]}
+        bad_names = ("", " ", "uqp-internal-tokens", "ws-console-token", "ws-pg-secret",
+                     "ws-airflow-auth", "ws-registry-pull", "ws-ingress-tls")
+        cases = [{"enabled": True}] + [{"enabled": True, "secretName": name} for name in bad_names]
+        self.assert_git_release_rejected(vals, cases)
+
+    def test_git_release_rejects_inline_config_airflow_token_and_non_boolean_enablement(self):
+        enabled = {"enabled": True, "secretName": "ws-git-release"}
+        cases = [{**enabled, field: "true"} for field in ("config", "airflowToken", "enabled")]
+        self.assert_git_release_rejected(base_values(), cases)
+
+    def test_governance_defaults_and_oa_webhook_secret_isolation(self):
+        # Defaults must be strict fail-safe even when governance block is omitted.
+        vals = base_values()
+        c_def, = self.render(vals)[("Deployment", "uqp-workspace")]["spec"]["template"]["spec"]["containers"]
+        env_def = {e["name"]: e for e in c_def["env"]}
+        self.assertEqual(env_def["UQP_GOVERNANCE_REQUIRE_DDL_APPROVAL"]["value"], "true")
+        self.assertEqual(env_def["UQP_GOVERNANCE_REQUIRE_ETL_APPROVAL"]["value"], "true")
+        self.assertEqual(env_def["UQP_GOVERNANCE_EXPORT_FREE_ROWS"]["value"], "1000")
+        self.assertEqual(env_def["UQP_GOVERNANCE_ENFORCE_SOD"]["value"], "true")
+        self.assertEqual(env_def["UQP_GOVERNANCE_APPROVAL_TTL_HOURS"]["value"], "24")
+        self.assertEqual(env_def["UQP_GOVERNANCE_SANDBOX_SCHEMAS"]["value"], "sandbox,tmp,temp,dev")
+
+        # Custom overrides including exportFreeRowLimit=0 and isolated OA webhook secret.
+        vals["governance"] = {
+            "requireDdlApproval": True,
+            "requireEtlApproval": True,
+            "exportFreeRowLimit": 0,
+            "enforceSoD": True,
+            "approvalTtlHours": 12,
+            "sandboxSchemas": "sandbox,dev",
+            "oaWebhookUrl": "https://oa.corp.local/hooks/uqp",
+            "oaWebhookSecretName": "ws-oa-webhook-secret",
+        }
+        self.helm("lint", CHART, "--strict", "--namespace", "uqp-workspace", "-f", self.write_values(vals))
+        c_custom, = self.render(vals)[("Deployment", "uqp-workspace")]["spec"]["template"]["spec"]["containers"]
+        env_custom = {e["name"]: e for e in c_custom["env"]}
+        self.assertEqual(env_custom["UQP_GOVERNANCE_EXPORT_FREE_ROWS"]["value"], "0")
+        self.assertEqual(env_custom["UQP_GOVERNANCE_APPROVAL_TTL_HOURS"]["value"], "12")
+        self.assertEqual(env_custom["UQP_GOVERNANCE_OA_WEBHOOK_URL"]["value"], "https://oa.corp.local/hooks/uqp")
+        self.assertEqual(
+            env_custom["UQP_GOVERNANCE_OA_WEBHOOK_SECRET"]["valueFrom"]["secretKeyRef"],
+            {"name": "ws-oa-webhook-secret", "key": "webhook-secret"},
+        )
+
+        # Core secret reuse for OA webhook must be rejected.
+        bad_oa = base_values()
+        bad_oa["governance"] = {"oaWebhookSecretName": "uqp-internal-tokens"}
+        self.helm("template", "uqp-workspace", CHART, "--namespace", "uqp-workspace", "-f", self.write_values(bad_oa), ok=False)
 
 
 if __name__ == "__main__":

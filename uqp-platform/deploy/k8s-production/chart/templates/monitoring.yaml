@@ -57,7 +57,7 @@ spec:
       {{- $consoleTls := $podMonitor.consoleTls | default dict }}
       {{- $caMap := $consoleTls.caConfigMap | default "" }}
       {{- $caKey := $consoleTls.caConfigMapKey | default "ca.crt" }}
-      {{- $insecure := not $caMap }}
+      {{- $insecure := false }}
       {{- if hasKey $consoleTls "insecureSkipVerify" }}
         {{- $insecure = $consoleTls.insecureSkipVerify }}
       {{- end }}

@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { getWorkspaceBackend } from '../api/backend';
 import { Button, EmptyState, IconButton, toast } from '../components';
 import { downloadText, toCsv, toJson, toTsv } from '../lib/format';
 import { useAppStore } from '../store/appStore';
@@ -150,6 +151,43 @@ export const SqlEditorPage: React.FC = () => {
       const result = latest?.run.results[latest.run.activeResult];
       if (!result) {
         toast.error('没有可下载的结果', latest?.run.error?.message ?? '本次查询未返回结果集。');
+        return;
+      }
+      const backend = getWorkspaceBackend();
+      if (backend.mode === 'http' && result.executionId && backend.downloadUrl) {
+        try {
+          const resp = await fetch(backend.downloadUrl(result.executionId, format), { credentials: 'same-origin' });
+          if (!resp.ok) {
+            const text = await resp.text();
+            let parsed: Record<string, unknown> = {};
+            try {
+              parsed = JSON.parse(text) as Record<string, unknown>;
+            } catch {
+              // ignore non-JSON
+            }
+            if (resp.status === 403 && parsed.code === 'EXPORT_APPROVAL_REQUIRED') {
+              toast.warning(
+                '数据出湖超过免审批行数阈值',
+                `共 ${parsed.rowCount ?? result.rowCount} 行（免批阈值 ${parsed.exportFreeRowLimit ?? 1000} 行），请在下方结果栏点击「导出」提交出湖审批。`,
+              );
+              return;
+            }
+            toast.error('导出被拦截', String(parsed.message ?? `HTTP ${resp.status}`));
+            return;
+          }
+          const blob = await resp.blob();
+          const objUrl = URL.createObjectURL(blob);
+          const link = document.createElement('a');
+          link.href = objUrl;
+          link.download = `uqp-${result.executionId}.${format}`;
+          document.body.appendChild(link);
+          link.click();
+          link.remove();
+          URL.revokeObjectURL(objUrl);
+          toast.success('已完成服务端审计导出', `uqp-${result.executionId}.${format} · 共 ${result.rowCount} 行`);
+        } catch (err) {
+          toast.error('导出失败', err instanceof Error ? err.message : '网络请求异常');
+        }
         return;
       }
       const names = result.columns.map((column) => column.name);

@@ -28,6 +28,12 @@ import io.uqp.workspace.domain.engineering.EngineeringRoutes;
 import io.uqp.workspace.domain.engineering.EngineeringService;
 import io.uqp.workspace.domain.engineering.EngineeringStore;
 import io.uqp.workspace.domain.engineering.SparkEtlClient;
+import io.uqp.workspace.domain.governance.ApprovalService;
+import io.uqp.workspace.domain.governance.ApprovalStore;
+import io.uqp.workspace.domain.governance.GitReleaseService;
+import io.uqp.workspace.domain.governance.GitReviewAdapter;
+import io.uqp.workspace.domain.governance.GovernanceRoutes;
+import io.uqp.workspace.domain.governance.PrincipalStore;
 import io.uqp.workspace.domain.hub.HubRoutes;
 import io.uqp.workspace.domain.hub.HubService;
 import io.uqp.workspace.domain.hub.HubStore;
@@ -114,23 +120,20 @@ public final class WorkspaceApp
                 : null;
 
         HttpClient tlsHttp = TlsHttpClients.withPlatformCa(config.caCertFile(), Duration.ofSeconds(5));
-        HttpClient plainHttp = HttpClient.newBuilder()
-                .connectTimeout(Duration.ofSeconds(3))
-                .followRedirects(HttpClient.Redirect.NEVER)
-                .build();
 
         AtomicReference<TrinoStatementBridge> bridgeRef = new AtomicReference<>();
         WorkspaceMetrics metrics = new WorkspaceMetrics(ds, () -> bridgeRef.get() == null ? 0 : bridgeRef.get().activeSessionCount());
-        SpillStorage spillStorage = SpillStorage.create(config.spill(), redis, plainHttp);
+        SpillStorage spillStorage = SpillStorage.create(config.spill(), redis, tlsHttp);
         ResourceAclService aclService = new ResourceAclService(jdbi);
 
         ConsoleInternalClient consoleClient = new ConsoleInternalClient(config.consoleUrl(), config.consoleWorkspaceTokenFile(), tlsHttp);
         WorkspaceAuth auth = new WorkspaceAuth(
                 sessionKey, tokenCryptoKey, redis, consoleClient,
-                config.ssoIntrospectUrl(), config.ssoAudience(), plainHttp, Clock.systemUTC());
-        OidcAuthService oidcAuth = new OidcAuthService(config.oidc(), auth, redis, plainHttp);
+                config.ssoIntrospectUrl(), config.ssoAudience(), tlsHttp, Clock.systemUTC());
+        OidcAuthService oidcAuth = new OidcAuthService(config.oidc(), auth, redis, tlsHttp);
         SecurityGuards securityGuards = new SecurityGuards(
-                config.security().csrfEnforceOrigin(), config.security().loginRateLimitPerMin(), redis, metrics);
+                config.security().csrfEnforceOrigin(), config.security().loginRateLimitPerMin(),
+                config.security().trustProxyHeaders(), redis, metrics);
         WorkspaceStore workspaceStore = new WorkspaceStore(jdbi);
         TrinoStatementBridge bridge = new TrinoStatementBridge(
                 config.gatewayAnalyticUrl(), config.allowedDedicatedGatewayHosts(), tlsHttp,
@@ -142,26 +145,44 @@ public final class WorkspaceApp
                 : null;
 
         /* ---- Real Execution Backends: Apache Airflow, JupyterLab/Hub, Direct Spark Connect ETL ---- */
-        AirflowClient airflowClient = new AirflowClient(config.airflow(), plainHttp);
-        JupyterInstanceClient jupyterClient = new JupyterInstanceClient(config.jupyter(), plainHttp);
-        SparkEtlClient sparkEtlClient = new SparkEtlClient(config.sparkConnect(), config.authzUrl(), redis, plainHttp);
+        AirflowClient airflowClient = new AirflowClient(config.airflow(), tlsHttp);
+        JupyterInstanceClient jupyterClient = new JupyterInstanceClient(config.jupyter(), tlsHttp);
+        SparkEtlClient sparkEtlClient = new SparkEtlClient(config.sparkConnect(), config.authzUrl(), redis, tlsHttp, config.caCertFile());
         RetentionCleaner retentionCleaner = new RetentionCleaner(
                 jdbi, config.queryOps().retentionDays(), config.queryOps().auditRetentionDays());
         retentionCleaner.start();
 
-        /* ---- Assemble 5 Bounded Contexts (strict DAG, zero circular deps) ---- */
+        /* ---- Assemble 6 Bounded Contexts (strict DAG, zero circular deps) ---- */
         AnalyticsStore analyticsStore = new AnalyticsStore(jdbi);
         EngineeringStore engineeringStore = new EngineeringStore(jdbi);
         AiStore aiStore = new AiStore(jdbi);
         MlStore mlStore = new MlStore(jdbi);
         HubStore hubStore = new HubStore(jdbi);
+        PrincipalStore principalStore = new PrincipalStore(jdbi);
+        ApprovalStore approvalStore = new ApprovalStore(jdbi);
 
         String demoCallbackUrl = System.getenv("UQP_AIRFLOW_DEMO_CALLBACK_URL");
-        AiGatewayService aiService = new AiGatewayService(aiStore, auth, bridge, plainHttp, analyticsStore::listAlerts);
-        AnalyticsService analyticsService = new AnalyticsService(analyticsStore, workspaceStore, auth, bridge, aiService, plainHttp);
+        String defaultOidcIssuer = (config.oidc().issuerUrl() == null || config.oidc().issuerUrl().isBlank())
+                ? "corp-oidc" : config.oidc().issuerUrl();
+        AiGatewayService aiService = new AiGatewayService(aiStore, auth, bridge, tlsHttp, analyticsStore::listAlerts);
+        AnalyticsService analyticsService = new AnalyticsService(analyticsStore, workspaceStore, auth, bridge, aiService, tlsHttp);
         EngineeringService engineeringService = new EngineeringService(
                 engineeringStore, workspaceStore, auth, bridge, airflowClient, sparkEtlClient, metrics, demoCallbackUrl);
-        MlService mlService = new MlService(mlStore, auth, bridge, plainHttp);
+        ApprovalService approvalService = new ApprovalService(
+                principalStore, approvalStore, workspaceStore, engineeringStore, engineeringService,
+                auth, bridge, sparkEtlClient, tlsHttp, config.governance(), defaultOidcIssuer);
+        engineeringService.setGovernance(approvalService, principalStore);
+        String gitConfig = System.getenv("UQP_GIT_RELEASE_CONFIG");
+        if (gitConfig != null) {
+            var adapters = java.util.ServiceLoader.load(GitReviewAdapter.class).stream().toList();
+            if (adapters.size() > 1) throw new IllegalStateException("Configure exactly one GitReviewAdapter");
+            GitReviewAdapter adapter = adapters.isEmpty() ? null : adapters.getFirst().get();
+            approvalService.enableGitReleases(new GitReleaseService(jdbi, principalStore, approvalStore, engineeringStore,
+                    workspaceStore, tlsHttp, gitConfig, adapter, System.getenv("UQP_AIRFLOW3_TOKEN")));
+            if (adapter == null) log.warn("GitReviewAdapter not installed. Git submissions are disabled.");
+        }
+        GitReleaseService gitReleases = approvalService.gitReleases();
+        MlService mlService = new MlService(mlStore, auth, bridge, tlsHttp);
         HubService hubService = new HubService(hubStore, workspaceStore, analyticsStore, engineeringStore, aiStore, mlStore, auth, bridge, consoleClient);
 
         List<Consumer<JavalinDefaultRoutingApi>> domainRoutes = new ArrayList<>(List.of(
@@ -169,14 +190,15 @@ public final class WorkspaceApp
                 new EngineeringRoutes(auth, engineeringStore, engineeringService)::register,
                 new AiRoutes(auth, aiStore, aiService)::register,
                 new MlRoutes(auth, mlStore, mlService)::register,
-                new HubRoutes(auth, hubStore, hubService)::register));
+                new HubRoutes(auth, hubStore, hubService)::register,
+                new GovernanceRoutes(auth, principalStore, approvalStore, approvalService, consoleClient, defaultOidcIssuer)::register));
         if (config.security().cliQueriesEnabled()) {
             domainRoutes.add(new CliQueryRoutes(workspaceStore, bridge, consoleClient)::register);
         }
 
         WorkspaceRoutes.RuntimeInfo runtimeInfo = new WorkspaceRoutes.RuntimeInfo(
                 config.podName(),
-                airflowClient.isEnabled(),
+                airflowClient.isEnabled() || (gitReleases != null && gitReleases.connected()),
                 config.airflow().publicUrl(),
                 jupyterClient.isEnabled(),
                 config.jupyter().publicUrl(),
@@ -188,12 +210,15 @@ public final class WorkspaceApp
                 auth, workspaceStore, bridge, consoleClient, consoleProxy, jdbi, redis,
                 config.gatewayPublicUrl(), config.consolePublicUrl(), domainRoutes,
                 oidcAuth, securityGuards, aclService, metrics, runtimeInfo,
+                principalStore, approvalService, defaultOidcIssuer,
                 https(config.tlsCertFile(), config.tlsKeyFile(), config.port()));
         server.start();
+        if (gitReleases != null && gitReleases.connected()) gitReleases.start();
         log.info("uqp-workspace listening on HTTPS port {} (pod={})", config.port(), config.podName());
 
         Runtime.getRuntime().addShutdownHook(new Thread(() -> {
             server.stop();
+            if (gitReleases != null) gitReleases.close();
             retentionCleaner.close();
             sparkEtlClient.close();
             bridge.shutdown();
@@ -253,6 +278,34 @@ public final class WorkspaceApp
             WorkspaceRoutes.RuntimeInfo runtimeInfo,
             Consumer<JavalinConfig> more)
     {
+        return createServer(
+                auth, store, bridge, consoleClient, consoleProxy, jdbi, redis,
+                gatewayPublicUrl, consolePublicUrl, domainRouteRegistrars,
+                oidcAuth, securityGuards, aclService, metrics, runtimeInfo,
+                null, null, "corp-oidc", more);
+    }
+
+    public static Javalin createServer(
+            WorkspaceAuth auth,
+            WorkspaceStore store,
+            TrinoStatementBridge bridge,
+            ConsoleInternalClient consoleClient,
+            ConsoleApiProxy consoleProxy,
+            Jdbi jdbi,
+            UnifiedJedis redis,
+            String gatewayPublicUrl,
+            String consolePublicUrl,
+            List<Consumer<JavalinDefaultRoutingApi>> domainRouteRegistrars,
+            OidcAuthService oidcAuth,
+            SecurityGuards securityGuards,
+            ResourceAclService aclService,
+            WorkspaceMetrics metrics,
+            WorkspaceRoutes.RuntimeInfo runtimeInfo,
+            PrincipalStore principalStore,
+            ApprovalService approvalService,
+            String defaultOidcIssuer,
+            Consumer<JavalinConfig> more)
+    {
         WorkspaceMetrics effectiveMetrics = metrics != null
                 ? metrics
                 : new WorkspaceMetrics(null, bridge == null ? () -> 0 : bridge::activeSessionCount);
@@ -262,7 +315,7 @@ public final class WorkspaceApp
             cfg.startup.showJavalinBanner = false;
             cfg.startup.showOldJavalinVersionWarning = false;
             cfg.jsonMapper(new JavalinJackson(WorkspaceJson.MAPPER, false));
-            cfg.http.maxRequestSize = 2L * 1024 * 1024;
+            cfg.http.maxRequestSize = 16L * 1024 * 1024;
             cfg.concurrency.useVirtualThreads = true;
             cfg.jetty.modifyServer(server -> server.setStopTimeout(2_000));
             cfg.bundledPlugins.enableGlobalHeaders(h -> h.xContentTypeOptionsNoSniff());
@@ -325,7 +378,7 @@ public final class WorkspaceApp
 
             new WorkspaceRoutes(
                     auth, store, bridge, consoleClient, gatewayPublicUrl, consolePublicUrl, consoleProxy != null,
-                    oidcAuth, securityGuards, aclService, info).register(routes);
+                    oidcAuth, securityGuards, aclService, info, principalStore, approvalService, defaultOidcIssuer).register(routes);
             if (domainRouteRegistrars != null) {
                 for (Consumer<JavalinDefaultRoutingApi> registrar : domainRouteRegistrars) {
                     registrar.accept(routes);

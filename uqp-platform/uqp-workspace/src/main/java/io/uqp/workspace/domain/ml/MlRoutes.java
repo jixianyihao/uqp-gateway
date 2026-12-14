@@ -58,12 +58,12 @@ public final class MlRoutes
         app.get("/ws/api/v1/serving/endpoints/{id}/logs", this::listServingLogs);
     }
 
-    private void listExperiments(Context ctx) { ctx.json(Map.of("experiments", store.listExperiments(requireUser(auth, ctx).tenant()))); }
+    private void listExperiments(Context ctx) { ctx.json(Map.of("experiments", store.listExperiments(requireUser(auth, ctx)))); }
     private void createExperiment(Context ctx) { AuthenticatedUser u = requireUser(auth, ctx); ctx.status(201).json(store.createExperiment(u.tenant(), u.account(), parseBody(ctx))); }
-    private void getExperiment(Context ctx) { ctx.json(store.getExperiment(requireUser(auth, ctx).tenant(), ctx.pathParam("id"))); }
-    private void updateExperiment(Context ctx) { ctx.json(store.updateExperiment(requireUser(auth, ctx).tenant(), ctx.pathParam("id"), parseBody(ctx))); }
-    private void deleteExperiment(Context ctx) { store.deleteExperiment(requireUser(auth, ctx).tenant(), ctx.pathParam("id")); ctx.status(204); }
-    private void logMlRun(Context ctx) { AuthenticatedUser u = requireUser(auth, ctx); ctx.status(201).json(store.logMlRun(u.tenant(), u.account(), ctx.pathParam("id"), parseBody(ctx))); }
+    private void getExperiment(Context ctx) { ctx.json(store.requireExperiment(requireUser(auth, ctx), ctx.pathParam("id"), "VIEWER")); }
+    private void updateExperiment(Context ctx) { ctx.json(store.updateExperiment(requireUser(auth, ctx), ctx.pathParam("id"), parseBody(ctx))); }
+    private void deleteExperiment(Context ctx) { store.deleteExperiment(requireUser(auth, ctx), ctx.pathParam("id")); ctx.status(204); }
+    private void logMlRun(Context ctx) { ctx.status(201).json(store.logMlRun(requireUser(auth, ctx), ctx.pathParam("id"), parseBody(ctx))); }
 
     private void listFeatures(Context ctx) { ctx.json(Map.of("features", store.listFeatureTables(requireUser(auth, ctx)))); }
     private void createFeature(Context ctx) { AuthenticatedUser u = requireUser(auth, ctx); ctx.status(201).json(store.createFeatureTable(u.tenant(), u.account(), parseBody(ctx))); }
@@ -72,15 +72,15 @@ public final class MlRoutes
     private void deleteFeature(Context ctx) { store.deleteFeatureTable(requireUser(auth, ctx), ctx.pathParam("id")); ctx.status(204); }
     private void profileFeature(Context ctx) { ctx.json(service.profileFeatureTable(requireUser(auth, ctx), clientIp(ctx), ctx.pathParam("id"))); }
 
-    private void listModels(Context ctx) { ctx.json(Map.of("models", store.listModels(requireUser(auth, ctx).tenant()))); }
+    private void listModels(Context ctx) { ctx.json(Map.of("models", store.listModels(requireUser(auth, ctx)))); }
     private void createModel(Context ctx) { AuthenticatedUser u = requireUser(auth, ctx); ctx.status(201).json(store.createModel(u.tenant(), u.account(), parseBody(ctx))); }
-    private void getModel(Context ctx) { ctx.json(store.getModel(requireUser(auth, ctx).tenant(), ctx.pathParam("id"))); }
-    private void updateModel(Context ctx) { ctx.json(store.updateModel(requireUser(auth, ctx).tenant(), ctx.pathParam("id"), parseBody(ctx))); }
-    private void deleteModel(Context ctx) { store.deleteModel(requireUser(auth, ctx).tenant(), ctx.pathParam("id")); ctx.status(204); }
-    private void addModelVersion(Context ctx) { AuthenticatedUser u = requireUser(auth, ctx); ctx.status(201).json(store.addModelVersion(u.tenant(), u.account(), ctx.pathParam("id"), parseBody(ctx))); }
-    private void transitionModelStage(Context ctx) { ctx.json(store.transitionModelVersionStage(requireUser(auth, ctx).tenant(), ctx.pathParam("id"), ctx.pathParam("vid"), parseBody(ctx).path("stage").asText(""))); }
+    private void getModel(Context ctx) { ctx.json(store.requireModel(requireUser(auth, ctx), ctx.pathParam("id"), "VIEWER")); }
+    private void updateModel(Context ctx) { ctx.json(store.updateModel(requireUser(auth, ctx), ctx.pathParam("id"), parseBody(ctx))); }
+    private void deleteModel(Context ctx) { store.deleteModel(requireUser(auth, ctx), ctx.pathParam("id")); ctx.status(204); }
+    private void addModelVersion(Context ctx) { ctx.status(201).json(store.addModelVersion(requireUser(auth, ctx), ctx.pathParam("id"), parseBody(ctx))); }
+    private void transitionModelStage(Context ctx) { ctx.json(store.transitionModelVersionStage(requireUser(auth, ctx), ctx.pathParam("id"), ctx.pathParam("vid"), parseBody(ctx).path("stage").asText(""))); }
 
-    private void listServingEndpoints(Context ctx) { ctx.json(Map.of("endpoints", store.listServingEndpoints(requireUser(auth, ctx).tenant()))); }
+    private void listServingEndpoints(Context ctx) { ctx.json(Map.of("endpoints", store.listServingEndpoints(requireUser(auth, ctx)))); }
     private void createServingEndpoint(Context ctx)
     {
         AuthenticatedUser u = requireUser(auth, ctx);
@@ -90,12 +90,12 @@ public final class MlRoutes
         String enc = authHdr.isEmpty() ? null : auth.encryptSecret(authHdr);
         ctx.status(201).json(store.createServingEndpoint(u.tenant(), u.account(), body, enc));
     }
-    private void deleteServingEndpoint(Context ctx) { store.deleteServingEndpoint(requireUser(auth, ctx).tenant(), ctx.pathParam("id")); ctx.status(204); }
+    private void deleteServingEndpoint(Context ctx) { store.deleteServingEndpoint(requireUser(auth, ctx), ctx.pathParam("id")); ctx.status(204); }
     private void invokeServingEndpoint(Context ctx)
     {
         AuthenticatedUser u = requireUser(auth, ctx);
         JsonNode body = parseBody(ctx);
         ctx.json(service.invokeServingEndpoint(u, ctx.pathParam("id"), body.has("payload") ? body.get("payload") : body));
     }
-    private void listServingLogs(Context ctx) { ctx.json(Map.of("logs", store.listServingLogs(requireUser(auth, ctx).tenant(), ctx.pathParam("id"), intParam(ctx, "limit", 50)))); }
+    private void listServingLogs(Context ctx) { ctx.json(Map.of("logs", store.listServingLogs(requireUser(auth, ctx), ctx.pathParam("id"), intParam(ctx, "limit", 50)))); }
 }

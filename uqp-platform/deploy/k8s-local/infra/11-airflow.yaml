@@ -45,10 +45,10 @@ data:
             schema = str(t.get("schema") or "")
             print(f"[UQP-Airflow] 执行子任务 [{idx}/{len(tasks)}] {t_name} (通道={t_engine}, 目录={catalog}.{schema})", flush=True)
             if t_engine == "SPARK":
-                ws_url = conf.get("workspaceUrl") or "https://uqp-workspace.uqp.svc.cluster.local:8443"
+                ws_url = conf.get("workspaceUrl") or os.environ.get("UQP_WORKSPACE_URL", "https://uqp-workspace.uqp.svc.cluster.local:8443")
                 cookie = conf.get("sessionCookie") or ""
                 if cookie and sql:
-                    ctx = ssl.create_default_context(cafile=ca_file) if os.path.isfile(ca_file) else ssl._create_unverified_context()
+                    ctx = ssl.create_default_context(cafile=ca_file) if os.path.isfile(ca_file) else ssl.create_default_context()
                     body = json.dumps({
                         "sql": sql,
                         "schema": schema or "default",
@@ -61,6 +61,7 @@ data:
                         headers={
                             "Content-Type": "application/json",
                             "Cookie": f"uqp_console_session={cookie}",
+                            "Origin": ws_url.rstrip("/"),
                         },
                         method="POST",
                     )
@@ -75,7 +76,7 @@ data:
                 # Keep the effective target identical to Workspace's manual job preflight.
                 bearer = conf.get("bearerToken") or ""
                 if bearer and sql:
-                    ctx = ssl.create_default_context(cafile=ca_file) if os.path.isfile(ca_file) else ssl._create_unverified_context()
+                    ctx = ssl.create_default_context(cafile=ca_file) if os.path.isfile(ca_file) else ssl.create_default_context()
                     req = urllib.request.Request(
                         f"{gateway_url}/v1/statement",
                         data=sql.encode("utf-8"),

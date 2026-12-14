@@ -114,6 +114,43 @@
         "interval": {"type": "string", "pattern": "^[0-9]+(ms|s|m|h)$"},
         "labels": {"type": "object", "additionalProperties": {"type": "string"}}
       }
+    },
+    "consoleOidc": {
+      "type": "object", "additionalProperties": false,
+      "properties": {
+        "enabled": {"type": "boolean"},
+        "issuerUrl": {"type": "string"},
+        "authorizeUrl": {"type": "string"},
+        "tokenUrl": {"type": "string"},
+        "userinfoUrl": {"type": "string"},
+        "scopes": {"type": "string"},
+        "clientId": {"type": "string"},
+        "clientSecretName": {"oneOf": [{"const": ""}, {"$ref": "#/definitions/resourceName"}]},
+        "redirectUri": {"type": "string"},
+        "allowTokenLogin": {"type": "boolean"}
+      },
+      "if": {"properties": {"enabled": {"const": true}}, "required": ["enabled"]},
+      "then": {
+        "required": ["clientId"],
+        "properties": {"clientId": {"minLength": 1}},
+        "anyOf": [
+          {"required": ["issuerUrl"], "properties": {"issuerUrl": {"pattern": "^https?://\\S+$"}}},
+          {
+            "required": ["authorizeUrl", "tokenUrl"],
+            "properties": {
+              "authorizeUrl": {"pattern": "^https?://\\S+$"},
+              "tokenUrl": {"pattern": "^https?://\\S+$"}
+            }
+          }
+        ]
+      }
+    },
+    "networkPolicyEgress": {
+      "type": "object", "additionalProperties": false,
+      "properties": {
+        "enabled": {"type": "boolean"},
+        "extraRules": {"type": "array", "items": {"type": "object"}}
+      }
     }
   },
   "definitions": {

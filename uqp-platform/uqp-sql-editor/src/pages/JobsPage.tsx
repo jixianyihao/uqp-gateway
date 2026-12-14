@@ -1,12 +1,18 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  etlReleasePayload,
   lakehouseApi,
+  validEtlDirectory,
   type AirflowStatus,
+  type EtlDestination,
+  type EtlRepositories,
   type JobAcl,
   type JobItem,
   type JobTaskDef,
+  type PrincipalItem,
   type SparkStatus,
 } from '../api/lakehouseApi';
+import { WorkspaceHttpError } from '../api/httpBackend';
 import {
   Button,
   EmptyState,
@@ -41,10 +47,12 @@ export const JobsPage: React.FC = () => {
   const setNavParam = useAppStore((s) => s.setNavParam);
   const navigate = useAppStore((s) => s.navigate);
   const tenantId = useAppStore((s) => s.tenantId);
+  const userAccount = useAppStore((s) => s.userAccount);
   const canManageProjects = useAppStore((s) => canManageJobProjects(s.userRole, s.tenantId, s.adminTenants));
   const defaultDs = useDefaultDatasource();
 
   const [jobs, setJobs] = useState<JobItem[]>([]);
+  const [servicePrincipals, setServicePrincipals] = useState<PrincipalItem[]>([]);
   const [afStatus, setAfStatus] = useState<AirflowStatus | null>(null);
   const [spStatus, setSpStatus] = useState<SparkStatus | null>(null);
   const [loading, setLoading] = useState(true);
@@ -54,8 +62,15 @@ export const JobsPage: React.FC = () => {
   const [runningId, setRunningId] = useState<string | null>(null);
   const [acl, setAcl] = useState<{ job: JobItem; initial: JobAcl } | null>(null);
   const [membersOpen, setMembersOpen] = useState(false);
+  const [releaseTarget, setReleaseTarget] = useState<JobItem | null>(null);
+  const [releaseConfig, setReleaseConfig] = useState<EtlRepositories | null>(null);
+  const [destination, setDestination] = useState<EtlDestination>({ repositoryId: '', directory: '' });
+  const [releaseSpId, setReleaseSpId] = useState('');
+  const [releaseReason, setReleaseReason] = useState('');
+  const [releaseBusy, setReleaseBusy] = useState(false);
   const request = useRef(0);
   const opening = useRef(0);
+  const releaseRequest = useRef(0);
 
   const [modalOpen, setModalOpen] = useState(false);
   const [editingId, setEditingId] = useState<string | null>(null);
@@ -72,15 +87,17 @@ export const JobsPage: React.FC = () => {
     const ticket = ++request.current;
     setLoading(true);
     try {
-      const [list, af, sp] = await Promise.all([
+      const [list, af, sp, sps] = await Promise.all([
         lakehouseApi.listJobs(),
         lakehouseApi.airflowStatus().catch(() => null),
         lakehouseApi.sparkStatus().catch(() => null),
+        lakehouseApi.listPrincipals('SERVICE_PRINCIPAL').catch(() => [] as PrincipalItem[]),
       ]);
       if (ticket !== request.current) return;
       setJobs(list);
       setAfStatus(af);
       setSpStatus(sp);
+      setServicePrincipals(sps.filter((item) => item.status === 'ACTIVE'));
     } catch (err) {
       if (ticket !== request.current) return;
       setJobs([]);
@@ -93,16 +110,21 @@ export const JobsPage: React.FC = () => {
   }, []);
 
   useEffect(() => {
+    setReleaseTarget(null);
+    setReleaseConfig(null);
     void loadJobs();
     return () => {
       request.current += 1;
       opening.current += 1;
+      releaseRequest.current += 1;
     };
-  }, [loadJobs]);
+  }, [loadJobs, tenantId, userAccount]);
 
   const refreshAccess = () => {
+    ++releaseRequest.current;
     setMembersOpen(false);
     setAcl(null);
+    setReleaseTarget(null);
     setModalOpen(false);
     setEditingId(null);
     setTasks([]);
@@ -216,8 +238,73 @@ export const JobsPage: React.FC = () => {
     }
   };
 
+  const repository = releaseConfig?.repositories.find((repo) => repo.id === destination.repositoryId);
+  const releasePayload = etlReleasePayload(releaseTarget, releaseSpId, releaseConfig, destination);
+  const directoryValid = validEtlDirectory(destination.directory);
+
+  const openReleaseModal = async (j: JobItem) => {
+    if (!j.canEdit || !j.canRun || j.tenantId !== tenantId) return;
+    ++opening.current;
+    const ticket = ++releaseRequest.current;
+    setReleaseTarget(j);
+    setReleaseConfig(null);
+    const preferred = j.servicePrincipalId || servicePrincipals[0]?.id;
+    setReleaseSpId(servicePrincipals.find((sp) => sp.id === preferred)?.id ?? '');
+    setReleaseReason('');
+    try {
+      const config = await lakehouseApi.listEtlRepositories(j.id, userAccount);
+      if (ticket !== releaseRequest.current) return;
+      setDestination(config.selected ?? { repositoryId: '', directory: '' });
+      setReleaseConfig(config);
+    } catch (err) {
+      if (ticket !== releaseRequest.current) return;
+      setReleaseTarget(null);
+      reportError('读取 ETL 发布配置失败', err);
+    }
+  };
+
+  const closeReleaseModal = () => {
+    if (releaseBusy) return;
+    ++releaseRequest.current;
+    setReleaseTarget(null);
+  };
+
+  const submitReleaseApproval = async () => {
+    if (!releaseTarget || !releasePayload || releaseBusy) return;
+    const ticket = releaseRequest.current;
+    setReleaseBusy(true);
+    try {
+      const created = await lakehouseApi.submitApproval({
+        kind: 'ETL_RELEASE',
+        title: `ETL 生产发布 · ${releaseTarget.name}`,
+        reason: releaseReason.trim() || `申请发布生产 ETL 作业 ${releaseTarget.name}`,
+        payload: releasePayload,
+      });
+      if (ticket !== releaseRequest.current) return;
+      setReleaseTarget(null);
+      if (releaseConfig?.enabled) {
+        if (created.result?.phase === 'SUBMIT_FAILED') {
+          toast.error('Git 提交失败', `请在申请单 ${created.id} 中重试，无需重新提审`);
+        } else if (created.result?.phase === 'REVIEWING') {
+          toast.success('已提交 Git 审核', '合并后需等待 Airflow 加载 DAG');
+        } else {
+          toast.info('已记录 ETL 发布申请', `请在申请单 ${created.id} 中同步进度`);
+        }
+        navigate('approvals', { tab: 'mine', id: created.id });
+      } else {
+        toast.success('已提交 ETL 发布审批', `单号 ${created.id}，获批后可在「我的申请」中执行`);
+        navigate('approvals', { tab: 'mine' });
+      }
+    } catch (err) {
+      if (ticket === releaseRequest.current) reportError('提交发布审批失败', err);
+    } finally {
+      setReleaseBusy(false);
+    }
+  };
+
   const triggerRun = async (j: JobItem) => {
     if (!j.canRun) return;
+    const releaseTicket = releaseRequest.current;
     setRunningId(j.id);
     try {
       const run = await lakehouseApi.runJob(j.id, 'MANUAL');
@@ -230,7 +317,18 @@ export const JobsPage: React.FC = () => {
       }
       await loadJobs();
     } catch (err) {
-      reportError('触发作业失败', err);
+      if (err instanceof WorkspaceHttpError && err.code === 'ETL_APPROVAL_REQUIRED') {
+        // Do not replace a newer release form or reopen one after switching tenants.
+        if (releaseTicket !== releaseRequest.current) return;
+        if (j.canEdit && j.canRun) {
+          toast.warning('生产 ETL 作业需先完成发布审批', '请绑定服务主体并提交发布审批');
+          void openReleaseModal(j);
+        } else {
+          toast.warning('生产 ETL 作业需先完成发布审批', '请联系同时拥有作业编辑和运行权限的人员提审');
+        }
+      } else {
+        reportError('触发作业失败', err);
+      }
     } finally {
       setRunningId(null);
     }
@@ -338,6 +436,7 @@ export const JobsPage: React.FC = () => {
                   <th>作业名称</th>
                   <th>任务数</th>
                   <th>触发计划 (Cron)</th>
+                  <th>发布状态</th>
                   <th>标签</th>
                   <th>最近运行状态</th>
                   <th>最近运行时间</th>
@@ -379,6 +478,15 @@ export const JobsPage: React.FC = () => {
                       {j.scheduleCron ? <code>{j.scheduleCron}</code> : <span className="muted">手动触发</span>}{' '}
                       <Tag tone={j.enabled ? 'success' : 'neutral'}>{j.enabled ? '启用' : '暂停'}</Tag>
                     </td>
+                    <td className="db-nowrap">
+                      {j.approvedApprovalId ? (
+                        <Tag tone="success" title={j.servicePrincipalId ? `服务主体 ${j.servicePrincipalId}` : undefined}>
+                          已获批
+                        </Tag>
+                      ) : (
+                        <Tag tone="neutral">未获批</Tag>
+                      )}
+                    </td>
                     <td>
                       <div className="db-tags">
                         {(j.tags ?? []).map((t) => (
@@ -400,6 +508,11 @@ export const JobsPage: React.FC = () => {
                           onClick={() => void triggerRun(j)}
                         >
                           立即运行
+                        </Button>
+                      )}
+                      {j.canEdit && j.canRun && (
+                        <Button size="small" variant="ghost" icon="shield" onClick={() => void openReleaseModal(j)}>
+                          发布审批
                         </Button>
                       )}
                       <Button size="small" variant="ghost" onClick={() => navigate('runs', { id: j.id })}>
@@ -585,6 +698,124 @@ export const JobsPage: React.FC = () => {
               />
             </div>
           ))}
+        </div>
+      </Modal>
+      <Modal
+        open={releaseTarget !== null}
+        onClose={closeReleaseModal}
+        hideClose={releaseBusy}
+        width={640}
+        title={releaseTarget ? `ETL 生产发布审批 · ${releaseTarget.name}` : 'ETL 生产发布审批'}
+        footer={
+          <>
+            <Button disabled={releaseBusy} onClick={closeReleaseModal}>取消</Button>
+            <Button
+              variant="primary"
+              loading={releaseBusy}
+              disabled={!releasePayload}
+              onClick={() => void submitReleaseApproval()}
+            >
+              {releaseConfig?.enabled ? '提交 Git 审核' : '提交发布审批'}
+            </Button>
+          </>
+        }
+      >
+        <div className="db-form-stack">
+          {!releaseConfig ? (
+            <Spinner label="正在读取发布配置…" />
+          ) : releaseConfig.enabled ? (
+            <>
+              {releaseConfig.connected === false ? (
+                <div role="alert">企业 Git 审核尚未接入，请联系管理员完成配置后再提交。</div>
+              ) : (
+                <div className="muted" style={{ fontSize: 12 }}>
+                  系统先将 DAG 提交到 Git 审核分支，再通知仓库审核人。审核合并后，需确认 Airflow 已加载该版本才算发布完成。
+                </div>
+              )}
+              <Field
+                label="Git 仓库"
+                required
+                error={
+                  !releaseConfig.repositories.length
+                    ? '当前租户未配置可用仓库，请联系管理员。'
+                    : releaseConfig.selected && !repository
+                      ? '作业原先绑定的仓库已不可用，请联系管理员。'
+                      : undefined
+                }
+                hint={releaseConfig.selected ? '为避免重复调度，后续发布沿用首次提交的仓库和目录。' : undefined}
+              >
+                <Select
+                  aria-label="Git 仓库"
+                  placeholder="请选择当前租户的仓库"
+                  value={destination.repositoryId}
+                  disabled={releaseBusy || !!releaseConfig.selected || !releaseConfig.repositories.length}
+                  options={releaseConfig.repositories.map((repo) => ({
+                    value: repo.id,
+                    label: `${repo.label} · ${repo.project}`,
+                  }))}
+                  onChange={(repositoryId) => setDestination({ repositoryId, directory: '' })}
+                />
+              </Field>
+              {repository ? (
+                <>
+                  <div className="db-form-grid" style={{ overflowWrap: 'anywhere' }}>
+                    <Field label="目录前缀"><code>{repository.root || '仓库根目录'}</code></Field>
+                    <Field label="目标分支"><code>{repository.branch}</code></Field>
+                    <Field label="Airflow DAG Bundle"><code>{repository.bundle}</code></Field>
+                    <Field label="Git 审核人" error={!repository.reviewers.length && '缺少独立于申请人的审核人，请联系管理员。'}>
+                      {repository.reviewers.join('、')}
+                    </Field>
+                  </div>
+                  <Field
+                    label="相对目录（留空使用目录前缀）"
+                    error={!directoryValid && '请用 / 分隔目录，每段以字母、数字或下划线开头，可含短横线和单个非末尾的点。每段最多 63 个字符，总长不超过 240。'}
+                    hint={<span style={{ overflowWrap: 'anywhere' }}>目标目录 <code>{[repository.root, destination.directory].filter(Boolean).join('/') || '仓库根目录'}</code></span>}
+                  >
+                    <Input
+                      aria-label="相对目录"
+                      value={destination.directory}
+                      disabled={releaseBusy || !!releaseConfig.selected}
+                      invalid={!directoryValid}
+                      aria-invalid={!directoryValid}
+                      placeholder="sales/daily"
+                      onChange={(e) => setDestination({ ...destination, directory: e.target.value })}
+                    />
+                  </Field>
+                </>
+              ) : null}
+            </>
+          ) : (
+            <div className="muted" style={{ fontSize: 12 }}>
+              当前使用工作区审批。获批后请在「我的申请」中执行，周期调度需另行确认。
+            </div>
+          )}
+          <Field label="绑定 OAuth2.0 服务主体" required>
+            {servicePrincipals.length === 0 ? (
+              <div className="muted" style={{ fontSize: 12 }}>
+                当前租户暂无可用服务主体，请先前往「审批与主体 → OAuth2 账号主体」同步或登记服务主体。
+              </div>
+            ) : (
+              <Select
+                aria-label="绑定服务主体"
+                placeholder="请选择可用的服务主体"
+                value={releaseSpId}
+                disabled={releaseBusy}
+                options={servicePrincipals.map((sp) => ({
+                  value: sp.id,
+                  label: `${sp.account} (${sp.oauthClientId || sp.oauthSub})`,
+                }))}
+                onChange={setReleaseSpId}
+              />
+            )}
+          </Field>
+          <Field label="发布说明与变更影响" required>
+            <Textarea
+              value={releaseReason}
+              disabled={releaseBusy}
+              placeholder="例如：每日营收汇总表上线，已通过沙箱测试并确认幂等覆盖逻辑"
+              onChange={(e) => setReleaseReason(e.target.value)}
+            />
+          </Field>
         </div>
       </Modal>
     </div>

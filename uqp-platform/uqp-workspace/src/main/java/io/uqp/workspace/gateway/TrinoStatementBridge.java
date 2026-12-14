@@ -1,6 +1,8 @@
 package io.uqp.workspace.gateway;
 
 import com.fasterxml.jackson.databind.JsonNode;
+import com.github.benmanes.caffeine.cache.Cache;
+import com.github.benmanes.caffeine.cache.Caffeine;
 import io.uqp.workspace.WorkspaceApiException;
 import io.uqp.workspace.WorkspaceJson;
 import io.uqp.workspace.support.SpillStorage;
@@ -63,6 +65,7 @@ public final class TrinoStatementBridge
     private static final long EXEC_REDIS_TTL_SEC = 1800L;
     private static final int MAX_RESULT_CACHE_BYTES = 512 * 1024;
     private static final String EXEC_KEY_PREFIX = "ws:exec:";
+    private static final String EXEC_TOUCH_PREFIX = "ws:exec:touch:";
     private static final String EXEC_CANCEL_FLAG_PREFIX = "ws:exec:cancelled:";
     private static final String EXEC_CANCEL_CHANNEL = "ws:exec:cancel";
     private static final String RESULT_CACHE_PREFIX = "ws:rcache:";
@@ -164,7 +167,14 @@ public final class TrinoStatementBridge
 
         public synchronized Map<String, Object> toView()
         {
-            lastTouchedMs = System.currentTimeMillis();
+            return toView(true);
+        }
+
+        public synchronized Map<String, Object> toView(boolean touch)
+        {
+            if (touch) {
+                lastTouchedMs = System.currentTimeMillis();
+            }
             long elapsed = (finishedAt != null ? finishedAt.toEpochMilli() : System.currentTimeMillis()) - startedAt.toEpochMilli();
             Map<String, Object> m = new LinkedHashMap<>();
             m.put("id", id);
@@ -191,8 +201,6 @@ public final class TrinoStatementBridge
         }
     }
 
-    private record CacheEntry(Object value, long expiresAtMs) {}
-
     private final String defaultGatewayUrl;
     private final Set<String> allowedDedicatedHosts;
     private final HttpClient http;
@@ -208,7 +216,10 @@ public final class TrinoStatementBridge
     private final AtomicBoolean closed = new AtomicBoolean(false);
     private volatile JedisPubSub cancelSubscriber;
     private final ConcurrentHashMap<String, ExecutionSession> sessions = new ConcurrentHashMap<>();
-    private final ConcurrentHashMap<String, CacheEntry> metadataCache = new ConcurrentHashMap<>();
+    private final Cache<String, Object> metadataCache = Caffeine.newBuilder()
+            .maximumSize(4096)
+            .expireAfterWrite(Duration.ofMillis(METADATA_CACHE_TTL_MS))
+            .build();
     private final ScheduledExecutorService reaper = Executors.newSingleThreadScheduledExecutor(r -> {
         Thread t = new Thread(r, "ws-exec-reaper");
         t.setDaemon(true);
@@ -374,7 +385,10 @@ public final class TrinoStatementBridge
         String normEngine = "TRINO";
         String cleanCatalog = catalog == null ? "" : catalog.trim();
         String cleanSchema = schema == null ? "" : schema.trim();
-        String cleanSql = sql.trim();
+        String cleanSql = stripTrailingSemicolon(sql);
+        if (cleanSql.isEmpty()) {
+            throw WorkspaceApiException.badRequest("EMPTY_SQL", "SQL 不能为空");
+        }
         ResultReader reader = new ResultReader(tenant, account, bearerToken, clientIp, dedicatedEndpoint);
         String fingerprint = authorize(reader, new Statement(cid, cleanCatalog, cleanSchema, cleanSql, readOnly));
         ExecutionSession session = new ExecutionSession(
@@ -498,6 +512,9 @@ public final class TrinoStatementBridge
         @SuppressWarnings("unchecked")
         Map<String, Object> view = WorkspaceJson.MAPPER.convertValue(remote.get("view"), LinkedHashMap.class);
         if (view != null) {
+            if ("RUNNING".equals(view.get("status"))) {
+                touchRemoteSession(execId);
+            }
             long rowCount = view.get("rowCount") instanceof Number n ? n.longValue() : 0L;
             view.put("downloadAvailable", rowCount > 0 && spillStorage.exists(execId));
             view.put("servedByPod", podName);
@@ -537,10 +554,12 @@ public final class TrinoStatementBridge
         @SuppressWarnings("unchecked")
         Map<String, Object> view = WorkspaceJson.MAPPER.convertValue(remote.get("view"), LinkedHashMap.class);
         if (view != null && "RUNNING".equals(view.get("status"))) {
+            Instant fin = Instant.now();
             view.put("status", "CANCELLED");
-            view.put("finishedAt", Instant.now().toString());
+            view.put("finishedAt", fin.toString());
             view.put("error", Map.of("code", "CANCELLED", "message", "查询已跨副本取消并释放网关并发占位。"));
             writeRemoteView(execId, tenant, remote.path("account").asText(account), view, remote.path("fingerprint").asText(""));
+            persistRemoteCancel(execId, tenant, fin);
         }
         return view == null ? Map.of("id", execId, "status", "CANCELLED") : cancellationStatus(view);
     }
@@ -893,12 +912,14 @@ public final class TrinoStatementBridge
             }
             JsonNode page = WorkspaceJson.tryParse(first.body());
             while (page != null) {
+                nextUri = page.hasNonNull("nextUri") ? page.get("nextUri").asText() : null;
+                session.activeNextUri = nextUri;
+                if (page.hasNonNull("id") && session.gatewayQueryId == null) {
+                    session.gatewayQueryId = page.get("id").asText();
+                }
                 if (isCancelledOrRemoteCancelled(session)) {
                     sendCancelDelete(nextUri, session.bearerToken, session.clientIp);
                     return;
-                }
-                if (page.hasNonNull("id") && session.gatewayQueryId == null) {
-                    session.gatewayQueryId = page.get("id").asText();
                 }
                 if (page.hasNonNull("error")) {
                     failSession(session, extractTrinoError(page.get("error")));
@@ -928,8 +949,6 @@ public final class TrinoStatementBridge
                         }
                     }
                 }
-                nextUri = page.hasNonNull("nextUri") ? page.get("nextUri").asText() : null;
-                session.activeNextUri = nextUri;
                 long now = System.currentTimeMillis();
                 if (now - lastRedisSyncMs >= 400L) {
                     syncSessionToRedis(session);
@@ -948,6 +967,10 @@ public final class TrinoStatementBridge
                     break;
                 }
                 HttpResponse<String> nextResp = sendGatewayGet(nextUri, session.bearerToken, session.clientIp, false);
+                if (isCancelledOrRemoteCancelled(session)) {
+                    sendCancelDelete(nextUri, session.bearerToken, session.clientIp);
+                    return;
+                }
                 if (nextResp.statusCode() != 200) {
                     failSession(session, extractHttpError(nextResp));
                     return;
@@ -1012,6 +1035,9 @@ public final class TrinoStatementBridge
     private void failSession(ExecutionSession session, ExecutionError err)
     {
         synchronized (session) {
+            if (session.cancelled.get() || "CANCELLED".equals(session.status)) {
+                return;
+            }
             session.status = "FAILED";
             session.finishedAt = Instant.now();
             session.error = err;
@@ -1366,12 +1392,63 @@ public final class TrinoStatementBridge
         }
     }
 
+    private void persistRemoteCancel(String execId, String tenant, Instant fin)
+    {
+        if (jdbi == null) {
+            return;
+        }
+        try {
+            jdbi.useHandle(h -> h.createUpdate("""
+                            UPDATE ws_query_execution
+                            SET status = 'CANCELLED', error_code = 'CANCELLED',
+                                error_message = '查询已跨副本取消并释放网关并发占位。', finished_at = :fin
+                            WHERE id = :id AND tenant = :tenant AND status = 'RUNNING'
+                            """)
+                    .bind("fin", Timestamp.from(fin))
+                    .bind("id", execId)
+                    .bind("tenant", tenant)
+                    .execute());
+        }
+        catch (RuntimeException e) {
+            log.warn("Failed to persist cross-pod cancel {}: {}", execId, e.getMessage());
+        }
+    }
+
     private void syncSessionToRedis(ExecutionSession s)
     {
         if (redis == null) {
             return;
         }
-        writeRemoteView(s.id, s.tenant, s.account, s.toView(), s.fingerprint);
+        writeRemoteView(s.id, s.tenant, s.account, s.toView(false), s.fingerprint);
+    }
+
+    private void touchRemoteSession(String execId)
+    {
+        if (redis == null) {
+            return;
+        }
+        try {
+            redis.setex(EXEC_TOUCH_PREFIX + execId, Math.max(60L, idleTimeoutSec + 60L), Long.toString(System.currentTimeMillis()));
+        }
+        catch (RuntimeException ignored) {
+        }
+    }
+
+    private long effectiveLastTouchedMs(ExecutionSession s)
+    {
+        long local = s.lastTouchedMs;
+        if (redis == null) {
+            return local;
+        }
+        try {
+            String raw = redis.get(EXEC_TOUCH_PREFIX + s.id);
+            if (raw != null && !raw.isBlank()) {
+                return Math.max(local, Long.parseLong(raw.trim()));
+            }
+        }
+        catch (RuntimeException ignored) {
+        }
+        return local;
     }
 
     private void writeRemoteView(String execId, String tenant, String account, Map<String, Object> view, String fingerprint)
@@ -1512,32 +1589,40 @@ public final class TrinoStatementBridge
         long doneCutoff = now - 30 * 60_000L;
         for (var entry : sessions.entrySet()) {
             ExecutionSession s = entry.getValue();
-            if ("RUNNING".equals(s.status) && s.lastTouchedMs < idleCutoff) {
+            if ("RUNNING".equals(s.status) && effectiveLastTouchedMs(s) < idleCutoff) {
                 log.info("Cancelling idle running execution {} (tenant={}, account={})", s.id, s.tenant, s.account);
+                String nextUri = s.activeNextUri;
                 s.cancelled.set(true);
-                sendCancelDelete(s.activeNextUri, s.bearerToken, s.clientIp);
-                failSession(s, new ExecutionError("IDLE_TIMEOUT", "前端长时间未轮询，已自动取消查询并释放并发占位。", 0, 0, null, null, null, List.of(), 408));
+                sendCancelDelete(nextUri, s.bearerToken, s.clientIp);
+                synchronized (s) {
+                    if ("RUNNING".equals(s.status)) {
+                        s.status = "FAILED";
+                        s.finishedAt = Instant.now();
+                        s.error = new ExecutionError("IDLE_TIMEOUT", "前端长时间未轮询，已自动取消查询并释放并发占位。", 0, 0, null, null, null, List.of(), 408);
+                        s.activeNextUri = null;
+                    }
+                }
+                syncSessionToRedis(s);
+                persistFinish(s);
             }
             else if (!"RUNNING".equals(s.status) && s.lastTouchedMs < doneCutoff) {
                 sessions.remove(entry.getKey());
                 spillStorage.delete(s.id);
             }
         }
-        metadataCache.entrySet().removeIf(e -> e.getValue().expiresAtMs() < now);
+        metadataCache.cleanUp();
     }
 
     private Object getCached(String key)
     {
-        CacheEntry entry = metadataCache.get(key);
-        if (entry != null && entry.expiresAtMs() > System.currentTimeMillis()) {
-            return entry.value();
-        }
-        return null;
+        return metadataCache.getIfPresent(key);
     }
 
     private void putCached(String key, Object value)
     {
-        metadataCache.put(key, new CacheEntry(value, System.currentTimeMillis() + METADATA_CACHE_TTL_MS));
+        if (value != null) {
+            metadataCache.put(key, value);
+        }
     }
 
     private static List<ColumnInfo> parseColumns(JsonNode arr)
@@ -1575,6 +1660,23 @@ public final class TrinoStatementBridge
             }
         }
         return row;
+    }
+
+    /**
+     * Strips a single trailing semicolon (plus surrounding whitespace) so SQL editor statements like
+     * {@code SELECT * FROM tpch.tiny.region LIMIT 100;} match Trino's {@code /v1/statement} wire format
+     * without permitting multi-statement batching (any earlier {@code ;} stays intact and is rejected by the parser).
+     */
+    public static String stripTrailingSemicolon(String sql)
+    {
+        if (sql == null) {
+            return "";
+        }
+        String trimmed = sql.trim();
+        if (trimmed.endsWith(";")) {
+            trimmed = trimmed.substring(0, trimmed.length() - 1).trim();
+        }
+        return trimmed;
     }
 
     static String normalizeColumnType(String raw)

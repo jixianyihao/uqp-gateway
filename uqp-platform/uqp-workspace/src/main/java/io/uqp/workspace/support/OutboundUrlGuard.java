@@ -30,7 +30,18 @@ public final class OutboundUrlGuard
         return validate(rawUrl, configuredAllowlist);
     }
 
+    @FunctionalInterface
+    interface HostResolver
+    {
+        InetAddress[] resolve(String host) throws UnknownHostException;
+    }
+
     public static URI validate(String rawUrl, Set<String> allowlist)
+    {
+        return validate(rawUrl, allowlist, InetAddress::getAllByName);
+    }
+
+    static URI validate(String rawUrl, Set<String> allowlist, HostResolver resolver)
     {
         if (rawUrl == null || rawUrl.isBlank()) {
             throw WorkspaceApiException.badRequest("INVALID_URL", "外部服务地址不能为空");
@@ -67,9 +78,21 @@ public final class OutboundUrlGuard
             return uri;
         }
 
-        // Resolve ALL DNS A/AAAA records and block any private/loopback/link-local/CGNAT/ULA address
+        if (lowerHost.equals("localhost") || lowerHost.endsWith(".localhost")
+                || lowerHost.endsWith(".local") || lowerHost.endsWith(".internal")
+                || lowerHost.endsWith(".svc") || lowerHost.endsWith(".cluster.local")
+                || lowerHost.endsWith(".invalid")) {
+            throw WorkspaceApiException.badRequest("SSRF_BLOCKED",
+                    "目标内网或保留域名 " + host + " 不在出口白名单内，已被 SSRF 安全策略拦截");
+        }
+
+        // Resolve ALL DNS A/AAAA records and block any private/loopback/link-local/CGNAT/ULA/reserved address
         try {
-            InetAddress[] resolved = InetAddress.getAllByName(host);
+            InetAddress[] resolved = resolver.resolve(host);
+            if (resolved == null || resolved.length == 0) {
+                throw WorkspaceApiException.badRequest("SSRF_BLOCKED",
+                        "目标主机 " + host + " 未返回有效 DNS 解析结果，已被 SSRF 策略拦截");
+            }
             for (InetAddress addr : resolved) {
                 if (isPrivateOrSpecialAddress(addr)) {
                     throw WorkspaceApiException.badRequest("SSRF_BLOCKED",
@@ -81,12 +104,9 @@ public final class OutboundUrlGuard
             throw e;
         }
         catch (UnknownHostException e) {
-            // If hostname is a raw private literal pattern or unresolvable internal service name, block `.svc` / `.local`
-            if (lowerHost.equals("localhost") || lowerHost.endsWith(".local") || lowerHost.endsWith(".internal")
-                    || lowerHost.endsWith(".svc") || lowerHost.endsWith(".cluster.local")) {
-                throw WorkspaceApiException.badRequest("SSRF_BLOCKED",
-                        "目标内网域名 " + host + " 不在出口白名单内，已被 SSRF 安全策略拦截");
-            }
+            // Fail-closed when DNS cannot resolve an un-allowlisted host (prevents split-horizon / DNS rebinding bypass)
+            throw WorkspaceApiException.badRequest("SSRF_BLOCKED",
+                    "目标主机 " + host + " 无法完成安全 DNS 解析且不在出口白名单内，已被 SSRF 策略拦截");
         }
         return uri;
     }
@@ -104,8 +124,11 @@ public final class OutboundUrlGuard
         if (addr instanceof Inet4Address && b.length == 4) {
             int b0 = b[0] & 0xFF;
             int b1 = b[1] & 0xFF;
-            // 100.64.0.0/10 (RFC 6598 CGNAT) or 0.0.0.0/8
-            if (b0 == 0 || (b0 == 100 && (b1 & 0xC0) == 64)) {
+            // 0.0.0.0/8, 100.64.0.0/10 (CGNAT), 198.18.0.0/15 (RFC 2544 / proxy TUN fake-IP), 240.0.0.0/4 (reserved)
+            if (b0 == 0
+                    || (b0 == 100 && (b1 & 0xC0) == 64)
+                    || (b0 == 198 && (b1 & 0xFE) == 18)
+                    || b0 >= 240) {
                 return true;
             }
         }

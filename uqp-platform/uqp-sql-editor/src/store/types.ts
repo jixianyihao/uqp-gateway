@@ -22,6 +22,7 @@ export type RouteId =
   | 'sql-warehouses'
   | 'runs'
   | 'data-ingestion'
+  | 'approvals'
   | 'playground'
   | 'agents'
   | 'ai-gateway'

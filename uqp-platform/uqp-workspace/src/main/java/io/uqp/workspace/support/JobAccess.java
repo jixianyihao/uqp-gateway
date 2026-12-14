@@ -22,7 +22,7 @@ import static io.uqp.workspace.support.StoreSupport.toInstant;
 /** Jobs and their runs share a single SQL scope. Only explicit grants give access beyond the owner. */
 public final class JobAccess
 {
-    public enum Action { VIEW, EDIT, RUN, MANAGE }
+    public enum Action { VIEW, EDIT, RUN, DISPATCH, MANAGE }
 
     private final Jdbi db;
 
@@ -70,6 +70,7 @@ public final class JobAccess
             , j.owner=:actor AS creator, (j.owner=:actor OR rights.level=3) AS manage_allowed,
               (refs.readable AND (j.owner=:actor OR rights.level>=2)) AS edit_allowed,
               (refs.readable AND (j.owner=:actor OR rights.level=3 OR rights.run_granted)) AS run_allowed,
+              (j.approved_approval_id IS NOT NULL AND (j.owner=:actor OR rights.level=3 OR rights.run_granted)) AS release_run_allowed,
               (j.owner=:actor OR rights.level=3 OR rights.log_granted) AS log_allowed
             """;
 
@@ -94,6 +95,8 @@ public final class JobAccess
             case VIEW -> true;
             case EDIT -> Boolean.TRUE.equals(row.get("edit_allowed"));
             case RUN -> Boolean.TRUE.equals(row.get("run_allowed"));
+            // Only the enterprise dispatcher can use this permission. Drafts still need readable references.
+            case DISPATCH -> Boolean.TRUE.equals(row.get("run_allowed")) || Boolean.TRUE.equals(row.get("release_run_allowed"));
             case MANAGE -> Boolean.TRUE.equals(row.get("manage_allowed"));
         };
         if (!allowed) {
@@ -161,6 +164,17 @@ public final class JobAccess
         return result;
     }
 
+    /** Call while holding the job lock. A Git-owned schedule survives draft edits and local config changes. */
+    public static void requireNoGitSchedule(Handle h, String tenant, String id)
+    {
+        if (h.createQuery("""
+                        SELECT EXISTS (SELECT 1 FROM ws_approval WHERE tenant=:t AND git_job_id=:id
+                            AND status IN ('GIT_PENDING','EXECUTED'))
+                        """).bind("t", tenant).bind("id", id).mapTo(Boolean.class).one()) {
+            throw new WorkspaceApiException(409, "GIT_RELEASE_ACTIVE", "作业仍有关联的 Git 发布，请先完成审核或下线调度");
+        }
+    }
+
     public Map<String, Object> replace(AuthenticatedUser user, String id, JsonNode body)
     {
         return db.inTransaction(h -> {
@@ -173,6 +187,7 @@ public final class JobAccess
                     if (!Boolean.TRUE.equals(job.get("creator"))) {
                         throw denied();
                     }
+                    requireNoGitSchedule(h, user.tenant(), id);
                     project = requested;
                 }
             }

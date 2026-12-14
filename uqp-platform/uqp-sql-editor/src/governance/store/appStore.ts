@@ -243,8 +243,8 @@ export function zoneLabel(): string {
   return off === '+08:00' ? '东八区' : `UTC${off}`;
 }
 
-export function tenantQuery(): { tenant?: string } {
-  const t = useAppStore.getState().tenant;
+export function tenantQuery(override?: string): { tenant?: string } {
+  const t = override !== undefined ? override : useAppStore.getState().tenant;
   return t ? { tenant: t } : {};
 }
 
@@ -256,13 +256,15 @@ export function tenantName(id: string | null | undefined): string {
   return id || '—';
 }
 
-export function showTenantColumn(): boolean {
+export function showTenantColumn(overrideTenant?: string): boolean {
   const st = useAppStore.getState();
-  return !st.tenant && st.tenants.length > 1;
+  const activeTenant = overrideTenant !== undefined ? overrideTenant : st.tenant;
+  return !activeTenant && st.tenants.length > 1;
 }
 
-export function tenantChoices(): Array<{ value: string; label: string }> {
-  return useAppStore.getState().tenants.map((t) => ({
+export function tenantChoices(overrideList?: ReadonlyArray<{ id: string; name: string }>): Array<{ value: string; label: string }> {
+  const list = overrideList ?? useAppStore.getState().tenants;
+  return list.map((t) => ({
     value: t.id,
     label: t.id === 'public' ? t.name : `${t.name}（${t.id}）`,
   }));

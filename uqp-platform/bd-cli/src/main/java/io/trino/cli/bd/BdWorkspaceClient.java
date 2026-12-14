@@ -15,9 +15,14 @@ import okhttp3.Request;
 import okhttp3.RequestBody;
 import okhttp3.Response;
 
+import javax.net.ssl.SSLContext;
+import javax.net.ssl.TrustManager;
+import javax.net.ssl.X509ExtendedTrustManager;
+
 import java.io.IOException;
 import java.io.InputStream;
 import java.net.URI;
+import java.security.GeneralSecurityException;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
@@ -62,12 +67,23 @@ final class BdWorkspaceClient
         if (options.useSystemTruststore) {
             connection.setSslUseSystemTrustStore(true);
         }
-        client = HttpClientFactory.toHttpClientBuilder(connection.build(), createUserAgent("bd-cli"))
+        OkHttpClient.Builder http = HttpClientFactory.toHttpClientBuilder(connection.build(), createUserAgent("bd-cli"))
                 .followRedirects(false)
                 .followSslRedirects(false)
                 .retryOnConnectionFailure(false)
-                .callTimeout(30, TimeUnit.SECONDS)
-                .build();
+                .callTimeout(30, TimeUnit.SECONDS);
+        if (options.truststorePath.isEmpty() && !options.useSystemTruststore) {
+            try {
+                X509ExtendedTrustManager tm = BdTlsSupport.mergedTrustManager(BdTlsSupport.platformAuthorities());
+                SSLContext ssl = SSLContext.getInstance("TLS");
+                ssl.init(null, new TrustManager[] {tm}, null);
+                http.sslSocketFactory(ssl.getSocketFactory(), tm);
+            }
+            catch (IOException | GeneralSecurityException e) {
+                throw new IllegalArgumentException("无法加载内部 CA 证书：" + e.getMessage(), e);
+            }
+        }
+        client = http.build();
     }
 
     private static URI workspaceOrigin()
@@ -155,6 +171,10 @@ final class BdWorkspaceClient
             throws IOException
     {
         JsonNode result = fetch(resolveId(nameOrId));
+        String engine = result.path("engine").asText("").trim();
+        if (!engine.isEmpty() && !"TRINO".equalsIgnoreCase(engine)) {
+            throw new IOException("该工作台查询引擎为 " + engine + "，bd-cli 仅支持运行 TRINO 分析查询");
+        }
         BdHistoryStore.SavedQuery query = new BdHistoryStore.SavedQuery();
         query.sql = result.path("sql").asText("");
         query.cid = result.path("cid").asText("");

@@ -1,6 +1,7 @@
 import React, { useEffect, useId, useRef, useState } from 'react';
 import { HELP_GUIDE } from '../lib/guide';
 import { helpText } from '../lib/help';
+import { hashFor } from '../lib/url';
 
 const POPOVER_SUPPORTED = typeof HTMLElement !== 'undefined' && 'popover' in HTMLElement.prototype;
 
@@ -192,7 +193,7 @@ export const Tip: React.FC<TipProps> = ({ helpKey, text: rawText, label = 'è¯´æ˜
         {guideSection ? (
           <a
             className="pop-link"
-            href={`#/guide?s=${guideSection}`}
+            href={hashFor('guide', { s: guideSection })}
             onClick={() => {
               const pop = popRef.current;
               if (pop && isOpen(pop)) {

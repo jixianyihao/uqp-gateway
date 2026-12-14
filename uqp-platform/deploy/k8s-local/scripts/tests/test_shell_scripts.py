@@ -161,13 +161,13 @@ class ShellScriptsTest(unittest.TestCase):
         shutil.copy2(SCRIPTS_DIR / "init-certs-and-secrets.py", scripts / "init-certs-and-secrets.py")
         (docker_dir / "Dockerfile.builder").write_text("FROM scratch\n", encoding="utf-8")
         (docker_dir / "gateway-jmx-exporter.yaml").write_text("rules: []\n", encoding="utf-8")
-        for df in ("Dockerfile.gateway", "Dockerfile.adapter", "Dockerfile.console", "Dockerfile.workspace", "Dockerfile.meter", "Dockerfile.client"):
+        for df in ("Dockerfile.gateway", "Dockerfile.console", "Dockerfile.workspace", "Dockerfile.meter", "Dockerfile.client", "Dockerfile.jupyter"):
             (docker_dir / df).write_text("FROM scratch\n", encoding="utf-8")
         for yaml_name in (
             "00-namespace.yaml", "01-postgres.yaml", "02-redis.yaml", "03-kafka.yaml",
             "04-trino.yaml", "05-mock-enterprise.yaml", "06-biz-mysql.yaml",
             "07-spark-connect.yaml", "08-postgres-setup.yaml", "09-kafka-topics.yaml",
-            "10-network-policies.yaml",
+            "10-network-policies.yaml", "11-airflow.yaml", "12-jupyter.yaml",
         ):
             (infra_dir / yaml_name).write_text(f"# {yaml_name}\n", encoding="utf-8")
         (apps_dir / "kustomization.yaml").write_text("resources: []\n", encoding="utf-8")
@@ -304,10 +304,21 @@ class ShellScriptsTest(unittest.TestCase):
         self.assertIn("-Dbdcli.ca.file=/ca/ca.crt", joined)
         self.assertIn(f"{ca_file}:/ca/ca.crt:ro", joined)
 
+    def test_build_optional_jupyter_and_airflow_without_builder(self):
+        repo, scripts, env = self.make_workspace()
+        res = subprocess.run(
+            [str(scripts / "build.sh"), "--only", "jupyter,airflow"],
+            capture_output=True, text=True, env=env,
+        )
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        cmds = self.read_log(Path(env["MOCK_DOCKER_LOG"]))
+        self.assertTrue(any(c[:4] == ["build", "-q", "-t", "localhost:30500/uqp-jupyter:4.0.5"] for c in cmds))
+        self.assertTrue(any(c[:2] == ["tag", "apache/airflow:2.10.5-python3.12"] and c[2] == "localhost:30500/uqp-airflow:2.10.5" for c in cmds))
+        self.assertFalse(any("Dockerfile.builder" in c for c in cmds))
+
     def test_deploy_error_guards(self):
         repo, scripts, env = self.make_workspace()
         generated = repo / "uqp-platform" / "deploy" / "k8s-local" / ".generated"
-        state_file = Path(env["MOCK_KUBECTL_STATE"])
 
         # 1. Missing context
         bad_ctx_env = dict(env, MOCK_MISSING_CONTEXTS="missing-ctx")
@@ -316,25 +327,12 @@ class ShellScriptsTest(unittest.TestCase):
         self.assertNotEqual(res.returncode, 0)
         self.assertIn("没有上下文", res.stderr)
 
-        # 2. Legacy adapter StatefulSet replicas > 0
-        state_file.write_text(json.dumps({"legacy_replicas": {"uqp-spark-adapter": "1"}}), encoding="utf-8")
-        res = subprocess.run([str(scripts / "deploy.sh"), "--tag", "t1"], capture_output=True, text=True, env=env)
-        self.assertNotEqual(res.returncode, 0)
-        self.assertIn("StatefulSet uqp-spark-adapter", res.stderr)
-        state_file.unlink()
-
-        # 3. Legacy adapter pod still exists
-        legacy_env = dict(env, MOCK_LEGACY_PODS="pod/uqp-db-adapter-analytic-0")
-        res = subprocess.run([str(scripts / "deploy.sh"), "--tag", "t1"], capture_output=True, text=True, env=legacy_env)
-        self.assertNotEqual(res.returncode, 0)
-        self.assertIn("旧 Adapter Pod", res.stderr)
-
-        # 4. Missing image-tags.json when --tag is omitted
+        # 2. Missing image-tags.json when --tag is omitted
         res = subprocess.run([str(scripts / "deploy.sh")], capture_output=True, text=True, env=env)
         self.assertNotEqual(res.returncode, 0)
         self.assertIn("./build.sh", res.stderr)
 
-        # 5. Missing local docker image
+        # 3. Missing local docker image
         generated.mkdir(parents=True, exist_ok=True)
         missing_img_env = dict(env, MOCK_MISSING_IMAGES="uqp-console:t1")
         res = subprocess.run([str(scripts / "deploy.sh"), "--tag", "t1"], capture_output=True, text=True, env=missing_img_env)
@@ -356,12 +354,16 @@ class ShellScriptsTest(unittest.TestCase):
 
         kustomization = repo / "uqp-platform" / "deploy" / "k8s-local" / ".generated" / "release" / "kustomization.yaml"
         text = kustomization.read_text(encoding="utf-8")
-        for img in ("uqp-gateway", "uqp-adapter", "uqp-console", "uqp-workspace", "uqp-usage-meter", "uqp-client", "uqp-sql-parser"):
+        for img in ("uqp-gateway", "uqp-console", "uqp-workspace", "uqp-usage-meter", "uqp-client"):
             self.assertIn(f"- name: {img}\n    newTag: \"t1\"", text)
+        for retired in ("uqp-adapter", "uqp-sql-parser"):
+            self.assertNotIn(retired, text)
 
         k_cmds = [" ".join(c) for c in self.read_log(Path(env["MOCK_KUBECTL_LOG"]))]
         self.assertTrue(any("rollout restart deployment/uqp-trino" in c for c in k_cmds))
-        self.assertTrue(any("rollout status deployment/uqp-spark-adapter --timeout=40m" in c for c in k_cmds))
+        self.assertTrue(any("rollout status deployment/uqp-workspace --timeout=10m" in c for c in k_cmds))
+        self.assertTrue(any("rollout status deployment/uqp-airflow --timeout=10m" in c for c in k_cmds))
+        self.assertTrue(any("rollout status deployment/uqp-jupyter --timeout=10m" in c for c in k_cmds))
         self.assertTrue(any("delete secret/uqp-internal-api-token --ignore-not-found" in c for c in k_cmds))
         self.assertFalse(any("delete secret/uqp-mysql-secret" in c for c in k_cmds))
 

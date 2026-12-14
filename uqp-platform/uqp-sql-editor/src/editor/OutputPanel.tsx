@@ -12,6 +12,7 @@ import {
   Segmented,
   Select,
   Spinner,
+  Textarea,
   toast,
 } from '../components';
 import { getWorkspaceBackend } from '../api/backend';
@@ -53,6 +54,63 @@ export const OutputPanel: React.FC<OutputPanelProps> = ({ tab, collapsed, onTogg
   const [alertName, setAlertName] = useState('');
   const [alertThreshold, setAlertThreshold] = useState('0');
   const [alertOperator, setAlertOperator] = useState<'GT' | 'GTE' | 'LT' | 'LTE' | 'EQ' | 'ROW_COUNT_GT'>('GT');
+  const [ddlModalOpen, setDdlModalOpen] = useState(false);
+  const [ddlReason, setDdlReason] = useState('');
+  const [exportModal, setExportModal] = useState<{ executionId: string; format: DownloadFormat; rowCount: number; limit: number } | null>(null);
+  const [exportReason, setExportReason] = useState('');
+
+  const submitDdlApproval = async () => {
+    const wh = warehouses.find((w) => w.id === tab.warehouseId);
+    const sqlText = (run.executedSql || tab.sql).trim();
+    if (!sqlText) return;
+    setBusy(true);
+    try {
+      const created = await lakehouseApi.submitApproval({
+        kind: 'TABLE_DDL',
+        title: `表变更申请 · ${tab.title || 'SQL 语句'}`,
+        reason: ddlReason.trim() || '生产表结构/属性变更申请',
+        payload: {
+          engine: wh?.engine ?? 'TRINO',
+          cid: wh?.cid ?? '',
+          catalog: tab.catalog,
+          schema: tab.schema,
+          sql: sqlText,
+        },
+      });
+      setDdlModalOpen(false);
+      setDdlReason('');
+      toast.success('已提交表变更审批', `单号 ${created.id}，获批后可一键凭票执行`);
+      navigate('approvals', { tab: 'mine' });
+    } catch (err) {
+      toast.error('提交表变更审批失败', err instanceof Error ? err.message : '请稍后重试');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const submitExportApproval = async () => {
+    if (!exportModal) return;
+    setBusy(true);
+    try {
+      const created = await lakehouseApi.submitApproval({
+        kind: 'DATA_EXPORT',
+        title: `数据出湖申请 · ${tab.title || exportModal.executionId}`,
+        reason: exportReason.trim() || `导出 ${exportModal.rowCount} 行查询结果`,
+        payload: {
+          statementId: exportModal.executionId,
+          format: exportModal.format,
+        },
+      });
+      setExportModal(null);
+      setExportReason('');
+      toast.success('已提交数据出湖审批', `单号 ${created.id}，获批后可在「审批与主体」凭票下载`);
+      navigate('approvals', { tab: 'mine' });
+    } catch (err) {
+      toast.error('提交出湖审批失败', err instanceof Error ? err.message : '请稍后重试');
+    } finally {
+      setBusy(false);
+    }
+  };
 
   const openPinModal = async () => {
     setWidgetTitle(tab.title || 'SQL 图表组件');
@@ -164,6 +222,19 @@ export const OutputPanel: React.FC<OutputPanelProps> = ({ tab, collapsed, onTogg
               关闭只读保护并允许写入
             </Button>
           ) : null}
+          {guidance.code === 'DDL_APPROVAL_REQUIRED' ? (
+            <Button
+              size="small"
+              variant="primary"
+              icon="shield"
+              onClick={() => {
+                setDdlReason('');
+                setDdlModalOpen(true);
+              }}
+            >
+              发起表变更审批
+            </Button>
+          ) : null}
           {guidance.actionRoute && guidance.actionLabel ? (
             <Button size="small" variant="primary" onClick={() => navigate(guidance.actionRoute!)}>
               {guidance.actionLabel}
@@ -201,18 +272,47 @@ export const OutputPanel: React.FC<OutputPanelProps> = ({ tab, collapsed, onTogg
     else toast.error('复制失败', '当前浏览器不允许访问剪贴板。');
   };
 
-  const downloadResult = (format: DownloadFormat) => {
+  const downloadResult = async (format: DownloadFormat) => {
     if (!result) return;
     const backend = getWorkspaceBackend();
     if (result.executionId && backend.downloadUrl) {
       const url = backend.downloadUrl(result.executionId, format);
-      const link = document.createElement('a');
-      link.href = url;
-      link.download = `uqp-${result.executionId}.${format}`;
-      document.body.appendChild(link);
-      link.click();
-      link.remove();
-      toast.success('已发起服务端受审计导出', `${format.toUpperCase()} 格式${format === 'csv' ? '（含 UTF-8 BOM）' : ''}，导出行为已计入审计日志。`);
+      try {
+        const resp = await fetch(url, { credentials: 'same-origin' });
+        if (!resp.ok) {
+          const text = await resp.text();
+          let parsed: Record<string, unknown> = {};
+          try {
+            parsed = JSON.parse(text) as Record<string, unknown>;
+          } catch {
+            // ignore non-JSON
+          }
+          if (resp.status === 403 && parsed.code === 'EXPORT_APPROVAL_REQUIRED') {
+            setExportReason('');
+            setExportModal({
+              executionId: result.executionId,
+              format,
+              rowCount: Number(parsed.rowCount ?? result.rowCount),
+              limit: Number(parsed.exportFreeRowLimit ?? 1000),
+            });
+            return;
+          }
+          toast.error('服务端导出被拦截', String(parsed.message ?? `HTTP ${resp.status}`));
+          return;
+        }
+        const blob = await resp.blob();
+        const objUrl = URL.createObjectURL(blob);
+        const link = document.createElement('a');
+        link.href = objUrl;
+        link.download = `uqp-${result.executionId}.${format}`;
+        document.body.appendChild(link);
+        link.click();
+        link.remove();
+        URL.revokeObjectURL(objUrl);
+        toast.success('已完成服务端受审计导出', `${format.toUpperCase()} 格式${format === 'csv' ? '（含 UTF-8 BOM）' : ''}，导出行为已计入审计日志。`);
+      } catch (err) {
+        toast.error('导出失败', err instanceof Error ? err.message : '网络请求异常');
+      }
       return;
     }
     const names = result.columns.map((column) => column.name);
@@ -376,9 +476,9 @@ export const OutputPanel: React.FC<OutputPanelProps> = ({ tab, collapsed, onTogg
                   )}
                 >
                   <Menu>
-                    <MenuItem icon="file-text" label="CSV（Excel 兼容）" onSelect={() => downloadResult('csv')} />
-                    <MenuItem icon="code" label="JSON" onSelect={() => downloadResult('json')} />
-                    <MenuItem icon="table" label="TSV" onSelect={() => downloadResult('tsv')} />
+                    <MenuItem icon="file-text" label="CSV（Excel 兼容）" onSelect={() => void downloadResult('csv')} />
+                    <MenuItem icon="code" label="JSON" onSelect={() => void downloadResult('json')} />
+                    <MenuItem icon="table" label="TSV" onSelect={() => void downloadResult('tsv')} />
                   </Menu>
                 </Dropdown>
                 <Button size="small" variant="ghost" icon="copy" onClick={() => void copyResult()}>
@@ -500,6 +600,67 @@ export const OutputPanel: React.FC<OutputPanelProps> = ({ tab, collapsed, onTogg
             </Field>
           </div>
         </div>
+      </Modal>
+      <Modal
+        open={ddlModalOpen}
+        onClose={() => setDdlModalOpen(false)}
+        title="发起生产表变更（DDL / Iceberg）审批"
+        width={620}
+        footer={
+          <>
+            <Button onClick={() => setDdlModalOpen(false)}>取消</Button>
+            <Button variant="primary" loading={busy} onClick={() => void submitDdlApproval()}>
+              提交审批申请
+            </Button>
+          </>
+        }
+      >
+        <div className="db-form-stack">
+          <div className="muted" style={{ fontSize: 12 }}>
+            提交后将对 SQL 载荷计算 SHA-256 防篡改摘要；审批通过后您可在「审批与主体」一键凭票执行（支持 Iceberg 列演进、分区演进、分支与快照回滚）。
+          </div>
+          <Field label="待审批 SQL 语句">
+            <pre className="db-sqlblock" style={{ maxHeight: 180 }}>
+              {(run.executedSql || tab.sql).trim()}
+            </pre>
+          </Field>
+          <Field label="变更原因与回滚说明" required>
+            <Textarea
+              value={ddlReason}
+              placeholder="例如：为订单表新增渠道字段并调整 Iceberg 分区策略，必要时可回滚至变更前快照"
+              onChange={(e) => setDdlReason(e.target.value)}
+            />
+          </Field>
+        </div>
+      </Modal>
+
+      <Modal
+        open={exportModal !== null}
+        onClose={() => setExportModal(null)}
+        title="大批量数据出湖审批"
+        footer={
+          <>
+            <Button onClick={() => setExportModal(null)}>取消</Button>
+            <Button variant="primary" loading={busy} onClick={() => void submitExportApproval()}>
+              提交出湖审批
+            </Button>
+          </>
+        }
+      >
+        {exportModal ? (
+          <div className="db-form-stack">
+            <div className="muted" style={{ fontSize: 12 }}>
+              当前查询结果共 <strong>{formatNumber(exportModal.rowCount)}</strong> 行，超过免审批直出阈值（{formatNumber(exportModal.limit)} 行）。提交审批获批后，可凭一次性票据下载 <code>{exportModal.format.toUpperCase()}</code> 文件并全程记入 OAuth2 审计日志。
+            </div>
+            <Field label="数据用途与出湖理由" required>
+              <Textarea
+                value={exportReason}
+                placeholder="例如：月度财务对账留档，仅限内部加密网盘保存"
+                onChange={(e) => setExportReason(e.target.value)}
+              />
+            </Field>
+          </div>
+        ) : null}
       </Modal>
     </section>
   );

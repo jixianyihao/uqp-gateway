@@ -36,7 +36,7 @@ public final class TableAuthorizer
     private static final ObjectMapper JSON = new ObjectMapper()
             .enable(JsonParser.Feature.STRICT_DUPLICATE_DETECTION)
             .enable(DeserializationFeature.FAIL_ON_TRAILING_TOKENS);
-    private static final Duration TTL = Duration.ofSeconds(60);
+    private static final Duration DEFAULT_TTL = Duration.ofSeconds(60);
     private static final Grant NONE = new Grant(Set.of(), Set.of());
 
     public record Access(String permissionName, String schema, String table, boolean write)
@@ -70,16 +70,42 @@ public final class TableAuthorizer
 
     public TableAuthorizer(HttpClient client, String url, Duration timeout, long maxSize)
     {
-        this(client, url, timeout, maxSize, System::nanoTime);
+        this(client, url, timeout, maxSize, DEFAULT_TTL, System::nanoTime);
     }
 
     public TableAuthorizer(HttpClient client, String url, Duration timeout, long maxSize, LongSupplier ticker)
     {
+        this(client, url, timeout, maxSize, DEFAULT_TTL, ticker);
+    }
+
+    public TableAuthorizer(HttpClient client, String url, Duration timeout, long maxSize, Duration ttl, LongSupplier ticker)
+    {
         this.client = requireNonNull(client);
         this.url = url == null ? "" : url.strip().replaceAll("/+$", "");
         this.timeout = requireNonNull(timeout);
-        roles = Caffeine.newBuilder().ticker(ticker::getAsLong).maximumSize(maxSize).expireAfterWrite(TTL).build();
-        grants = Caffeine.newBuilder().ticker(ticker::getAsLong).maximumSize(maxSize).expireAfterWrite(TTL).build();
+        Duration effectiveTtl = (ttl == null || ttl.isNegative() || ttl.isZero()) ? DEFAULT_TTL : ttl;
+        roles = Caffeine.newBuilder().ticker(ticker::getAsLong).maximumSize(maxSize).expireAfterWrite(effectiveTtl).build();
+        grants = Caffeine.newBuilder().ticker(ticker::getAsLong).maximumSize(maxSize).expireAfterWrite(effectiveTtl).build();
+    }
+
+    public void invalidateAccount(String account)
+    {
+        if (account != null && !account.isBlank()) {
+            roles.invalidate(account);
+        }
+    }
+
+    public void invalidateTable(String permissionName, String schema, String table)
+    {
+        if (permissionName != null && schema != null && table != null) {
+            grants.invalidate(new Table(permissionName, schema, table));
+        }
+    }
+
+    public void clearCache()
+    {
+        roles.invalidateAll();
+        grants.invalidateAll();
     }
 
     public Set<String> roles(String account)
@@ -120,8 +146,11 @@ public final class TableAuthorizer
         }
         if (!missing.isEmpty()) {
             Map<Table, Grant> fetched = fetchGrants(missing);
-            grants.putAll(fetched);
-            resolved.putAll(fetched);
+            for (Table key : missing) {
+                Grant grant = fetched.getOrDefault(key, NONE);
+                grants.put(key, grant);
+                resolved.put(key, grant);
+            }
         }
 
         List<Decision> decisions = new ArrayList<>(accesses.size());

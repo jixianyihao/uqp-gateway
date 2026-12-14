@@ -21,10 +21,19 @@ import java.util.UUID;
 public final class ResourceAclService
 {
     // Table identifiers come exclusively from this fixed registry. Jobs and saved queries use dedicated ACLs.
-    private static final Map<String, String> TABLES = Map.of(
-            "dashboard", "ws_dashboard", "notebook", "ws_notebook", "alert", "ws_alert", "genie", "ws_genie_space",
-            "model", "ws_registered_model", "ai_endpoint", "ws_ai_endpoint", "prep_flow", "ws_prep_flow",
-            "feature", "ws_feature_table", "ingestion", "ws_ingestion_pipeline", "agent", "ws_agent");
+    private static final Map<String, String> TABLES = Map.ofEntries(
+            Map.entry("dashboard", "ws_dashboard"),
+            Map.entry("notebook", "ws_notebook"),
+            Map.entry("alert", "ws_alert"),
+            Map.entry("genie", "ws_genie_space"),
+            Map.entry("model", "ws_registered_model"),
+            Map.entry("experiment", "ws_ml_experiment"),
+            Map.entry("serving_endpoint", "ws_serving_endpoint"),
+            Map.entry("ai_endpoint", "ws_ai_endpoint"),
+            Map.entry("prep_flow", "ws_prep_flow"),
+            Map.entry("feature", "ws_feature_table"),
+            Map.entry("ingestion", "ws_ingestion_pipeline"),
+            Map.entry("agent", "ws_agent"));
     public static final Set<String> VALID_KINDS = TABLES.keySet();
 
     private final Jdbi jdbi;

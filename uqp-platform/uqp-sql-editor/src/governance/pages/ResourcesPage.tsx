@@ -25,7 +25,6 @@ import { fmtConcLimit, fmtNum, KIND_LABEL, label, STRATEGY_LABEL } from '../lib/
 import { crumbsFor } from '../lib/nav';
 import { go, replaceParams, tenantName, useAppStore } from '../store/appStore';
 import {
-  AdapterPoolsPanel,
   openPoolDialog,
   openProbeDialog,
   openStrategyDialog,
@@ -847,12 +846,6 @@ const ResourcesPage: React.FC = () => {
     if (!data) return [];
     const routingGroups = uniq(data.backends.map((b) => b.routingGroup));
     const activeBackends = data.backends.filter((b) => b.active).length;
-    const dbProxies = data.adapterGroups.filter(
-      (a) =>
-        String(a.kind || 'DB').toUpperCase() === 'DB' &&
-        String(a.entry || 'analytic').toLowerCase() !== 'serving',
-    );
-    const dedCount = dbProxies.filter((a) => Boolean(a.ownerTenant)).length;
     const defaults = data.resourceGroups.filter((g) => g.isDefault).length;
     const children = data.resourceGroups.length - defaults;
 
@@ -870,13 +863,6 @@ const ResourcesPage: React.FC = () => {
         sub: data.sparkPools.length ? data.sparkPools.map((p) => p.name).join(' · ') : '暂无 Spark Engine',
         accent: 'var(--amber)',
         onClick: () => selectTab('spark'),
-      },
-      {
-        label: 'DB Proxy',
-        value: `${dbProxies.length} 个`,
-        sub: dedCount ? `独占 ${dedCount} 个` : '全部共享',
-        accent: 'var(--ded)',
-        onClick: () => selectTab('adapters'),
       },
       {
         label: '全平台资源组',
@@ -930,10 +916,6 @@ const ResourcesPage: React.FC = () => {
 
       <div className="tab-panel embedded-page" role="tabpanel" hidden={activeTab !== 'spark'}>
         {mountedTabs.spark ? <SparkPoolsPanel onChanged={refreshAll} /> : null}
-      </div>
-
-      <div className="tab-panel embedded-page" role="tabpanel" hidden={activeTab !== 'adapters'}>
-        {mountedTabs.adapters ? <AdapterPoolsPanel kind="DB" onChanged={refreshAll} /> : null}
       </div>
 
       <div className="tab-panel embedded-page" role="tabpanel" hidden={activeTab !== 'groups'}>

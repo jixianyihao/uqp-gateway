@@ -377,7 +377,7 @@ export const AiGatewayPage: React.FC = () => {
               />
             </Field>
           </div>
-          <Field label="OpenAI 兼容服务 Base URL" required hint="例如 http://vllm-svc:8000/v1 或 https://api.deepseek.com/v1（已启用 SSRF 安全校验）">
+          <Field label="OpenAI 兼容服务地址" required hint="例如 http://vllm-svc:8000/v1 或 https://api.deepseek.com/v1（已启用 SSRF 安全校验）">
             <Input value={baseUrl} onChange={(e) => setBaseUrl(e.target.value)} />
           </Field>
           <div className="db-form-grid">

@@ -1,6 +1,6 @@
 // 账号管理：整合服务账号与 Token、个人账号 HR 归属实时查询，以及（平台管理员）按人吊销。
 
-import React, { useEffect, useId, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useId, useMemo, useState } from 'react';
 import { api, ApiError } from '../api/client';
 import { Field } from '../components/FormFields';
 import {
@@ -135,10 +135,13 @@ export default function AccountsPage(): React.ReactElement {
     [platformAdmin],
   );
 
-  const resolveTab = (raw: string | null) => {
-    const wanted = raw || 'service';
-    return tabDefs.some((t) => t.id === wanted) ? wanted : 'service';
-  };
+  const resolveTab = useCallback(
+    (raw: string | null) => {
+      const wanted = raw || 'service';
+      return tabDefs.some((t) => t.id === wanted) ? wanted : 'service';
+    },
+    [tabDefs],
+  );
 
   const initialTab = resolveTab(params.get('tab'));
   const [activeTab, setActiveTab] = useState<string>(initialTab);
@@ -152,7 +155,7 @@ export default function AccountsPage(): React.ReactElement {
     if (raw === 'service') {
       replaceParams({ tab: null });
     }
-  }, [params, tabDefs]);
+  }, [params, resolveTab]);
 
   const handleSelect = (id: string) => {
     setActiveTab(id);

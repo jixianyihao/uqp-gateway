@@ -36,9 +36,26 @@ public final class WorkspaceStore
 
     public void audit(String tenant, String account, String action, String resourceKind, String resourceId, String clientIp, Map<String, Object> detail)
     {
+        audit(tenant, account, action, resourceKind, resourceId, clientIp, detail, null, null, null);
+    }
+
+    public void audit(
+            String tenant,
+            String account,
+            String action,
+            String resourceKind,
+            String resourceId,
+            String clientIp,
+            Map<String, Object> detail,
+            String principalId,
+            String oauthSub,
+            String approvalId)
+    {
         jdbi.useHandle(h -> h.createUpdate("""
-                        INSERT INTO ws_audit_log (tenant, account, action, resource_kind, resource_id, client_ip, detail_json, created_at)
-                        VALUES (:tenant, :account, :action, :kind, :rid, :ip, :detail, :now)
+                        INSERT INTO ws_audit_log
+                          (tenant, account, action, resource_kind, resource_id, client_ip, detail_json, principal_id, oauth_sub, approval_id, created_at)
+                        VALUES
+                          (:tenant, :account, :action, :kind, :rid, :ip, :detail, :pid, :sub, :apr, :now)
                         """)
                 .bind("tenant", tenant)
                 .bind("account", account)
@@ -47,6 +64,9 @@ public final class WorkspaceStore
                 .bind("rid", resourceId == null ? "" : resourceId)
                 .bind("ip", clientIp == null ? "" : clientIp)
                 .bind("detail", detail == null ? null : WorkspaceJson.write(detail))
+                .bind("pid", principalId)
+                .bind("sub", oauthSub)
+                .bind("apr", approvalId)
                 .bind("now", Timestamp.from(Instant.now()))
                 .execute());
     }
@@ -56,8 +76,8 @@ public final class WorkspaceStore
         int cap = Math.max(1, Math.min(limit, 500));
         return jdbi.withHandle(h -> {
             String sql = tenantAdminOrPlatform
-                    ? "SELECT id, tenant, account, action, resource_kind, resource_id, client_ip, detail_json, created_at FROM ws_audit_log WHERE tenant = :tenant ORDER BY id DESC LIMIT :limit"
-                    : "SELECT id, tenant, account, action, resource_kind, resource_id, client_ip, detail_json, created_at FROM ws_audit_log WHERE tenant = :tenant AND account = :account ORDER BY id DESC LIMIT :limit";
+                    ? "SELECT id, tenant, account, action, resource_kind, resource_id, client_ip, detail_json, principal_id, oauth_sub, approval_id, created_at FROM ws_audit_log WHERE tenant = :tenant ORDER BY id DESC LIMIT :limit"
+                    : "SELECT id, tenant, account, action, resource_kind, resource_id, client_ip, detail_json, principal_id, oauth_sub, approval_id, created_at FROM ws_audit_log WHERE tenant = :tenant AND account = :account ORDER BY id DESC LIMIT :limit";
             var q = h.createQuery(sql).bind("tenant", tenant).bind("limit", cap);
             if (!tenantAdminOrPlatform) {
                 q.bind("account", account);
@@ -67,6 +87,9 @@ public final class WorkspaceStore
                 m.put("id", r.get("id"));
                 m.put("tenant", r.get("tenant"));
                 m.put("account", r.get("account"));
+                m.put("principalId", r.get("principal_id"));
+                m.put("oauthSub", r.get("oauth_sub"));
+                m.put("approvalId", r.get("approval_id"));
                 m.put("action", r.get("action"));
                 m.put("resourceKind", r.get("resource_kind"));
                 m.put("resourceId", r.get("resource_id"));
@@ -415,7 +438,25 @@ public final class WorkspaceStore
             String nextDesc = description != null ? description.trim() : str(row.get("description"));
             String prevSql = str(row.get("sql_text"));
             String nextSql = sqlText != null ? sqlText : prevSql;
-            String nextFolder = updateFolder ? ((folderId == null || folderId.isBlank()) ? null : folderId) : str(row.get("folder_id"));
+            String nextFolder;
+            if (updateFolder) {
+                if (folderId == null || folderId.isBlank()) {
+                    nextFolder = null;
+                }
+                else {
+                    String candidate = folderId.trim();
+                    int exists = h.createQuery("SELECT COUNT(*) FROM ws_folder WHERE id = :fid AND tenant = :tenant")
+                            .bind("fid", candidate).bind("tenant", tenant).mapTo(Integer.class).one();
+                    if (exists == 0) {
+                        throw WorkspaceApiException.badRequest("FOLDER_NOT_FOUND", "目标目录不存在或不属于当前租户");
+                    }
+                    nextFolder = candidate;
+                }
+            }
+            else {
+                Object existingFolder = row.get("folder_id");
+                nextFolder = (existingFolder == null || existingFolder.toString().isBlank()) ? null : existingFolder.toString();
+            }
             String nextCid = cid != null ? cid : str(row.get("cid"));
             String nextCat = catalogName != null ? catalogName.trim() : str(row.get("catalog_name"));
             String nextSch = schemaName != null ? schemaName.trim() : str(row.get("schema_name"));
@@ -535,11 +576,20 @@ public final class WorkspaceStore
     public void toggleCommentResolved(String tenant, String account, boolean admin, String queryId, String commentId)
     {
         jdbi.useHandle(h -> {
-            int updated = h.createUpdate("UPDATE ws_query_comment SET resolved = NOT resolved WHERE id = :cid AND query_id = :qid AND tenant = :t")
-                    .bind("cid", commentId).bind("qid", queryId).bind("t", tenant).execute();
-            if (updated == 0) {
-                throw WorkspaceApiException.notFound("评论不存在或不属于当前租户");
+            Map<String, Object> q = h.createQuery("SELECT * FROM ws_query WHERE id = :id AND tenant = :t")
+                    .bind("id", queryId).bind("t", tenant).mapToMap().findOne()
+                    .orElseThrow(() -> WorkspaceApiException.notFound("查询不存在或不属于当前租户"));
+            if (!canReadQuery(h, tenant, account, admin, q)) {
+                throw WorkspaceApiException.forbidden("FORBIDDEN", "无权操作该查询评论");
             }
+            Map<String, Object> c = h.createQuery("SELECT author FROM ws_query_comment WHERE id = :cid AND query_id = :qid AND tenant = :t")
+                    .bind("cid", commentId).bind("qid", queryId).bind("t", tenant).mapToMap().findOne()
+                    .orElseThrow(() -> WorkspaceApiException.notFound("评论不存在或不属于当前租户"));
+            if (!admin && !account.equals(c.get("author")) && !account.equals(q.get("owner"))) {
+                throw WorkspaceApiException.forbidden("FORBIDDEN", "仅评论作者、查询创建者或管理员可标记解决状态");
+            }
+            h.createUpdate("UPDATE ws_query_comment SET resolved = NOT resolved WHERE id = :cid AND query_id = :qid AND tenant = :t")
+                    .bind("cid", commentId).bind("qid", queryId).bind("t", tenant).execute();
         });
     }
 
@@ -700,7 +750,7 @@ public final class WorkspaceStore
                 m.put("engine", r.get("engine"));
                 m.put("catalog", r.get("catalog_name"));
                 m.put("schema", r.get("schema_name"));
-                m.put("warehouseId", r.get("cid") != null ? "cid-" + r.get("cid") : null);
+                m.put("warehouseId", buildWarehouseId(r.get("cid"), r.get("catalog_name")));
                 m.put("user", r.get("account"));
                 m.put("readOnly", Boolean.TRUE.equals(r.get("read_only")));
                 m.put("gatewayQueryId", r.get("gateway_query_id"));
@@ -824,7 +874,7 @@ public final class WorkspaceStore
         m.put("catalog", str(r.get("catalog_name")));
         m.put("schema", str(r.get("schema_name")));
         m.put("engine", str(r.get("engine")));
-        m.put("warehouseId", r.get("cid") != null ? "cid-" + r.get("cid") : null);
+        m.put("warehouseId", buildWarehouseId(r.get("cid"), r.get("catalog_name")));
         m.put("owner", r.get("owner"));
         m.put("createdAt", toInstant(r.get("created_at")));
         m.put("updatedAt", toInstant(r.get("updated_at")));
@@ -844,6 +894,16 @@ public final class WorkspaceStore
         m.put("schedule", null);
         m.put("versions", versions);
         return m;
+    }
+
+    private static String buildWarehouseId(Object cidObj, Object catalogObj)
+    {
+        String cid = str(cidObj).trim();
+        if (cid.isEmpty()) {
+            return null;
+        }
+        String cat = str(catalogObj).trim();
+        return cat.isEmpty() ? "cid-" + cid : "cid-" + cid + "-" + cat;
     }
 
     private static String str(Object o)

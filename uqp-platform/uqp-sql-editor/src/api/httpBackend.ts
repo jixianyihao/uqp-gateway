@@ -254,7 +254,8 @@ export class HttpWorkspaceBackend implements WorkspaceBackend {
   }
 
   async findTable(_tenantId: string, catalog: string, schema: string, table: string): Promise<TableMeta | null> {
-    const ds = this.cachedDatasources.find((d) => d.catalog === catalog);
+    const dsList = this.cachedDatasources.length > 0 ? this.cachedDatasources : await this.listDatasources();
+    const ds = dsList.find((d) => d.catalog === catalog);
     if (!ds) return null;
     const cols = await this.listColumns(ds.cid, ds.engine, ds.catalog, schema, table);
     return {
@@ -279,7 +280,8 @@ export class HttpWorkspaceBackend implements WorkspaceBackend {
     table: string,
     limit = 50,
   ): Promise<QueryResult | null> {
-    const ds = this.cachedDatasources.find((d) => d.catalog === catalog);
+    const dsList = this.cachedDatasources.length > 0 ? this.cachedDatasources : await this.listDatasources();
+    const ds = dsList.find((d) => d.catalog === catalog);
     if (!ds) return null;
     return this.previewTableByCid(ds.cid, ds.engine, ds.catalog, schema, table, limit);
   }
@@ -338,7 +340,7 @@ export class HttpWorkspaceBackend implements WorkspaceBackend {
   }
 
   async executeQuery(request: RunQueryRequest): Promise<RunOutcome> {
-    const submitted = await wsRequest<Record<string, unknown>>('POST', '/ws/api/v1/statements', {
+    const payload: Record<string, unknown> = {
       sql: request.sql,
       cid: request.cid,
       engine: request.engine ?? 'TRINO',
@@ -348,7 +350,19 @@ export class HttpWorkspaceBackend implements WorkspaceBackend {
       queryName: request.queryName ?? '',
       readOnly: Boolean(request.readOnly),
       limit: request.limit ?? 1000,
-    });
+    };
+    if (request.parameters && Object.keys(request.parameters).length > 0 && /\$\{[A-Za-z_][A-Za-z0-9_]*\}/.test(request.sql)) {
+      const stringParams: Record<string, string> = {};
+      for (const [k, v] of Object.entries(request.parameters)) {
+        if (v !== null && v !== undefined && String(v) !== '') {
+          stringParams[k] = String(v);
+        }
+      }
+      if (Object.keys(stringParams).length > 0) {
+        payload.parameters = stringParams;
+      }
+    }
+    const submitted = await wsRequest<Record<string, unknown>>('POST', '/ws/api/v1/statements', payload);
     return this.awaitStatement(submitted, request.signal, request.sql);
   }
 

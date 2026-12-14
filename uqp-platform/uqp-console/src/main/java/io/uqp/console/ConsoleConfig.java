@@ -42,8 +42,30 @@ public record ConsoleConfig(
         ZoneOffset usageDayOffset,
         int configReloadSeconds,
         boolean seedDemo,
-        Path sessionKeyFile)
+        Path sessionKeyFile,
+        OidcConfig oidc)
 {
+    public record OidcConfig(
+            String issuerUrl,
+            String authorizeUrl,
+            String tokenUrl,
+            String userinfoUrl,
+            String clientId,
+            String clientSecret,
+            String redirectUri,
+            String scopes,
+            boolean allowTokenLogin)
+    {
+        public static final OidcConfig DEFAULT = new OidcConfig("", "", "", "", "", "", "", "openid profile email", true);
+
+        public boolean enabled()
+        {
+            return authorizeUrl != null && !authorizeUrl.isBlank()
+                    && tokenUrl != null && !tokenUrl.isBlank()
+                    && clientId != null && !clientId.isBlank();
+        }
+    }
+
     public ConsoleConfig(
             int port,
             String dbUrl,
@@ -71,7 +93,40 @@ public record ConsoleConfig(
     {
         this(port, dbUrl, dbUser, dbPassword, trinoRgDbUrl, trinoRgDbUser, trinoRgDbPassword, masterKeyDir,
                 signKeyDir, signKid, tlsCertFile, tlsKeyFile, internalTokensDir, gatewayAnalyticUrl, caCertFile,
-                ssoIntrospectUrl, ssoAudience, hrUrl, authzUrl, admins, usageDayOffset, configReloadSeconds, seedDemo, null);
+                ssoIntrospectUrl, ssoAudience, hrUrl, authzUrl, admins, usageDayOffset, configReloadSeconds, seedDemo,
+                null, OidcConfig.DEFAULT);
+    }
+
+    public ConsoleConfig(
+            int port,
+            String dbUrl,
+            String dbUser,
+            String dbPassword,
+            String trinoRgDbUrl,
+            String trinoRgDbUser,
+            String trinoRgDbPassword,
+            Path masterKeyDir,
+            Path signKeyDir,
+            String signKid,
+            Path tlsCertFile,
+            Path tlsKeyFile,
+            Path internalTokensDir,
+            String gatewayAnalyticUrl,
+            Path caCertFile,
+            String ssoIntrospectUrl,
+            String ssoAudience,
+            String hrUrl,
+            String authzUrl,
+            Set<String> admins,
+            ZoneOffset usageDayOffset,
+            int configReloadSeconds,
+            boolean seedDemo,
+            Path sessionKeyFile)
+    {
+        this(port, dbUrl, dbUser, dbPassword, trinoRgDbUrl, trinoRgDbUser, trinoRgDbPassword, masterKeyDir,
+                signKeyDir, signKid, tlsCertFile, tlsKeyFile, internalTokensDir, gatewayAnalyticUrl, caCertFile,
+                ssoIntrospectUrl, ssoAudience, hrUrl, authzUrl, admins, usageDayOffset, configReloadSeconds, seedDemo,
+                sessionKeyFile, OidcConfig.DEFAULT);
     }
     public static ConsoleConfig fromEnv()
             throws IOException
@@ -108,6 +163,17 @@ public record ConsoleConfig(
         if (!missing.isEmpty()) {
             throw new IllegalStateException("uqp-console is missing required settings: " + String.join(", ", missing));
         }
+        String oidcIssuer = get(env, "UQP_OIDC_ISSUER_URL", "").replaceAll("/+$", "");
+        OidcConfig oidc = new OidcConfig(
+                oidcIssuer,
+                get(env, "UQP_OIDC_AUTHORIZE_URL", oidcIssuer.isEmpty() ? "" : oidcIssuer + "/authorize"),
+                get(env, "UQP_OIDC_TOKEN_URL", oidcIssuer.isEmpty() ? "" : oidcIssuer + "/token"),
+                get(env, "UQP_OIDC_USERINFO_URL", oidcIssuer.isEmpty() ? "" : oidcIssuer + "/userinfo"),
+                get(env, "UQP_OIDC_CLIENT_ID", ""),
+                get(env, "UQP_OIDC_CLIENT_SECRET", ""),
+                get(env, "UQP_OIDC_REDIRECT_URI", ""),
+                get(env, "UQP_OIDC_SCOPES", "openid profile email"),
+                Boolean.parseBoolean(get(env, "UQP_ALLOW_TOKEN_LOGIN", "true")));
         return new ConsoleConfig(
                 Integer.parseInt(get(env, "UQP_CONSOLE_PORT", "8443")),
                 dbUrl,
@@ -133,7 +199,8 @@ public record ConsoleConfig(
                 parseSeconds("UQP_CONFIG_RELOAD_SECONDS", get(env, "UQP_CONFIG_RELOAD_SECONDS", "30")),
                 // Demo records (test datasources, accounts, local Trino) only for the local deployment.
                 "true".equalsIgnoreCase(get(env, "UQP_SEED_DEMO", "false")),
-                get(env, "UQP_SESSION_KEY_FILE", null) == null ? null : Path.of(get(env, "UQP_SESSION_KEY_FILE", "")));
+                get(env, "UQP_SESSION_KEY_FILE", null) == null ? null : Path.of(get(env, "UQP_SESSION_KEY_FILE", "")),
+                oidc);
     }
 
     /** Never prints the database passwords. */

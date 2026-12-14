@@ -23,14 +23,10 @@ data:
           "metadata": {},
           "outputs": [],
           "source": [
-            "import os\n",
-            "from pyspark.sql.connect.session import SparkSession\n",
-            "from pyspark.sql.connect.client import DefaultChannelBuilder\n",
-            "token = open('/etc/uqp/scs-token/token').read().strip()\n",
-            "cb = DefaultChannelBuilder(os.environ.get('UQP_SPARK_CONNECT_URL', 'sc://uqp-spark-connect.uqp.svc.cluster.local:15002'))\n",
-            "cb.metadata = lambda: [('authorization', f'Bearer {token}')]\n",
-            "spark = SparkSession.builder.channelBuilder(cb).getOrCreate()\n",
-            "spark.sql('SELECT region, SUM(revenue) AS total_rev FROM default.spark_sales GROUP BY region ORDER BY total_rev DESC').show()"
+            "import os, json, ssl, urllib.request\n",
+            "# 请通过 UQP Workspace 或 Trino Gateway 提交受表级权限管控的查询，切勿在 Notebook 中直连底层引擎共享凭据。\n",
+            "print('UQP Gateway:', os.environ.get('UQP_GATEWAY_ANALYTIC_URL'))\n",
+            "print('UQP Spark Connect:', os.environ.get('UQP_SPARK_CONNECT_URL'))"
           ]
         }
       ],
@@ -68,7 +64,7 @@ spec:
       containers:
         - name: jupyter
           image: localhost:30500/uqp-jupyter:4.0.5
-          imagePullPolicy: Always
+          imagePullPolicy: IfNotPresent
           securityContext:
             allowPrivilegeEscalation: false
             capabilities:
@@ -80,8 +76,6 @@ spec:
               exec python3 -m jupyterlab \
                 --ip=0.0.0.0 --port=8888 --no-browser \
                 --IdentityProvider.token="$JUPYTER_TOKEN" \
-                --ServerApp.allow_origin='*' \
-                --ServerApp.disable_check_xsrf=True \
                 --ServerApp.root_dir=/home/spark/work
           env:
             - name: JUPYTER_TOKEN
@@ -104,9 +98,6 @@ spec:
               readOnly: true
             - name: work
               mountPath: /home/spark/work
-            - name: scs-token
-              mountPath: /etc/uqp/scs-token
-              readOnly: true
             - name: ca-bundle
               mountPath: /etc/uqp/ca
               readOnly: true
@@ -136,10 +127,6 @@ spec:
         - name: work
           emptyDir:
             sizeLimit: 512Mi
-        - name: scs-token
-          secret:
-            secretName: uqp-scs-token
-            defaultMode: 0440
         - name: ca-bundle
           configMap:
             name: uqp-ca-bundle

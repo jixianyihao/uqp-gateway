@@ -180,7 +180,7 @@ public final class HubService
                     Boolean.TRUE.equals(d.get("deprecated")), Boolean.TRUE.equals(d.get("favorite")),
                     d.get("tags"), "BI", d.get("updatedAt"), "dashboards"));
         }
-        for (Map<String, Object> pf : engineeringStore.listPrepFlows(t)) {
+        for (Map<String, Object> pf : engineeringStore.listPrepFlows(user)) {
             items.add(discoverItem("prep", str(pf.get("id")), str(pf.get("name")), str(pf.get("description")),
                     str(pf.get("owner")), str(pf.get("domain")), Boolean.TRUE.equals(pf.get("certified")),
                     Boolean.TRUE.equals(pf.get("deprecated")), Boolean.TRUE.equals(pf.get("favorite")),
@@ -196,7 +196,7 @@ public final class HubService
             items.add(discoverItem("feature", str(ft.get("id")), str(ft.get("name")), str(ft.get("description")),
                     str(ft.get("owner")), "", false, false, false, ft.get("tags"), str(ft.get("engine")), ft.get("updatedAt"), "features"));
         }
-        for (Map<String, Object> m : mlStore.listModels(t)) {
+        for (Map<String, Object> m : mlStore.listModels(user)) {
             items.add(discoverItem("model", str(m.get("id")), str(m.get("name")), str(m.get("description")),
                     str(m.get("owner")), str(m.get("domain")), Boolean.TRUE.equals(m.get("certified")),
                     Boolean.TRUE.equals(m.get("deprecated")), Boolean.TRUE.equals(m.get("favorite")),
@@ -236,7 +236,7 @@ public final class HubService
         out.put("catalogs", catalogs);
         out.put("quota", quota);
         out.put("aiEndpoints", aiStore.listEndpoints(user));
-        out.put("servingEndpoints", mlStore.listServingEndpoints(t));
+        out.put("servingEndpoints", mlStore.listServingEndpoints(user));
         out.put("recentJobRuns", engineeringStore.listJobRuns(user, null, 20));
         out.put("dedicatedGateway", user.identity().dedicatedGateway());
         out.put("dedicatedEndpoint", user.identity().dedicatedEndpoint());

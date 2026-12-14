@@ -88,9 +88,28 @@
           "properties": {
             "enabled": {"type": "boolean"},
             "issuerUrl": {"type": "string"},
+            "authorizeUrl": {"type": "string"},
+            "tokenUrl": {"type": "string"},
+            "userinfoUrl": {"type": "string"},
+            "scopes": {"type": "string"},
             "clientId": {"type": "string"},
             "clientSecretName": {"oneOf": [{"const": ""}, {"$ref": "#/definitions/isolatedSecretName"}]},
             "redirectUri": {"type": "string"}
+          },
+          "if": {"properties": {"enabled": {"const": true}}, "required": ["enabled"]},
+          "then": {
+            "required": ["clientId"],
+            "properties": {"clientId": {"minLength": 1}},
+            "anyOf": [
+              {"required": ["issuerUrl"], "properties": {"issuerUrl": {"pattern": "^https?://\\S+$"}}},
+              {
+                "required": ["authorizeUrl", "tokenUrl"],
+                "properties": {
+                  "authorizeUrl": {"pattern": "^https?://\\S+$"},
+                  "tokenUrl": {"pattern": "^https?://\\S+$"}
+                }
+              }
+            ]
           }
         }
       }
@@ -118,9 +137,19 @@
         "publicUrl": {"type": "string"}
       }
     },
+    "gitRelease": {
+      "type": "object", "additionalProperties": false,
+      "properties": {
+        "enabled": {"type": "boolean"},
+        "secretName": {"oneOf": [{"const": ""}, {"$ref": "#/definitions/isolatedSecretName"}]}
+      },
+      "if": {"properties": {"enabled": {"const": true}}, "required": ["enabled"]},
+      "then": {"required": ["secretName"], "properties": {"secretName": {"minLength": 1}}}
+    },
     "jupyter": {
       "type": "object", "additionalProperties": false,
       "properties": {
+        "mode": {"enum": ["hub", "lab"]},
         "url": {"type": "string"},
         "tokenSecretName": {"oneOf": [{"const": ""}, {"$ref": "#/definitions/isolatedSecretName"}]},
         "publicUrl": {"type": "string"}
@@ -132,7 +161,17 @@
         "mode": {"enum": ["local", "s3"]},
         "s3Endpoint": {"type": "string"},
         "s3Bucket": {"type": "string"},
+        "s3Region": {"type": "string"},
+        "s3Prefix": {"type": "string"},
         "s3SecretName": {"oneOf": [{"const": ""}, {"$ref": "#/definitions/isolatedSecretName"}]}
+      },
+      "if": {"properties": {"mode": {"const": "s3"}}, "required": ["mode"]},
+      "then": {
+        "required": ["s3Endpoint", "s3Bucket"],
+        "properties": {
+          "s3Endpoint": {"pattern": "^https?://\\S+$"},
+          "s3Bucket": {"minLength": 1}
+        }
       }
     },
     "security": {
@@ -140,6 +179,7 @@
       "properties": {
         "cliQueriesEnabled": {"type": "boolean"},
         "csrfEnforceOrigin": {"type": "boolean"},
+        "trustProxyHeaders": {"type": "boolean"},
         "loginRateLimitPerMin": {"type": "integer", "minimum": 1, "maximum": 1000},
         "outboundAllowlist": {"type": "string"}
       }
@@ -152,6 +192,19 @@
         "resultCacheTtlSec": {"type": "integer", "minimum": 0, "maximum": 3600},
         "retentionDays": {"type": "integer", "minimum": 7, "maximum": 3650},
         "auditRetentionDays": {"type": "integer", "minimum": 30, "maximum": 3650}
+      }
+    },
+    "governance": {
+      "type": "object", "additionalProperties": false,
+      "properties": {
+        "requireDdlApproval": {"type": "boolean"},
+        "requireEtlApproval": {"type": "boolean"},
+        "exportFreeRowLimit": {"type": "integer", "minimum": 0, "maximum": 1000000},
+        "enforceSoD": {"type": "boolean"},
+        "approvalTtlHours": {"type": "integer", "minimum": 1, "maximum": 720},
+        "sandboxSchemas": {"type": "string"},
+        "oaWebhookUrl": {"type": "string", "pattern": "^(|https?://\\S+)$"},
+        "oaWebhookSecretName": {"oneOf": [{"const": ""}, {"$ref": "#/definitions/isolatedSecretName"}]}
       }
     },
     "service": {
@@ -202,12 +255,17 @@
       "type": "object", "additionalProperties": false,
       "properties": {
         "enabled": {"type": "boolean"},
+        "egressEnabled": {"type": "boolean"},
         "clientNamespaceLabels": {
           "type": "array",
           "items": {"type": "object", "minProperties": 1, "additionalProperties": {"type": "string"}}
         },
         "monitoringNamespaceLabel": {
           "type": "object", "additionalProperties": {"type": "string"}
+        },
+        "egressRules": {
+          "type": "array",
+          "items": {"type": "object"}
         }
       }
     },
@@ -250,7 +308,20 @@
     "isolatedSecretName": {
       "allOf": [
         {"$ref": "#/definitions/resourceName"},
-        {"not": {"enum": ["uqp-postgres-secret", "uqp-console-master-key", "uqp-console-sign-private", "uqp-console-trino-rg", "uqp-internal-tokens"]}}
+        {"not": {"enum": [
+          "uqp-postgres-secret",
+          "uqp-console-master-key",
+          "uqp-console-sign-private",
+          "uqp-console-trino-rg",
+          "uqp-internal-tokens",
+          "uqp-forward-sign-private",
+          "uqp-redis-secret",
+          "uqp-gateway-tls",
+          "uqp-console-tls",
+          "uqp-kafka-gateway",
+          "uqp-kafka-meter",
+          "uqp-trino-secret"
+        ]}}
       ]
     },
     "quantities": {

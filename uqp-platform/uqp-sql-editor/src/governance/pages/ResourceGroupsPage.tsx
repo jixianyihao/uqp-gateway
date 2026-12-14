@@ -1464,7 +1464,7 @@ export default function ResourceGroupsPage(props?: {
   const showInlineFilter = allTenants || (hideHeader && showTenant);
 
   const inlineTenantOpts = useMemo(() => {
-    const base = tenantChoices();
+    const base = tenantChoices(storeTenants);
     if (!groups) return base;
     const seen = new Set(base.map((o) => o.value));
     const extra = [...new Set(groups.map((g) => String(g.tenant || '')).filter((tid) => tid && !seen.has(tid)))].map(

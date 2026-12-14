@@ -255,7 +255,6 @@ spec:
                 secretKeyRef:
                   name: uqp-airflow-secret
                   key: db-password
-                  optional: true
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true

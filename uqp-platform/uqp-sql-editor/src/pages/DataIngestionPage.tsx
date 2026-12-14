@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
-import { lakehouseApi, type IngestionPipelineItem } from '../api/lakehouseApi';
+import { lakehouseApi, type IngestionPipelineItem, type PrincipalItem } from '../api/lakehouseApi';
+import { WorkspaceHttpError } from '../api/httpBackend';
 import {
   Button,
   DataGrid,
@@ -15,6 +16,7 @@ import {
   toast,
 } from '../components';
 import { formatDateTime } from '../lib/format';
+import { useAppStore } from '../store/appStore';
 import {
   DatasourcePicker,
   KpiStrip,
@@ -38,9 +40,9 @@ function parseDelimitedText(raw: string): ParsedCsv {
   const sep = lines[0].includes('\t') ? '\t' : ',';
   const splitLine = (line: string) => line.split(sep).map((c) => c.trim().replace(/^"|"$/g, ''));
   const headers = splitLine(lines[0]).map((h, i) => h.replace(/[^A-Za-z0-9_]/g, '_') || `col_${i + 1}`);
-  const rows = lines.slice(1, 201).map(splitLine);
+  const rows = lines.slice(1, 5001).map(splitLine);
   const columns = headers.map((name, idx) => {
-    const vals = rows.map((r) => r[idx] ?? '').filter((v) => v !== '');
+    const vals = rows.slice(0, 200).map((r) => r[idx] ?? '').filter((v) => v !== '');
     if (vals.length > 0 && vals.every((v) => /^-?\d+$/.test(v))) return { name, inferredType: 'BIGINT' as const };
     if (vals.length > 0 && vals.every((v) => /^-?\d+(\.\d+)?$/.test(v))) return { name, inferredType: 'DOUBLE' as const };
     return { name, inferredType: 'VARCHAR' as const };
@@ -59,16 +61,32 @@ const CONNECTORS = [
 
 export const DataIngestionPage: React.FC = () => {
   const defaultDs = useDefaultDatasource();
+  const navigate = useAppStore((s) => s.navigate);
   const [tab, setTab] = useState<'add' | 'pipelines'>('add');
   const [pipelines, setPipelines] = useState<IngestionPipelineItem[]>([]);
+  const [servicePrincipals, setServicePrincipals] = useState<PrincipalItem[]>([]);
   const [loading, setLoading] = useState(true);
   const [probingId, setProbingId] = useState<string | null>(null);
+  const [triggeringId, setTriggeringId] = useState<string | null>(null);
+  const [submitting, setSubmitting] = useState(false);
 
   // Local CSV/TSV parser workbench
   const [tableName, setTableName] = useState('uploaded_sales_sample');
   const [rawText, setRawText] = useState(
     'region,channel,orders,revenue\n华东,线上旗舰,128,45200.5\n华南,企业直客,96,68100.0\n华北,渠道分销,74,31900.2',
   );
+
+  // File upload real ingestion approval modal
+  const [uploadAprOpen, setUploadAprOpen] = useState(false);
+  const [uDs, setUDs] = useState(defaultDs);
+  const [uSchema, setUSchema] = useState('sandbox_upload');
+  const [uWriteMode, setUWriteMode] = useState<'CREATE' | 'APPEND' | 'OVERWRITE'>('CREATE');
+  const [uReason, setUReason] = useState('');
+
+  // Pipeline release approval modal
+  const [pipeAprTarget, setPipeAprTarget] = useState<IngestionPipelineItem | null>(null);
+  const [pipeAprSpId, setPipeAprSpId] = useState('');
+  const [pipeAprReason, setPipeAprReason] = useState('');
 
   // Create pipeline modal
   const [modalOpen, setModalOpen] = useState(false);
@@ -83,7 +101,12 @@ export const DataIngestionPage: React.FC = () => {
   const loadPipelines = useCallback(async () => {
     setLoading(true);
     try {
-      setPipelines((await lakehouseApi.listIngestionPipelines()).map((p) => ({ ...p, lastRows: null, lastMessage: null })));
+      const [list, sps] = await Promise.all([
+        lakehouseApi.listIngestionPipelines(),
+        lakehouseApi.listPrincipals('SERVICE_PRINCIPAL').catch(() => [] as PrincipalItem[]),
+      ]);
+      setPipelines(list.map((p) => ({ ...p, lastRows: null, lastMessage: null })));
+      setServicePrincipals(sps.filter((sp) => sp.status === 'ACTIVE'));
     } catch (err) {
       toast.error('加载数据接入管道失败', safeErrMsg(err));
     } finally {
@@ -162,6 +185,86 @@ export const DataIngestionPage: React.FC = () => {
       await loadPipelines();
     } catch (err) {
       toast.error('创建接入管道失败', safeErrMsg(err));
+    }
+  };
+
+  const submitFileUploadApproval = async () => {
+    if (parsed.columns.length === 0 || parsed.rows.length === 0 || !tableName.trim() || !uSchema.trim()) return;
+    setSubmitting(true);
+    try {
+      const created = await lakehouseApi.submitApproval({
+        kind: 'DATA_INGESTION',
+        title: `小文件入湖 · ${uSchema.trim()}.${tableName.trim()}`,
+        reason: uReason.trim() || `导入本地文件数据（${parsed.rows.length} 行，${uWriteMode}）`,
+        payload: {
+          mode: 'FILE_UPLOAD',
+          fileName: `${tableName.trim()}.csv`,
+          targetEngine: uDs.engine,
+          targetCid: uDs.cid,
+          targetCatalog: uDs.catalog,
+          targetSchema: uSchema.trim(),
+          targetTable: tableName.trim(),
+          writeMode: uWriteMode,
+          columns: parsed.columns.map((c) => ({ name: c.name, type: c.inferredType })),
+          rows: parsed.rows,
+        },
+      });
+      setUploadAprOpen(false);
+      setUReason('');
+      toast.success('已提交小文件入湖审批', `单号 ${created.id}，获批后一键执行真实写入目标表`);
+      navigate('approvals', { tab: 'mine' });
+    } catch (err) {
+      toast.error('提交入湖审批失败', safeErrMsg(err));
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const openPipelineApproval = (p: IngestionPipelineItem) => {
+    setPipeAprTarget(p);
+    setPipeAprSpId(p.servicePrincipalId || servicePrincipals[0]?.id || '');
+    setPipeAprReason('');
+  };
+
+  const submitPipelineApproval = async () => {
+    if (!pipeAprTarget || !pipeAprSpId) return;
+    setSubmitting(true);
+    try {
+      const created = await lakehouseApi.submitApproval({
+        kind: 'DATA_INGESTION',
+        title: `入湖管道上线 · ${pipeAprTarget.name}`,
+        reason: pipeAprReason.trim() || `申请上线同步管道 ${pipeAprTarget.name}`,
+        payload: {
+          mode: 'PIPELINE',
+          pipelineId: pipeAprTarget.id,
+          servicePrincipalId: pipeAprSpId,
+        },
+      });
+      setPipeAprTarget(null);
+      toast.success('已提交管道上线审批', `单号 ${created.id}，获批并执行后可触发同步`);
+      navigate('approvals', { tab: 'mine' });
+    } catch (err) {
+      toast.error('提交管道上线审批失败', safeErrMsg(err));
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const triggerPipeline = async (p: IngestionPipelineItem) => {
+    setTriggeringId(p.id);
+    try {
+      await lakehouseApi.triggerIngestionPipeline(p.id);
+      toast.success('已触发入湖管道同步', p.name);
+      await loadPipelines();
+    } catch (err) {
+      if (err instanceof WorkspaceHttpError && err.code === 'INGESTION_APPROVAL_REQUIRED') {
+        toast.warning('该入湖管道尚未通过上线审批', '请先绑定 OAuth2 服务主体并提交上线审批');
+        openPipelineApproval(p);
+      } else {
+        toast.error('触发管道同步失败', safeErrMsg(err));
+      }
+    } finally {
+      setTriggeringId(null);
     }
   };
 
@@ -265,11 +368,22 @@ export const DataIngestionPage: React.FC = () => {
                   </label>
                   <Button
                     size="small"
-                    variant="primary"
                     icon="terminal"
                     onClick={() => openSqlInEditor(`文件导入 · ${tableName}`, generatedSql, defaultDs)}
                   >
-                    在 SQL 编辑器运行
+                    在 SQL 编辑器探测
+                  </Button>
+                  <Button
+                    size="small"
+                    variant="primary"
+                    icon="shield"
+                    disabled={parsed.columns.length === 0 || parsed.rows.length === 0}
+                    onClick={() => {
+                      setUDs(defaultDs);
+                      setUploadAprOpen(true);
+                    }}
+                  >
+                    提交入湖审批
                   </Button>
                 </div>
               </div>
@@ -337,6 +451,7 @@ export const DataIngestionPage: React.FC = () => {
                   <th>管道名称</th>
                   <th>连接器</th>
                   <th>目标湖仓表</th>
+                  <th>上线审批</th>
                   <th>状态</th>
                   <th>本次探测行数</th>
                   <th>本次探测说明</th>
@@ -358,6 +473,15 @@ export const DataIngestionPage: React.FC = () => {
                       <Tag tone="accent">{p.targetEngine}</Tag>{' '}
                       <code>{[p.targetCatalog, p.targetSchema, p.targetTable].filter(Boolean).join('.')}</code>
                     </td>
+                    <td className="db-nowrap">
+                      {p.approvedApprovalId ? (
+                        <Tag tone="success" title={p.servicePrincipalId ? `服务主体 ${p.servicePrincipalId}` : undefined}>
+                          已审批上线
+                        </Tag>
+                      ) : (
+                        <Tag tone="warning">待上线审批</Tag>
+                      )}
+                    </td>
                     <td>
                       <RunStatusTag status={p.status} />
                     </td>
@@ -367,8 +491,24 @@ export const DataIngestionPage: React.FC = () => {
                     <td style={{ textAlign: 'right' }} className="db-nowrap">
                       <Button
                         size="small"
+                        variant="ghost"
+                        icon="shield"
+                        onClick={() => openPipelineApproval(p)}
+                      >
+                        上线审批
+                      </Button>{' '}
+                      <Button
+                        size="small"
                         variant="primary"
                         icon="play"
+                        loading={triggeringId === p.id}
+                        disabled={triggeringId !== null || probingId !== null}
+                        onClick={() => void triggerPipeline(p)}
+                      >
+                        触发同步
+                      </Button>{' '}
+                      <Button
+                        size="small"
                         loading={probingId === p.id}
                         disabled={probingId !== null}
                         onClick={() => void probePipeline(p)}
@@ -435,6 +575,110 @@ export const DataIngestionPage: React.FC = () => {
           </Field>
           <Field label="说明">
             <Input value={pDesc} onChange={(e) => setPDesc(e.target.value)} />
+          </Field>
+        </div>
+      </Modal>
+      <Modal
+        open={uploadAprOpen}
+        onClose={() => setUploadAprOpen(false)}
+        title="提交小文件真实入湖审批（≤ 5,000 行）"
+        width={580}
+        footer={
+          <>
+            <Button onClick={() => setUploadAprOpen(false)}>取消</Button>
+            <Button
+              variant="primary"
+              loading={submitting}
+              disabled={!tableName.trim() || !uSchema.trim() || parsed.rows.length === 0}
+              onClick={() => void submitFileUploadApproval()}
+            >
+              提交入湖审批
+            </Button>
+          </>
+        }
+      >
+        <div className="db-form-stack">
+          <div className="muted" style={{ fontSize: 12 }}>
+            本次共解析 <strong>{parsed.rows.length}</strong> 行、<strong>{parsed.columns.length}</strong> 列。审批通过后，工作区将按所选写入模式自动通过统一权限链执行真实 <code>CREATE TABLE / INSERT INTO</code> 入湖并记录写入行数。
+          </div>
+          <Field label="目标数据源引擎">
+            <DatasourcePicker value={`${uDs.cid}::${uDs.catalog}`} onChange={setUDs} />
+          </Field>
+          <div className="db-form-grid">
+            <Field label="目标 Schema" required>
+              <Input value={uSchema} placeholder="例如：sales 或 sandbox_upload" onChange={(e) => setUSchema(e.target.value)} />
+            </Field>
+            <Field label="目标表名" required>
+              <Input value={tableName} onChange={(e) => setTableName(e.target.value)} />
+            </Field>
+          </div>
+          <Field label="写入模式">
+            <Select
+              aria-label="写入模式"
+              value={uWriteMode}
+              options={[
+                { value: 'CREATE', label: 'CREATE（建表并写入）' },
+                { value: 'APPEND', label: 'APPEND（追加写入已有表）' },
+                { value: 'OVERWRITE', label: 'OVERWRITE（清空并覆写已有表）' },
+              ]}
+              onChange={(v) => setUWriteMode(v as 'CREATE' | 'APPEND' | 'OVERWRITE')}
+            />
+          </Field>
+          <Field label="入湖业务理由" required>
+            <Textarea
+              value={uReason}
+              placeholder="例如：补充本月线下渠道维度映射表"
+              onChange={(e) => setUReason(e.target.value)}
+            />
+          </Field>
+        </div>
+      </Modal>
+
+      <Modal
+        open={pipeAprTarget !== null}
+        onClose={() => setPipeAprTarget(null)}
+        title={pipeAprTarget ? `入湖管道上线审批 · ${pipeAprTarget.name}` : '入湖管道上线审批'}
+        footer={
+          <>
+            <Button onClick={() => setPipeAprTarget(null)}>取消</Button>
+            <Button
+              variant="primary"
+              loading={submitting}
+              disabled={!pipeAprSpId}
+              onClick={() => void submitPipelineApproval()}
+            >
+              提交上线审批
+            </Button>
+          </>
+        }
+      >
+        <div className="db-form-stack">
+          <div className="muted" style={{ fontSize: 12 }}>
+            生产批处理入湖管道须绑定有效的企业 OAuth2.0 服务主体（不随个人离职中断），审批通过后由调度器凭服务主体运行。
+          </div>
+          <Field label="绑定 OAuth2.0 服务主体" required>
+            {servicePrincipals.length === 0 ? (
+              <div className="muted" style={{ fontSize: 12 }}>
+                当前租户暂无可用服务主体，请先前往「审批与主体 → OAuth2 账号主体」同步或登记服务主体。
+              </div>
+            ) : (
+              <Select
+                aria-label="绑定服务主体"
+                value={pipeAprSpId}
+                options={servicePrincipals.map((sp) => ({
+                  value: sp.id,
+                  label: `${sp.account} (${sp.oauthClientId || sp.oauthSub})`,
+                }))}
+                onChange={setPipeAprSpId}
+              />
+            )}
+          </Field>
+          <Field label="上线理由" required>
+            <Textarea
+              value={pipeAprReason}
+              placeholder="例如：核心订单增量同步上线，已校验源表与目标表映射"
+              onChange={(e) => setPipeAprReason(e.target.value)}
+            />
           </Field>
         </div>
       </Modal>

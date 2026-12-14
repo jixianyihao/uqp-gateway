@@ -165,7 +165,9 @@ class AnalyticsResultAccessTest
         db.useHandle(h -> h.execute("""
                 UPDATE ws_dashboard_widget SET last_result_json='{"rows":[["old-copy"]]}', last_error='old-copy'
                 """));
-        String single = path + "/widgets/one/run";
+        String widgetOne = request("alice", "GET", path, null, 200).at("/widgets/0/id").asText();
+        assertTrue(widgetOne.startsWith("wdg-"), "server must mint widget id on create: " + widgetOne);
+        String single = path + "/widgets/" + widgetOne + "/run";
         forbidden(path, single, "{}");
         request("stranger", "POST", path + "/refresh", "{}", 403);
         assertDefinition(path);
@@ -186,7 +188,9 @@ class AnalyticsResultAccessTest
         String path = shared("/dashboards", "dashboard", """
                 {"name":"private source","widgets":[{"id":"linked","cid":"10","queryId":"%s","sql":"SELECT 61"}]}
                 """.formatted(id));
-        String single = path + "/widgets/linked/run";
+        String linkedId = request("alice", "GET", path, null, 200).at("/widgets/0/id").asText();
+        assertTrue(linkedId.startsWith("wdg-"), "server must mint widget id on create: " + linkedId);
+        String single = path + "/widgets/" + linkedId + "/run";
         request("viewer", "POST", single, "{}", 403);
         JsonNode blocked = run(path + "/refresh", "{}").at("/widgets/0");
         assertFalse(blocked.hasNonNull("lastResult"));
@@ -212,7 +216,9 @@ class AnalyticsResultAccessTest
                 UPDATE ws_notebook_cell SET last_result_json='{"rows":[["old-copy"]]}',
                     last_error_json='{"message":"old-copy"}', last_row_count=100
                 """));
-        String single = path + "/cells/one/run";
+        String cellOne = request("alice", "GET", path, null, 200).at("/cells/0/id").asText();
+        assertTrue(cellOne.startsWith("cell-"), "server must mint cell id on create: " + cellOne);
+        String single = path + "/cells/" + cellOne + "/run";
         forbidden(path, single, "{}");
         request("viewer", "POST", single, "{\"content\":\"SELECT 1\",\"readOnly\":false}", 403);
         assertDefinition(path);

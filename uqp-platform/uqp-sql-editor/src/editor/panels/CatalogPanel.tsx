@@ -6,6 +6,7 @@ import { IconButton, SearchInput, Spinner, Tooltip, Tree, toast, type TreeNode }
 import { Icon, type IconName } from '../../icons/Icon';
 import { copyText } from '../../lib/format';
 import { useAppStore } from '../../store/appStore';
+import { warehouseIdOf } from '../../store/savedQueries';
 import type { EditorTab } from '../../store/types';
 import { SidePanel } from './SidePanel';
 
@@ -310,7 +311,7 @@ export const CatalogPanel: React.FC<{ tab: EditorTab | null }> = ({ tab }) => {
         savedSql: sql,
         catalog: info.ds.catalog,
         schema: info.schema,
-        warehouseId: `cid-${info.ds.cid}`,
+        warehouseId: warehouseIdOf(info.ds.cid, info.ds.catalog),
         readOnly: true,
       });
     }
@@ -443,7 +444,7 @@ export const CatalogPanel: React.FC<{ tab: EditorTab | null }> = ({ tab }) => {
             if (!info) return;
             if (info.kind === 'schema' && tab) {
               if (isHttp && info.ds && info.schema) {
-                updateTab(tab.id, { warehouseId: `cid-${info.ds.cid}`, catalog: info.ds.catalog, schema: info.schema });
+                updateTab(tab.id, { warehouseId: warehouseIdOf(info.ds.cid, info.ds.catalog), catalog: info.ds.catalog, schema: info.schema });
                 toast.info(`已切换默认库为 ${info.ds.catalog}.${info.schema}`);
               } else {
                 const [catalog, schema] = info.path.split('.');

@@ -457,7 +457,7 @@ function renderGroupRow(
       note={
         perAccount.length ? (
           <p className="board-note">
-            <a href={platformAdmin ? hashFor('tenants', { id: g.tenant }) : '#/my-resources'}>
+            <a href={platformAdmin ? hashFor('tenants', { id: g.tenant }) : hashFor('my-resources')}>
               {`另有 ${perAccount.length} 条账号临时提额`}
             </a>
           </p>
@@ -949,20 +949,20 @@ const OverviewPage: React.FC = () => {
           </Card>
         ) : null}
         <p className="board-foot">
-          <a href="#/accounts">{`${isNil(c.serviceAccounts) ? '—' : fmtNum(c.serviceAccounts)} 个服务账号`}</a>
-          <a href="#/accounts">{`${isNil(c.activeTokens) ? '—' : fmtNum(c.activeTokens)} 个有效 Token`}</a>
+          <a href={hashFor('accounts')}>{`${isNil(c.serviceAccounts) ? '—' : fmtNum(c.serviceAccounts)} 个服务账号`}</a>
+          <a href={hashFor('accounts')}>{`${isNil(c.activeTokens) ? '—' : fmtNum(c.activeTokens)} 个有效 Token`}</a>
           {platformAdmin ? (
-            <a href="#/datasources">{`${isNil(c.dataSources) ? '—' : fmtNum(c.dataSources)} 个数据源`}</a>
+            <a href={hashFor('datasources')}>{`${isNil(c.dataSources) ? '—' : fmtNum(c.dataSources)} 个数据源`}</a>
           ) : null}
-          <a href={platformAdmin ? (tenant ? hashFor('tenants', { id: tenant }) : '#/tenants') : '#/my-resources'}>
+          <a href={platformAdmin ? (tenant ? hashFor('tenants', { id: tenant }) : hashFor('tenants')) : hashFor('my-resources')}>
             {`${isNil(c.activeOverrides) ? '—' : fmtNum(c.activeOverrides)} 条生效中提额`}
           </a>
-          <a href={`#/${platformAdmin ? 'changes?tab=approvals' : 'my-resources'}`}>
+          <a href={platformAdmin ? hashFor('changes', { tab: 'approvals' }) : hashFor('my-resources')}>
             {deliveryPending > 0
               ? `${fmtNum(pending)} 条待审 · ${fmtNum(deliveryPending)} 条待交付`
               : `${fmtNum(pending)} 条待审批申请`}
           </a>
-          <a href="#/trino-routing">{`路由与分组：${label(ROUTING_MODE_LABEL, routingMode)}`}</a>
+          <a href={hashFor('trino-routing')}>{`路由与分组：${label(ROUTING_MODE_LABEL, routingMode)}`}</a>
         </p>
       </>
     );

@@ -1071,7 +1071,7 @@ export default function ChangesPage(): React.ReactElement {
   const loadChanges = useCallback(async () => {
     try {
       const d = (await api.get(
-        `/api/v1/changes${query({ ...tenantQuery(), limit: LIMIT, targetType })}`,
+        `/api/v1/changes${query({ ...tenantQuery(tenant), limit: LIMIT, targetType })}`,
       )) as { entries?: ChangeEntry[] };
       const entries = d.entries || [];
       setKnownTypes((prev) => {
@@ -1092,7 +1092,7 @@ export default function ChangesPage(): React.ReactElement {
   const loadApprovals = useCallback(async () => {
     try {
       const d = (await api.get(
-        `/api/v1/approvals${query({ ...tenantQuery(), status: statusFilter })}`,
+        `/api/v1/approvals${query({ ...tenantQuery(tenant), status: statusFilter })}`,
       )) as { approvals?: ApprovalItem[] };
       setApprovals(d.approvals || []);
       setApprovalsErr(null);
@@ -1158,7 +1158,7 @@ export default function ChangesPage(): React.ReactElement {
                   )
                 ) : null}
               </div>
-              {e.tenant && showTenantColumn() ? <Sub>{tenantName(e.tenant)}</Sub> : null}
+              {e.tenant && showTenantColumn(tenant) ? <Sub>{tenantName(e.tenant)}</Sub> : null}
             </>
           );
         },

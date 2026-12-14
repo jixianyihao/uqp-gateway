@@ -17,7 +17,7 @@ import {
 import { MoreMenu, Tip } from '../components/Tip';
 import { fmtDateTime, fmtFull, fmtNum, fmtOperator } from '../lib/format';
 import { crumbsFor } from '../lib/nav';
-import { enc, query } from '../lib/url';
+import { enc, hashFor, query } from '../lib/url';
 import { confirmAction, openPanel, toast, type SheetContext } from '../store/appStore';
 
 const ENV_RE = /^[a-z0-9][_a-z0-9]*$/;
@@ -528,7 +528,7 @@ const TrinoBackstopPage: React.FC<TrinoBackstopPageProps> = ({ embedded = false,
           message="还没有 Trino Engine。"
           action={
             embedded ? undefined : (
-              <a className="btn btn-primary" href="#/trino-backends">
+              <a className="btn btn-primary" href={hashFor('trino-backends')}>
                 去添加 Trino Engine
               </a>
             )

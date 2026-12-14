@@ -201,7 +201,7 @@ export const ExperimentsPage: React.FC = () => {
             <EmptyState
               icon="nav-experiments"
               title="该实验尚未记录训练 Run"
-              description="点击「记录新训练 Run」写入超参数（params）与评估指标（metrics），并支持一键晋升至模型注册表。"
+              description="点击「记录新训练运行」写入超参数与评估指标，并支持一键晋升至模型注册表。"
               actions={
                 <Button variant="primary" icon="plus" onClick={() => setRunOpen(true)}>
                   记录第一次 Run
@@ -215,8 +215,8 @@ export const ExperimentsPage: React.FC = () => {
                   <tr>
                     <th>Run 名称</th>
                     <th>状态</th>
-                    <th>超参数 (Params)</th>
-                    <th>评估指标 (Metrics)</th>
+                    <th>超参数</th>
+                    <th>评估指标</th>
                     <th>训练耗时</th>
                     <th>时间</th>
                     <th style={{ textAlign: 'right' }}>操作</th>
@@ -288,10 +288,10 @@ export const ExperimentsPage: React.FC = () => {
                 <Input type="number" value={durationMs} onChange={(e) => setDurationMs(e.target.value)} />
               </Field>
             </div>
-            <Field label="超参数 JSON (Params)">
+            <Field label="超参数（JSON）">
               <Textarea value={paramsJson} style={{ fontFamily: 'var(--db-mono)', minHeight: 88 }} onChange={(e) => setParamsJson(e.target.value)} />
             </Field>
-            <Field label="评估指标 JSON (Metrics)">
+            <Field label="评估指标（JSON）">
               <Textarea value={metricsJson} style={{ fontFamily: 'var(--db-mono)', minHeight: 88 }} onChange={(e) => setMetricsJson(e.target.value)} />
             </Field>
           </div>

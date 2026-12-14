@@ -20,6 +20,7 @@ import com.github.benmanes.caffeine.cache.Caffeine;
 import com.github.benmanes.caffeine.cache.Expiry;
 import com.github.benmanes.caffeine.cache.Ticker;
 import io.airlift.log.Logger;
+import io.trino.gateway.uqp.config.PemTrust;
 import io.trino.gateway.uqp.config.UqpAnalyticConfigStore;
 import io.trino.gateway.uqp.config.UqpConfig;
 import io.trino.gateway.uqp.config.UqpModels.AccountType;
@@ -75,9 +76,9 @@ public class DefaultAccessAuthorizer
     {
         this.config = requireNonNull(config, "config is null");
         this.configStore = requireNonNull(configStore, "configStore is null");
-        this.hrClient = HttpClient.newBuilder().connectTimeout(config.hrTimeout()).build();
+        this.hrClient = PemTrust.configureTls(HttpClient.newBuilder().connectTimeout(config.hrTimeout()), PemTrust.DEFAULT_CA_BUNDLE).build();
         this.tableAuthorizer = new TableAuthorizer(
-                HttpClient.newBuilder().connectTimeout(config.authzTimeout()).build(),
+                PemTrust.configureTls(HttpClient.newBuilder().connectTimeout(config.authzTimeout()), PemTrust.DEFAULT_CA_BUNDLE).build(),
                 config.authzUrl(), config.authzTimeout(), config.authzCacheSize(), ticker::read);
         this.identityCache = Caffeine.newBuilder()
                 .ticker(ticker)

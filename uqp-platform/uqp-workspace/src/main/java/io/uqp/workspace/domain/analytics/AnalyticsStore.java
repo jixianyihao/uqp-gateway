@@ -94,7 +94,7 @@ public final class AnalyticsStore
         String engine = nonBlank(body.path("defaultEngine").asText(""), "TRINO").toUpperCase();
         String catalog = body.path("defaultCatalog").asText("");
         String schema = body.path("defaultSchema").asText("");
-        jdbi.useHandle(h -> {
+        jdbi.useTransaction(h -> {
             h.createUpdate("""
                             INSERT INTO ws_notebook (id, tenant, folder_id, name, description, default_cid, default_engine, default_catalog, default_schema, owner, tags_json, created_at, updated_at)
                             VALUES (:id, :t, :fid, :name, :desc, :cid, :eng, :cat, :sch, :owner, :tags, :now, :now)
@@ -107,7 +107,7 @@ public final class AnalyticsStore
             JsonNode cells = body.get("cells");
             if (cells != null && cells.isArray() && !cells.isEmpty()) {
                 int pos = 0;
-                for (JsonNode c : cells) insertCell(h, id, tenant, pos++, c, cid, engine, catalog, schema, now);
+                for (JsonNode c : cells) insertCell(h, id, tenant, pos++, c, cid, engine, catalog, schema, now, java.util.Set.of());
             }
             else {
                 h.createUpdate("""
@@ -128,7 +128,7 @@ public final class AnalyticsStore
     public Map<String, Object> updateNotebook(String tenant, String id, JsonNode body)
     {
         Instant now = Instant.now();
-        jdbi.useHandle(h -> {
+        jdbi.useTransaction(h -> {
             requireExists(h, "ws_notebook", id, tenant, "笔记本不存在或不属于当前租户");
             if (body.has("name") || body.has("description") || body.has("defaultCid") || body.has("defaultEngine")
                     || body.has("defaultCatalog") || body.has("defaultSchema") || body.has("tags")) {
@@ -155,12 +155,15 @@ public final class AnalyticsStore
             }
             JsonNode cells = body.get("cells");
             if (cells != null && cells.isArray()) {
+                java.util.Set<String> ownIds = new java.util.HashSet<>(h.createQuery(
+                                "SELECT id FROM ws_notebook_cell WHERE notebook_id = :nb AND tenant = :t")
+                        .bind("nb", id).bind("t", tenant).mapTo(String.class).list());
                 h.createUpdate("DELETE FROM ws_notebook_cell WHERE notebook_id = :nb AND tenant = :t")
                         .bind("nb", id).bind("t", tenant).execute();
                 int pos = 0;
                 for (JsonNode c : cells) {
                     insertCell(h, id, tenant, pos++, c, body.path("defaultCid").asText(""), body.path("defaultEngine").asText("TRINO"),
-                            body.path("defaultCatalog").asText(""), body.path("defaultSchema").asText(""), now);
+                            body.path("defaultCatalog").asText(""), body.path("defaultSchema").asText(""), now, ownIds);
                 }
             }
         });
@@ -173,9 +176,10 @@ public final class AnalyticsStore
     }
 
     private static void insertCell(Handle h, String nbId, String tenant, int pos, JsonNode c,
-            String defCid, String defEng, String defCat, String defSch, Instant now)
+            String defCid, String defEng, String defCat, String defSch, Instant now, java.util.Set<String> reusableIds)
     {
-        String cellId = nonBlank(c.path("id").asText(""), newId("cell"));
+        String requested = c.path("id").asText("").trim();
+        String cellId = (!requested.isEmpty() && !reusableIds.isEmpty() && reusableIds.remove(requested)) ? requested : newId("cell");
         String type = "MARKDOWN".equalsIgnoreCase(c.path("cellType").asText("SQL")) ? "MARKDOWN" : "SQL";
         h.createUpdate("""
                         INSERT INTO ws_notebook_cell (id, notebook_id, tenant, position, cell_type, title, content, cid, engine, catalog, schema_name, read_only, updated_at)
@@ -232,7 +236,7 @@ public final class AnalyticsStore
         String name = requireName(body.path("name").asText(""), "仪表板名称");
         String id = newId("dash");
         Instant now = Instant.now();
-        jdbi.useHandle(h -> {
+        jdbi.useTransaction(h -> {
             h.createUpdate("""
                             INSERT INTO ws_dashboard (id, tenant, name, description, owner, domain, certified, deprecated, favorite, published, refresh_cron, tags_json, created_at, updated_at)
                             VALUES (:id, :t, :name, :desc, :owner, :dom, :cert, :dep, :fav, :pub, :cron, :tags, :now, :now)
@@ -249,7 +253,7 @@ public final class AnalyticsStore
             JsonNode widgets = body.get("widgets");
             if (widgets != null && widgets.isArray()) {
                 int pos = 0;
-                for (JsonNode w : widgets) insertWidget(h, id, tenant, pos++, w, now);
+                for (JsonNode w : widgets) insertWidget(h, id, tenant, pos++, w, now, java.util.Set.of());
             }
         });
         return getDashboard(tenant, id);
@@ -258,7 +262,7 @@ public final class AnalyticsStore
     public Map<String, Object> updateDashboard(String tenant, String id, JsonNode body)
     {
         Instant now = Instant.now();
-        jdbi.useHandle(h -> {
+        jdbi.useTransaction(h -> {
             requireExists(h, "ws_dashboard", id, tenant, "仪表板不存在或不属于当前租户");
             h.createUpdate("""
                             UPDATE ws_dashboard SET
@@ -286,10 +290,13 @@ public final class AnalyticsStore
                     .bind("now", ts(now)).bind("id", id).bind("t", tenant).execute();
             JsonNode widgets = body.get("widgets");
             if (widgets != null && widgets.isArray()) {
+                java.util.Set<String> ownIds = new java.util.HashSet<>(h.createQuery(
+                                "SELECT id FROM ws_dashboard_widget WHERE dashboard_id = :d AND tenant = :t")
+                        .bind("d", id).bind("t", tenant).mapTo(String.class).list());
                 h.createUpdate("DELETE FROM ws_dashboard_widget WHERE dashboard_id = :d AND tenant = :t")
                         .bind("d", id).bind("t", tenant).execute();
                 int pos = 0;
-                for (JsonNode w : widgets) insertWidget(h, id, tenant, pos++, w, now);
+                for (JsonNode w : widgets) insertWidget(h, id, tenant, pos++, w, now, ownIds);
             }
         });
         return getDashboard(tenant, id);
@@ -298,11 +305,11 @@ public final class AnalyticsStore
     public Map<String, Object> addDashboardWidget(String tenant, String dashboardId, JsonNode w)
     {
         Instant now = Instant.now();
-        jdbi.useHandle(h -> {
+        jdbi.useTransaction(h -> {
             requireExists(h, "ws_dashboard", dashboardId, tenant, "仪表板不存在或不属于当前租户");
             int nextPos = h.createQuery("SELECT COALESCE(MAX(position), -1) + 1 FROM ws_dashboard_widget WHERE dashboard_id = :d")
                     .bind("d", dashboardId).mapTo(Integer.class).one();
-            insertWidget(h, dashboardId, tenant, w.has("position") ? w.path("position").asInt(nextPos) : nextPos, w, now);
+            insertWidget(h, dashboardId, tenant, w.has("position") ? w.path("position").asInt(nextPos) : nextPos, w, now, java.util.Set.of());
             h.createUpdate("UPDATE ws_dashboard SET updated_at = :now WHERE id = :d AND tenant = :t")
                     .bind("now", ts(now)).bind("d", dashboardId).bind("t", tenant).execute();
         });
@@ -323,13 +330,15 @@ public final class AnalyticsStore
         deleteById(jdbi, "ws_dashboard", tenant, id, "仪表板不存在或不属于当前租户");
     }
 
-    private static void insertWidget(Handle h, String dashId, String tenant, int pos, JsonNode w, Instant now)
+    private static void insertWidget(Handle h, String dashId, String tenant, int pos, JsonNode w, Instant now, java.util.Set<String> reusableIds)
     {
+        String requested = w.path("id").asText("").trim();
+        String widgetId = (!requested.isEmpty() && !reusableIds.isEmpty() && reusableIds.remove(requested)) ? requested : newId("wdg");
         h.createUpdate("""
                         INSERT INTO ws_dashboard_widget (id, dashboard_id, tenant, title, widget_type, position, col_span, query_id, sql_text, cid, engine, catalog, schema_name, config_json, markdown_text, updated_at)
                         VALUES (:id, :d, :t, :title, :type, :pos, :span, :qid, :sql, :cid, :eng, :cat, :sch, :cfg, :md, :now)
                         """)
-                .bind("id", nonBlank(w.path("id").asText(""), newId("wdg"))).bind("d", dashId).bind("t", tenant)
+                .bind("id", widgetId).bind("d", dashId).bind("t", tenant)
                 .bind("title", nonBlank(w.path("title").asText(""), "图表组件"))
                 .bind("type", nonBlank(w.path("widgetType").asText(""), "BAR").toUpperCase())
                 .bind("pos", pos).bind("span", clamp(w.path("colSpan").asInt(6), 3, 12))
