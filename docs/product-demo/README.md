@@ -8,6 +8,12 @@
 
 ## 观看
 
+**最新原生会话实录**　[播放 ETL 变更审阅（01:49，中文配音）](AresClaw-Native-Review.mp4) · [字幕](AresClaw-Native-Review.zh-CN.srt) · [启动和审批边界](../../integrations/aresclaw/README.md)
+
+从 00:14 看原生问题卡，00:29 对比草稿与来源周报，00:51 在保存确认中返回讨论。01:10 切换到另一段独立会话，读取此前提交的工作台申请。01:28 查看两段 SQL，01:39 核实申请理由、服务主体与提交摘要。影片采用申请人视角和合成数据。审批仍在等待另一人处理，未启用调度。
+
+### 早期独立 Web 版及完整产品片
+
 **亲自操作**请按 [AresClaw 本地接入说明](../../integrations/aresclaw/README.md) 启动服务。卡片发送进当前智能体会话，工具从真实 Workspace 读取周报并生成日报草稿。打开节点可读 SQL，确认保存和确认提审是两个独立操作。
 
 **查看原速录像**请打开 [三段原片](AresClaw-ETL.html)，或直接播放[起草与保存](AresClaw-ETL-Live.mp4)和[重新打开与提审](AresClaw-ETL-Review.mp4)及[独立回查审批进度](AresClaw-ETL-Status.mp4)。三段为浏览器实录，保留真实等待时间，无配音。离线播放器不会发出业务请求。

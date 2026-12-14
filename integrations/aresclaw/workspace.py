@@ -197,6 +197,13 @@ class Workspace:
             self._job_id = job_id
             return self.read(draft, job_id, None)
 
+    def review_request(self, job_id: str) -> dict:
+        """The same request is used for the confirmation card and the POST."""
+        _require(self._draft and job_id == self._job_id, "请先核对已保存的草稿")
+        return dict(kind="ETL_RELEASE", title="终端维测 · " + self._draft["name"],
+                    reason="本地开发环境，仅供人工复核指纹日报，保持调度关闭。",
+                    payload=dict(jobId=job_id, servicePrincipalId=self._service_id))
+
     def submit(self, draft: dict, job_id: str) -> dict:
         with self._lock:
             _require(not self._submitted, "本次会话已尝试提审，请勿重复提交")
@@ -208,10 +215,7 @@ class Workspace:
                          for p in principals), "未找到同租户有效的 ETL 服务身份")
             self._unsubmitted(job_id)
             self._submitted = True
-            saved = self._api("approvals", dict(
-                kind="ETL_RELEASE", title="终端维测 · " + self._draft["name"],
-                reason="本地开发环境，仅供人工复核指纹日报，保持调度关闭。",
-                payload=dict(jobId=job_id, servicePrincipalId=self._service_id)))
+            saved = self._api("approvals", self.review_request(job_id))
             approval_id = saved.get("id", "")
             _require(re.fullmatch(r"apr-[0-9a-f]{12}", approval_id), "请到工作台核对申请编号")
             self._digest = saved.get("payloadSha256", "")
