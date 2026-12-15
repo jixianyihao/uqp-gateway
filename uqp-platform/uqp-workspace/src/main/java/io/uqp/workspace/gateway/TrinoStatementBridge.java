@@ -340,6 +340,16 @@ public final class TrinoStatementBridge
         });
     }
 
+    /** Legacy requests can omit the engine. A catalog name such as mysql is independent of it. */
+    public static String requireTrinoEngine(String requested)
+    {
+        if (requested == null || requested.isBlank() || "TRINO".equalsIgnoreCase(requested.strip())) {
+            return "TRINO";
+        }
+        throw WorkspaceApiException.badRequest("UNSUPPORTED_ENGINE",
+                "此查询入口仅支持 Trino。Spark SQL 请通过 Workspace 的 /ws/api/v1/spark/execute 单独提交，外部数据源请使用 Trino Catalog。");
+    }
+
     public ExecutionSession submit(
             String tenant,
             String account,
@@ -382,7 +392,7 @@ public final class TrinoStatementBridge
         }
         int effectiveMaxPreview = requestedLimit > 0 ? Math.min(requestedLimit, previewMaxRows) : previewMaxRows;
         String execId = "exec-" + UUID.randomUUID().toString().replace("-", "").substring(0, 16);
-        String normEngine = "TRINO";
+        String normEngine = requireTrinoEngine(engine);
         String cleanCatalog = catalog == null ? "" : catalog.trim();
         String cleanSchema = schema == null ? "" : schema.trim();
         String cleanSql = stripTrailingSemicolon(sql);
@@ -707,6 +717,7 @@ public final class TrinoStatementBridge
             String engine,
             String catalog)
     {
+        requireTrinoEngine(engine);
         String cacheKey = "schemas:" + tenant + ":" + account + ":" + cid + ":" + catalog;
         @SuppressWarnings("unchecked")
         List<String> cached = (List<String>) getCached(cacheKey);
@@ -742,6 +753,7 @@ public final class TrinoStatementBridge
             String catalog,
             String schema)
     {
+        requireTrinoEngine(engine);
         String cacheKey = "tables:" + tenant + ":" + account + ":" + cid + ":" + catalog + ":" + schema;
         @SuppressWarnings("unchecked")
         List<String> cached = (List<String>) getCached(cacheKey);
@@ -796,6 +808,7 @@ public final class TrinoStatementBridge
             String table,
             boolean bypassCache)
     {
+        requireTrinoEngine(engine);
         String cacheKey = "cols:" + tenant + ":" + account + ":" + cid + ":" + catalog + ":" + schema + ":" + table;
         @SuppressWarnings("unchecked")
         List<Map<String, Object>> cached = bypassCache ? null : (List<Map<String, Object>>) getCached(cacheKey);
@@ -845,6 +858,7 @@ public final class TrinoStatementBridge
     {
         String safeSchema = validateSafeIdent(schema, "schema");
         String safeTable = validateSafeIdent(table, "table");
+        requireTrinoEngine(engine);
         int cap = Math.max(1, Math.min(limit, 200));
         String sql = catalog != null && !catalog.isBlank()
                 ? "SELECT * FROM " + quoteTrinoIdent(catalog) + "." + quoteTrinoIdent(safeSchema) + "." + quoteTrinoIdent(safeTable) + " LIMIT " + cap

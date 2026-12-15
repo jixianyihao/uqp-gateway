@@ -151,10 +151,15 @@ public final class AnalyticsService
                 }
                 catch (WorkspaceApiException e) {
                     // One inaccessible reference must not disclose its SQL or prevent other authorized charts.
-                    if (e.status() != 403 && e.status() != 404) {
+                    if ("UNSUPPORTED_ENGINE".equals(e.code())) {
+                        widget.put("lastError", e.getMessage());
+                    }
+                    else if (e.status() == 403 || e.status() == 404) {
+                        widget.put("lastError", "无权访问关联查询或底表，或关联查询已删除");
+                    }
+                    else {
                         throw e;
                     }
-                    widget.put("lastError", "无权访问关联查询或底表，或关联查询已删除");
                 }
                 refreshed++;
             }
@@ -459,7 +464,7 @@ public final class AnalyticsService
         workspaceStore.audit(user.tenant(), user.account(), "GENIE_ASK", "genie", spaceId, clientIp, Map.of("mode", mode));
         var answer = genieAnswer(spaceId, user.account(), question, summarizeResultInChinese(exec), sql, mode,
                 "SUCCEEDED", compact, null, started, analysis);
-        // The statement bridge executes on Trino even if a legacy space names another engine.
+        // Bind the receipt to the exact engine declared by the space.
         if (plan.controlledAggregate() && "TRINO".equals(exec.engine) && exec.engine.equals(engine)) {
             answer.put("queryFingerprint", GenieQuerySave.fingerprint(user, spaceId, cid, engine, source, sql));
         }

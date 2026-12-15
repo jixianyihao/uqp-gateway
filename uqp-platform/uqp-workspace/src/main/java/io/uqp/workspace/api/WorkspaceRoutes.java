@@ -528,18 +528,26 @@ public final class WorkspaceRoutes
 
     /* ==================== Statements ==================== */
 
+    private static String queryEngine(JsonNode body)
+    {
+        if (body.hasNonNull("engine") && !body.get("engine").isTextual()) {
+            throw WorkspaceApiException.badRequest("INVALID_FIELD", "engine 必须是字符串");
+        }
+        return textOrNull(body, "engine");
+    }
+
     private void submitStatement(Context ctx)
     {
         AuthenticatedUser user = requireUser(ctx);
         String ssoToken = auth.requireUserSsoToken(user);
         JsonNode body = parseBody(ctx);
+        String engine = queryEngine(body);
         String sql = body.path("sql").asText("");
         JsonNode parameters = body.get("parameters");
         if (parameters != null && !parameters.isNull() && (!parameters.isObject() || !parameters.isEmpty())) {
             sql = SavedQueryParameters.bind(sql, parameters);
         }
         String cid = textOrNull(body, "cid");
-        String engine = body.path("engine").asText("TRINO");
         String catalog = body.path("catalog").asText("");
         String schema = body.path("schema").asText("");
         String queryId = textOrNull(body, "queryId");
@@ -746,6 +754,7 @@ public final class WorkspaceRoutes
         });
         String sql = SavedQueryParameters.bind((String) saved.get("sql"), body.get("parameters"));
         String token = auth.requireUserSsoToken(user);
+        String engine = TrinoStatementBridge.requireTrinoEngine((String) saved.get("engine"));
         String cid = saved.get("cid") == null ? "" : String.valueOf(saved.get("cid"));
         String catalog = (String) saved.get("catalog");
         String ip = clientIp(ctx);
@@ -756,7 +765,7 @@ public final class WorkspaceRoutes
             catalog = target.catalog();
         }
         ExecutionSession session = bridge.submit(user.tenant(), user.account(), token, ip, endpoint,
-                id, (String) saved.get("name"), cid, "TRINO", catalog, (String) saved.get("schema"), sql,
+                id, (String) saved.get("name"), cid, engine, catalog, (String) saved.get("schema"), sql,
                 true, body.path("limit").asInt(1000), true);
         store.audit(user.tenant(), user.account(), "RUN_QUERY", "statement", session.id, ip,
                 Map.of("queryId", id, "source", saved.get("source"), "readOnly", true));
@@ -780,7 +789,7 @@ public final class WorkspaceRoutes
                 textOrNull(body, "cid"),
                 body.path("catalog").asText(""),
                 body.path("schema").asText(""),
-                body.path("engine").asText("TRINO"),
+                queryEngine(body),
                 tags);
         store.audit(user.tenant(), user.account(), "QUERY_CREATE", "query", String.valueOf(created.get("id")), clientIp(ctx), Map.of("name", created.get("name")));
         ctx.status(201).json(created);
@@ -808,7 +817,7 @@ public final class WorkspaceRoutes
                 body.has("cid") ? textOrNull(body, "cid") : null,
                 body.has("catalog") ? body.get("catalog").asText() : null,
                 body.has("schema") ? body.get("schema").asText() : null,
-                body.has("engine") ? body.get("engine").asText() : null,
+                queryEngine(body),
                 tags,
                 textOrNull(body, "comment"));
         store.audit(user.tenant(), user.account(), "QUERY_UPDATE", "query", id, clientIp(ctx), Map.of("name", updated.get("name")));

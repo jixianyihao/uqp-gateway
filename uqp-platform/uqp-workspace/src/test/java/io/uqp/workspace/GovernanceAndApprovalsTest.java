@@ -334,6 +334,74 @@ class GovernanceAndApprovalsTest
     }
 
     @Test
+    void trinoEndpointsRejectOtherEnginesAfterAccessChecksAndKeepCatalogRouting() throws Exception
+    {
+        String statements = "/ws/api/v1/statements";
+        String queries = "/ws/api/v1/queries";
+        String viewer = loginCookie("viewer");
+        var body = WorkspaceJson.MAPPER.createObjectNode().put("name", "维测统计").put("sql", "SELECT 1")
+                .put("cid", "10").put("catalog", "mysql").put("readOnly", true);
+        assertEquals(401, post(statements, null, body.put("engine", "SPARK")).statusCode());
+        for (String engine : List.of(" spark ", "MYSQL", "unknown")) {
+            body.put("engine", engine);
+            var direct = post(statements, aliceCookie, body);
+            assertEquals(400, direct.statusCode(), direct.body());
+            assertEquals("UNSUPPORTED_ENGINE", WorkspaceJson.tryParse(direct.body()).path("code").asText());
+            var saved = post(queries, aliceCookie, body);
+            assertEquals(201, saved.statusCode(), saved.body());
+            String path = queries + "/" + WorkspaceJson.tryParse(saved.body()).get("id").asText() + "/run";
+            assertEquals(403, post(path, viewer, Map.of()).statusCode());
+            assertEquals(404, post(path, otherTenantCookie, Map.of()).statusCode());
+            var replay = post(path, aliceCookie, Map.of());
+            assertEquals(400, replay.statusCode(), replay.body());
+            assertEquals("UNSUPPORTED_ENGINE", WorkspaceJson.tryParse(replay.body()).path("code").asText());
+        }
+        body.putArray("engine").add("SPARK");
+        assertEquals(400, post(statements, aliceCookie, body).statusCode());
+        assertEquals(400, post(queries, aliceCookie, body).statusCode());
+        for (String operation : List.of("schemas", "tables", "columns", "preview")) {
+            var metadata = get("/ws/api/v1/catalogs/10/" + operation
+                    + "?engine=SPARK&catalog=mysql&schema=daily&table=sales", aliceCookie);
+            assertEquals(400, metadata.statusCode(), metadata.body());
+            assertEquals("UNSUPPORTED_ENGINE", WorkspaceJson.tryParse(metadata.body()).path("code").asText());
+        }
+        assertTrue(tableChecks.isEmpty());
+        assertTrue(executedSqls.isEmpty());
+
+        // Valid engine defaults still reach the normal table authorization gate.
+        denyTableAccess = true;
+        body.remove("engine");
+        assertEquals(403, post(statements, aliceCookie, body).statusCode());
+        assertEquals(403, post(statements, aliceCookie, body.putNull("engine")).statusCode());
+        assertEquals(403, post(statements, aliceCookie, body.put("engine", " ")).statusCode());
+        assertEquals(403, post(statements, aliceCookie, body.put("engine", " TrInO ")).statusCode());
+        assertEquals(4, tableChecks.size());
+        assertTrue(executedSqls.isEmpty());
+
+        denyTableAccess = false;
+        mockUpstream.createContext("/uqp/v1/catalogs", ex -> reply(ex, 200, """
+                [{"cid":"10","catalog":"mysql","engine":"TRINO"}]
+                """));
+        var saved = post(queries, aliceCookie, body);
+        assertEquals(201, saved.statusCode(), saved.body());
+        String path = queries + "/" + WorkspaceJson.tryParse(saved.body()).get("id").asText() + "/run";
+        body.putObject("engine").put("name", "SPARK");
+        assertEquals(400, put(path.substring(0, path.length() - 4), aliceCookie, body).statusCode());
+        var replay = post(path, aliceCookie, Map.of());
+        assertEquals(202, replay.statusCode(), replay.body());
+        JsonNode run = WorkspaceJson.tryParse(replay.body());
+        assertEquals("TRINO", run.path("engine").asText());
+        assertEquals("mysql", run.path("catalog").asText());
+        String poll = statements + "/" + run.get("id").asText();
+        for (int i = 0; i < 100 && "RUNNING".equals(run.path("status").asText()); i++) {
+            Thread.sleep(30);
+            run = WorkspaceJson.tryParse(get(poll, aliceCookie).body());
+        }
+        assertEquals("SUCCEEDED", run.path("status").asText(), run.toString());
+        assertEquals(List.of("SELECT 1"), executedSqls);
+    }
+
+    @Test
     void icebergDdlApprovalEnforcesGateSodAntiTamperAndSingleExecution()
             throws Exception
     {

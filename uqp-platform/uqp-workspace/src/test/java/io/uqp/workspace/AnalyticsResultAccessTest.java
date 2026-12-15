@@ -672,11 +672,28 @@ class AnalyticsResultAccessTest
         db.useHandle(h -> h.execute("UPDATE ws_genie_space SET engine='SPARK' WHERE id=?", answer.path("spaceId").asText()));
         var stale = request("viewer", "POST", space + "/queries", body.toString(), 409);
         assertEquals("GENIE_QUERY_CHANGED", stale.path("code").asText());
-        var incompatible = run(space + "/ask", question);
-        assertEquals("SUCCEEDED", incompatible.path("status").asText());
+        var incompatible = request("viewer", "POST", space + "/ask", question, 400);
+        assertEquals("UNSUPPORTED_ENGINE", incompatible.path("code").asText());
         assertFalse(incompatible.hasNonNull("queryFingerprint"));
         assertTrue(request("viewer", "GET", "/queries", null, 200).path("queries").isEmpty());
-        assertEquals(2, statements.size());
+        assertEquals(1, statements.size());
+    }
+
+    @Test
+    void mixedDashboardSkipsSparkBeforeAuthorizationAndStillRefreshesTrino() throws Exception
+    {
+        String id = (String) new WorkspaceStore(db).createQuery("sales", "alice", "spark", "", "SELECT 61",
+                null, "10", "sales", "daily", "SPARK", List.of()).get("id");
+        request("alice", "PUT", "/acl/query/" + id, GRANT, 200);
+        String path = shared("/dashboards", "dashboard", """
+                {"name":"mixed","widgets":[{"queryId":"%s","cid":"10"},{"cid":"10","sql":"SELECT 62"}]}
+                """.formatted(id));
+        var widgets = run(path + "/refresh", "{}").path("widgets");
+        assertTrue(widgets.at("/0/lastError").asText().contains("Trino"), widgets::toString);
+        assertFalse(widgets.get(0).hasNonNull("lastResult"));
+        assertEquals(VALUE, widgets.at("/1/lastResult/rows/0/0").asInt());
+        assertEquals(1, checkedSql.size());
+        assertEquals(1, statements.size());
     }
 
     @Test
