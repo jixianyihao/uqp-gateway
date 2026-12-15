@@ -133,7 +133,7 @@ def open_review(args):
     elif not args.query or not args.service:
         raise WorkspaceError("ETL 模式请同时提供 --query 和 --service")
     ws = Workspace(args.base, getpass("Workspace 登录令牌 "), args.query or "", args.service or "",
-                   local=True, ask_only=ask_only)
+                   local=True, ask_only=ask_only, native_reports=not ask_only)
     return Review(ws, args.job, args.approval)
 
 

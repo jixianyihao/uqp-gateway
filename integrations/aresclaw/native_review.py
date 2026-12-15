@@ -7,6 +7,7 @@ import secrets
 import threading
 
 from conversation import draft_of, fingerprint, FIELDS
+from metric_report import draft as report_draft
 from native_ask import Questions
 from release_check import verify_release, _principal
 from workspace import WorkspaceError, _require, _summary, _WEEK, configured_space
@@ -26,9 +27,9 @@ def lines(before, after):
     return result
 
 
-def compare(draft, previous):
+def compare(draft, previous, source_sql=None):
     # The last node always computes the metric. A check may be inserted before it.
-    old = previous["tasks"] if previous else [{"sql": _summary(True, _WEEK)}]
+    old = previous["tasks"] if previous else [{"sql": source_sql if source_sql is not None else _summary(True, _WEEK)}]
     changes = []
     tasks = draft["tasks"]
     if len(tasks) == 2 or len(old) == 2:
@@ -53,11 +54,18 @@ class Review:
         self.lock = threading.Lock()
         self.sid = self.pending = self.draft = None
         self.previous = self.identity = None
-        self.spec = DEFAULT.copy()
+        self.spec = {}
+        self._pinned_source = None
         self.rev = 0
         self.blocked = False
         if job:
             self.draft, _ = ws.reopen(job, approval)
+            self._pinned_source = deepcopy(ws.source())
+
+    def _source(self):
+        source = self.ws.source()
+        _require(self._pinned_source is None or self._pinned_source == source, "来源查询已变化，请重新核对")
+        return source
 
     def handle(self, sid, action, body):
         with self.lock:
@@ -83,12 +91,20 @@ class Review:
                 _require(pending[3] == self._view() and self.identity == pending[4], "确认期间内容已变化，请重新核对")
                 self._commit(pending[1])
                 action = "review"
-            if action == "plan":
-                _require(not self.job and body.keys() <= FIELDS.keys(), "只能编辑当前未保存草稿")
-                spec = self.spec | body
-                draft = draft_of(spec)
-                self.ws.source()
+            if action in ("plan", "report"):
+                _require(not self.job, "只能编辑当前未保存草稿")
+                source = self._source()
+                _require(("report" in source) == (action == "report"), "草稿模板与来源查询不匹配")
+                if action == "report":
+                    # Only schedule and review options are editable. The saved query fixes the metric.
+                    spec = self.spec | body
+                    draft = report_draft(source["report"], spec)
+                else:
+                    _require(body.keys() <= FIELDS.keys(), "草稿参数无效")
+                    spec = DEFAULT | self.spec | body
+                    draft = draft_of(spec)
                 if draft != self.draft:
+                    self._pinned_source = deepcopy(source)
                     self.previous, self.draft, self.spec = self.draft, draft, spec
                     self.rev += 1
             else:
@@ -122,15 +138,19 @@ class Review:
 
     def _view(self):
         ws = self.ws
-        source = ws.source()
+        source = self._source().copy()
+        report = source.pop("report", None)
+        source_sql = report["sql"] if report else None
         view = dict(source=source, rev=self.rev, name=self.draft["name"], tasks=self.draft["tasks"],
                     cron=self.draft["scheduleCron"], timezone=self.draft["timezone"],
                     retries=self.draft["maxRetries"], status="PREVIEW", submitter=ws._account,
-                    baseline="上版草稿" if self.previous else "来源周报",
-                    changes=compare(self.draft, self.previous), draftHash=fingerprint(self.draft),
+                    baseline="上版草稿" if self.previous else ("来源查询" if report else "来源周报"),
+                    changes=compare(self.draft, self.previous, source_sql), draftHash=fingerprint(self.draft),
                     serviceId=ws._service_id)
+        if report:
+            view["report"] = {key: report[key] for key in ("metric", "title", "period", "formula")}
         if self.previous:
-            view["allChanges"] = compare(self.draft, None)
+            view["allChanges"] = compare(self.draft, None, source_sql)
             view["before"] = {k: self.previous[k] for k in ("name", "scheduleCron", "maxRetries")}
         if self.approval:
             view.update(verify_release(ws, self.job, self.approval))

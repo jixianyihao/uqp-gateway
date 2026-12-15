@@ -69,13 +69,26 @@ def daily_tasks(group_by_version: bool, check: bool) -> list[dict]:
             for name, sql in nodes]
 
 
-def _validate(draft: dict):
+def _validate(draft: dict, report=None):
     fields = {"name", "description", "scheduleCron", "timezone", "maxRetries", "enabled", "tags", "tasks"}
     _require(isinstance(draft, dict) and set(draft) == fields and draft["enabled"] is False,
              "仅允许创建停用的日报草稿")
     _require(isinstance(draft["name"], str) and draft["name"].strip() == draft["name"] != ""
              and isinstance(draft["description"], str) and isinstance(draft["tags"], list)
              and all(isinstance(t, str) for t in draft["tags"]), "请核对作业名称、说明和标签")
+    if report is not None:
+        # Rebuild the definition from the pinned source, never from a task SQL supplied by a caller.
+        from metric_report import draft as build_report
+        cron = draft["scheduleCron"]
+        _require(isinstance(cron, str) and re.fullmatch(r"[0-5]?[0-9] (?:[01]?[0-9]|2[0-3]) \* \* (?:\*|1)", cron)
+                 and type(draft["maxRetries"]) is int and isinstance(draft["tasks"], list)
+                 and len(draft["tasks"]) in (1, 2), "请核对统计周期与任务节点")
+        minute, hour, *_ = cron.split()
+        spec = dict(name=draft["name"], at=f"{int(hour):02}:{int(minute):02}",
+                    retries=draft["maxRetries"], check=len(draft["tasks"]) == 2)
+        _require(draft == build_report(report, spec)
+                 and all(t["readOnly"] is True for t in draft["tasks"]), "任务范围或来源口径与已核对的模板不符")
+        return
     _require(draft["timezone"] == "Asia/Shanghai" and isinstance(draft["scheduleCron"], str)
              and re.fullmatch(r"[0-5]?[0-9] (?:[01]?[0-9]|2[0-3]) \* \* \*", draft["scheduleCron"])
              and type(draft["maxRetries"]) is int and 0 <= draft["maxRetries"] <= 5,
@@ -92,7 +105,7 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 
 class Workspace:
     def __init__(self, base: str, token: str, query_id: str, service_id: str, *, local: bool = False,
-                 ask_only: bool = False):
+                 ask_only: bool = False, native_reports: bool = False):
         url = urlsplit(base)
         _require(url.scheme == "https" and url.hostname and not url.username and "@" not in url.netloc
                  and not url.query and not url.fragment and url.path in ("", "/"), "请填写 Workspace HTTPS 地址")
@@ -114,6 +127,8 @@ class Workspace:
             urllib.request.ProxyHandler({}), _NoRedirect(), urllib.request.HTTPSHandler(context=context),
             urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()))
         self._query_id, self._service_id = query_id, service_id
+        self._native_reports = bool(local and native_reports and not ask_only)
+        self._source_binding = None
         self._lock = threading.RLock()
         self._draft = self._job_id = self._approval_id = None
         self._submitted = False
@@ -160,14 +175,26 @@ class Workspace:
         return result
 
     def source(self) -> dict:
-        q = self._api("queries/" + self._query_id)
-        _require(q.get("id") == self._query_id and q.get("owner") == self._account
-                 and q.get("tenantId") == self._tenant and q.get("source") == "bd-cli"
-                 and q.get("name") and q.get("cid") == "10" and q.get("catalog") == "datalake"
-                 and str(q.get("engine")).upper() == "TRINO", "请选择本人通过 bd-cli 保存的湖仓周报")
-        sql = str(q.get("sql")).strip().removesuffix(";")
-        _require(sql.split() == _summary(True, _WEEK).split(), "周报 SQL 已变化，无法套用本次日报模板")
-        return dict(id=q["id"], name=q["name"], table=TABLE, cid=q["cid"])
+        with self._lock:
+            q = self._api("queries/" + self._query_id)
+            _require(q.get("id") == self._query_id and q.get("owner") == self._account
+                     and q.get("tenantId") == self._tenant and q.get("name") and q.get("cid") == "10"
+                     and q.get("catalog") == "datalake" and str(q.get("engine")).upper() == "TRINO"
+                     and isinstance(q.get("sql"), str), "请选择本人保存的湖仓查询")
+            sql = q["sql"].strip().removesuffix(";")
+            source = dict(id=q["id"], name=q["name"], cid=q["cid"], table=TABLE)
+            if sql.split() == _summary(True, _WEEK).split():
+                _require(q.get("source") == "bd-cli", "请选择本人通过 bd-cli 保存的湖仓周报")
+            else:
+                _require(self._native_reports and q.get("source") in ("workspace", "bd-cli"),
+                         "来源 SQL 不属于当前操作支持的模板")
+                from metric_report import detect
+                report = detect(sql)
+                source.update(table=report["table"], report=report)
+            binding = (q["name"], q["source"], q["sql"], q.get("version"))
+            _require(self._source_binding in (None, binding), "来源查询发生变化，请重新开始审阅")
+            self._source_binding = binding
+            return source
 
     def _preflight(self, job_id=None):
         self.source()
@@ -196,7 +223,7 @@ class Workspace:
                      and job.get("tags") == ["终端维测", "AresClaw"], "当前作业不可接续")
             draft = {k: job.get(k) for k in ("name", "description", "scheduleCron", "timezone",
                                             "maxRetries", "enabled", "tags", "tasks")}
-            _validate(draft)
+            _validate(draft, self.source().get("report"))
             self._preflight(job_id)
             if approval_id is None:
                 self._unsubmitted(job_id)
@@ -218,7 +245,7 @@ class Workspace:
         with self._lock:
             _require(self._draft is None, "本次会话已尝试建单，请勿重复创建")
             draft = copy.deepcopy(draft)
-            _validate(draft)
+            _validate(draft, self.source().get("report"))
             self._preflight()
             jobs = self._api("jobs").get("jobs")
             _require(isinstance(jobs, list) and not any(j.get("name") == draft["name"] for j in jobs),
@@ -236,7 +263,7 @@ class Workspace:
         """The same request is used for the confirmation card and the POST."""
         _require(self._draft and job_id == self._job_id, "请先核对已保存的草稿")
         return dict(kind="ETL_RELEASE", title="终端维测 · " + self._draft["name"],
-                    reason="本地开发环境，仅供人工复核指纹日报，保持调度关闭。",
+                    reason="本地开发环境，仅供人工复核维测报表，保持调度关闭。",
                     payload=dict(jobId=job_id, servicePrincipalId=self._service_id))
 
     def submit(self, draft: dict, job_id: str) -> dict:
@@ -260,7 +287,7 @@ class Workspace:
 
     def read(self, draft: dict, job_id: str, approval_id: str | None = None) -> dict:
         with self._lock:
-            _validate(draft)
+            _validate(draft, self.source().get("report"))
             _require(job_id and job_id == self._job_id and draft == self._draft
                      and approval_id == self._approval_id, "请核对当前会话的作业、草稿和审批编号")
             job = self._api("jobs/" + job_id)

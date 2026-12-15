@@ -125,6 +125,33 @@ class WorkspaceTests(unittest.TestCase):
         self.assertRaises(WorkspaceError, self.ws.save, self.draft)
         self.assertEqual(self.writes, [])
 
+    def test_native_reports_bind_personal_source_schedule_and_review_after_restart(self):
+        from metric_report import draft
+        self.query.update(source="workspace", name="终端应用使用情况",
+                          sql="SELECT app, COUNT(DISTINCT device_key) AS active FROM datalake.terminal_ops.app_weekly "
+                              "WHERE week_end BETWEEN DATE '2026-12-07' AND DATE '2026-12-13' "
+                              "GROUP BY app ORDER BY active DESC, app LIMIT 5")
+        def fresh():
+            return Workspace("https://127.0.0.1:9000", "test", self.query["id"], "etl", local=True, native_reports=True)
+        self.assertRaises(WorkspaceError, self.ws.source)
+        ws = fresh()
+        report = ws.source()["report"]
+        weekly = draft(report, {"check": True})
+        for target, change in ((weekly, dict(scheduleCron="0 8 * * *")), (weekly["tasks"][0], dict(sql="SELECT 1")),
+                               (self.query, dict(owner="different")), (self.query, dict(catalog="another")),
+                               (self.query, dict(sql=self.query["sql"].replace("12-07", "12-06")))):
+            with self.subTest(change=change), patch.dict(target, change):
+                self.assertRaises(WorkspaceError, ws.save, weekly)
+        self.assertEqual(self.writes, [])
+        job = ws.save(weekly)["jobId"]
+        with patch.dict(self.query, sql=self.query["sql"].replace("12-07", "12-06")):
+            self.assertRaises(WorkspaceError, fresh().reopen, job)
+            self.assertRaises(WorkspaceError, ws.submit, weekly, job)
+        resumed = fresh()
+        self.assertEqual(resumed.reopen(job)[0], weekly)
+        self.assertEqual(resumed.submit(weekly, job)["status"], "PENDING")
+        self.assertEqual(self.writes, ["jobs", "approvals"])
+
     def test_no_cross_tenant_or_changed_job_review(self):
         job_id = self.ws.save(self.draft)["jobId"]
         self.assertRaises(WorkspaceError, self.ws.submit, self.draft, "job-000000000000")

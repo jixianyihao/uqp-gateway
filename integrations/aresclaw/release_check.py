@@ -46,7 +46,8 @@ def verify_release(ws: Workspace, job_id: str, approval_id: str) -> dict:
                      and re.fullmatch(r"apr-[0-9a-f]{12}", approval_id)
                      and re.fullmatch(r"[0-9a-f]{64}", ws._digest),
                      "请先接续本机开发环境的作业与审批单")
-            _validate(ws._draft)
+            report = ws.source().get("report")
+            _validate(ws._draft, report)
             ws._preflight(job_id)
             job = ws._api("jobs/" + job_id)
             approval = ws._api("approvals/" + approval_id)
@@ -58,7 +59,7 @@ def verify_release(ws: Workspace, job_id: str, approval_id: str) -> dict:
                      and all(job[k] == v for k, v in ws._draft.items())
                      and type(job["timeoutSec"]) is int and 10 <= job["timeoutSec"] <= 3600,
                      "作业定义、归属、权限或运行状态已变化")
-            _validate({k: job[k] for k in ws._draft})
+            _validate({k: job[k] for k in ws._draft}, report)
             payload = approval["payload"]
             _require(approval["id"] == approval_id and approval["tenantId"] == ws._tenant
                      and approval["kind"] == "ETL_RELEASE" and approval["requesterAccount"] == ws._account

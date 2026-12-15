@@ -19,11 +19,12 @@ function store(value) {
   }
 }
 
-function client() {
+function client(reviewTab = '查看变更') {
   // Exercise the actual module loader entry, tab subscriptions and React output.
   // No DOM, browser storage, workspace server or agent session is available.
   let plugin
-  const react = { ...React, useSyncExternalStore: (sub, read) => React.useSyncExternalStore(sub, read, read) }
+  const react = { ...React, useSyncExternalStore: (sub, read) => React.useSyncExternalStore(sub, read, read),
+    useState: initial => React.useState(initial === '查看变更' ? reviewTab : initial) }
   const load = ({ factory }) => { plugin = factory(name => { assert.equal(name, 'react'); return react }) }
   runInNewContext(code, { window: { __ModuleLoader__: { load } } })
   const mounted = store('A')
@@ -284,4 +285,71 @@ test('保存状态不明与无效名称不误报成功，保留原查询结果',
   ui.publish('ask', { ...rate(), saveStatus: 'INVALID_NAME' })
   assert.match(ui.render(), /未保存.*1–100.*97\.25%/s)
   assert.doesNotMatch(ui.render(), /已保存为个人查询|查询编号/)
+})
+
+function reportView(metric, checked = false) {
+  const daily = metric === 'activations'
+  const title = daily ? 'OPPO 最新上市产品激活量' : metric === 'apr' ? 'APR 异常设备占比' : '应用活跃设备数 Top 5'
+  const formula = daily ? '最新上市批次在所选日期内的去重激活设备数' : metric === 'apr'
+    ? '发生崩溃或应用无响应的去重设备数 ÷ 去重活跃设备数 × 100%' : '按去重活跃设备数降序排列的前五个应用'
+  const table = 'datalake.terminal_ops.' + (daily ? 'device_activation' : 'app_weekly')
+  const tasks = [...(checked ? [{ name: '检查异常记录数', sql: 'SELECT COUNT(*) AS invalid_rows FROM ' + table }] : []),
+    { name: title, sql: 'SELECT COUNT(DISTINCT device_key) FROM ' + table }]
+  return {
+    report: { metric, title, period: daily ? '日报' : '周报', formula },
+    name: '终端维测报表', source: { name: '我的个人查询', table, id: 'qry-123456789abc' },
+    status: 'PREVIEW', rev: 3, timezone: 'Asia/Shanghai', retries: 2,
+    tasks, cron: daily ? '15 8 * * *' : '0 9 * * 1', baseline: '来源查询',
+    changes: tasks.map(({ name, sql }) => ({ label: name, action: '修改', diff: [['+', sql]] })),
+  }
+}
+
+test('激活日报和 Top 应用、APR 周报按实际绑定展示周期、口径、检查和 SQL 变更', () => {
+  const ui = client()
+  const activation = reportView('activations')
+  ui.publish('review', activation)
+  const daily = ui.render('uqp-daily')
+  for (const text of [activation.report.title, activation.report.formula, '日报 · 前一自然日（dt）', '每天 08:15 上海时间',
+    '仅汇总，不单独统计异常', '来源查询 → 当前草稿', 'device_activation']) assert.ok(daily.includes(text), text)
+  assert.doesNotMatch(daily, /指纹|来源周报|每周一|week_end|12 月|invalid_rows/)
+  for (const metric of ['top_apps', 'apr']) {
+    const v = reportView(metric, true)
+    ui.publish('review', v)
+    const html = ui.render('uqp-daily')
+    for (const text of [v.report.title, v.report.formula, '周报 · 上周日（week_end）', '每周一 09:00 上海时间',
+      '汇总前单独计数，不阻断、不剔除', '检查异常记录数 → ', 'invalid_rows', 'app_weekly']) {
+      assert.ok(html.includes(text), text)
+    }
+    assert.doesNotMatch(html, /指纹|每天|前一自然日|来源周报|device_activation/)
+    assert.doesNotMatch(ui.render(), /invalid_rows|终端维测报表/)
+  }
+})
+
+test('周报上版对比、完整 SQL 和审核信息均保留原查询编号与每周排期', () => {
+  const view = reportView('apr', true)
+  view.before = { name: '旧版本', scheduleCron: '15 8 * * 1', maxRetries: 0 }
+  view.baseline = '上版草稿'
+  for (const tab of ['查看变更', '完整 SQL', '审核信息']) {
+    const ui = client(tab)
+    ui.publish('review', view)
+    const html = ui.render('uqp-daily')
+    assert.match(html, /每周一 08:15 → 每周一 09:00/)
+    assert.match(html, /重试 0 → 2 次/)
+    assert.doesNotMatch(html, /来源周报|指纹|每天/)
+    if (tab === '查看变更') assert.match(html, /上版草稿 → 当前草稿/)
+    if (tab === '完整 SQL') assert.match(html, /2 个只读节点.*invalid_rows.*COUNT\(DISTINCT device_key\)/s)
+    if (tab === '审核信息') assert.match(html, /来源查询.*我的个人查询 · qry-123456789abc/s)
+  }
+})
+
+test('错误的报表周期、排期、指标和空口径不可降级显示为指纹日报', () => {
+  const ui = client()
+  const view = reportView('apr')
+  for (const invalid of [{ cron: '0 8 * * *' }, { timezone: 'UTC' }, { report: { ...view.report, period: '日报' } },
+    { report: { ...view.report, metric: 'fingerprint_rate' } }, { report: { ...view.report, formula: '' } }]) {
+    ui.publish('review', { ...view, ...invalid })
+    const html = ui.render('uqp-daily')
+    assert.match(html, /无法核对报表口径和排期/)
+    assert.doesNotMatch(html, /指纹|每天|app_weekly|SELECT/)
+  }
 })

@@ -85,9 +85,9 @@ test('服务端错误清空当前问数视图，不向模型回传后端原文',
   await assert.rejects(ask({question:'按版本呢'}),err=>!err.message.includes('confidential'))
   assert.equal(events.at(-1).data.view,null)
 })
-test('没有绑定问数空间时保持 ETL 工具集不变',async t=>{
+test('没有绑定问数空间时仅注册原生 ETL 工具',async t=>{
   const {tools}=await runtime(t,[],0,'etl')
-  assert.deepEqual(Object.keys(tools),['uqp_daily','uqp_review','uqp_save','uqp_submit'])
+  assert.deepEqual(Object.keys(tools),['uqp_daily','uqp_report','uqp_review','uqp_save','uqp_submit'])
 })
 
 test('多个候选表分页，并仅执行本人选择的选项',async t=>{
@@ -195,4 +195,100 @@ test('人工确认期间切换了会话时不会写入', async t => {
   await assert.rejects(ask(prompt), /个人查询状态未确认/)
   assert.deepEqual(calls.map(c => c.action), ['ask'])
   assert.equal(events.at(-1).data.view, null)
+})
+
+function draft(metric = 'apr', check = false, extra = {}) {
+  const daily = metric === 'activations'
+  const title = daily ? 'OPPO 最新上市产品激活量' : metric === 'apr' ? 'APR 异常设备占比' : '应用活跃设备数 Top 5'
+  const period = daily ? '日报' : '周报'
+  const formula = daily ? '最新上市批次的去重激活设备数' : metric === 'apr'
+    ? '发生崩溃或应用无响应的去重设备数 ÷ 去重活跃设备数 × 100%' : '按去重活跃设备数降序排列的前五个应用'
+  return { view: {
+    report: { metric, title, period, formula }, source: { id: 'qry-2' }, status: 'PREVIEW',
+    name: title + period, cron: daily ? '15 8 * * *' : '15 8 * * 1', timezone: 'Asia/Shanghai',
+    principal: '租户执行身份', draftHash: 'd'.repeat(64), retries: 2,
+    baseline: '来源查询', changes: [{ label: title, action: '修改' }],
+    tasks: [...(check ? [{ name: '检查异常记录数', sql: 'SELECT private_check' }] : []),
+      { name: title, sql: 'SELECT private_result' }], ...extra,
+  } }
+}
+
+test('通用报表仅接受四项局部修改，不让模型指定查询、指标、分组、SQL 或票据', async t => {
+  const { tools, calls, cards, agent } = await runtime(t, [], 0, 'etl')
+  const spec = tools.uqp_report.parameters
+  assert.deepEqual(Object.keys(spec.properties).sort(), ['at', 'check', 'name', 'retries'])
+  assert.equal(spec.additionalProperties, false)
+  for (const args of [{ group: 'model' }, { metric: 'apr' }, { sql: 'SELECT 1' }, { queryId: 'q' },
+    { ticket: 'token' }, { at: '9:20' }, { at: '24:00' }, { at: '07:65' }, { retries: 6 },
+    { retries: 0.2 }, { retries: -1 }, { check: 1 }, { name: 'a' }, { name: 'x'.repeat(51) }, { name: '违规<>名称' }]) {
+    await assert.rejects(tools.uqp_report.execute(args, { agent }))
+  }
+  assert.equal(calls.length, 0)
+  assert.equal(cards.length, 0)
+})
+
+test('首次报表仅确认异常计数，后续局部调整保持原绑定和周口径', async t => {
+  const replies = [draft(), draft('apr', true), draft('apr', true, { retries: 4 })]
+  const { tools, cards, calls, events, agent } = await runtime(t, replies, 0, 'etl')
+  const text = await tools.uqp_report.execute({ at: '08:15', name: ' 稳定性周报 ' }, { agent })
+  assert.equal(cards.length, 1)
+  assert.deepEqual(cards[0].options.map(o => o.label), ['单独统计异常', '仅汇总'])
+  assert.match(cards[0].detail, /APR 异常设备占比.*上周日（week_end）.*每周一 08:15/s)
+  assert.match(text, /汇总前单独统计异常记录，不阻断、不剔除/)
+  assert.match(text, /发生崩溃或应用无响应/)
+  assert.doesNotMatch(text, /指纹|尝试总数|前一自然日|12 月|private_/)
+  const change = await tools.uqp_report.execute({ retries: 4 }, { agent })
+  assert.match(change, /重试 4 次/)
+  assert.equal(cards.length, 1)
+  assert.deepEqual(calls.map(c => [c.action, c.body]), [
+    ['report', { at: '08:15', name: '稳定性周报' }], ['report', { check: true }], ['report', { retries: 4 }],
+  ])
+  assert.ok(events.every(e => e.type === 'plugin:uqp-aresclaw/review'))
+  assert.equal(events.at(-1).data.view.tasks[0].sql, 'SELECT private_check')
+})
+
+test('明确不增加检查时不弹多余卡片。保存、送审分别人工确认，核对前一日激活量', async t => {
+  const initial = draft('activations')
+  const saved = draft('activations', false, { status: 'DRAFT', jobId: 'job-1' })
+  const pending = draft('activations', false, { status: 'PENDING', jobId: 'job-1', approvalId: 'app-1' })
+  const replies = [initial, initial, { ...initial, ticket: first }, saved, { ...saved, ticket: next }, pending]
+  const { tools, agent, calls, events, cards } = await runtime(t, replies, [1, 1], 'etl')
+  const text = await tools.uqp_report.execute({ check: false }, { agent })
+  assert.equal(cards.length, 0)
+  assert.match(text, /激活量.*前一自然日（dt）.*每天 08:15.*仅汇总/s)
+  assert.doesNotMatch(text, /每周一|week_end|指纹|12 月/)
+  await tools.uqp_review.execute({}, { agent })
+  await tools.uqp_save.execute({}, { agent })
+  const result = await tools.uqp_submit.execute({}, { agent })
+  assert.match(result, /app-1/)
+  assert.deepEqual(calls.map(c => c.action), ['report', 'review', 'save', 'commit', 'submit', 'commit'])
+  assert.deepEqual(calls.filter(c => c.action === 'commit').map(c => c.body), [{ ticket: first }, { ticket: next }])
+  assert.deepEqual(cards.map(c => c.options[1].label), ['仅保存停用草稿', '仅提交本地审批'])
+  for (const card of cards) assert.match(card.detail, /激活量.*前一自然日.*仅汇总/s)
+  assert.doesNotMatch(JSON.stringify([result, cards, events]), new RegExp(first + '|' + next))
+})
+
+test('通用卡片取消不保存，不接受错误排期或中途切换已绑定查询', async t => {
+  const top = draft('top_apps')
+  const changed = draft('top_apps', false, { source: { id: 'qry-other' } })
+  const bad = draft('top_apps', false, { cron: '15 8 * * *' })
+  const { tools, agent, calls, cards, events } = await runtime(t, [bad, top, top, changed], [{ selected: [] }, 1], 'etl')
+  await assert.rejects(tools.uqp_report.execute({}, { agent }), /排期/)
+  const text = await tools.uqp_report.execute({}, { agent })
+  assert.match(text, /未保存/)
+  assert.match(cards[0].detail, /Top 5/)
+  await assert.rejects(tools.uqp_report.execute({}, { agent }), /绑定的查询/)
+  assert.equal(events.at(-1).data.view, null)
+  assert.deepEqual(calls.map(c => c.action), ['report', 'report', 'report', 'report'])
+})
+
+test('旧指纹日报保留原有两道卡片，不再声称固定周日期', async t => {
+  const view = { ...draft('activations').view, report: undefined, name: '指纹解锁日报', baseline: '来源周报',
+    tasks: [{ name: '汇总指纹解锁率' }], changes: [] }
+  const { tools, agent, calls, cards } = await runtime(t, [{ view }, { view }, { view }], [0, 1], 'etl')
+  const text = await tools.uqp_daily.execute({}, { agent })
+  assert.deepEqual(cards.map(c => c.id), ['group', 'check'])
+  assert.deepEqual(calls.map(c => c.body), [{}, { group: 'model' }, { check: false }])
+  assert.match(text, /前一自然日的指纹解锁成功率/)
+  assert.doesNotMatch(text, /12 月|每周一|week_end/)
 })

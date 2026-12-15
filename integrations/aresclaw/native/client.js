@@ -49,9 +49,11 @@ window.__ModuleLoader__.load({
     function row(key, value) {
       return h('div', { className: 'kv' }, h('span', { className: 'sub' }, key), h('div', null, value))
     }
-    function time(cron) {
-      const [m, hour] = cron.split(' ')
-      return [hour, m].map(p => p.padStart(2, '0')).join(':')
+    function schedule(cron) {
+      const parts = /^([0-5]?[0-9]) ([01]?[0-9]|2[0-3]) \* \* (\*|1)$/.exec(cron)
+      if (!parts) return null
+      const [, m, hour, weekday] = parts
+      return (weekday === '1' ? '每周一 ' : '每天 ') + [hour, m].map(p => p.padStart(2, '0')).join(':')
     }
     function lines(diff) {
       return h('code', { className: 'sql' }, diff.map(([sign, text], i) =>
@@ -61,6 +63,17 @@ window.__ModuleLoader__.load({
       const [mode, switchMode] = React.useState('查看变更')
       const full = mode === '完整 SQL'
       const [total, setTotal] = React.useState(false)
+      const report = v.report
+      const daily = report?.metric === 'activations'
+      const current = schedule(v.cron)
+      if (report !== undefined && ((!daily && !['top_apps', 'apr'].includes(report?.metric)) ||
+          report.period !== (daily ? '日报' : '周报') || !text(report.title).trim() || !text(report.formula).trim() ||
+          !current || !v.cron.endsWith(daily ? ' *' : ' 1') || v.timezone !== 'Asia/Shanghai' ||
+          !Array.isArray(v.tasks) || ![1, 2].includes(v.tasks.length))) {
+        return h('p', { role: 'alert' }, '无法核对报表口径和排期，请在本会话重新发起审阅。')
+      }
+      const sourceLabel = report ? '来源查询' : '来源周报'
+      const checked = v.tasks.length === 2
       const old = total ? null : v.before
       const delta = (a, b) => a != null && a !== b ? a + ' → ' + b : b
       const tabs = ['查看变更', '完整 SQL', '审核信息']
@@ -73,8 +86,12 @@ window.__ModuleLoader__.load({
         h('h2', null, v.name),
         h('div', { className: 'sub' }, 'Iceberg  ·  ' + v.source.table),
         h('div', { className: 'info' },
+          report && row('指标', report.title),
+          report && row('统计周期', report.period + (daily ? ' · 前一自然日（dt）' : ' · 上周日（week_end）')),
+          report && row('计算口径', report.formula),
+          report && row('质量检查', checked ? '汇总前单独计数，不阻断、不剔除' : '仅汇总，不单独统计异常'),
           row('任务顺序', v.tasks.map(t => t.name).join(' → ')),
-          row('排期', '每天 ' + delta(old && time(old.scheduleCron), time(v.cron)) + ' 上海时间  ·  重试 ' + delta(old?.maxRetries, v.retries) + ' 次'),
+          row('排期', delta(old && schedule(old.scheduleCron), current || v.cron) + ' 上海时间  ·  重试 ' + delta(old?.maxRetries, v.retries) + ' 次'),
           row('执行身份', v.principal),
           row('数据影响', 'Trino 只读  ·  无表写入  ·  调度关闭')),
         h('div', { className: 'row' }, tabs.map(t =>
@@ -90,21 +107,21 @@ window.__ModuleLoader__.load({
             row('审批编号', v.approvalId || '尚未提审'),
             row('Cron', v.cron + ' · ' + v.timezone),
             v.timeoutSec && row('超时', v.timeoutSec + ' 秒'),
-            row('来源周报', v.source.name + ' · ' + v.source.id)),
+            row(sourceLabel, v.source.name + ' · ' + v.source.id)),
           v.sha256 && h('div', { className: 'label' }, '✓  已核对完整提交摘要'),
           h('div', { className: 'sub' }, (v.sha256 ? '审批 SHA-256  ' : '草稿 SHA-256  ') + (v.sha256 || v.draftHash)),
           h('p', null, '由另一位有权审核的人员处理。批准后还需单独办理版本绑定。本地环境未接入 Git 与 Airflow。'))
         : h('div', null,
           h('div', { className: 'sub', style: { marginTop: 10 } }, full
             ? (v.sha256 ? '已按提交摘要核对 · ' : '') + v.tasks.length + ' 个只读节点'
-            : (total ? '来源周报' : v.baseline) + ' → ' + (v.approvalId ? '提审版本' : '当前草稿'),
+            : (total ? sourceLabel : v.baseline || sourceLabel) + ' → ' + (v.approvalId ? '提审版本' : '当前草稿'),
             !full && v.allChanges && h('button', { type: 'button', className: 'label', onClick: () => setTotal(!total) },
               total ? '对比上版草稿' : '查看全部变更')),
           !full && old && old.name !== v.name && row('名称', delta(old.name, v.name)),
           nodes.map((node, i) => h('details', { key: mode + node.label, open: true },
             h('summary', null, node.label, node.action && h('span', { className: 'badge', style: { marginLeft: 8 } }, node.action)),
             lines(node.diff))),
-          v.tasks.length === 2 && h('p', { className: 'sub' }, '检查仅统计异常数，不阻断下游，也不会剔除异常记录。')),
+          !report && checked && h('p', { className: 'sub' }, '检查仅统计异常数，不阻断下游，也不会剔除异常记录。')),
         h('p', { className: 'sub' }, '会话快照 · 请在对话中要求重新核对以刷新状态。'))
     }
     const groupNames = { model: '机型', os_build: '系统版本', dt: '日期', app: '应用' }
@@ -287,7 +304,7 @@ window.__ModuleLoader__.load({
     }
     const panels = [
       { id, kind, event: 'plugin:uqp-aresclaw/review', title: '变更审阅', component: Review,
-        description: '核对日报节点与排期', empty: '暂无可核对的版本。请在本会话重新发起审阅。' },
+        description: '核对报表口径、任务节点与排期', empty: '暂无可核对的版本。请在本会话重新发起审阅。' },
       { id: 'uqp-aresclaw-ask', kind: 'uqp-ask', event: 'plugin:uqp-aresclaw/ask', title: '问数分析', component: Ask,
         description: '查看激活、应用排行、APR 和指纹解锁率' }
     ]

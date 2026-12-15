@@ -2,6 +2,31 @@
 
 [观看带中文讲解的两段原生对话实录](../../docs/product-demo/AresClaw-Native-Review.mp4) · [字幕](../../docs/product-demo/AresClaw-Native-Review.zh-CN.srt)
 
+## 从个人查询到定时报表
+
+原生 ETL 模式支持审阅新品激活量、Top 5 应用、APR 和指纹解锁报表。在下方的独立问数模式先保存个人查询，或使用本人通过 bd-cli 保存的同口径查询。复制查询编号后，显式开启一个绑定查询和执行身份的 ETL 会话。普通问数会话不能直接改作业。
+
+```powershell
+$env:UQP_WORKSPACE_URL = Read-Host "Workspace 本机 HTTPS 回环地址"
+$query = Read-Host "本人保存的查询编号"
+$principal = Read-Host "租户执行服务主体编号"
+$dir = New-Item -ItemType Directory -Path (Join-Path $env:TEMP ("AresClaw-Review-" + [Guid]::NewGuid().ToString("N")))
+python -B integrations/aresclaw/native_app.py --base $env:UQP_WORKSPACE_URL --directory $dir.FullName --query $query --service $principal
+```
+
+在本地开发环境启动，令牌仅通过终端隐藏输入。使用本机回环转发的安全限制见下节。选择新工作目录后，例如对话输入“按已保存的 OPPO 最新产品激活量查询起草每天上午八点的报表，先看变更”。一次会话绑定一个来源。
+
+| 输入要求 | 工具和周期 | 需要核对的内容 |
+| --- | --- | --- |
+| 最新产品激活量 | `uqp_report` 每天 | 前一自然日，保留品牌限制和最新发布批次，按设备去重 |
+| 应用活跃设备 Top 5 | `uqp_report` 每周一 | 上周日的 `week_end` 分区，去重排名与并列顺序 |
+| APR 异常设备占比 | `uqp_report` 每周一 | 同一周分区，崩溃或无响应的设备占比，保留原分组 |
+| 已有指纹周报模板 | `uqp_daily` 每天 | 前一自然日，允许改机型与系统版本维度 |
+
+前三项只接受受控问数的完整聚合 SQL。数据源为 `10`，使用 Trino 和 `datalake.terminal_ops` 下的 `device_activation` 或 `app_weekly`。指纹模板仍要求原 bd-cli 周报。来源、租户、身份或任务定义不符会拒绝操作。首版与来源查询对比，后续调整可核对上版和累计差异。可选的异常检查只统计，不拦截或删除数据。
+
+先查看右侧 SQL、时间和执行身份，再分别确认保存与提审。保存后可在 Workspace 核对停用草稿，使用 `--job` 重新打开，附带 `--approval` 时只能核对原审批。原生开发模式仍要求本地职责分离审批并关闭外部通知与 Git 投递，不会自动发布、批准或触发计算。企业 Git 和 Airflow 接入由平台接口承担。
+
 ## 独立问数
 
 使用已安装的原生 Web 运行时。从 Workspace 的智能问数空间进入「问数范围 → 在 AresClaw 中问数」，复制空间 ID。确认个人账号能读取空间和绑定表。开发集群已通过 HTTPS 转发至可信本机回环地址后，在仓库根目录运行以下 PowerShell 命令。
