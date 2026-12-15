@@ -318,7 +318,7 @@ public final class DataSourceHandler
         row.put("status", in.status());
         checkAdapterGroup(h, "adapterGroupAnalytic", in.adapterGroupAnalytic(), "analytic", in.engine());
         checkAdapterGroup(h, "adapterGroupServing", in.adapterGroupServing(), "serving", in.engine());
-        if (body.has("catalogs")) {
+        if ("TRINO".equalsIgnoreCase(in.engine()) && (body.has("catalogs") || body.has("engine"))) {
             checkCatalogsFree(h, cid, catalogsJson);
         }
         if (in.trinoClusterServing() != null) {
@@ -605,19 +605,19 @@ public final class DataSourceHandler
         }
     }
 
-    /** The gateway routes by catalog name across all data sources, so one catalog can belong to one data source only. */
+    /** Only Trino registrations participate in catalog routing, including names reserved by paused clusters. */
     private static void checkCatalogsFree(Handle h, String cid, String catalogsJson)
     {
         Set<String> mine = new HashSet<>();
-        Rows.jsonArray(catalogsJson).forEach(c -> mine.add(c.path("name").asText().toLowerCase(Locale.ROOT)));
+        Rows.jsonArray(catalogsJson).forEach(c -> mine.add(c.path("name").asText().trim().toLowerCase(Locale.ROOT)));
         if (mine.isEmpty()) {
             return;
         }
-        h.createQuery("SELECT cid, catalogs_json FROM uqp_datasource WHERE cid <> :cid ORDER BY cid")
+        h.createQuery("SELECT cid, catalogs_json FROM uqp_datasource WHERE cid <> :cid AND UPPER(TRIM(engine)) = 'TRINO' ORDER BY cid")
                 .bind("cid", cid)
                 .mapToMap()
                 .forEach(r -> Rows.jsonArray(r.get("catalogs_json")).forEach(c -> {
-                    String name = c.path("name").asText();
+                    String name = c.path("name").asText().trim();
                     if (mine.contains(name.toLowerCase(Locale.ROOT))) {
                         throw ApiException.invalid("catalogs", "catalog " + name + " 已经属于数据源 " + r.get("cid") + "；一个 catalog 只能属于一个数据源");
                     }

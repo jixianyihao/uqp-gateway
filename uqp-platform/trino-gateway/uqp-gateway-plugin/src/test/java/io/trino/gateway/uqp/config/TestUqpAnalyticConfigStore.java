@@ -94,6 +94,22 @@ class TestUqpAnalyticConfigStore
     }
 
     @Test
+    void legacySourcesDoNotOwnTrinoCatalogs()
+    {
+        var rows = goodRows();
+        rows.put("uqp_datasource", List.of(
+                row("cid", "01", "name", "old", "engine", "MYSQL", "catalogs_json", "[{\"name\":\"MySQL\"}]", "status", "INACTIVE"),
+                row("cid", "02", "name", "etl", "engine", "SPARK", "catalogs_json", "[{\"name\":\"spark_old\"}]", "status", "ACTIVE"),
+                row("cid", "10", "name", "trino", "engine", "TRINO", "catalogs_json", "[{\"name\":\"mysql\"}]", "status", "ACTIVE")));
+        LoadResult result = UqpAnalyticConfigStore.build(rows, AnalyticSnapshot.EMPTY);
+        assertThat(result.problems()).isEmpty();
+        AnalyticSnapshot snap = result.snapshot();
+        assertThat(snap.dataSourcesByCid()).containsOnlyKeys("01", "02", "10");
+        assertThat(snap.dataSourcesByCatalog()).containsOnlyKeys("mysql");
+        assertThat(snap.dataSourcesByCatalog().get("mysql").cid()).isEqualTo("10");
+    }
+
+    @Test
     void loadsEveryTable()
     {
         LoadResult result = UqpAnalyticConfigStore.build(goodRows(), AnalyticSnapshot.EMPTY);

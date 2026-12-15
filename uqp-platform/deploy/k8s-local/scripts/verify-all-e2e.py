@@ -1291,20 +1291,30 @@ def step_workspace():
     expect(r_quota.status == 200 and r_quota.json().get("tenantId") == alice_sess["tenantId"], f"quota: {r_quota}")
     ok(f"real quota API returned tenant={r_quota.json().get('tenantId')} liveUsageAvailable={r_quota.json().get('liveUsageAvailable')}")
 
-    # 4. Real multi-engine SQL execution (Trino + MySQL + Spark)
+    # 4. Native Trino catalogs. Spark Connect has its own Workspace check below.
     st_trino = _ws_run_sql(alice_cookie, "SELECT regionkey, name FROM tpch.tiny.region ORDER BY regionkey",
                            cid=trino_ds["cid"], engine="TRINO", catalog="tpch", schema="tiny", read_only=True)
     expect(st_trino.get("status") == "SUCCEEDED" and st_trino.get("rowCount") == 5, f"Trino exec failed: {st_trino}")
     ok(f"Trino SQL succeeded via workspace (5 rows, {st_trino.get('durationMs')}ms)")
 
-    mysql_ds = by_engine.get("MYSQL")
+    if not FLAGS.get("include_retired"):
+        mysql_catalog = next((c for c in cats if c["engine"] == "TRINO" and c["catalog"] == "mysql"), None)
+        expect(mysql_catalog is not None, "Trino mysql catalog missing from the local demo")
+        sales = _ws_run_sql(alice_cookie, "SELECT sum(order_cnt) FROM mysql.uqp_biz.daily_sales WHERE shop_id = 101",
+                            cid=mysql_catalog["cid"], engine="TRINO", catalog="mysql", schema="uqp_biz", read_only=True)
+        expect(sales.get("status") == "SUCCEEDED" and sales.get("engine") == "TRINO" and sales.get("catalog") == "mysql"
+               and sales.get("rowCount") == 1 and int(sales["rows"][0][0]) == 164,
+               "Trino mysql catalog did not return the seeded sales total")
+        ok("Workspace read 164 orders from the native Trino mysql catalog")
+
+    mysql_ds = by_engine.get("MYSQL") if FLAGS.get("include_retired") else None
     if mysql_ds:
         st_mysql = _ws_run_sql(alice_cookie, "SELECT COUNT(*) AS cnt FROM uqp_biz.orders",
                                cid=mysql_ds["cid"], engine="MYSQL", catalog=mysql_ds["catalog"], schema="uqp_biz", read_only=True)
         expect(st_mysql.get("status") == "SUCCEEDED" and st_mysql.get("rowCount") == 1, f"MySQL exec failed: {st_mysql}")
         ok(f"MySQL SQL succeeded via workspace (cid={mysql_ds['cid']}, cnt={st_mysql['rows'][0][0]})")
 
-    spark_ds = by_engine.get("SPARK")
+    spark_ds = by_engine.get("SPARK") if FLAGS.get("include_retired") else None
     if spark_ds:
         st_spark = _ws_run_sql(alice_cookie, SPARK_E1, cid=spark_ds["cid"], engine="SPARK",
                                catalog=spark_ds["catalog"], schema="default", read_only=True)

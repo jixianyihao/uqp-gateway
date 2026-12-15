@@ -373,6 +373,10 @@ public class UqpAnalyticConfigStore
                     if (byCid.putIfAbsent(meta.cid(), meta) != null) {
                         throw new IllegalArgumentException("duplicate cid");
                     }
+                    // Historical registrations remain addressable by id but own no Trino catalog names.
+                    if (meta.engine() != EngineType.TRINO) {
+                        return;
+                    }
                     for (CatalogMeta c : meta.catalogs()) {
                         DataSourceMeta owner = byCatalog.putIfAbsent(c.name().toLowerCase(Locale.ENGLISH), meta);
                         if (owner != null) {

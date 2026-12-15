@@ -955,6 +955,25 @@ class TenancyPostgresTest
     }
 
     @Test
+    void historicalMySqlRegistrationDoesNotBlockTrinoCatalogs()
+            throws Exception
+    {
+        String path = "/api/v1/datasources";
+        jdbi.useHandle(h -> h.execute("INSERT INTO uqp_datasource (cid, name, engine, status, catalogs_json) VALUES ('old_mysql', 'old', 'MYSQL', 'INACTIVE', ?)",
+                "[{\"name\":\"MySQL\"}]"));
+        try {
+            var catalogs = List.of(Map.of("name", "tpch"), Map.of("name", "memory"), Map.of("name", "mysql"));
+            ok(root("PUT", path, Map.of("cid", "10", "catalogs", catalogs)));
+            assertEquals("catalogs", root("PUT", path, Map.of("cid", "old_mysql", "engine", "TRINO")).field());
+            assertEquals("catalogs", root("POST", path, Map.of("cid", "mysql_dup", "engine", "TRINO", "name", "dup",
+                    "catalogs", List.of(Map.of("name", "MYSQL")))).field());
+        }
+        finally {
+            jdbi.useHandle(h -> h.execute("DELETE FROM uqp_datasource WHERE cid = 'old_mysql'"));
+        }
+    }
+
+    @Test
     void changingEngineChecksStoredCatalogsAndAllowsRepairingLegacyData()
             throws Exception
     {
