@@ -2477,6 +2477,115 @@ class GovernanceAndApprovalsTest
     }
 
     @Test
+    void scheduledRunWithoutQualityChecksIsRegisteredOnceAndReconciledInRunHistory() throws Exception
+    {
+        var upstream = new GitReleaseUpstream();
+        var release = publishDateJob(upstream, ZoneId.of("Asia/Shanghai"), List.of(dailyNode("fingerprints")));
+        String dag = EtlRelease.gitDagId("sales", release.id());
+        String source = "scheduled__2024-02-29T22:00:00+00:00";
+        String runsPath = "/api/v2/dags/" + dag + "/dagRuns/";
+        var remote = WorkspaceJson.MAPPER.createObjectNode().put("dag_id", dag).put("dag_run_id", source)
+                .put("run_type", "manual").put("triggered_by", "timetable").put("state", "running")
+                .put("bundle_version", GitReleaseUpstream.MERGE).putNull("conf")
+                .put("start_date", "2024-02-29T22:00:03Z").put("data_interval_end", "2024-02-29T22:00:00Z");
+        remote.putArray("dag_versions").addObject().put("dag_id", dag).put("bundle_name", "sales-bundle")
+                .put("bundle_version", GitReleaseUpstream.MERGE);
+        var airflowResponse = new java.util.concurrent.atomic.AtomicReference<>(remote.toString());
+        var calls = new CopyOnWriteArrayList<String>();
+        mockUpstream.createContext(runsPath, ex -> {
+            calls.add(ex.getRequestMethod() + " " + ex.getRequestURI().getPath());
+            var body = airflowResponse.get();
+            String expected = runsPath + WorkspaceJson.tryParse(body).path("dag_run_id").asText();
+            if (!"GET".equals(ex.getRequestMethod()) || !expected.equals(ex.getRequestURI().getPath())
+                    || !"Bearer mock-airflow".equals(ex.getRequestHeaders().getFirst("Authorization"))
+                    || ex.getRequestHeaders().containsKey("Cookie")) {
+                reply(ex, 401, "{}");
+                return;
+            }
+            reply(ex, 200, body);
+        });
+
+        tableChecks.clear();
+        denyTableAccess = true;
+        String route = "scheduled/runs";
+        var request = WorkspaceJson.MAPPER.createObjectNode()
+                .put("tenant", "sales").put("servicePrincipalClientId", "sa-sales-etl")
+                .put("jobId", release.id()).put("approvalId", release.approvalId())
+                .put("payloadSha256", release.digest()).put("sourceRunId", source);
+        int reads = upstream.dagReads;
+        assertEquals(403, post("/ws/api/v1/internal/etl/" + route, null, request).statusCode());
+        assertEquals(403, post("/ws/api/v1/internal/etl/" + route, aliceCookie, request).statusCode());
+        assertEquals(403, runnerPost(route, request.deepCopy().put("tenant", "finance")).statusCode());
+        assertEquals(403, runnerPost(route, request.deepCopy().put("servicePrincipalClientId", "another")).statusCode());
+        for (String field : List.of("sql", "taskKey", "businessDate", "state", "runId")) {
+            assertEquals(400, runnerPost(route, request.deepCopy().put(field, "forged")).statusCode(), field);
+        }
+        assertEquals(400, runnerPost(route, request.deepCopy().without("approvalId")).statusCode());
+        assertEquals(409, runnerPost(route, request.deepCopy().put("payloadSha256", "0".repeat(64))).statusCode());
+        assertEquals(reads, upstream.dagReads);
+        assertTrue(calls.isEmpty());
+
+        // A scheduler-looking ID alone cannot turn a manual Airflow run into a periodic run.
+        assertEquals(409, runnerPost(route, request).statusCode());
+        assertTrue(repairRunSnapshot(release.id()).isEmpty());
+        airflowResponse.set(remote.put("run_type", "scheduled").toString());
+        var first = runnerPost(route, request);
+        assertEquals(200, first.statusCode(), first.body());
+        var result = WorkspaceJson.tryParse(first.body());
+        assertEquals(1, result.size());
+        String id = result.path("runId").asText();
+        assertTrue(id.matches("run-[a-f0-9]{36}"), first.body());
+        var replay = runnerPost(route, request);
+        assertEquals(200, replay.statusCode(), replay.body());
+        assertEquals(result, WorkspaceJson.tryParse(replay.body()));
+        assertEquals(1, repairRunSnapshot(release.id()).size());
+        assertEquals("RUNNING", WorkspaceJson.tryParse(get("/ws/api/v1/runs/" + id, aliceCookie).body()).path("status").asText());
+
+        airflowResponse.set(remote.put("state", "failed").toString());
+        assertEquals(409, runnerPost(route, request).statusCode(), "A terminal run requires its actual Airflow end time");
+        airflowResponse.set(remote.put("end_date", "2024-02-29T22:00:02Z").toString());
+        assertEquals(409, runnerPost(route, request).statusCode(), "An end time before the start is invalid");
+        airflowResponse.set(remote.put("end_date", "2024-02-29T22:01:03Z").toString());
+        for (int i = 0; i < 2; i++) {
+            var terminal = runnerPost(route, request);
+            assertEquals(200, terminal.statusCode(), terminal.body());
+            assertEquals(result, WorkspaceJson.tryParse(terminal.body()));
+        }
+        airflowResponse.set(remote.put("state", "success").toString());
+        assertEquals(409, runnerPost(route, request).statusCode(), "A repeated callback must not reverse a terminal state");
+        var history = get("/ws/api/v1/runs?jobId=" + release.id(), aliceCookie);
+        assertEquals(200, history.statusCode(), history.body());
+        var rows = WorkspaceJson.tryParse(history.body()).path("runs");
+        assertEquals(1, rows.size());
+        assertEquals(id, rows.at("/0/id").asText());
+        assertEquals("SCHEDULED", rows.at("/0/triggerType").asText());
+        assertEquals("FAILED", rows.at("/0/status").asText());
+        assertEquals("2024-02-29", rows.at("/0/taskResults/0/businessDate").asText());
+        assertEquals("failed", rows.at("/0/taskResults/0/airflowState").asText());
+        assertEquals(404, get("/ws/api/v1/runs/" + id, otherTenantCookie).statusCode());
+        assertEquals(60_000, rows.at("/0/durationMs").asLong());
+
+        // A short-lived DAG can finish before the first callback reaches Workspace.
+        for (String state : List.of("success", "failed")) {
+            String day = state.equals("success") ? "2024-03-01" : "2024-03-02";
+            String shortRun = "scheduled__" + day + "T22:00:00+00:00";
+            airflowResponse.set(remote.put("dag_run_id", shortRun).put("state", state)
+                    .put("data_interval_end", day + "T22:00:00Z").put("start_date", day + "T22:00:01Z")
+                    .put("end_date", day + "T22:00:04Z").toString());
+            var callback = runnerPost(route, request.deepCopy().put("sourceRunId", shortRun));
+            assertEquals(200, callback.statusCode(), callback.body());
+            String runId = WorkspaceJson.tryParse(callback.body()).path("runId").asText();
+            var record = WorkspaceJson.tryParse(get("/ws/api/v1/runs/" + runId, aliceCookie).body());
+            assertEquals(state.equals("success") ? "SUCCEEDED" : "FAILED", record.path("status").asText());
+            assertEquals(3_000, record.path("durationMs").asLong());
+        }
+        assertEquals(3, repairRunSnapshot(release.id()).size());
+        assertTrue(calls.stream().allMatch(call -> call.startsWith("GET " + runsPath + "scheduled__")));
+        assertTrue(upstream.mutations.isEmpty());
+        assertTrue(tableChecks.isEmpty(), tableChecks::toString);
+    }
+
+    @Test
     void qualityCallbacksRequireTheDispatchedPrincipalAndNeverReadTheEditorsCurrentTableGrants() throws Exception
     {
         var upstream = new GitReleaseUpstream();

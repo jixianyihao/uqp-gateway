@@ -51,7 +51,8 @@ public final class ScheduledRunRegistry
                 && workspaceRunId(tenant, jobId, sourceRunId).equals(runId);
     }
 
-    String register(GitReleaseService git, String tenant, String jobId, String approvalId, String sha, String sourceRunId, String clientId)
+    String register(GitReleaseService git, String tenant, String jobId, String approvalId, String sha, String sourceRunId, String clientId,
+            boolean allowTerminal)
     {
         String id = workspaceRunId(tenant, jobId, sourceRunId);
         Binding bound = db.withHandle(h -> binding(h, tenant, jobId, approvalId, sha, id, false));
@@ -81,7 +82,12 @@ public final class ScheduledRunRegistry
             version = tasks.get(0).path("bundleVersion").textValue();
         }
         Airflow3Client.ScheduledRun remote = airflow.getScheduledRun(dagId, bundle, version, sourceRunId);
-        if (!"running".equals(remote.state())) throw changed();
+        boolean terminal = "success".equals(remote.state()) || "failed".equals(remote.state());
+        if (terminal) {
+            if (!allowTerminal || remote.finishedAt() == null || remote.finishedAt().isBefore(remote.startedAt())) throw changed();
+        }
+        else if (!"running".equals(remote.state()) || remote.finishedAt() != null) throw changed();
+        String status = terminal ? ("success".equals(remote.state()) ? "SUCCEEDED" : "FAILED") : "RUNNING";
 
         Integer offset = JobBusinessDate.offset(payload.path("tasks"));
         String date = offset == null ? null : JobBusinessDate.parse(remote.intervalEnd()
@@ -100,11 +106,11 @@ public final class ScheduledRunRegistry
             task.put("payloadSha256", sha);
             task.put("airflowDagId", dagId);
             task.put("airflowRunId", sourceRunId);
-            task.put("airflowState", remote.state());
+            task.put("airflowState", "running");
             task.put("bundleVersion", version);
             if (date != null) task.put("businessDate", date);
 
-            if (current.receipt() == null && date != null && h.createQuery("""
+            if (!terminal && current.receipt() == null && date != null && h.createQuery("""
                             SELECT EXISTS (SELECT 1 FROM ws_job_run WHERE tenant=:t AND job_id=:j AND id<>:id
                               AND status IN ('QUEUED','RUNNING')
                               AND CAST(task_results_json AS jsonb)->0->>'businessDate'=:day)
@@ -121,21 +127,38 @@ public final class ScheduledRunRegistry
                     .bind("name", current.name()).bind("release", approvalId)
                     .bind("start", remote.startedAt().atOffset(ZoneOffset.UTC))
                     .bind("tasks", WorkspaceJson.write(List.of(task))).execute();
-            if (inserted == 1) {
-                EngineeringStore.refreshSummary(h, tenant, jobId, id);
-            }
-            else if (!h.createQuery("""
+            if (inserted == 0 && !h.createQuery("""
                             SELECT EXISTS (SELECT 1 FROM ws_job_run WHERE id=:id AND tenant=:t AND job_id=:j
-                               AND trigger_type='SCHEDULED' AND git_release_id=:release AND status='RUNNING'
+                               AND trigger_type='SCHEDULED' AND git_release_id=:release
+                               AND (status='RUNNING' OR status=:status)
                                AND triggered_by='airflow' AND started_at=:start
                                AND jsonb_array_length(CAST(task_results_json AS jsonb))=1
-                               AND ((CAST(task_results_json AS jsonb)->0) - 'taskName')=(CAST(:task AS jsonb) - 'taskName')
-                               FOR SHARE)
+                               AND CAST(task_results_json AS jsonb)->0->>'status'=status
+                               AND CAST(task_results_json AS jsonb)->0->>'airflowState'=CASE
+                                   WHEN status='RUNNING' THEN 'running' ELSE :state END
+                               AND ((CAST(task_results_json AS jsonb)->0) - 'taskName' - 'status' - 'airflowState')
+                                   =(CAST(:task AS jsonb) - 'taskName' - 'status' - 'airflowState')
+                               FOR UPDATE)
                             """).bind("id", id).bind("t", tenant).bind("j", jobId).bind("release", approvalId)
                     .bind("start", remote.startedAt().atOffset(ZoneOffset.UTC))
+                    .bind("status", status).bind("state", remote.state())
                     .bind("task", WorkspaceJson.write(task)).mapTo(Boolean.class).one()) {
                 throw changed();
             }
+            int completed = 0;
+            if (terminal) {
+                // A finish notification can be the first one received. Never expose an intermediate running row.
+                completed = h.createUpdate("""
+                                UPDATE ws_job_run SET status=:status, finished_at=:finish, duration_ms=:elapsed,
+                                    task_results_json=CAST(jsonb_build_array((CAST(task_results_json AS jsonb)->0) ||
+                                        jsonb_build_object('status', CAST(:status AS text), 'airflowState', CAST(:state AS text))) AS text)
+                                WHERE id=:id AND tenant=:t AND job_id=:job AND status='RUNNING'
+                                """).bind("id", id).bind("t", tenant).bind("job", jobId)
+                        .bind("status", status).bind("state", remote.state())
+                        .bind("finish", remote.finishedAt().atOffset(ZoneOffset.UTC))
+                        .bind("elapsed", java.time.Duration.between(remote.startedAt(), remote.finishedAt()).toMillis()).execute();
+            }
+            if (inserted == 1 || completed == 1) EngineeringStore.refreshSummary(h, tenant, jobId, id);
         });
         return id;
     }
@@ -153,7 +176,7 @@ public final class ScheduledRunRegistry
                           AND p.kind='SERVICE_PRINCIPAL' AND p.status='ACTIVE'
                           AND ((r.id IS NULL AND a.id=j.approved_approval_id AND a.payload_sha256=j.approved_payload_sha256)
                             OR (r.tenant=j.tenant AND r.job_id=j.id AND r.trigger_type='SCHEDULED'
-                                AND r.git_release_id=a.id AND r.status='RUNNING' AND r.triggered_by='airflow'))
+                                AND r.git_release_id=a.id AND r.status IN ('RUNNING','SUCCEEDED','FAILED') AND r.triggered_by='airflow'))
                         """ + (lock ? " FOR UPDATE OF j FOR SHARE OF a, p" : ""))
                 .bind("t", tenant).bind("j", jobId).bind("approval", approvalId).bind("sha", sha).bind("run", id)
                 .map((rs, ctx) -> new Binding(rs.getString(1), str(rs.getString(2)), rs.getString(3),
@@ -162,6 +185,6 @@ public final class ScheduledRunRegistry
 
     private static WorkspaceApiException changed()
     {
-        return new WorkspaceApiException(409, "SCHEDULED_RUN_UNVERIFIED", "周期运行未处于执行状态，或已发布版本、项目和服务主体绑定发生变化");
+        return new WorkspaceApiException(409, "SCHEDULED_RUN_UNVERIFIED", "周期运行状态或已发布版本、项目和服务主体绑定不匹配");
     }
 }

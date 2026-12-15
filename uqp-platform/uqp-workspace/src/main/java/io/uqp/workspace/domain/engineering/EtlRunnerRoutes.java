@@ -20,6 +20,8 @@ import static io.uqp.workspace.support.RouteSupport.requireUser;
 public final class EtlRunnerRoutes
 {
     private static final String BASE = "/ws/api/v1/internal/etl/";
+    private static final Set<String> SCHEDULE_FIELDS = Set.of("tenant", "jobId", "approvalId", "payloadSha256",
+            "servicePrincipalClientId", "sourceRunId");
     private static final Set<String> RESOLVE_FIELDS = Set.of("tenant", "jobId", "approvalId", "payloadSha256",
             "servicePrincipalClientId", "taskKey", "sourceRunId", "runnerRunId");
 
@@ -52,6 +54,20 @@ public final class EtlRunnerRoutes
                 throw WorkspaceApiException.badRequest("INVALID_QUALITY_LIMIT", "请选择最近 10、30 或 100 次运行");
             }
             ctx.json(quality.history(user, ctx.pathParam("id"), limit == null ? 30 : Integer.parseInt(limit)));
+        });
+        app.post(BASE + "scheduled/runs", ctx -> {
+            var body = credentials.authenticate(ctx);
+            if (body.size() != SCHEDULE_FIELDS.size() || SCHEDULE_FIELDS.stream()
+                    .anyMatch(name -> !body.path(name).isTextual() || body.get(name).textValue().isBlank())
+                    || !body.path("payloadSha256").asText("").matches("[0-9a-f]{64}")) {
+                throw WorkspaceApiException.badRequest("INVALID_SCHEDULED_RUN", "请提供完整的周期运行与发布标识");
+            }
+            var releases = git.get();
+            if (releases == null) throw new WorkspaceApiException(503, "SCHEDULE_UNAVAILABLE", "未配置 Git 发布服务");
+            var id = releases.recordScheduledRun(body.get("tenant").textValue(), body.get("jobId").textValue(),
+                    body.get("approvalId").textValue(), body.get("payloadSha256").textValue(),
+                    body.get("sourceRunId").textValue(), body.get("servicePrincipalClientId").textValue());
+            ctx.json(Map.of("runId", id));
         });
         app.post(BASE + "repair/decision", ctx -> {
             var identity = credentials.authenticate(ctx);

@@ -170,6 +170,22 @@ class ScheduledRunRegistryTest
     }
 
     @Test
+    void finishCanArriveFirstButCannotFlipOrReopenTheRun()
+    {
+        run = scheduled().put("state", "failed").put("end_date", "2024-12-13T20:01:03Z").toString();
+        String id = git.recordScheduledRun("terminal", "job", "approved", sha, SOURCE, "client");
+        assertEquals(id, git.recordScheduledRun("terminal", "job", "approved", sha, SOURCE, "client"));
+        var row = db.withHandle(h -> h.createQuery("SELECT status,duration_ms FROM ws_job_run").mapToMap().one());
+        assertEquals("FAILED", row.get("status"));
+        assertEquals(60000L, row.get("duration_ms"));
+        assertThrows(WorkspaceApiException.class, this::register);
+        run = scheduled().put("state", "success").put("end_date", "2024-12-13T20:01:03Z").toString();
+        assertThrows(WorkspaceApiException.class, () -> git.recordScheduledRun("terminal", "job", "approved", sha, SOURCE, "client"));
+        run = scheduled().toString();
+        assertThrows(WorkspaceApiException.class, () -> git.recordScheduledRun("terminal", "job", "approved", sha, SOURCE, "client"));
+    }
+
+    @Test
     void laterNodesUseTheOriginalApprovalBundleAndActivePrincipalAfterRepublish()
     {
         String id = register();

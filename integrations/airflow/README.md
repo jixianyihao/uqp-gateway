@@ -1,4 +1,4 @@
-# Airflow 3 质量检查与节点修复
+# Airflow 3 定时运行登记、质量检查与节点修复
 
 [uqp_quality.py](uqp_quality.py) 处理由 Workspace 数据准备流程生成、审批发布后带有 `quality` 的只读节点。父 DAG 用 `TriggerDagRunOperator` 等待企业执行 DAG。检查未通过或回执未确认时，执行 DAG 必须失败，后续 `all_success` 节点才会被阻断。
 
@@ -60,6 +60,34 @@ def run_quality(open_readonly_cursor):
 | 查询异常、统计缺失或结果不可信 | `UNAVAILABLE` | 不带计数，确认回执后失败，可按审批策略重试 |
 
 新回执返回 HTTP 201 和 `{"created":true}`，同内容重发返回 HTTP 200 和 `{"created":false}`。同一运行、节点、规则和尝试的内容冲突时，HTTP 409 `QUALITY_RECEIPT_CONFLICT` 将终止任务。连接超时、HTTP 408、429、5xx 或 409 `QUALITY_RUN_NOT_READY` 等短暂失败在本次请求内最多发送 3 次，等待间隔为 0.25 秒和 1 秒。回执重发复用原始字节，不重新查询。始终未获确认则任务失败。若调度器启动下一次尝试，会用新的尝试序号重新核验并查询。
+
+## 定时运行登记参考接口
+
+[uqp_schedule.py](uqp_schedule.py) 与 [uqp_quality.py](uqp_quality.py) 同目录部署。此接口供企业自行接入，生成的 Git DAG 不自动安装回调。使用已发布版本绑定的元数据和上文的专用服务凭据，禁止从 `dag_run.conf`、任务参数或当前可变草稿选择身份及版本。
+
+```python
+from airflow.sdk import Connection
+from uqp_schedule import ScheduledRunNotifier
+
+
+def scheduled_notifier(release):
+    return ScheduledRunNotifier(
+        workspace_url="https://workspace.internal",
+        tenant=release["tenant"],
+        job_id=release["jobId"],
+        approval_id=release["approvalId"],
+        payload_sha256=release["payloadSha256"],
+        service_principal_client_id=release["servicePrincipalClientId"],
+        read_secret=lambda: Connection.get("uqp_terminal_quality").password,
+    )
+```
+
+现场提供与该次运行对应的受信发布快照 `release`。仅为周期运行调用，可选两种接法。
+
+- 在父 DAG 的首个任务执行前，以及父 DAG 成功或失败时，调用 `scheduled_notifier(release)(context)`。首个任务使用 `on_execute_callback`，DAG 结束使用 `on_success_callback` 和 `on_failure_callback`。按 [Airflow 3 回调说明](https://airflow.apache.org/docs/apache-airflow/3.0.6/administration-and-deployment/logging-monitoring/callbacks.html)，手工修改状态可能不会触发回调。现场需要监控回调失败并补发原事件。
+- 已有受信调度事件通道时，直接调用 `scheduled_notifier(release).notify(dag_id=parent_dag_id, source_run_id=parent_run_id)`。这两个值取自已核验的父 DAG 事件。外部进程可将 `read_secret` 替换为企业密钥管理器的读取函数。
+
+开始、成功和失败统一 POST `/ws/api/v1/internal/etl/scheduled/runs`，只发送 `tenant, jobId, approvalId, payloadSha256, servicePrincipalClientId, sourceRunId`。仅接受父 DAG 的 `scheduled__` 编号。Workspace 向 Airflow 核实实际状态，请求不携带运行状态、SQL、表数据或个人令牌。仅当 HTTP 200 响应只包含与本次运行对应的 `runId` 时确认登记。返回编号使用上文周期运行的哈希规则。超时重发保持原绑定和原运行编号，不触发作业重跑。
 
 ## 节点修复参考适配器
 

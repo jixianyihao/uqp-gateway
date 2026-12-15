@@ -25,7 +25,7 @@ public final class Airflow3Client
 
     public record Run(String dagId, String dagRunId, String state, String bundleVersion) {}
 
-    public record ScheduledRun(String state, Instant startedAt, Instant intervalEnd) {}
+    public record ScheduledRun(String state, Instant startedAt, Instant intervalEnd, Instant finishedAt) {}
 
     private static final String RELEASE_TAG = "uqp-sha256:";
     private static final Set<String> RUN_STATES = Set.of("queued", "running", "success", "failed");
@@ -151,7 +151,7 @@ public final class Airflow3Client
         for (JsonNode item : versions) {
             if (!version.equals(item.path("bundle_version").textValue())) throw scheduledUnverified();
         }
-        return new ScheduledRun(run.state(), started, intervalEnd);
+        return new ScheduledRun(run.state(), started, intervalEnd, timestamp(body.path("end_date")));
     }
 
     private static WorkspaceApiException scheduledUnverified()

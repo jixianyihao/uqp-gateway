@@ -290,7 +290,13 @@ public final class GitReleaseService implements AutoCloseable
     public String registerScheduledRun(String tenant, String jobId, String approvalId, String sha, String sourceRunId, String clientId)
     {
         requireAdapter();
-        return schedules.register(this, tenant, jobId, approvalId, sha, sourceRunId, clientId);
+        return schedules.register(this, tenant, jobId, approvalId, sha, sourceRunId, clientId, false);
+    }
+
+    public String recordScheduledRun(String tenant, String jobId, String approvalId, String sha, String sourceRunId, String clientId)
+    {
+        requireAdapter();
+        return schedules.register(this, tenant, jobId, approvalId, sha, sourceRunId, clientId, true);
     }
 
     public List<Map<String, Object>> failedRunTimeline(String dagId, String dagRunId, java.time.Instant origin,

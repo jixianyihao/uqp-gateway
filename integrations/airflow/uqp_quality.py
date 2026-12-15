@@ -49,7 +49,8 @@ def _run_id(tenant, job, source):
 def _post(endpoint, token, operation, payload):
     # HTTPSConnection makes no redirect or proxy requests. A retry reuses the exact serialized bytes.
     path = "/ws/api/v1/internal/etl/" + {
-        "resolve": "quality/resolve", "observations": "quality/observations", "decision": "repair/decision"
+        "resolve": "quality/resolve", "observations": "quality/observations", "decision": "repair/decision",
+        "scheduled": "scheduled/runs",
     }[operation]
     data = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
     headers = {"Authorization": "Bearer " + token, "Content-Type": "application/json", "Accept": "application/json"}
@@ -84,7 +85,7 @@ def _post(endpoint, token, operation, payload):
             continue
         if status == 409 and result.get("code") == "QUALITY_RECEIPT_CONFLICT":
             raise QualityRejected("同一尝试已有不同的质量回执，已停止执行")
-        _require(status in (200, 201))
+        _require(status == 200 or (status == 201 and operation != "scheduled"))
         return result
     raise QualityUnavailable("未获得质量服务确认，请核对本次运行")
 
