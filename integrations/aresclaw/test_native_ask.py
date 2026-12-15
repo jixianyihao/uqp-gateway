@@ -22,6 +22,15 @@ SQL = ("SELECT model, SUM(successes) * 100.0 / NULLIF(SUM(attempts), 0) AS pct "
        "GROUP BY model ORDER BY pct DESC LIMIT 100")
 RESULT = dict(columns=[dict(name="model", type="varchar", private="secret"), dict(name="pct", type="double")],
               rows=[["折叠屏", "98.25"]], rowCount=1, truncated=False, durationMs=7, extra="secret")
+ACTIVATION = "datalake.terminal_ops.device_activation"
+WEEKLY = "datalake.terminal_ops.app_weekly"
+PERIOD = {"from": "2026-12-07", "to": "2026-12-13"}
+RANGE = "BETWEEN DATE '2026-12-07' AND DATE '2026-12-13'"
+TOP_SQL = (f"SELECT app, COUNT(DISTINCT device_key) AS active FROM {WEEKLY} WHERE week_end {RANGE} "
+           "GROUP BY app ORDER BY active DESC, app LIMIT 5")
+APR_SQL = ("SELECT os_build, ROUND(100e0 * COUNT(DISTINCT IF(crashes + anrs > 0, device_key)) / "
+           f"NULLIF(COUNT(DISTINCT device_key), 0), 2) AS affected_pct FROM {WEEKLY} WHERE week_end {RANGE} "
+           "GROUP BY os_build ORDER BY os_build LIMIT 100")
 
 
 class NativeAskTests(unittest.TestCase):
@@ -55,6 +64,87 @@ class NativeAskTests(unittest.TestCase):
 
     def ask(self, question="各机型的指纹成功率", **kwargs):
         return self.review.handle(SID, "ask", dict(question=question, **kwargs))["view"]
+
+    def aggregate(self, context, sql, column, rows):
+        self.receipt.update(status="SUCCEEDED", generatedSql=sql,
+                            analysis=dict(context=context, valueColumn=column, formula="secret"),
+                            result=dict(columns=[dict(name=key) for key in [*context["groupBy"], column]],
+                                        rows=rows, device_key="secret"))
+
+    def test_latest_batch_uses_the_same_brand_and_source_inside_the_subquery(self):
+        context = dict(PERIOD, table=ACTIVATION, metric="activations", groupBy=["model"], brand="oppo")
+        sql = (f"SELECT model, COUNT(DISTINCT device_key) AS activated FROM {ACTIVATION}\n"
+               f"WHERE launch_date = (SELECT MAX(launch_date) FROM {ACTIVATION} WHERE LOWER(model) LIKE 'oppo %') "
+               f"AND LOWER(model) LIKE 'oppo %' AND dt {RANGE}\n"
+               "GROUP BY model ORDER BY activated DESC, model LIMIT 100")
+        self.aggregate(context, sql, "activated", [["OPPO Find X10", "34820"]])
+        view = self.ask("上周 OPPO 最新产品激活量")
+        self.assertEqual(view["result"]["rows"], [["OPPO Find X10", 34820]])
+        self.assertNotIn("secret", json.dumps(view))
+        for bad in (sql.replace(" WHERE LOWER(model) LIKE 'oppo %'", ""),
+                    sql.replace(" AND LOWER(model) LIKE 'oppo %'", ""),
+                    sql.replace("'oppo %'", "'oppo  %'"),
+                    sql.replace("MAX(launch_date) FROM " + ACTIVATION, "MAX(launch_date) FROM " + WEEKLY),
+                    sql.replace("COUNT(DISTINCT device_key)", "COUNT(*)")):
+            with self.subTest(bad=bad), patch.dict(self.receipt, generatedSql=bad), self.assertRaises(WorkspaceError):
+                self.ask("再查一次")
+        self.assertEqual(self.review.questions.confirmed, context)
+        all_models = dict(PERIOD, table=ACTIVATION, metric="activations", groupBy=[])
+        self.aggregate(all_models,
+                       f"SELECT COUNT(DISTINCT device_key) AS activated FROM {ACTIVATION} "
+                       f"WHERE launch_date = (SELECT MAX(launch_date) FROM {ACTIVATION}) AND dt {RANGE}",
+                       "activated", [[70240]])
+        self.assertEqual(self.ask("上周最新产品整体激活量", reset=True)["result"]["rows"], [[70240]])
+
+    def test_weekly_questions_carry_verified_dates_and_clarifications_without_detail_fields(self):
+        partial = dict(table=WEEKLY, metric="top_apps", groupBy=["app"])
+        choice = dict(label="上周", question="上周 TOP 应用使用情况")
+        self.receipt.update(status="NEEDS_CLARIFICATION", analysis=dict(context=partial, choices=[choice]))
+        pending = self.ask("TOP 应用使用情况")
+        self.assertNotIn("result", pending)
+        self.assertEqual(pending["analysis"]["choices"], [choice])
+        top = dict(PERIOD, **partial)
+        self.aggregate(top, TOP_SQL, "active", [["相机", "9632"], ["相册", 9180]])
+        view = self.ask("上周")
+        self.assertEqual(self.calls[-1], dict(question="上周", aggregateOnly=True, context=partial))
+        self.assertEqual(view["result"]["rows"], [["相机", 9632], ["相册", 9180]])
+        self.assertNotIn("secret", json.dumps(view))
+        apr = dict(PERIOD, table=WEEKLY, metric="apr", groupBy=["os_build"])
+        self.aggregate(apr, APR_SQL, "affected_pct", [["B.31", "1.25"], ["B.32", None]])
+        view = self.ask("同一时间段 APR 稳定性")
+        self.assertEqual(self.calls[-1]["context"], top)
+        self.assertEqual(view["result"]["rows"], [["B.31", 1.25], ["B.32", None]])
+        self.assertEqual(view["result"]["columns"][-1], dict(name="affected_pct", type="double"))
+        self.assertNotIn("secret", json.dumps(view))
+        count = dict(PERIOD, table=WEEKLY, metric="count", groupBy=["app"])
+        self.aggregate(count, f"SELECT app, COUNT(*) AS total_rows FROM {WEEKLY} WHERE week_end {RANGE} "
+                       "GROUP BY app ORDER BY total_rows DESC LIMIT 100", "total_rows", [["相机", 9632]])
+        self.ask("同一时间段按应用的记录数")
+        self.assertEqual(self.calls[-1]["context"], apr)
+
+    def test_weekly_receipts_reject_wrong_metric_source_period_projection_and_bounds(self):
+        top = dict(PERIOD, table=WEEKLY, metric="top_apps", groupBy=["app"])
+        self.aggregate(top, TOP_SQL, "active", [["相机", 9632]])
+        for bad in (dict(generatedSql=TOP_SQL.replace("LIMIT 5", "LIMIT 50")),
+                    dict(generatedSql=TOP_SQL.replace("week_end", "dt")),
+                    dict(generatedSql=TOP_SQL.replace("12-07", "12-08")),
+                    dict(generatedSql=TOP_SQL.replace(WEEKLY, TABLE), analysis=dict(context=dict(top, table=TABLE))),
+                    dict(analysis=dict(context=dict(top, brand="oppo"))),
+                    dict(analysis=dict(context=dict(top, groupBy=["device_key"]))),
+                    dict(analysis=dict(context=top, valueColumn="activated")),
+                    dict(result=dict(self.receipt["result"], rowCount=6)),
+                    dict(result=dict(self.receipt["result"], rows=[["相机", 1]] * 6)),
+                    dict(result=dict(self.receipt["result"], rows=[["相机", "device-key", 1]]))):
+            with self.subTest(bad=bad), patch.dict(self.receipt, bad), self.assertRaises(WorkspaceError):
+                self.ask("上周 TOP 应用")
+        apr = dict(PERIOD, table=WEEKLY, metric="apr", groupBy=["os_build"])
+        self.aggregate(apr, APR_SQL, "affected_pct", [["B.31", 101]])
+        with self.assertRaises(WorkspaceError):
+            self.ask("上周 APR 稳定性")
+        self.aggregate(apr, APR_SQL.replace("crashes + anrs", "crashes"), "affected_pct", [["B.31", 1]])
+        with self.assertRaises(WorkspaceError):
+            self.ask("上周 APR 稳定性")
+        self.assertIsNone(self.review.questions.confirmed)
 
     def test_only_confirmed_context_is_carried_and_views_cannot_mutate_it(self):
         view = self.ask()

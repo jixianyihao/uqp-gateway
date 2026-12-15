@@ -5,6 +5,7 @@ import { toast } from '../../components';
 import { useAppStore } from '../../store/appStore';
 import { SEED_WAREHOUSES } from '../../store/seed';
 import { GenieAnswer, openAnswerQuery } from './GenieAnswer';
+import { FollowUpActions, GenieConversation } from './GenieConversation';
 
 const space: GenieSpaceItem = {
   id: 'a', tenantId: 'quality', name: '维测', description: '', owner: 'owner', domain: '',
@@ -135,6 +136,69 @@ describe('conversational answer', () => {
     expect(html).toContain('aria-label="问数结果"');
     expect(html).toContain('仅展示');
     expect(html).not.toContain('统计周期');
+  });
+
+  it('shows the latest OPPO launch cohort and device units without summing daily distincts', () => {
+    const html = render({
+      analysis: {
+        context: { ...reply.analysis!.context, table: 'device_activation', metric: 'activations', brand: 'oppo', groupBy: ['model', 'dt'] },
+        formula: 'COUNT(DISTINCT device_key)', valueColumn: 'activated',
+      },
+      result: {
+        columns: [{ name: 'model', type: 'varchar' }, { name: 'dt', type: 'date' }, { name: 'activated', type: 'bigint' }],
+        rows: [['OPPO Find X10', '2026-11-01', 2500], ['OPPO Find X10', '2026-11-02', 3200]], rowCount: 2,
+      },
+    });
+    expect(html).toContain('OPPO 最新上市批次');
+    expect(html).toContain('OPPO Find X10 · 2026-11-02');
+    expect(html).toContain('3,200 台');
+    expect(html).not.toContain('5,700');
+  });
+
+  it('keeps app rank and uses active instead of launches, reporting the weekly filter', () => {
+    const html = render({
+      analysis: { context: { ...reply.analysis!.context, metric: 'top_apps', table: 'app_weekly', groupBy: ['app'] } },
+      result: {
+        columns: [{ name: 'app', type: 'varchar' }, { name: 'launches', type: 'bigint' }, { name: 'active', type: 'bigint' }],
+        rows: [['相机', 72001, 9632], ['相册', 80000, 9180]], rowCount: 2,
+      },
+    });
+    expect(html).toContain('周结束日（week_end）');
+    expect(html).toContain('应用活跃设备数 Top 5');
+    expect(html).toContain('9,632 台');
+    expect(html).not.toContain('72,001');
+    expect(html.indexOf('相机')).toBeLessThan(html.indexOf('相册'));
+  });
+
+  it('plots low APR percentages on a labelled axis and refuses a mismatched count as a rate', () => {
+    const analysis = {
+      context: { ...reply.analysis!.context, metric: 'apr' as const, table: 'app_weekly', groupBy: ['os_build', 'app'] },
+      valueColumn: 'affected_pct',
+    };
+    const result = {
+      columns: [{ name: 'os_build', type: 'varchar' }, { name: 'app', type: 'varchar' },
+        { name: 'active', type: 'bigint' }, { name: 'affected_pct', type: 'double' }],
+      rows: [['B.31', '相机', 4000, 0.36], ['B.32', '相机', 5000, 0.16]], rowCount: 2,
+    };
+    const html = render({ analysis, result });
+    for (const text of ['APR 异常设备占比', '崩溃或应用无响应', '周结束日', '图轴 0–0.4%', 'B.31 · 相机', '0.36%']) {
+      expect(html).toContain(text);
+    }
+    expect(render({ result, analysis: { ...analysis, valueColumn: 'active' } })).toContain('aria-label="问数结果"');
+  });
+
+  it('renders cards for the bound tables and a weekly date picker without guessing a pending grouping', () => {
+    const html = renderToStaticMarkup(<GenieConversation space={{ ...space, tables: ['app_weekly', 'device_activation'] }} onBack={vi.fn()} />);
+    expect(html).toContain('上周 Top 5 应用有哪些？');
+    expect(html).toContain('上周 OPPO 最新上市产品的激活量');
+    expect(html).not.toContain('指纹解锁率');
+    const actions = (pending: boolean) => renderToStaticMarkup(
+      <FollowUpActions context={{ metric: 'apr', groupBy: ['os_build'] }} onAsk={vi.fn()} pending={pending} />,
+    );
+    expect(actions(true)).toContain('指定周结束日范围');
+    expect(actions(true)).not.toContain('按应用呢？');
+    expect(actions(false)).toContain('按应用呢？');
+    expect(actions(false)).toContain('按此范围追问');
   });
 
   it('shows only server choices before a query, including the complete follow-up and busy state', () => {

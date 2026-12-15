@@ -56,6 +56,8 @@ class AnalyticsResultAccessTest
             """;
     private static final String ASK = "{\"question\":\"count orders\"}";
     private static final String FINGERPRINT = "datalake.terminal_ops.fold_fingerprint";
+    private static final String ACTIVATIONS = "datalake.terminal_ops.device_activation";
+    private static final String APPS = "datalake.terminal_ops.app_weekly";
     private static final ZoneId SHANGHAI = ZoneId.of("Asia/Shanghai");
     private static final int VALUE = 78123456;
     private final String schema = "ws_analytics_" + UUID.randomUUID().toString().replace("-", "");
@@ -125,16 +127,39 @@ class AnalyticsResultAccessTest
         if (normalized.startsWith("describe ")) {
             String table = normalized.substring("describe ".length());
             describedTables.add(table);
-            var fields = FINGERPRINT.equals(table)
-                    ? List.of(List.of("dt", "date"), List.of("model", "varchar"), List.of("os_build", "varchar"),
-                            List.of("attempts", "bigint"), List.of("successes", "bigint"))
-                    : List.of(List.of("total", "bigint"));
+            var fields = switch (table) {
+                case FINGERPRINT -> List.of(List.of("dt", "date"), List.of("model", "varchar"), List.of("os_build", "varchar"),
+                        List.of("attempts", "bigint"), List.of("successes", "bigint"));
+                case ACTIVATIONS -> List.of(List.of("dt", "date"), List.of("model", "varchar"),
+                        List.of("launch_date", "date"), List.of("device_key", "varchar"));
+                case APPS -> List.of(List.of("week_end", "date"), List.of("os_build", "varchar"),
+                        List.of("app", "varchar"), List.of("device_key", "varchar"),
+                        List.of("starts", "integer"), List.of("minutes_used", "integer"),
+                        List.of("crashes", "integer"), List.of("anrs", "integer"));
+                default -> List.of(List.of("total", "bigint"));
+            };
             reply(ex, isViewer(ex) ? 200 : 403, Map.of("id", "schema",
                     "columns", List.of(Map.of("name", "Column", "type", "varchar"), Map.of("name", "Type", "type", "varchar")),
                     "data", fields, "stats", Map.of("state", "FINISHED")));
             return;
         }
         statements.add(sql);
+        // Trino pages matching docs/product-demo/iceberg/fixtures.sql for 2026-12-07 through 2026-12-13.
+        if (normalized.contains(ACTIVATIONS) && normalized.contains(" as activated")) {
+            metricPage(ex, "model", "activated", List.of(List.of("OPPO Find X10", 34820),
+                    List.of("OPPO Find X10 Pro", 21640), List.of("OPPO Find X10 Pro Max", 13780)));
+            return;
+        }
+        if (normalized.contains(APPS) && normalized.contains(" as active")) {
+            metricPage(ex, "app", "active", List.of(List.of("相机", 9632), List.of("相册", 9180),
+                    List.of("浏览器", 8876), List.of("音乐", 6835), List.of("天气", 6198)));
+            return;
+        }
+        if (normalized.contains(APPS) && normalized.contains(" as affected_pct")) {
+            // 113 and 43 distinct affected devices, respectively, out of 4,816 active per build.
+            metricPage(ex, "os_build", "affected_pct", List.of(List.of("B.31", 2.35), List.of("B.32", 0.89)));
+            return;
+        }
         if (normalized.contains(FINGERPRINT) && normalized.contains(" as pct")) {
             var model = Map.of("name", "model", "type", "varchar");
             var version = Map.of("name", "os_build", "type", "varchar");
@@ -150,6 +175,14 @@ class AnalyticsResultAccessTest
         reply(ex, isViewer(ex) ? 200 : 403, Map.of("id", "fixture",
                 "columns", List.of(Map.of("name", "total", "type", "bigint")),
                 "data", List.of(List.of(VALUE)), "stats", Map.of("state", "FINISHED")));
+    }
+
+    private void metricPage(HttpExchange ex, String group, String value, List<?> data) throws IOException
+    {
+        reply(ex, isViewer(ex) ? 200 : 403, Map.of("id", "metric-" + statements.size(),
+                "columns", List.of(Map.of("name", group, "type", "varchar"),
+                        Map.of("name", value, "type", value.equals("affected_pct") ? "double" : "bigint")),
+                "data", data, "stats", Map.of("state", "FINISHED")));
     }
 
     @AfterEach
@@ -364,6 +397,104 @@ class AnalyticsResultAccessTest
                 """.formatted(keys, FINGERPRINT, from, to, keys);
         assertEquals(expected.strip().replaceAll("\\s+", " ").toLowerCase(Locale.ROOT),
                 statements.getLast().strip().replaceAll("\\s+", " ").toLowerCase(Locale.ROOT));
+    }
+
+    @Test
+    void deviceMetricsSwitchSourcesAndDimensionsWithoutLosingTheRequestedDates() throws Exception
+    {
+        String path = shared("/genie/spaces", "genie", """
+                {"name":"终端维测","cid":"10","catalog":"datalake","schema":"terminal_ops",
+                 "tables":["%s","%s","%s"]}
+                """.formatted(FINGERPRINT, ACTIVATIONS, APPS));
+        String ask = path + "/ask";
+        String question = """
+                {"question":"2026-12-07至2026-12-13 OPPO 最新产品的激活量","aggregateOnly":true}
+                """;
+        request("stranger", "POST", ask, question, 403);
+        request("other", "POST", ask, question, 404);
+        assertTrue(describedTables.isEmpty());
+        assertTrue(checkedSql.isEmpty());
+        var activation = run(ask, question);
+        assertMetricReceipt(activation, "activations", ACTIVATIONS, "model", "activated", """
+                SELECT model, COUNT(DISTINCT device_key) AS activated
+                FROM datalake.terminal_ops.device_activation
+                WHERE launch_date = (SELECT MAX(launch_date) FROM datalake.terminal_ops.device_activation
+                  WHERE LOWER(model) LIKE 'oppo %') AND LOWER(model) LIKE 'oppo %'
+                  AND dt BETWEEN DATE '2026-12-07' AND DATE '2026-12-13'
+                GROUP BY model ORDER BY activated DESC, model LIMIT 100
+                """);
+        assertEquals("oppo", activation.at("/analysis/context/brand").asText());
+        assertEquals(3, activation.at("/result/rowCount").asInt());
+        assertEquals("OPPO Find X10", activation.at("/result/rows/0/0").asText());
+        assertEquals(34820, activation.at("/result/rows/0/1").asInt());
+
+        var top = run(ask, followUp("2026-12-07至2026-12-13 TOP 应用使用情况", activation));
+        assertMetricReceipt(top, "top_apps", APPS, "app", "active", """
+                SELECT app, COUNT(DISTINCT device_key) AS active
+                FROM datalake.terminal_ops.app_weekly
+                WHERE week_end BETWEEN DATE '2026-12-07' AND DATE '2026-12-13'
+                GROUP BY app ORDER BY active DESC, app LIMIT 5
+                """);
+        assertFalse(top.at("/analysis/context").has("brand"));
+        assertEquals(5, top.at("/result/rowCount").asInt());
+        assertEquals("相机", top.at("/result/rows/0/0").asText());
+        assertEquals(9632, top.at("/result/rows/0/1").asInt());
+        assertEquals("天气", top.at("/result/rows/4/0").asText());
+
+        var apr = run(ask, followUp("同一时间段的 APR 呢？", top));
+        String aprSql = """
+                SELECT os_build, ROUND(100e0 * COUNT(DISTINCT IF(crashes + anrs > 0, device_key))
+                  / NULLIF(COUNT(DISTINCT device_key), 0), 2) AS affected_pct
+                FROM datalake.terminal_ops.app_weekly
+                WHERE week_end BETWEEN DATE '2026-12-07' AND DATE '2026-12-13'
+                GROUP BY os_build ORDER BY os_build LIMIT 100
+                """;
+        assertMetricReceipt(apr, "apr", APPS, "os_build", "affected_pct", aprSql);
+        assertEquals(2, apr.at("/result/rowCount").asInt());
+        assertEquals("B.31", apr.at("/result/rows/0/0").asText());
+        assertEquals(2.35, apr.at("/result/rows/0/1").asDouble());
+        assertEquals(0.89, apr.at("/result/rows/1/1").asDouble());
+        for (var answer : List.of(activation, top, apr)) {
+            assertEquals("2026-12-07", answer.at("/analysis/context/from").asText());
+            assertEquals("2026-12-13", answer.at("/analysis/context/to").asText());
+        }
+
+        String follow = followUp("改成2026-12-13", apr);
+        var last = run(ask, follow);
+        assertMetricReceipt(last, "apr", APPS, "os_build", "affected_pct", aprSql.replace("2026-12-07", "2026-12-13"));
+        assertEquals("2026-12-13", last.at("/analysis/context/from").asText());
+        assertEquals("2026-12-13", last.at("/analysis/context/to").asText());
+        assertEquals(4, statements.size());
+        assertTrue(describedTables.containsAll(List.of(ACTIVATIONS, APPS)));
+        assertFalse(describedTables.contains(FINGERPRINT));
+
+        denyTableAccess = true;
+        var denied = request("viewer", "POST", ask, follow, 403);
+        assertFalse(denied.hasNonNull("result"));
+        assertEquals(statements.getLast(), checkedSql.getLast());
+        assertEquals(5, checkedSql.size());
+        assertEquals(4, statements.size());
+        assertTrue(request("alice", "GET", path, null, 200).path("messages").isEmpty());
+    }
+
+    private void assertMetricReceipt(JsonNode reply, String metric, String source, String group, String value, String expectedSql)
+    {
+        assertEquals("SUCCEEDED", reply.path("status").asText(), reply::toString);
+        assertEquals("SCHEMA_ENGINE", reply.path("engineMode").asText());
+        assertEquals("viewer", reply.path("account").asText());
+        var analysis = reply.path("analysis");
+        assertEquals(metric, analysis.at("/context/metric").asText());
+        assertEquals(source, analysis.at("/context/table").asText());
+        assertEquals(WorkspaceJson.MAPPER.valueToTree(List.of(group)), analysis.at("/context/groupBy"));
+        assertEquals(value, analysis.path("valueColumn").asText());
+        assertFalse(analysis.path("formula").asText().isBlank());
+        assertEquals("metric-" + statements.size(), analysis.path("queryId").asText());
+        assertEquals(group, reply.at("/result/columns/0/name").asText());
+        assertEquals(value, reply.at("/result/columns/1/name").asText());
+        assertEquals(2, reply.at("/result/columns").size());
+        assertEquals(checkedSql, statements);
+        assertEquals(reply.path("generatedSql").asText(), statements.getLast());
+        assertEquals(expectedSql.strip().replaceAll("\\s+", " "), statements.getLast().strip().replaceAll("\\s+", " "));
     }
 
     @Test

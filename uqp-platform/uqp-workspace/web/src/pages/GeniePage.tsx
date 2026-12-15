@@ -14,6 +14,7 @@ import {
   toast,
 } from '../components';
 import { GenieConversation } from './lakehouse/GenieConversation';
+import { starterQuestions } from './lakehouse/genieThread';
 import { formatDateTime } from '../lib/format';
 import { useAppStore } from '../store/appStore';
 import {
@@ -190,7 +191,7 @@ export const GeniePage: React.FC = () => {
         <KpiStrip
           items={[
             { label: '问数空间总数', value: spaces.length },
-            { label: '可用示例问题', value: spaces.reduce((s, sp) => s + (sp.sampleQuestions?.length ?? 0), 0) },
+            { label: '可用起始问题', value: spaces.reduce((s, sp) => s + starterQuestions(sp.tables ?? [], sp.sampleQuestions ?? []).length, 0) },
           ]}
         />
 
@@ -322,9 +323,11 @@ export const GeniePage: React.FC = () => {
               />
             </Field>
           </div>
-          <Field label="绑定数据表（逗号分隔）">
-            <Input
-              placeholder="datalake.terminal_ops.fold_fingerprint"
+          <Field label="绑定数据表（逗号或换行分隔）" hint="空间会根据绑定表推荐起始问题，使用者仍需具备读表权限。">
+            <Textarea
+              rows={3}
+              aria-label="绑定数据表"
+              placeholder={'datalake.terminal_ops.device_activation\ndatalake.terminal_ops.fold_fingerprint\ndatalake.terminal_ops.app_weekly'}
               value={tablesText}
               onChange={(e) => setTablesText(e.target.value)}
             />

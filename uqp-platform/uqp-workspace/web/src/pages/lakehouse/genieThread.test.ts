@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { GenieMessageItem, GenieContext } from '../../api/lakehouse/analytics';
-import { completeTurn, contextTags, starterQuestions, type Thread } from './genieThread';
+import { completeTurn, contextTags, followUps, starterCards, starterQuestions, type Thread } from './genieThread';
 const base: GenieContext = {
   metric: 'fingerprint_rate',
   groupBy: ['model'],
@@ -40,5 +40,30 @@ describe('问数对话上下文', () => {
     expect(starterQuestions([base.table!], [])[0]).toContain('指纹解锁率');
     expect(starterQuestions(['datalake.ops.events'], [])[0]).not.toContain('指纹');
     expect(starterQuestions([], ['问题', '问题'])).toEqual(['问题']);
+  });
+  it('按实际绑定表推荐四种指标，保留空间预设问题且不重复', () => {
+    const tables = [base.table!, 'datalake.terminal_ops.device_activation', 'terminal_ops.APP_WEEKLY'];
+    const cards = starterCards(tables, [' 先看总行数 ', '先看总行数', '']);
+    expect(cards).toHaveLength(5);
+    expect(cards[0].question).toBe('先看总行数');
+    for (const text of ['OPPO', '指纹解锁率', 'Top 5', 'APR']) {
+      expect(cards.some(({ title, question }) => title && question.includes(text))).toBe(true);
+    }
+    expect(starterQuestions(['app_weekly'], [])).toHaveLength(2);
+    expect(starterQuestions(['device_activation_history'], []).join(' ')).not.toContain('激活量');
+  });
+  it('保留 OPPO 品牌条件，在切换至周表指标后显示周结束日并重置分组', () => {
+    const activation: GenieContext = { ...base, metric: 'activations', table: 'device_activation', brand: 'oppo' };
+    const done = completeTurn(started, 1, 'a', reply('SUCCEEDED', activation));
+    expect(contextTags(done.confirmed)).toContain('OPPO');
+    expect(followUps(activation)).toContain('按天呢？');
+    const weekly: GenieContext = {
+      table: 'app_weekly', metric: 'top_apps', groupBy: ['app'], from: '2026-12-07', to: '2026-12-13',
+    };
+    const updated = completeTurn({ ...done, turns: [...done.turns, { id: 2, question }] }, 2, 'a', reply('SUCCEEDED', weekly));
+    expect(contextTags(updated.confirmed)).toEqual(['应用活跃设备数 Top 5', '周结束日 2026-12-07 至 2026-12-13', '应用', 'app_weekly']);
+    expect(followUps(weekly)).toEqual(['同一时间段的 APR 呢？']);
+    expect(followUps({ ...weekly, metric: 'apr', groupBy: ['os_build'] })).toContain('按应用呢？');
+    expect(followUps({ ...weekly, metric: 'apr', groupBy: ['os_build', 'app'] })).not.toContain('按应用呢？');
   });
 });

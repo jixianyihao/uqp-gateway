@@ -71,6 +71,84 @@ function rate() {
   }
 }
 
+function terminal(metric, table, groupBy, valueColumn, rows) {
+  const context = { table: 'datalake.terminal_ops.' + table, metric, groupBy, from: '2026-12-07', to: '2026-12-13' }
+  return {
+    kind: 'ask', status: 'SUCCEEDED', question: '上周情况如何？',
+    analysis: { context, valueColumn },
+    result: { columns: [...groupBy, valueColumn].map(name => ({ name })), rows, rowCount: rows.length }
+  }
+}
+
+test('empty sidebar suggests read-only questions without publishing requests or synthetic results', () => {
+  const ui = client()
+  const empty = ui.render()
+  for (const prompt of ['昨天 OPPO 最新产品的激活量', '上周 TOP 应用使用情况', '上周 APR 稳定性', '上周折叠屏指纹解锁成功率按机型统计']) {
+    assert.ok(empty.includes(prompt), prompt)
+  }
+  assert.deepEqual(ui.opened, [])
+  assert.doesNotMatch(empty, /<table>|<figure>|<code>/)
+})
+
+test('latest launch activation counts respect explicit brand scope and integer units', () => {
+  const ui = client()
+  const v = terminal('activations', 'device_activation', ['model'], 'activated', [['OPPO A', 100], ['OPPO B', 25]])
+  v.analysis.context.brand = 'oppo'
+  v.analysis.formula = '最新上市批次在所选日期内的去重激活设备数'
+  ui.publish('ask', v)
+  const html = ui.render()
+  for (const label of ['激活设备数', 'OPPO 最新上市批次', '去重激活设备数', '机型', 'OPPO B', 'width:25%', '台']) {
+    assert.ok(html.includes(label), label)
+  }
+  assert.doesNotMatch(html, /25\.00%|周结束日/)
+  delete v.analysis.context.brand
+  ui.publish('ask', v)
+  assert.doesNotMatch(ui.render(), /OPPO 最新上市批次/)
+})
+
+test('weekly ranking and APR display different units, source dates and actual groups', () => {
+  const ui = client()
+  const top = terminal('top_apps', 'app_weekly', ['app'], 'active', [['相机', 1200], ['相册', 300]])
+  ui.publish('ask', top)
+  const apps = ui.render()
+  for (const label of ['周结束日', '应用活跃设备数 · Top 5', '相册', 'width:25%', '台']) assert.ok(apps.includes(label), label)
+  const v = terminal('apr', 'app_weekly', ['os_build'], 'affected_pct', [['B.31', 0.87], ['B.32', 0], ['B.33', null]])
+  v.analysis.formula = '发生崩溃或应用无响应的去重设备数 ÷ 去重活跃设备数 × 100%'
+  ui.publish('ask', v)
+  const apr = ui.render()
+  for (const label of ['APR 异常设备占比', '系统版本', 'B.31', '0.87%', '0.00%', '—', '0 – 1%', 'width:87%', v.analysis.formula]) {
+    assert.ok(apr.includes(label), label)
+  }
+  assert.doesNotMatch(apr, /相机|Top 5|1200/)
+  ui.publish('ask', terminal('apr', 'app_weekly', ['app'], 'affected_pct', [['相机', '3.5']]))
+  assert.match(ui.render(), /3\.50%/)
+  ui.publish('ask', terminal('apr', 'app_weekly', ['os_build', 'app'], 'affected_pct', [['B.31', '相机', 0.51]]))
+  assert.match(ui.render(), /B\.31 · 相机/)
+  ui.publish('ask', terminal('apr', 'app_weekly', [], 'affected_pct', [[1.2]]))
+  assert.match(ui.render(), /整体汇总/)
+})
+
+test('clarification preserves scope but no rows, and malformed aggregate receipts never become charts', () => {
+  const ui = client()
+  const v = terminal('top_apps', 'app_weekly', ['app'], 'active', [['相机', 1200]])
+  v.generatedSql = 'SELECT private'
+  ui.publish('ask', { ...v, status: 'NEEDS_CLARIFICATION' })
+  const clarification = ui.render()
+  assert.match(clarification, /周结束日/)
+  assert.match(clarification, /应用活跃设备数/)
+  assert.doesNotMatch(clarification, /相机|1200|private/)
+  for (const context of [{ brand: 'oppo' }, { groupBy: ['os_build'] }, { table: 'datalake.terminal_ops.device_activation' }]) {
+    ui.publish('ask', { ...v, analysis: { ...v.analysis, context: { ...v.analysis.context, ...context } } })
+    assert.doesNotMatch(ui.render(), /<figure>|<table>|相机|private/)
+  }
+  for (const rows of [Array(6).fill(['相机', 1200]), [['相机', '2.5']], [['相机', null]]]) {
+    ui.publish('ask', { ...v, result: { ...v.result, rows } })
+    assert.doesNotMatch(ui.render(), /<figure>|<table>|相机|private/)
+  }
+  ui.publish('ask', terminal('apr', 'app_weekly', ['os_build'], 'affected_pct', [['B.13', 100.1]]))
+  assert.match(ui.render(), /未收到可核对的汇总结果/)
+})
+
 test('successful aggregation uses retrieved values, including genuine zeroes and missing values', () => {
   const ui = client()
   ui.publish('ask', rate())

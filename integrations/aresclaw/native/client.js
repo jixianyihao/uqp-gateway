@@ -30,6 +30,8 @@ window.__ModuleLoader__.load({
       .uqp-ask{overflow-wrap:anywhere;user-select:text;font-variant-numeric:tabular-nums}
       .uqp-ask .choices{list-style:decimal inside;padding:0}
       .uqp-ask .choices li{margin:8px 0;border:1px solid var(--line);border-radius:9px;padding:12px}
+      .uqp-ask .starter{display:flex;align-items:center;justify-content:space-between;gap:8px}
+      .uqp-ask .starter button{color:var(--accent);font-size:12px;white-space:nowrap;border:1px solid var(--line)}
       .uqp-ask figure{margin:16px 0 22px}
       .uqp-ask figcaption{display:flex;align-items:baseline;justify-content:space-between;margin-bottom:10px}
       .uqp-ask .stat{display:flex;gap:14px;justify-content:space-between;margin-top:9px;font-size:13px}
@@ -105,9 +107,27 @@ window.__ModuleLoader__.load({
           v.tasks.length === 2 && h('p', { className: 'sub' }, '检查仅统计异常数，不阻断下游，也不会剔除异常记录。')),
         h('p', { className: 'sub' }, '会话快照 · 请在对话中要求重新核对以刷新状态。'))
     }
-    const groupNames = { model: '机型', os_build: '系统版本', dt: '日期' }
+    const groupNames = { model: '机型', os_build: '系统版本', dt: '日期', app: '应用' }
     const text = value => typeof value === 'string' ? value : ''
-    const metricName = rate => rate ? '指纹解锁成功率' : '记录数'
+    const metrics = {
+      fingerprint_rate: { title: '指纹解锁成功率', value: 'pct', rate: true, dimensions: ['model', 'os_build', 'dt'] },
+      count: { title: '记录数', value: 'total_rows', dimensions: Object.keys(groupNames) },
+      activations: { title: '激活设备数', value: 'activated', dimensions: ['model', 'dt'], source: 'device_activation' },
+      top_apps: { title: '应用活跃设备数 · Top 5', value: 'active', dimensions: ['app'], source: 'app_weekly' },
+      apr: { title: 'APR 异常设备占比', value: 'affected_pct', rate: true, dimensions: ['os_build', 'app'], source: 'app_weekly' }
+    }
+    function metricFor(context) {
+      const key = context?.metric
+      return typeof key === 'string' && Object.hasOwn(metrics, key) ? metrics[key] : null
+    }
+    function dateRange(c) {
+      return text(c?.from) && text(c?.to) ? c.from === c.to ? c.from : c.from + ' 至 ' + c.to : ''
+    }
+    function scope(c) {
+      if (c.metric === 'activations') return (c.brand === 'oppo' ? 'OPPO ' : '') + '最新上市批次'
+      if (c.metric === 'top_apps') return '按活跃设备数降序取前 5 个应用'
+      return ''
+    }
     function measure(value, rate) {
       if (value == null) return '—'
       if (rate) return Number(value).toFixed(2) + '%'
@@ -118,48 +138,65 @@ window.__ModuleLoader__.load({
       const a = v.analysis
       const c = a?.context
       const r = v.result
-      const rate = c?.metric === 'fingerprint_rate'
+      const metric = metricFor(c)
+      if (!metric) return
       const groups = c?.groupBy ?? []
-      const value = rate ? 'pct' : 'total_rows'
-      if (!rate && c?.metric !== 'count') return
-      if (a.valueColumn && a.valueColumn !== value) return
-      if (!Array.isArray(groups) || groups.length > 3 || new Set(groups).size !== groups.length ||
-          !groups.every(k => typeof k === 'string' && Object.hasOwn(groupNames, k))) return
+      const { value, rate, dimensions, source } = metric
+      if (source && (!text(c.table).endsWith('.' + source) || !dateRange(c))) return
+      if (c.brand !== undefined && (c.metric !== 'activations' || c.brand !== 'oppo')) return
+      if (a.valueColumn !== undefined && a.valueColumn !== value) return
+      if (!Array.isArray(groups) || groups.length > dimensions.length || new Set(groups).size !== groups.length ||
+          !groups.every(k => dimensions.includes(k))) return
+      if (groups.includes('app') && !text(c.table).endsWith('.app_weekly')) return
+      const top = c.metric === 'top_apps'
+      if (top && groups.length !== 1) return
       if (!Array.isArray(r?.columns) || r.columns.length !== groups.length + 1) return
       const columns = r.columns.map(col => col?.name)
       if (![...groups, value].every(k => columns.includes(k))) return
       const index = columns.indexOf(value)
       function validCell(cell, i) {
-        if (cell === null) return true
+        if (cell === null) return i !== index || !!rate
         if (typeof cell !== 'string' && typeof cell !== 'number') return false
-        return i !== index || (String(cell).trim() !== '' && Number.isFinite(Number(cell)))
+        if (i !== index) return true
+        if (!Number.isFinite(Number(cell))) return false
+        if (c.metric === 'apr' && (Number(cell) < 0 || Number(cell) > 100)) return false
+        if (typeof cell === 'number') return !!rate || (Number.isSafeInteger(cell) && cell >= 0)
+        return rate ? /^-?\d+(?:\.\d+)?$/.test(String(cell)) : /^\d+$/.test(String(cell))
       }
       const rows = r.rows
-      if (!Array.isArray(rows) || rows.length > 100 || !rows.every(cells =>
+      const limit = top ? 5 : groups.length ? 100 : 1
+      if (!Array.isArray(rows) || rows.length > limit || !rows.every(cells =>
         Array.isArray(cells) && cells.length === columns.length && cells.every(validCell))) return
-      return { rate, groups, columns, rows, index }
+      if (r.rowCount !== undefined && (!Number.isInteger(r.rowCount) || r.rowCount < rows.length || r.rowCount > limit)) return
+      return { metric, groups, columns, rows, index }
     }
     function Results({ view: v, data }) {
-      const { rate, groups, columns, rows, index } = data
+      const { metric, groups, columns, rows, index } = data
+      const { rate, title } = metric
       const c = v.analysis.context
       const r = v.result
+      const weekly = text(c.table).endsWith('.app_weekly')
       const series = rows.slice(0, 8).map(cells => ({
         label: groups.map(key => cells[columns.indexOf(key)] ?? '未记录').join(' · ') || '全部',
         value: cells[index]
       }))
-      const maximum = rate ? 100 : Math.max(1, ...series.map(item => Number(item.value)))
+      const peak = Math.max(0, ...series.map(item => Number(item.value)))
+      // APR is often below 1%. Keep a zero baseline and explicitly label the local scale.
+      const maximum = c.metric === 'apr' ? Math.min(100, Math.max(1, Math.ceil(peak))) : rate ? 100 : Math.max(1, peak)
       const chart = series.some(item => item.value != null) &&
         series.every(item => Number(item.value) >= 0 && Number(item.value) <= maximum)
       const limited = r.truncated || r.rowCount > rows.length
       return h('div', null,
         h('div', { className: 'info' },
           text(c.table) && row('数据表', c.table),
-          row('统计日期', text(c.from) && text(c.to) ? c.from + ' 至 ' + c.to : '未限定日期'),
+          row(weekly ? '周结束日' : '统计日期', dateRange(c) || '未限定日期'),
+          c.brand === 'oppo' && row('范围', scope(c)),
           row('分组', groups.map(k => groupNames[k]).join(' · ') || '整体汇总'),
-          row('口径', text(v.analysis.formula) || metricName(rate))),
+          row('口径', text(v.analysis.formula) || title)),
         chart && h('figure', null,
-          h('figcaption', null, h('strong', null, metricName(rate)),
-            h('span', { className: 'sub' }, [rows.length > series.length && '前 8 组', rate && '0 – 100%'].filter(Boolean).join(' · '))),
+          h('figcaption', null, h('strong', null, title),
+            h('span', { className: 'sub' }, [rows.length > series.length && '前 8 组',
+              rate ? '0 – ' + maximum + '%' : c.metric === 'count' ? '条' : '台'].filter(Boolean).join(' · '))),
           series.map((item, i) => h('div', { key: i },
             h('div', { className: 'stat' }, h('span', null, item.label),
               h('strong', { className: 'label' }, measure(item.value, rate))),
@@ -173,27 +210,63 @@ window.__ModuleLoader__.load({
             h('table', null,
               h('thead', null, h('tr', null, columns.map((col, i) =>
                 h('th', { key: col, scope: 'col', className: i === index ? 'num' : '', title: col },
-                  i === index ? metricName(rate) : groupNames[col])))),
+                  i === index ? title : groupNames[col])))),
               h('tbody', null, rows.map((cells, n) => h('tr', { key: n }, cells.map((cell, i) =>
                 h('td', { key: i, className: i === index ? 'num' : '' }, i === index ? measure(cell, rate) : cell ?? '—'))))))),
         text(v.generatedSql) && h('details', null, h('summary', null, '查看执行 SQL'),
           h('code', { className: 'sql' }, v.generatedSql)))
     }
+    const starters = [
+      ['新品激活', '昨天 OPPO 最新产品的激活量'],
+      ['应用排行', '上周 TOP 应用使用情况'],
+      ['稳定性', '上周 APR 稳定性'],
+      ['指纹解锁', '上周折叠屏指纹解锁成功率按机型统计']
+    ]
+    function AskGuide() {
+      const [notice, setNotice] = React.useState('')
+      const clipboard = globalThis.navigator?.clipboard
+      return h('section', { className: 'uqp-rev uqp-ask', 'aria-label': '问数引导' },
+        h('style', null, css),
+        h('div', { className: 'label' }, 'AresClaw  /  问数'),
+        h('h2', null, '终端维测分析'),
+        h('div', { className: 'sub' }, '暂无查询结果。绑定问数空间后，在对话框发送问题。仅查询本人有权读取的表。'),
+        h('ul', { className: 'choices', style: { listStyle: 'none' } }, starters.map(([title, question]) =>
+          h('li', { className: 'starter', key: title },
+            h('div', null, h('div', { className: 'sub' }, title), h('strong', null, question)),
+            clipboard?.writeText && h('button', { type: 'button', 'aria-label': '复制' + title + '问句',
+              onClick: async () => {
+                try {
+                  await clipboard.writeText(question)
+                  setNotice('已复制“' + title + '”问句，请粘贴到会话后发送。')
+                } catch { setNotice('复制失败，请手动选中问句复制。') }
+              } }, '复制')))),
+        h('div', { className: 'sub', role: 'status' }, notice),
+        h('p', null, '在 APR 版本结果后追问“再按应用呢？”，可以细分到版本和应用。要切换主题，请说“重新开始问数”。'))
+    }
+    function Clarify({ analysis }) {
+      const c = analysis?.context
+      const metric = metricFor(c)
+      const choices = analysis?.choices
+      return h('div', null,
+        metric && h('div', { className: 'info' },
+          row('指标', metric.title),
+          scope(c) && row('范围', scope(c)),
+          dateRange(c) && row(text(c.table).endsWith('.app_weekly') ? '周结束日' : '统计日期', dateRange(c))),
+        h('p', null, '请在对话框补充查询条件，或在问题卡中选择。'),
+        Array.isArray(choices) && h('ol', { className: 'choices' }, choices.map((choice, i) =>
+          h('li', { key: i }, h('strong', null, text(choice?.label)),
+            h('div', { className: 'sub' }, text(choice?.question))))))
+    }
     function Ask({ view: v }) {
       const success = v.status === 'SUCCEEDED'
       const data = success && aggregate(v)
       const clarify = v.status === 'NEEDS_CLARIFICATION'
-      const choices = v.analysis?.choices
       return h('section', { className: 'uqp-rev uqp-ask', 'aria-label': '对话问数' },
         h('style', null, css),
         h('div', { className: 'row' }, h('span', { className: 'label' }, 'AresClaw  /  问数'),
           h('span', { className: 'badge' }, data ? '查询完成' : clarify ? '待补充 · 未执行' : '结果不可用')),
         h('h2', null, text(v.question)),
-        data ? h(Results, { view: v, data }) : clarify
-          ? h('div', null, h('p', null, '请在对话框补充查询条件。'),
-            Array.isArray(choices) && h('ol', { className: 'choices' }, choices.map((choice, i) =>
-              h('li', { key: i }, h('strong', null, text(choice?.label)),
-                h('div', { className: 'sub' }, text(choice?.question))))))
+        data ? h(Results, { view: v, data }) : clarify ? h(Clarify, { analysis: v.analysis })
           : h('p', { role: 'alert' }, success ? '未收到可核对的汇总结果。请在对话中重新查询。'
             : '查询失败。请核对数据权限与查询条件。'))
     }
@@ -201,7 +274,7 @@ window.__ModuleLoader__.load({
       { id, kind, event: 'plugin:uqp-aresclaw/review', title: '变更审阅', component: Review,
         description: '核对日报节点与排期', empty: '暂无可核对的版本。请在本会话重新发起审阅。' },
       { id: 'uqp-aresclaw-ask', kind: 'uqp-ask', event: 'plugin:uqp-aresclaw/ask', title: '问数分析', component: Ask,
-        description: '核对口径、图表和 SQL', empty: '暂无查询结果。请在本会话中提问。' }
+        description: '查看激活、应用排行、APR 和指纹解锁率' }
     ]
     function latest(source, sid, type) {
       const entries = source?.getSnapshot().entries ?? []
@@ -223,7 +296,7 @@ window.__ModuleLoader__.load({
             const view = entry?.data.view
             const matches = view && (panel.component === Ask ? view.kind === 'ask' : view.kind !== 'ask')
             return matches ? h(panel.component, { view, key: panel.component === Ask ? sessionId + ':' + entry.seq : sessionId })
-              : h('p', { style: { padding: 20 } }, panel.empty)
+              : panel.component === Ask ? h(AskGuide, { key: sessionId }) : h('p', { style: { padding: 20 } }, panel.empty)
           }
           ctx.effect(() => ctx.sidebarRightTabs.register({ id: panel.id, kind: panel.kind, title: () => panel.title,
             guide: [{ id: panel.kind, order: 8, title: () => panel.title, description: () => panel.description }] }), 'uqp tab type')

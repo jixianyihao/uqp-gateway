@@ -35,6 +35,22 @@
   gap: 9px;
   margin-top: 10px;
 }
+.uqp-thread-intro .uqp-starters {
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 260px), 1fr));
+}
+.uqp-thread-intro .uqp-starters strong,
+.uqp-thread-intro .uqp-starters small {
+  display: block;
+}
+.uqp-thread-intro .uqp-starters strong {
+  color: var(--db-accent-text);
+  margin-bottom: 6px;
+}
+.uqp-thread-intro .uqp-starters small {
+  font-size: 12px;
+  color: var(--db-text-subtle);
+  margin-top: 6px;
+}
 .uqp-starters button {
   font: inherit;
   color: inherit;
@@ -49,7 +65,7 @@
   gap: 10px;
   overflow-wrap: anywhere;
 }
-.uqp-starters button:enabled:hover {
+.uqp-starters button:enabled:is(:hover, :focus-visible) {
   border-color: var(--db-accent-border);
   color: var(--db-accent-text);
   background: var(--db-accent-surface-subtle);
@@ -65,6 +81,27 @@
 }
 .uqp-turn + .uqp-turn {
   border-top: 1px solid var(--db-border-subtle);
+}
+.uqp-follow-ups, .uqp-follow-ups form {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  margin-top: 12px;
+  align-items: center;
+}
+.uqp-follow-ups summary {
+  color: var(--db-accent-text);
+  cursor: pointer;
+  font-size: 12px;
+}
+.uqp-follow-ups details[open] {
+  flex-basis: 100%;
+}
+.uqp-follow-ups form {
+  align-items: flex-end;
+}
+.uqp-follow-ups form > span {
+  flex-basis: 100%;
 }
 .uqp-question {
   margin: 0 0 20px auto;

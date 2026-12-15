@@ -50,6 +50,21 @@ test('返回讨论不会触发第二次查询',async t=>{
   assert.match(await ask({question:'指纹解锁率'}),/尚未执行/)
   assert.equal(calls.length,1)
 })
+test('维测追问在原生卡片确认两轮后执行，模型不收到表、SQL 或数值',async t=>{
+  const prompt = 'APR 稳定性'
+  const choice = (label, question) => ({view:{kind:'ask',status:'NEEDS_CLARIFICATION',
+    analysis:{choices:[{label,question}]}}})
+  const done = {view:{kind:'ask',status:'SUCCEEDED',generatedSql:'SELECT affected_pct',
+    analysis:{context:{metric:'apr',table:'datalake.terminal_ops.app_weekly'}},result:{rows:[['B.31',0.87]]}}}
+  const dialogs = [choice('上周','上周 APR 稳定性'),choice('系统版本','上周按系统版本看 APR 稳定性'),done]
+  const {cards,calls,events,ask}=await runtime(t,dialogs)
+  const answer=await ask({question:prompt})
+  assert.equal(cards.length,2)
+  assert.deepEqual(calls.map(c=>c.body),[{question:prompt},{question:'上周 APR 稳定性'},{question:'上周按系统版本看 APR 稳定性'}])
+  assert.ok(calls.every(c=>c.action==='ask'))
+  assert.deepEqual(events.at(-1).data.view,done.view)
+  assert.doesNotMatch(answer,/affected_pct|datalake|0\.87|B\.31/)
+})
 test('拒绝代传 SQL、非法重置标记、跨工作区和子代理',async t=>{
   const {calls,agent,ask}=await runtime(t)
   await assert.rejects(ask({question:'昨天',sql:'SELECT 1'}))

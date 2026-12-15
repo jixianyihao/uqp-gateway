@@ -166,7 +166,7 @@ export async function registerTools(ctx, appendPluginRecord) {
     })
   }
   if (askEnabled) {
-    register('uqp_ask', '在绑定的 Workspace 空间用本人权限只读问数。传用户的原始问题或追问，不生成 SQL。时间或维度不清时会弹出原生问题卡。结果在右侧展示，仅在用户要求重新开始时传 reset。', 'ask', {
+    register('uqp_ask', '在绑定的 Workspace 空间用本人权限只读问数，支持最新产品激活量、指纹解锁率、Top 5 应用活跃设备、APR 异常设备占比和记录数。传用户的原始问题或追问，不生成 SQL。时间或维度不清时会弹出原生问题卡。结果在右侧展示，仅在用户要求重新开始时传 reset。', 'ask', {
       question: { type: 'string', minLength: 1, maxLength: 2000 },
       reset: { type: 'boolean' }
     })

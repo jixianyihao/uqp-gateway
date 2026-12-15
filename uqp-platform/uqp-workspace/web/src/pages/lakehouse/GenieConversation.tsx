@@ -3,11 +3,50 @@ import { lakehouseApi, type GenieSpaceItem, type GenieContext } from '../../api/
 import { copyText } from '../../lib/format';
 import { useAppStore } from '../../store/appStore';
 import { WorkspaceHttpError } from '../../api/httpBackend';
-import { Button, Spinner, Tag, Textarea, toast } from '../../components';
+import { Button, Field, Input, Spinner, Tag, Textarea, toast } from '../../components';
 import { PageBackHeader, safeErrMsg } from './shared';
 import { GenieAnswer } from './GenieAnswer';
-import { completeTurn, contextTags, starterQuestions, type Thread } from './genieThread';
+import { completeTurn, contextTags, followUps, starterCards, usesWeekEnd, type Thread } from './genieThread';
 import './genieConversation.css';
+
+export function FollowUpActions({ context, onAsk, pending }: {
+  context: GenieContext;
+  onAsk: (question: string) => void;
+  pending: boolean;
+}) {
+  const [start, setStart] = useState(context.from ?? '');
+  const [end, setEnd] = useState(context.to ?? '');
+  const week = usesWeekEnd(context);
+  const invalid = !!start && !!end && start > end;
+  if (!context.metric) return null;
+  return (
+    <div className="uqp-follow-ups" role="group" aria-label="继续追问">
+      {!pending && followUps(context).map((q) => (
+        <Button key={q} size="small" onClick={() => onAsk(q)}>{q}</Button>
+      ))}
+      <details>
+        <summary>{week ? '指定周结束日范围' : '指定日期范围'}</summary>
+        <form onSubmit={(event) => {
+          event.preventDefault();
+          if (!start || !end || invalid) return;
+          onAsk(start === end ? start : `${start} 至 ${end}`);
+        }}>
+          <Field label="开始日期">
+            <Input type="date" required aria-label="追问开始日期" value={start} max={end || '9999-12-31'}
+              onChange={(event) => setStart(event.target.value)} />
+          </Field>
+          <Field label="结束日期">
+            <Input type="date" required aria-label="追问结束日期" value={end} min={start} max="9999-12-31"
+              onChange={(event) => setEnd(event.target.value)} />
+          </Field>
+          <Button size="small" type="submit" disabled={!start || !end || invalid}>按此范围追问</Button>
+          {invalid && <span role="alert" className="db-field__error">结束日期不能早于开始日期</span>}
+          {week && <span className="db-field__hint">仅统计周结束日落在上述范围内的周报记录。</span>}
+        </form>
+      </details>
+    </div>
+  );
+}
 
 export function GenieConversation({ space, onBack }: { space: GenieSpaceItem; onBack: () => void }) {
   const [thread, setThread] = useState<Thread>({ turns: [] });
@@ -18,7 +57,7 @@ export function GenieConversation({ space, onBack }: { space: GenieSpaceItem; on
   const latest = useRef<HTMLElement | null>(null);
   const context = thread.clarification ?? thread.confirmed;
   const tags = contextTags(context);
-  const starters = starterQuestions(space.tables ?? [], space.sampleQuestions ?? []);
+  const starters = starterCards(space.tables ?? [], space.sampleQuestions ?? []);
   const messages = thread.turns;
   const reset = () => {
     request.current++;
@@ -102,9 +141,13 @@ export function GenieConversation({ space, onBack }: { space: GenieSpaceItem; on
                   <h2>想从这些数据中了解什么？</h2>
                   <p>{space.description || '选择一个问题开始。你可以继续追问时间范围或统计维度。'}</p>
                   <div className="uqp-starters">
-                    {starters.map((q) => (
-                      <button type="button" key={q} onClick={() => void ask(q)}>
-                        {q}
+                    {starters.map(({ question: q, title, detail }) => (
+                      <button type="button" key={q} aria-label={q} onClick={() => void ask(q)}>
+                        <span>
+                          {title && <strong>{title}</strong>}
+                          {q}
+                          {detail && <small>{detail}</small>}
+                        </span>
                         <span aria-hidden="true">↗</span>
                       </button>
                     ))}
@@ -141,6 +184,10 @@ export function GenieConversation({ space, onBack }: { space: GenieSpaceItem; on
                           <Spinner size={16} label="问题已发送，正在等待问数服务返回…" />
                         </div>
                       )}
+                      {isLast && !busy && context && answer?.analysis?.context === context && (
+                        <FollowUpActions context={context} pending={answer.status === 'NEEDS_CLARIFICATION'}
+                          onAsk={(q) => void ask(q, context)} />
+                      )}
                     </article>
                   );
                 })
@@ -164,11 +211,9 @@ export function GenieConversation({ space, onBack }: { space: GenieSpaceItem; on
                   maxLength={2000}
                   rows={2}
                   value={question}
-                  placeholder={
-                    context?.metric === 'fingerprint_rate'
-                      ? '继续追问，例如“按版本呢？”'
-                      : '输入问题，Enter 发送，Shift + Enter 换行'
-                  }
+                  placeholder={thread.clarification ? '请补充查询条件，或选择上方的建议'
+                    : context?.metric ? `继续追问，例如“${followUps(context)[0] ?? '上周呢？'}”`
+                    : '输入问题，Enter 发送，Shift + Enter 换行'}
                   onChange={(e) => setQuestion(e.target.value)}
                   onKeyDown={(e) => {
                     if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
@@ -227,7 +272,7 @@ export function GenieConversation({ space, onBack }: { space: GenieSpaceItem; on
                 <>
                   <strong>从新问题开始</strong>
                   <div className="uqp-starters">
-                    {starters.map((q) => (
+                    {starters.map(({ question: q }) => (
                       <button key={q} disabled={busy} onClick={() => void ask(q)}>
                         {q}
                       </button>

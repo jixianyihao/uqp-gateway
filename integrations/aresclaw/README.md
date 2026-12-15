@@ -19,7 +19,9 @@ python -B integrations/aresclaw/native_app.py --base $env:UQP_WORKSPACE_URL --di
 2. 等结果返回，核对右侧「问数分析」里的时间、表、公式、图表和 SQL。再问“按版本呢”。
 3. 需要从头分析时，明确要求“重新开始问数”。只允许工具提交问题和重新开始标记。空间 ID 由启动配置决定。完整条件、授权及存储见[连续问数说明](../../docs/superpowers/plans/2026-12-14-agent-analysis.md)。
 
-当前原生工具只展示核对通过的指纹率和记录数聚合。查询明细不会作为工具结果发给模型。临时会话会包含本地侧栏显示内容，正常退出由启动器清理。没有设置 `UQP_GENIE_SPACE_ID` 时，原 ETL 命令只加载 ETL 工具。使用独立终端或通过 `Remove-Item Env:UQP_GENIE_SPACE_ID` 清除当前进程中的问数配置。
+也可以说“上周 OPPO 最新上市产品的激活量，按机型统计”“上周 Top 5 应用有哪些”，再追问“同一时间段的 APR 呢”。需要分别绑定 `device_activation` 与 `app_weekly` 并具备读取权限。应用按去重活跃设备数排名，APR 展示发生崩溃或应用无响应的设备占比。周表按周结束日筛选，不能还原一天的设备明细。口径见[连续问数说明](../../docs/superpowers/plans/2026-12-14-agent-analysis.md)。
+
+原生工具只展示核对通过的固定聚合。查询明细不会作为工具结果发给模型。临时会话会包含本地侧栏显示内容，正常退出由启动器清理。没有设置 `UQP_GENIE_SPACE_ID` 时，原 ETL 命令只加载 ETL 工具。使用独立终端或通过 `Remove-Item Env:UQP_GENIE_SPACE_ID` 清除当前进程中的问数配置。
 
 回归测试包括 `python -B -m unittest discover -s integrations/aresclaw` 和 `node --test --test-isolation=none integrations/aresclaw/native/client.test.mjs integrations/aresclaw/native/host.test.mjs`。客户端渲染测试复用 Workspace 安装的 React 依赖。
 
