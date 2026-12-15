@@ -1,4 +1,5 @@
-import type { Comment, EngineType, HistoryEntry, RecentItem, SavedQuery, TenantInfo, WorkspaceFile } from '../store/types';
+import type { Comment, EngineType, HistoryEntry, RecentItem, SavedQuery, TenantInfo } from '../store/types';
+import type { FolderRow } from '../store/workspaceFiles';
 import { isSqlSource, isTrinoQuery } from './WorkspaceBackend';
 import type {
   AclEntry,
@@ -482,12 +483,13 @@ export class HttpWorkspaceBackend implements WorkspaceBackend {
   }
 
   /* ---- Persistent PG CRUD ---- */
-  async listFolders(): Promise<WorkspaceFile[]> {
-    const res = await wsRequest<{ folders?: WorkspaceFile[] }>('GET', '/ws/api/v1/folders');
-    return res.folders ?? [];
+  async listFolders(): Promise<FolderRow[]> {
+    const res = await wsRequest<{ folders?: FolderRow[] }>('GET', '/ws/api/v1/folders');
+    if (!Array.isArray(res.folders)) throw new Error('服务端未返回有效的文件夹列表');
+    return res.folders;
   }
-  async createFolder(parentId: string | null, name: string): Promise<WorkspaceFile> {
-    return wsRequest<WorkspaceFile>('POST', '/ws/api/v1/folders', { parentId, name });
+  async createFolder(parentId: string | null, name: string): Promise<FolderRow> {
+    return wsRequest<FolderRow>('POST', '/ws/api/v1/folders', { parentId, name });
   }
   async updateFolder(id: string, patch: { name?: string; parentId?: string | null }): Promise<void> {
     await wsRequest('PUT', `/ws/api/v1/folders/${enc(id)}`, patch);
@@ -527,7 +529,14 @@ export class HttpWorkspaceBackend implements WorkspaceBackend {
 
   async listQueryAcl(queryId: string): Promise<AclEntry[]> {
     const res = await wsRequest<{ entries?: AclEntry[] }>('GET', `/ws/api/v1/queries/${enc(queryId)}/acl`);
-    return res.entries ?? [];
+    // Saving replaces the entire ACL. Only an explicit empty list means that nobody has been granted access.
+    if (!Array.isArray(res.entries) || res.entries.some((entry) =>
+      !entry || !['USER', 'TENANT'].includes(entry.granteeKind)
+      || typeof entry.granteeId !== 'string' || !entry.granteeId.trim()
+      || !['VIEW', 'EDIT'].includes(entry.permission))) {
+      throw new Error('无法核对查询共享权限，请重新加载');
+    }
+    return res.entries;
   }
   async replaceQueryAcl(queryId: string, entries: AclEntry[]): Promise<AclEntry[]> {
     const res = await wsRequest<{ entries?: AclEntry[] }>('PUT', `/ws/api/v1/queries/${enc(queryId)}/acl`, { entries });

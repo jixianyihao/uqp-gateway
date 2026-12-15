@@ -8,6 +8,7 @@ import { parseRouteHash, syncRouteHash } from '../lib/router';
 import type { AppState } from './appState';
 import { createSessionSlice, isHttpMode } from './sessionSlice';
 import { findWarehouse, queryFile, queryWarehouse } from './savedQueries';
+import { folderIndex, folderTrail, withFilePaths, type FolderRow } from './workspaceFiles';
 import {
   CURRENT_USER,
   DEFAULT_CATALOG,
@@ -207,6 +208,26 @@ export const useAppStore = create<AppState>((set, get) => {
     warehouseStartPromises.clear();
   });
 
+  // Apply server-confirmed changes to the latest tree without replacing editor tabs or drafts on failure.
+  const commitFileChange = async (
+    failure: string,
+    request: () => Promise<unknown>,
+    change: (state: AppState) => Partial<AppState>,
+  ) => {
+    if (isHttpMode()) {
+      const currentSession = captureSession();
+      try {
+        await request();
+      } catch (err) {
+        if (currentSession()) toast.error(failure, err instanceof Error ? err.message : '请稍后重试');
+        return false;
+      }
+      if (!currentSession()) return false;
+    }
+    set(change);
+    return true;
+  };
+
   return {
     ...session,
 
@@ -404,10 +425,20 @@ export const useAppStore = create<AppState>((set, get) => {
       }),
 
     updateTab: (id, patch) => {
-      if (patch.warehouseId !== undefined) {
+      if (patch.warehouseId !== undefined || patch.catalog !== undefined || patch.schema !== undefined) {
         const state = get();
         const existing = state.tabs.find((t) => t.id === id);
-        if (existing && patch.warehouseId !== existing.warehouseId) {
+        if (!existing) return;
+        const warehouseChanged = patch.warehouseId !== undefined && patch.warehouseId !== existing.warehouseId;
+        const targetChanged = warehouseChanged
+          || (patch.catalog !== undefined && patch.catalog !== existing.catalog)
+          || (patch.schema !== undefined && patch.schema !== existing.schema);
+        if (targetChanged && runControllers.has(id)) {
+          toast.warning('查询正在执行', '请等待查询结束或先取消执行，再切换数据源、目录或库。');
+          return;
+        }
+        if (targetChanged) patch = { ...patch, run: emptyRun() };
+        if (warehouseChanged) {
           const nextWh = findWarehouse(state.warehouses, patch.warehouseId, patch.catalog);
           const merged: Partial<EditorTab> = {
             ...patch,
@@ -599,6 +630,7 @@ export const useAppStore = create<AppState>((set, get) => {
             get().updateQuery(query.id, { runCount: query.runCount + 1, lastRunAt: nowIso() });
           }
         }
+        if (!outcome.error && !controller.signal.aborted) return lastResult;
       } catch (err) {
         if (!currentRun()) return;
         const durationMs = Date.now() - startedAt;
@@ -708,7 +740,7 @@ export const useAppStore = create<AppState>((set, get) => {
             if (!currentSession()) return;
             set((s) => ({
               queries: [saved, ...s.queries],
-              files: [...s.files, queryFile(saved)],
+              files: withFilePaths([...s.files, queryFile(saved)]),
               modal: null,
             }));
             patchTab(id, { queryId: saved.id, title: saved.name, savedSql: saved.sql, versions: saved.versions });
@@ -792,13 +824,15 @@ export const useAppStore = create<AppState>((set, get) => {
     updateQuery: (id, patch) => {
       set((state) => ({
         queries: state.queries.map((query) => (query.id === id ? { ...query, ...patch } : query)),
-        files: state.files.map((file) =>
-          file.queryId === id && patch.name !== undefined
-            ? { ...file, name: patch.name, path: file.path.replace(/[^/]+$/, patch.name), updatedAt: nowIso() }
-            : file.queryId === id && patch.sql !== undefined
-              ? { ...file, updatedAt: nowIso(), size: patch.sql.length }
-              : file,
-        ),
+        files: patch.name !== undefined || patch.folderId !== undefined || patch.sql !== undefined
+          ? withFilePaths(state.files.map((file) => file.queryId !== id ? file : {
+              ...file,
+              name: patch.name ?? file.name,
+              parentId: patch.folderId === undefined ? file.parentId : patch.folderId,
+              size: patch.sql === undefined ? file.size : patch.sql.length,
+              updatedAt: nowIso(),
+            }))
+          : state.files,
         tabs:
           patch.name !== undefined
             ? state.tabs.map((tab) => (tab.queryId === id ? { ...tab, title: patch.name as string } : tab))
@@ -903,7 +937,7 @@ export const useAppStore = create<AppState>((set, get) => {
             if (!currentSession()) return;
             set((state) => ({
               queries: state.queries.map((q) => (q.id === copy.id ? saved : q)),
-              files: state.files.map((f) => (f.id === copyFile.id ? queryFile(saved) : f)),
+              files: withFilePaths(state.files.map((f) => (f.id === copyFile.id ? queryFile(saved) : f))),
             }));
           })
           .catch((err: unknown) => {
@@ -1029,12 +1063,16 @@ export const useAppStore = create<AppState>((set, get) => {
 
     deleteWarehouse: (id) =>
       set((state) => {
+        if (state.tabs.some((tab) => tab.warehouseId === id && runControllers.has(tab.id))) {
+          toast.warning('数据源正在执行查询', '请等待查询结束或先取消执行，再删除数据源。');
+          return state;
+        }
         const remaining = state.warehouses.filter((warehouse) => warehouse.id !== id);
         const fallback = remaining[0]?.id ?? null;
         return {
           warehouses: remaining,
           defaultWarehouseId: state.defaultWarehouseId === id ? (fallback ?? '') : state.defaultWarehouseId,
-          tabs: state.tabs.map((tab) => (tab.warehouseId === id ? { ...tab, warehouseId: fallback } : tab)),
+          tabs: state.tabs.map((tab) => (tab.warehouseId === id ? { ...tab, warehouseId: fallback, run: emptyRun() } : tab)),
         };
       }),
 
@@ -1043,168 +1081,98 @@ export const useAppStore = create<AppState>((set, get) => {
     /* ---------- 工作区文件 ---------- */
     files: isHttpMode() ? [] : SEED_FILES,
 
-    createFolder: (parentId, name) => {
-      const parent = parentId ? get().files.find((file) => file.id === parentId) : undefined;
+    createFolder: async (parentId, name) => {
+      let folder: FolderRow;
       if (isHttpMode()) {
-        const tempId = uid('folder');
-        const temp: WorkspaceFile = {
-          id: tempId,
-          tenantId: get().tenantId,
-          name,
-          type: 'folder',
-          parentId,
-          path: `${parent?.path ?? ''}/${name}`,
-          owner: get().userAccount,
-          updatedAt: nowIso(),
-          size: null,
-          queryId: null,
-        };
-        set((state) => ({ files: [...state.files, temp] }));
         const currentSession = captureSession();
-        void httpWorkspaceBackend
-          .createFolder(parentId, name)
-          .then((real) => {
-            if (!currentSession()) return;
-            set((state) => ({
-              files: state.files.map((f) => (f.id === tempId ? { ...real, path: `${parent?.path ?? ''}/${real.name}` } : f)),
-            }));
-          })
-          .catch((err: unknown) => {
-            if (!currentSession()) return;
-            set((state) => ({ files: state.files.filter((f) => f.id !== tempId) }));
-            toast.error('新建文件夹失败', err instanceof Error ? err.message : '请稍后重试');
-          });
-        return temp;
+        try {
+          folder = await httpWorkspaceBackend.createFolder(parentId, name);
+        } catch (err) {
+          if (currentSession()) toast.error('新建文件夹失败', err instanceof Error ? err.message : '请稍后重试');
+          return null;
+        }
+        if (!currentSession()) return null;
+      } else {
+        folder = {
+          id: uid('folder'), tenantId: get().tenantId, name, type: 'folder', parentId,
+          owner: CURRENT_USER.account, updatedAt: nowIso(),
+        };
       }
-      const folder: WorkspaceFile = {
-        id: uid('folder'),
-        tenantId: get().tenantId,
-        name,
-        type: 'folder',
-        parentId,
-        path: `${parent?.path ?? ''}/${name}`,
-        owner: CURRENT_USER.account,
-        updatedAt: nowIso(),
-        size: null,
-        queryId: null,
-      };
-      set((state) => ({ files: [...state.files, folder] }));
-      return folder;
+      const files = withFilePaths([...get().files.filter((f) => f.id !== folder.id), folder]);
+      set({ files });
+      return files[files.length - 1];
     },
 
-    renameFile: (id, name) => {
-      const targetBefore = get().files.find((file) => file.id === id);
-      if (!targetBefore) return;
-      set((state) => {
-        const target = state.files.find((file) => file.id === id);
-        if (!target) return state;
-        const oldPath = target.path;
-        const newPath = oldPath.replace(/[^/]+$/, name);
-        const rename = (file: WorkspaceFile): WorkspaceFile => {
-          if (file.id === id) return { ...file, name, path: newPath, updatedAt: nowIso() };
-          if (file.path === oldPath || file.path.startsWith(`${oldPath}/`)) {
-            return { ...file, path: file.path.replace(oldPath, newPath) };
-          }
-          return file;
-        };
-        return {
-          files: state.files.map(rename),
+    renameFile: async (id, name) => {
+      const target = get().files.find((file) => file.id === id);
+      if (!target || !name.trim()) return false;
+      return commitFileChange('重命名失败',
+        () => target.queryId
+          ? httpWorkspaceBackend.updateQuery(target.queryId, { name })
+          : httpWorkspaceBackend.updateFolder(id, { name }),
+        (state) => ({
+          files: withFilePaths(state.files.map((file) => file.id === id ? { ...file, name, updatedAt: nowIso() } : file)),
           queries: target.queryId
-            ? state.queries.map((query) => (query.id === target.queryId ? { ...query, name, updatedAt: nowIso() } : query))
+            ? state.queries.map((query) => query.id === target.queryId ? { ...query, name, updatedAt: nowIso() } : query)
             : state.queries,
           tabs: target.queryId
-            ? state.tabs.map((tab) => (tab.queryId === target.queryId ? { ...tab, title: name } : tab))
+            ? state.tabs.map((tab) => tab.queryId === target.queryId ? { ...tab, title: name } : tab)
             : state.tabs,
-        };
-      });
-      if (isHttpMode()) {
-        const req = targetBefore.queryId
-          ? httpWorkspaceBackend.updateQuery(targetBefore.queryId, { name })
-          : httpWorkspaceBackend.updateFolder(id, { name });
-        const currentSession = captureSession();
-        void req.catch((err: unknown) => {
-          if (!currentSession()) return;
-          toast.error('重命名失败', err instanceof Error ? err.message : '请稍后重试');
-          void get().refreshWorkspaceData().catch(() => undefined);
-        });
-      }
+        }),
+      );
     },
 
-    deleteFile: (id) => {
-      const targetBefore = get().files.find((file) => file.id === id);
-      if (!targetBefore) return;
-      set((state) => {
-        const target = state.files.find((file) => file.id === id);
-        if (!target) return state;
-        const removed = new Set<string>([id]);
-        let grew = true;
-        while (grew) {
-          grew = false;
-          for (const file of state.files) {
-            if (file.parentId && removed.has(file.parentId) && !removed.has(file.id)) {
-              removed.add(file.id);
-              grew = true;
-            }
+    deleteFile: async (id) => {
+      const target = get().files.find((file) => file.id === id);
+      if (!target) return false;
+      return commitFileChange('删除失败',
+        () => target.queryId
+          ? httpWorkspaceBackend.deleteQuery(target.queryId)
+          : httpWorkspaceBackend.deleteFolder(id),
+        (state) => {
+          const remaining = state.files.filter((file) => file.id !== id);
+          if (target.type === 'folder') {
+            // WorkspaceStore.deleteFolder promotes direct children to root, retaining their descendants.
+            const promoted = new Set(remaining.filter((file) => file.parentId === id && file.queryId).map((file) => file.queryId));
+            return {
+              files: withFilePaths(remaining.map((file) => file.parentId === id ? { ...file, parentId: null } : file)),
+              queries: state.queries.map((query) => query.folderId === id || promoted.has(query.id)
+                ? { ...query, folderId: null } : query),
+            };
           }
-        }
-        const removedQueryIds = new Set(
-          state.files.filter((file) => removed.has(file.id) && file.queryId).map((file) => file.queryId as string),
-        );
-        return {
-          files: state.files.filter((file) => !removed.has(file.id)),
-          queries: state.queries.filter((query) => !removedQueryIds.has(query.id)),
-          tabs: state.tabs.map((tab) =>
-            tab.queryId && removedQueryIds.has(tab.queryId)
-              ? { ...tab, queryId: null, title: '未命名查询', versions: [] }
-              : tab,
-          ),
-          recents: state.recents.filter(
-            (item) => !(item.kind === 'query' && removedQueryIds.has(item.refId)),
-          ),
-        };
-      });
-      if (isHttpMode()) {
-        const req = targetBefore.queryId
-          ? httpWorkspaceBackend.deleteQuery(targetBefore.queryId)
-          : httpWorkspaceBackend.deleteFolder(id);
-        const currentSession = captureSession();
-        void req.catch((err: unknown) => {
-          if (!currentSession()) return;
-          toast.error('删除失败', err instanceof Error ? err.message : '请稍后重试');
-          void get().refreshWorkspaceData().catch(() => undefined);
-        });
-      }
+          if (!target.queryId) return { files: remaining };
+          return {
+            files: remaining,
+            queries: state.queries.filter((query) => query.id !== target.queryId),
+            tabs: state.tabs.map((tab) => tab.queryId === target.queryId
+              ? { ...tab, queryId: null, title: '未命名查询', versions: [] } : tab),
+            recents: state.recents.filter((item) => !(item.kind === 'query' && item.refId === target.queryId)),
+          };
+        },
+      );
     },
 
-    moveFile: (id, parentId) => {
-      const targetBefore = get().files.find((file) => file.id === id);
-      if (!targetBefore || targetBefore.parentId === parentId) return;
-      set((state) => {
-        const target = state.files.find((file) => file.id === id);
-        if (!target || target.parentId === parentId) return state;
-        const parent = parentId ? state.files.find((file) => file.id === parentId) : undefined;
-        if (parent && (parent.id === id || parent.path.startsWith(`${target.path}/`))) return state;
-        const oldPath = target.path;
-        const newPath = `${parent?.path ?? ''}/${target.name}`;
-        return {
-          files: state.files.map((file) => {
-            if (file.id === id) return { ...file, parentId, path: newPath, updatedAt: nowIso() };
-            if (file.path.startsWith(`${oldPath}/`)) return { ...file, path: file.path.replace(oldPath, newPath) };
-            return file;
-          }),
-        };
-      });
-      if (isHttpMode()) {
-        const req = targetBefore.queryId
-          ? httpWorkspaceBackend.updateQuery(targetBefore.queryId, { folderId: parentId })
-          : httpWorkspaceBackend.updateFolder(id, { parentId });
-        const currentSession = captureSession();
-        void req.catch((err: unknown) => {
-          if (!currentSession()) return;
-          toast.error('移动失败', err instanceof Error ? err.message : '请稍后重试');
-          void get().refreshWorkspaceData().catch(() => undefined);
-        });
+    moveFile: async (id, parentId) => {
+      const target = get().files.find((file) => file.id === id);
+      if (!target || target.parentId === parentId) return false;
+      if (parentId !== null) {
+        const trail = folderTrail(folderIndex(get().files), parentId);
+        if (!trail.length || trail.some((folder) => folder.id === id)) {
+          toast.error('移动失败', '请选择有效的目标文件夹，不能移到自身或自己的子目录。');
+          return false;
+        }
       }
+      return commitFileChange('移动失败',
+        () => target.queryId
+          ? httpWorkspaceBackend.updateQuery(target.queryId, { folderId: parentId })
+          : httpWorkspaceBackend.updateFolder(id, { parentId }),
+        (state) => ({
+          files: withFilePaths(state.files.map((file) => file.id === id ? { ...file, parentId, updatedAt: nowIso() } : file)),
+          queries: target.queryId
+            ? state.queries.map((query) => query.id === target.queryId ? { ...query, folderId: parentId } : query)
+            : state.queries,
+        }),
+      );
     },
 
     /* ---------- 表与最近访问 ---------- */

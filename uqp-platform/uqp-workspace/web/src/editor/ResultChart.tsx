@@ -242,19 +242,26 @@ export const ResultChart: React.FC<ResultChartProps> = ({ result, config, onConf
         elements.push(
           <polyline key={`line-${si}`} points={points.join(' ')} fill="none" stroke={series.color} strokeWidth={2} strokeLinejoin="round" />,
         );
-        series.values.forEach((value, i) => (
-          <circle key={`dot-${si}-${i}`} cx={pad.left + band * i + band / 2} cy={pad.top + yScale(value)} r={2.5} fill={series.color}>
-            <title>{`${data.categories[i]} · ${series.name}: ${formatNumber(value)}`}</title>
-          </circle>
-        ));
       });
-    } else if (config.type === 'scatter') {
+    }
+
+    if (config.type === 'scatter' || config.type === 'line' || config.type === 'area') {
+      const scatter = config.type === 'scatter';
       data.series.forEach((series, si) => {
-        series.values.forEach((value, i) => (
-          <circle key={`scatter-${si}-${i}`} cx={pad.left + band * i + band / 2} cy={pad.top + yScale(value)} r={4} fill={series.color} fillOpacity={0.75}>
-            <title>{`${data.categories[i]} · ${series.name}: ${formatNumber(value)}`}</title>
-          </circle>
-        ));
+        series.values.forEach((value, i) => {
+          elements.push(
+            <circle
+              key={`dot-${si}-${i}`}
+              cx={pad.left + band * i + band / 2}
+              cy={pad.top + yScale(value)}
+              r={scatter ? 4 : 2.5}
+              fill={series.color}
+              fillOpacity={scatter ? 0.75 : undefined}
+            >
+              <title>{`${data.categories[i]} · ${series.name}: ${formatNumber(value)}`}</title>
+            </circle>,
+          );
+        });
       });
     }
 

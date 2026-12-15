@@ -4,6 +4,7 @@ import { loadTabsDraft } from '../lib/drafts';
 import type { AppState } from './appState';
 import { queryFile, queryWarehouse, warehouseIdOf } from './savedQueries';
 import type { EditorTab, Warehouse } from './types';
+import { withFilePaths } from './workspaceFiles';
 
 export type MakeTab = (partial?: Partial<EditorTab>) => EditorTab;
 
@@ -114,7 +115,7 @@ export async function loadWorkspace(boot: BootstrapPayload, makeTab: MakeTab): P
     datasources: sortedDatasources,
     warehouses: realWarehouses,
     defaultWarehouseId: defaultWh,
-    files: [...folders, ...queries.map(queryFile)],
+    files: withFilePaths([...folders, ...queries.map(queryFile)]),
     queries,
     history,
     recents,

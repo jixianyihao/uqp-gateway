@@ -21,7 +21,7 @@ import { buildRouteHash } from '../lib/router';
 import { queryContextChanged, queryWarehouse } from '../store/savedQueries';
 import { nextScheduleRun, useAppStore } from '../store/appStore';
 import { CURRENT_USER } from '../store/seed';
-import type { QuerySchedule } from '../store/types';
+import type { QuerySchedule, SavedQuery } from '../store/types';
 
 interface BaseModalProps {
   onClose: () => void;
@@ -227,41 +227,99 @@ const ShareModal: React.FC<{ tabId: string; onClose: () => void }> = ({ tabId, o
   const setModal = useAppStore((s) => s.setModal);
   const tab = tabs.find((item) => item.id === tabId);
   const query = tab?.queryId ? queries.find((item) => item.id === tab.queryId) : undefined;
-  const [people, setPeople] = useState<SharePerson[]>([
-    { account: query?.owner ?? (userAccount || CURRENT_USER.account), permission: '允许编辑' },
+
+  if (!tab) return null;
+  if (!query) {
+    return (
+      <Modal
+        open
+        onClose={onClose}
+        title="分享查询"
+        footer={
+          <>
+            <Button onClick={onClose}>取消</Button>
+            <Button variant="primary" icon="save" onClick={() => setModal({ type: 'save-as', tabId })}>
+              先保存查询
+            </Button>
+          </>
+        }
+      >
+        <Alert tone="info" title="请先保存查询">
+          仅已保存查询支持生成分享链接与配置同租户协作权限。
+        </Alert>
+      </Modal>
+    );
+  }
+
+  return <QueryShare key={JSON.stringify([tenantId, userAccount, query.id, query.owner])}
+    query={query} tenantId={tenantId} onClose={onClose} />;
+};
+
+interface ShareProps extends BaseModalProps {
+  query: Pick<SavedQuery, 'id' | 'name' | 'owner'>;
+  tenantId: string;
+}
+
+const CopyShareLink = ({ link }: { link: string }) => (
+  <Button icon="copy" onClick={() => {
+    void copyText(link);
+    toast.success('已复制分享链接', link);
+  }}>
+    复制链接
+  </Button>
+);
+
+type QueryAcl = 'loading' | 'failed' | AclEntry[];
+
+const QueryShare: React.FC<ShareProps> = (props) => {
+  const [acl, setAcl] = useState<QueryAcl>(() => getWorkspaceBackend().mode === 'http' ? 'loading' : []);
+  const id = props.query.id;
+  useEffect(() => {
+    if (acl !== 'loading') return;
+    let active = true;
+    void httpWorkspaceBackend.listQueryAcl(id).then(
+      (entries) => { if (active) setAcl(entries); },
+      () => { if (active) setAcl('failed'); },
+    );
+    return () => { active = false; };
+  }, [id, acl]);
+
+  return <QueryShareDialog {...props} acl={acl} retry={() => setAcl('loading')} />;
+};
+
+// The editor can replace every grant. Do not mount it until the current query has a complete ACL.
+export const QueryShareDialog: React.FC<ShareProps & { acl: QueryAcl; retry: () => void }> = ({ acl, retry, ...props }) => {
+  const link = `${window.location.origin}${window.location.pathname}${buildRouteHash('sql-editor', { id: props.query.id })}`;
+  if (Array.isArray(acl)) return <ShareEditor {...props} link={link} entries={acl} />;
+  return (
+    <Modal open title={`分享 · ${props.query.name}`} onClose={props.onClose}
+      footer={<>
+        <CopyShareLink link={link} />
+        <Button onClick={props.onClose}>取消</Button>
+        {acl === 'failed' && <Button variant="primary" onClick={retry}>重新加载</Button>}
+      </>}>
+      {acl === 'failed'
+        ? <Alert tone="error" title="共享权限加载失败">原有权限未更改，请重新加载后再编辑。</Alert>
+        : <div role="status">正在加载共享权限…</div>}
+    </Modal>
+  );
+};
+
+const ShareEditor: React.FC<ShareProps & { entries: AclEntry[]; link: string }> = ({ query, tenantId, onClose, entries, link }) => {
+  const [people, setPeople] = useState<SharePerson[]>(() => [
+    { account: query.owner, permission: '允许编辑' },
+    ...entries.filter((e) => e.granteeKind === 'USER' && e.granteeId !== query.owner)
+      .map<SharePerson>((e) => ({ account: e.granteeId, permission: e.permission === 'EDIT' ? '允许编辑' : '只读查看' })),
   ]);
   const [invite, setInvite] = useState('');
   const [permission, setPermission] = useState<SharePerson['permission']>('允许运行');
-  const [tenantAccess, setTenantAccess] = useState<'none' | 'view' | 'edit'>('none');
+  const [tenantAccess, setTenantAccess] = useState<'none' | 'view' | 'edit'>(() => {
+    const tenant = entries.find((e) => e.granteeKind === 'TENANT');
+    return tenant ? (tenant.permission === 'EDIT' ? 'edit' : 'view') : 'none';
+  });
   const [savingAcl, setSavingAcl] = useState(false);
 
-  useEffect(() => {
-    if (!query) return;
-    if (getWorkspaceBackend().mode === 'http') {
-      void httpWorkspaceBackend
-        .listQueryAcl(query.id)
-        .then((entries) => {
-          const tenantEntry = entries.find((e) => e.granteeKind === 'TENANT');
-          setTenantAccess(tenantEntry ? (tenantEntry.permission === 'EDIT' ? 'edit' : 'view') : 'none');
-          const users: SharePerson[] = [
-            { account: query.owner, permission: '允许编辑' },
-            ...entries
-              .filter((e) => e.granteeKind === 'USER' && e.granteeId !== query.owner)
-              .map((e) => ({
-                account: e.granteeId,
-                permission: (e.permission === 'EDIT' ? '允许编辑' : '只读查看') as SharePerson['permission'],
-              })),
-          ];
-          setPeople(users);
-        })
-        .catch(() => setPeople([{ account: query.owner, permission: '允许编辑' }]));
-    } else {
-      setPeople([{ account: query.owner, permission: '允许编辑' }]);
-    }
-  }, [query]);
-
   const saveShareSettings = async () => {
-    if (!query) return;
     if (getWorkspaceBackend().mode !== 'http') {
       onClose();
       return;
@@ -289,32 +347,6 @@ const ShareModal: React.FC<{ tabId: string; onClose: () => void }> = ({ tabId, o
     }
   };
 
-  if (!tab) return null;
-
-  if (!query) {
-    return (
-      <Modal
-        open
-        onClose={onClose}
-        title="分享查询"
-        footer={
-          <>
-            <Button onClick={onClose}>取消</Button>
-            <Button variant="primary" icon="save" onClick={() => setModal({ type: 'save-as', tabId })}>
-              先保存查询
-            </Button>
-          </>
-        }
-      >
-        <Alert tone="info" title="请先保存查询">
-          仅已保存查询支持生成分享链接与配置同租户协作权限。
-        </Alert>
-      </Modal>
-    );
-  }
-
-  const link = `${window.location.origin}${window.location.pathname}${buildRouteHash('sql-editor', { id: query.id })}`;
-
   return (
     <Modal
       open
@@ -322,15 +354,7 @@ const ShareModal: React.FC<{ tabId: string; onClose: () => void }> = ({ tabId, o
       title={`分享 · ${query.name}`}
       footer={
         <>
-          <Button
-            icon="copy"
-            onClick={() => {
-              void copyText(link);
-              toast.success('已复制分享链接', link);
-            }}
-          >
-            复制链接
-          </Button>
+          <CopyShareLink link={link} />
           <Button variant="primary" loading={savingAcl} onClick={() => void saveShareSettings()}>
             保存并完成
           </Button>
@@ -697,12 +721,11 @@ const FeedbackModal: React.FC<BaseModalProps> = ({ onClose }) => {
 const NewFolderModal: React.FC<{ parentId: string | null; onClose: () => void }> = ({ parentId, onClose }) => {
   const createFolder = useAppStore((s) => s.createFolder);
   const [name, setName] = useState('');
-  const submit = () => {
+  const submit = async () => {
     const trimmed = name.trim();
     if (!trimmed) return;
-    createFolder(parentId, trimmed);
-    toast.success('已新建工作区文件夹', trimmed);
     onClose();
+    if (await createFolder(parentId, trimmed)) toast.success('已新建工作区文件夹', trimmed);
   };
   return (
     <Modal

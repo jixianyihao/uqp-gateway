@@ -7,6 +7,7 @@ import { syncRouteHash } from '../lib/router';
 import type { AppState, SessionState } from './appState';
 import { loadWorkspace, type MakeTab } from './loadWorkspace';
 import { queryFile } from './savedQueries';
+import { withFilePaths } from './workspaceFiles';
 import { CURRENT_USER, DEFAULT_CAPABILITIES, SEED_TENANTS } from './seed';
 
 export const isHttpMode = () => getWorkspaceBackend().mode === 'http';
@@ -158,9 +159,9 @@ export function createSessionSlice(
       if (id === historyRefreshId && currentSession()) set({ history });
     },
 
-    // CLI 可在当前页面打开期间新增查询。只同步查询列表，不重建编辑器和未保存的草稿。
-    refreshSavedQueries: async () => {
-      const { authStatus, userAccount, tenantId, queries } = get();
+    // 文件浏览器同步目录，查询列表只获取查询。两者都保留编辑器和未保存的草稿。
+    refreshSavedQueries: async (includeFolders = false) => {
+      const { authStatus, userAccount, tenantId, queries, files } = get();
       if (!isHttpMode() || authStatus !== 'ready') return;
       const currentSession = captureSession();
       const id = ++queryRefreshId;
@@ -172,14 +173,18 @@ export function createSessionSlice(
           state.authStatus === 'ready' &&
           state.userAccount === userAccount &&
           state.tenantId === tenantId &&
-          state.queries === queries
+          state.queries === queries &&
+          state.files === files
         );
       };
       try {
-        const fresh = await httpWorkspaceBackend.listQueries();
+        const [fresh, folders] = await Promise.all([
+          httpWorkspaceBackend.listQueries(),
+          includeFolders ? httpWorkspaceBackend.listFolders() : undefined,
+        ]);
         if (!isCurrent()) return;
-        const otherFiles = get().files.filter((file) => file.type !== 'query');
-        set({ queries: fresh, files: [...otherFiles, ...fresh.map(queryFile)] });
+        const others = files.filter((file) => file.type !== 'query' && (!folders || file.type !== 'folder'));
+        set({ queries: fresh, files: withFilePaths([...others, ...(folders ?? []), ...fresh.map(queryFile)]) });
       } catch (err) {
         if (isCurrent()) toast.error('刷新查询失败', err instanceof Error ? err.message : '请稍后重试');
       }

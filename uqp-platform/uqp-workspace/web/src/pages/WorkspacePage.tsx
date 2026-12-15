@@ -20,6 +20,7 @@ import { formatBytes, formatDateTime, formatRelativeTime } from '../lib/format';
 import { useSavedQueryRefresh } from '../lib/useSavedQueryRefresh';
 import { useAppStore } from '../store/appStore';
 import type { WorkspaceFile, WorkspaceFileType } from '../store/types';
+import { folderIndex, folderTrail } from '../store/workspaceFiles';
 
 const cx = (...parts: Array<string | false | null | undefined>) => parts.filter(Boolean).join(' ');
 
@@ -44,7 +45,7 @@ const FILE_ICON: Record<WorkspaceFileType, IconName> = {
  * 当前目录保存在 store 的 navParams.folder 里，根目录用 undefined 表示。
  */
 export const WorkspacePage: React.FC = () => {
-  const refreshQueries = useSavedQueryRefresh();
+  const refreshQueries = useSavedQueryRefresh(undefined, true);
   const files = useAppStore((s) => s.files);
   const navFolder = useAppStore((s) => s.navParams.folder);
   const setNavParam = useAppStore((s) => s.setNavParam);
@@ -64,25 +65,15 @@ export const WorkspacePage: React.FC = () => {
   const [moveParentId, setMoveParentId] = useState<string | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<WorkspaceFile | null>(null);
 
-  const currentFolder = useMemo(
-    () => (navFolder ? files.find((file) => file.id === navFolder) : undefined),
-    [files, navFolder],
-  );
+  const folders = useMemo(() => folderIndex(files), [files]);
+  const currentFolder = navFolder ? folders.get(navFolder) : undefined;
 
   // 目录被删掉之后回到根目录，避免停留在一个不存在的文件夹里。
   useEffect(() => {
     if (navFolder && !currentFolder) setNavParam('folder', undefined);
   }, [currentFolder, navFolder, setNavParam]);
 
-  const trail = useMemo(() => {
-    const chain: WorkspaceFile[] = [];
-    let cursor = currentFolder;
-    while (cursor) {
-      chain.unshift(cursor);
-      cursor = cursor.parentId ? files.find((file) => file.id === cursor?.parentId) : undefined;
-    }
-    return chain;
-  }, [currentFolder, files]);
+  const trail = useMemo(() => folderTrail(folders, navFolder), [folders, navFolder]);
 
   const children = useMemo(
     () => files.filter((file) => file.parentId === (navFolder ?? null)),
@@ -126,62 +117,44 @@ export const WorkspacePage: React.FC = () => {
     openFile(file);
   };
 
-  const submitNewFolder = () => {
+  const submitNewFolder = async () => {
     const name = newFolderName.trim();
     if (!name) return;
-    const folder = createFolder(navFolder ?? null, name);
     setNewFolderOpen(false);
     setNewFolderName('');
+    const folder = await createFolder(navFolder ?? null, name);
     if (folder) toast.success('已创建文件夹', folder.path);
   };
 
-  const submitRename = () => {
+  const submitRename = async () => {
     const name = renameValue.trim();
     if (!renameTarget || !name) return;
-    renameFile(renameTarget.id, name);
     setRenameTarget(null);
     setRenameValue('');
-    toast.success('已重命名', name);
+    if (await renameFile(renameTarget.id, name)) toast.success('已重命名', name);
   };
 
   const folderOptions = useMemo(() => {
-    const excluded = new Set<string>();
-    if (moveTarget?.type === 'folder') {
-      excluded.add(moveTarget.id);
-      for (const file of files) {
-        if (file.path.startsWith(`${moveTarget.path}/`)) excluded.add(file.id);
-      }
-    }
-    const depthOf = (file: WorkspaceFile): number => {
-      let depth = 0;
-      let parentId = file.parentId;
-      while (parentId) {
-        const parent = files.find((candidate) => candidate.id === parentId);
-        if (!parent) break;
-        depth += 1;
-        parentId = parent.parentId;
-      }
-      return depth;
-    };
-    return files
-      .filter((file) => file.type === 'folder' && !excluded.has(file.id))
-      .map((file) => ({ file, depth: depthOf(file) }))
+    if (!moveTarget) return [];
+    return Array.from(folders.values())
+      .map((file) => ({ file, chain: folderTrail(folders, file.id) }))
+      .filter(({ chain }) => !chain.some((item) => item.id === moveTarget.id))
+      .map(({ file, chain }) => ({ file, depth: chain.length - 1 }))
       .sort((a, b) => a.file.path.localeCompare(b.file.path));
-  }, [files, moveTarget]);
+  }, [folders, moveTarget]);
 
-  const submitMove = () => {
+  const submitMove = async () => {
     if (!moveTarget) return;
-    moveFile(moveTarget.id, moveParentId);
-    const target = moveParentId ? files.find((file) => file.id === moveParentId) : undefined;
+    const target = moveParentId ? folders.get(moveParentId) : undefined;
     setMoveTarget(null);
+    if (!await moveFile(moveTarget.id, moveParentId)) return;
     toast.success('已移动', `${moveTarget.name} → ${target?.path ?? '/'}`);
   };
 
-  const submitDelete = () => {
+  const submitDelete = async () => {
     if (!deleteTarget) return;
-    deleteFile(deleteTarget.id);
     setDeleteTarget(null);
-    toast.success('已删除', deleteTarget.name);
+    if (await deleteFile(deleteTarget.id)) toast.success('已删除', deleteTarget.name);
   };
 
   const isEmpty = visible.length === 0;
@@ -217,7 +190,7 @@ export const WorkspacePage: React.FC = () => {
         </div>
         <div className="db-page__actions">
           <Button icon="refresh" onClick={() => void refreshQueries()}>
-            刷新查询
+            刷新目录和查询
           </Button>
           <Button icon="folder-plus" onClick={() => setNewFolderOpen(true)}>
             新建文件夹
@@ -397,7 +370,7 @@ export const WorkspacePage: React.FC = () => {
         footer={
           <>
             <Button onClick={() => setMoveTarget(null)}>取消</Button>
-            <Button variant="primary" onClick={submitMove} disabled={!moveTarget}>
+            <Button variant="primary" onClick={submitMove} disabled={!moveTarget || moveTarget.parentId === moveParentId}>
               确定移动
             </Button>
           </>
@@ -446,7 +419,7 @@ export const WorkspacePage: React.FC = () => {
       >
         <Alert tone="warning" title={`确定删除「${deleteTarget?.name ?? ''}」吗？`}>
           {deleteTarget?.type === 'folder'
-            ? '删除文件夹将同时删除其下的所有子目录与已保存查询，此操作无法撤销。'
+            ? '只删除当前文件夹。直属子文件夹和查询将移至工作区根目录，子文件夹中的内容保留。'
             : '该文件将从工作区永久移除，此操作无法撤销。'}
         </Alert>
       </Modal>

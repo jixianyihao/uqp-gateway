@@ -146,19 +146,18 @@ export const SqlEditorPage: React.FC = () => {
     async (tab: EditorTab, format: DownloadFormat) => {
       const handle = handleFor(tab);
       if (!handle) return;
-      await runTab(tab.id, { sql: handle.getText(), ...runOptions() });
-      const latest = useAppStore.getState().tabs.find((item) => item.id === tab.id);
-      const result = latest?.run.results[latest.run.activeResult];
-      if (!result) {
-        toast.error('没有可下载的结果', latest?.run.error?.message ?? '本次查询未返回结果集。');
-        return;
-      }
+      const result = await runTab(tab.id, { sql: handle.getText(), ...runOptions() });
+      if (!result) return;
+      const stillCurrent = () => useAppStore.getState().tabs.some((item) =>
+        item.id === tab.id && item.run.results.includes(result));
+      if (!stillCurrent()) return;
       const backend = getWorkspaceBackend();
       if (backend.mode === 'http' && result.executionId && backend.downloadUrl) {
         try {
           const resp = await fetch(backend.downloadUrl(result.executionId, format), { credentials: 'same-origin' });
           if (!resp.ok) {
             const text = await resp.text();
+            if (!stillCurrent()) return;
             let parsed: Record<string, unknown> = {};
             try {
               parsed = JSON.parse(text) as Record<string, unknown>;
@@ -176,6 +175,7 @@ export const SqlEditorPage: React.FC = () => {
             return;
           }
           const blob = await resp.blob();
+          if (!stillCurrent()) return;
           const objUrl = URL.createObjectURL(blob);
           const link = document.createElement('a');
           link.href = objUrl;
@@ -280,7 +280,7 @@ export const SqlEditorPage: React.FC = () => {
             onRun={() => runCurrent(focusedTab)}
             onRunAll={() => runEverything(focusedTab)}
             onCancel={() => cancelRun(focusedTab.id)}
-            onRunAndDownload={(format) => void runAndDownload(focusedTab, format)}
+            onRunAndDownload={(format) => runAndDownload(focusedTab, format)}
             onGenerate={() => setRightPanel('assistant')}
             onFormat={() => format(focusedTab)}
             onEditorAction={(action) => handleFor(focusedTab)?.execute(action)}
@@ -322,6 +322,7 @@ export const SqlEditorPage: React.FC = () => {
             )}
             <div style={{ flex: 'none', height: outputCollapsed ? 'auto' : outputHeight, minHeight: 0, display: 'flex', flexDirection: 'column' }}>
               <OutputPanel
+                key={JSON.stringify([focusedTab.id, focusedTab.warehouseId, focusedTab.catalog, focusedTab.schema, focusedTab.run.startedAt])}
                 tab={focusedTab}
                 collapsed={outputCollapsed}
                 onToggleCollapse={() => setOutputCollapsed((value) => !value)}

@@ -6,6 +6,23 @@ export function cellDefinition(cell: NotebookCell): NotebookCell {
   return { id, position, cellType, title, content, cid, engine, catalog, schema, readOnly };
 }
 
+// PUT preserves existing IDs and assigns new ones in submitted order. A deletion may leave draft positions stale.
+export function savedSqlCellId(before: NotebookItem, saved: NotebookItem, cell: NotebookCell, index: number): string {
+  const existing = before.cells?.some((c) => c.id === cell.id);
+  const target = existing ? saved.cells?.find((c) => c.id === cell.id) : saved.cells?.[index];
+  if (!target?.id || target.cellType !== 'SQL' || target.content !== cell.content || target.readOnly !== cell.readOnly) {
+    throw new Error('无法确认保存后的 SQL 单元，请核对笔记本后重试');
+  }
+  if (existing) return target.id;
+  if (target.position !== index || before.cells?.some((c) => c.id === target.id) ||
+      (target.cid || '') !== (cell.cid || before.defaultCid || '') ||
+      target.engine !== (cell.engine || before.defaultEngine).toUpperCase() ||
+      target.catalog !== (cell.catalog || before.defaultCatalog) || target.schema !== (cell.schema || before.defaultSchema)) {
+    throw new Error('新单元位置或数据源已变化，请核对笔记本后重试');
+  }
+  return target.id;
+}
+
 export function clearWidget(widget: DashboardWidget): DashboardWidget {
   const { id, dashboardId, title, widgetType, position, colSpan, queryId, sql, cid, engine, catalog, schema, config, markdown } = widget;
   return { id, dashboardId, title, widgetType, position, colSpan, queryId, sql, cid, engine, catalog, schema, config, markdown };

@@ -6,7 +6,7 @@ import { Alert, Button, DataGrid, Input, Segmented, Switch, Tag, toast } from '.
 import { ResultChart } from '../../editor/ResultChart';
 import { downloadText, formatCell, formatDateTime, formatDuration, formatNumber } from '../../lib/format';
 import type { ChartConfig } from '../../store/types';
-import { cellDefinition, mergeCellRun } from './analysisResults';
+import { cellDefinition, mergeCellRun, savedSqlCellId } from './analysisResults';
 import { DatasourcePicker, PageBackHeader, RunStatusTag, safeErrMsg, useDefaultDatasource } from './shared';
 
 function makeDefaultChart(cols: Array<{ name: string; type: string }>): ChartConfig {
@@ -60,15 +60,17 @@ export const NotebookEditor: React.FC<NotebookEditorProps> = ({ notebook, onUpda
     }
   };
 
-  const runCell = async (cell: NotebookCell) => {
+  const runCell = async (cell: NotebookCell, index: number) => {
     if (cell.cellType !== 'SQL' || busy) return;
     setRunningCellId(cell.id);
     try {
       const saved = await saveNotebook();
       if (!saved) return;
-      setCells((prev) => prev.map((c) => c.id === cell.id ? cellDefinition(c) : c));
-      const res = await analyticsApi.runNotebookCell(saved.id, cell.id);
-      const merged = mergeCellRun(saved, res.notebook, cell.id);
+      const id = savedSqlCellId(notebook, saved, cell, index);
+      setRunningCellId(id);
+      setCells((prev) => prev.map((c) => c.id === id ? cellDefinition(c) : c));
+      const res = await analyticsApi.runNotebookCell(saved.id, id);
+      const merged = mergeCellRun(saved, res.notebook, id);
       onUpdated(merged);
       setCells(merged.cells ?? []);
       const execStatus = String(res.execution.status ?? '');
@@ -233,7 +235,7 @@ export const NotebookEditor: React.FC<NotebookEditorProps> = ({ notebook, onUpda
                     onClick={() => moveCell(idx, 1)}
                   /> : null}
                   {cell.cellType === 'SQL' ? (
-                    <Button size="small" variant="primary" icon="play" disabled={busy} loading={isRunning} onClick={() => void runCell(cell)}>
+                    <Button size="small" variant="primary" icon="play" disabled={busy} loading={isRunning} onClick={() => void runCell(cell, idx)}>
                       运行
                     </Button>
                   ) : null}

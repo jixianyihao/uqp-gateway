@@ -14,17 +14,9 @@ const TYPE_ICON: Record<WorkspaceFile['type'], IconName> = {
   file: 'file',
 };
 
-function buildNodes(files: WorkspaceFile[], parentId: string | null, filter: string): TreeNode[] {
+export function buildNodes(files: WorkspaceFile[], parentId: string | null, filter: string): TreeNode[] {
   const children = files.filter((file) => file.parentId === parentId);
-  const visible = filter
-    ? children.filter((file) => {
-        if (file.name.toLowerCase().includes(filter)) return true;
-        // 保留包含匹配项的文件夹
-        if (file.type !== 'folder') return false;
-        return files.some((other) => other.path.startsWith(`${file.path}/`) && other.name.toLowerCase().includes(filter));
-      })
-    : children;
-  return visible
+  return children
     .sort((a, b) => {
       if (a.type === 'folder' && b.type !== 'folder') return -1;
       if (a.type !== 'folder' && b.type === 'folder') return 1;
@@ -34,13 +26,14 @@ function buildNodes(files: WorkspaceFile[], parentId: string | null, filter: str
       id: file.id,
       label: file.name,
       icon: TYPE_ICON[file.type],
-      expandedIcon: file.type === 'folder' ? 'folder-open' : undefined,
+      expandedIcon: file.type === 'folder' ? 'folder-open' as const : undefined,
       children: file.type === 'folder' ? buildNodes(files, file.id, filter) : undefined,
-    }));
+    }))
+    .filter((node) => !filter || node.label.toLowerCase().includes(filter) || node.children?.length);
 }
 
 export const WorkspacePanel: React.FC = () => {
-  useSavedQueryRefresh();
+  useSavedQueryRefresh(undefined, true);
   const files = useAppStore((s) => s.files);
   const openQueryInTab = useAppStore((s) => s.openQueryInTab);
   const newTab = useAppStore((s) => s.newTab);
@@ -58,15 +51,14 @@ export const WorkspacePanel: React.FC = () => {
   const nodes = useMemo(() => buildNodes(files, null, normalizedFilter), [files, normalizedFilter]);
   const expandedIds = normalizedFilter ? files.map((file) => file.id) : expanded;
 
-  const create = () => {
+  const create = async () => {
     const name = folderName.trim();
     if (!name) return;
     const selected = files.find((file) => file.id === selectedId);
     const parentId = selected?.type === 'folder' ? selected.id : (selected?.parentId ?? null);
-    createFolder(parentId, name);
     setFolderName('');
     setCreating(false);
-    toast.success('文件夹已创建', name);
+    if (await createFolder(parentId, name)) toast.success('文件夹已创建', name);
   };
 
   return (

@@ -349,6 +349,7 @@ export const DataIngestionPage: React.FC = () => {
                     disabled={!validFile}
                     onClick={() => {
                       setUDs(defaultDs);
+                      setUWriteMode('CREATE');
                       setUploadAprOpen(true);
                     }}
                   >

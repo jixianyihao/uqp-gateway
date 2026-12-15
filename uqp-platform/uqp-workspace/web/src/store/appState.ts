@@ -1,4 +1,4 @@
-import type { DatasourceEntry } from '../api/WorkspaceBackend';
+import type { DatasourceEntry, QueryResult } from '../api/WorkspaceBackend';
 import type {
   Comment,
   EditorTab,
@@ -34,7 +34,7 @@ export interface SessionState {
   logoutSession: () => Promise<void>;
   handleSessionExpired: (message?: string) => void;
   refreshWorkspaceData: () => Promise<void>;
-  refreshSavedQueries: () => Promise<void>;
+  refreshSavedQueries: (includeFolders?: boolean) => Promise<void>;
   refreshHistory: () => Promise<void>;
   loadQueryComments: (queryId: string) => Promise<void>;
 
@@ -101,7 +101,8 @@ export interface AppState extends SessionState {
   setOutputHeight: (height: number) => void;
 
   /* ---------- 运行 ---------- */
-  runTab: (id: string, options?: { sql?: string; limit?: number | null }) => Promise<void>;
+  /** 仅返回本次完整成功的最后一个结果集，供“运行并导出”使用。 */
+  runTab: (id: string, options?: { sql?: string; limit?: number | null }) => Promise<QueryResult | undefined>;
   cancelRun: (id: string) => void;
   setTabRun: (id: string, patch: Partial<TabRunState>) => void;
 
@@ -154,10 +155,10 @@ export interface AppState extends SessionState {
 
   /* ---------- 工作区文件 ---------- */
   files: WorkspaceFile[];
-  createFolder: (parentId: string | null, name: string) => WorkspaceFile | null;
-  renameFile: (id: string, name: string) => void;
-  deleteFile: (id: string) => void;
-  moveFile: (id: string, parentId: string | null) => void;
+  createFolder: (parentId: string | null, name: string) => Promise<WorkspaceFile | null>;
+  renameFile: (id: string, name: string) => Promise<boolean>;
+  deleteFile: (id: string) => Promise<boolean>;
+  moveFile: (id: string, parentId: string | null) => Promise<boolean>;
 
   /* ---------- 表与最近访问 ---------- */
   favoriteTables: string[];
