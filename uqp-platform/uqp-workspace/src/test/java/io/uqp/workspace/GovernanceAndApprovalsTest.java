@@ -465,6 +465,12 @@ class GovernanceAndApprovalsTest
         String aprId = WorkspaceJson.tryParse(sub.body()).path("id").asText();
         assertEquals("HIGH", WorkspaceJson.tryParse(sub.body()).path("riskLevel").asText());
 
+        // The reviewer finds the submitted request in the built-in queue.
+        var inbox = get("/ws/api/v1/approvals?scope=pending", leadCookie);
+        assertEquals(200, inbox.statusCode(), inbox.body());
+        assertTrue(WorkspaceJson.tryParse(inbox.body()).path("approvals").valueStream()
+                .anyMatch(row -> aprId.equals(row.path("id").asText()) && "PENDING".equals(row.path("status").asText())));
+
         // 4. Separation of Duties: lead submits own DDL and cannot self-approve
         HttpResponse<String> leadSelf = post("/ws/api/v1/approvals", leadCookie, Map.of(
                 "kind", "TABLE_DDL",

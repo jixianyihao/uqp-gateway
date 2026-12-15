@@ -235,8 +235,6 @@ governance:
   enforceSoD: true             # 职责分离：禁止自申自批
   approvalTtlHours: 24         # 审批票据有效期（小时）
   sandboxSchemas: "sandbox,tmp,temp,dev"
-  oaWebhookUrl: ""             # 可选，企业审批系统接收申请的地址
-  oaWebhookSecretName: ""      # 可选：独立 Secret（键 webhook-secret，HMAC-SHA256 双向验签）
 ```
 
 ```bash
@@ -248,7 +246,7 @@ helm upgrade --install uqp-workspace ./chart --kube-context "$CTX" -n uqp-worksp
 
 - **接入 Spark Connect**：在 `values.workspace.yaml` 配置 `sparkConnect.url`、`sparkConnect.tokenSecretName`（键 `token`）、`authz.url` 与 `sparkConnect.catalogPermissions`（与网关 `permissionName` 完全一致），并双验有权/无权表。
 - **接入企业 Airflow 3.4.1**。按 [Workspace Helm 部署说明](../uqp-platform/deploy/k8s-workspace-production/chart/README.md) 配置受控 HTTPS 地址、API 身份与执行器。仅配置 API 地址不会产生周期 DAG。共享托管与企业 Git 选择其一。任务使用租户服务主体，禁止透传个人令牌和会话。参见[本地托管与验收](architecture/airflow-hosting.md)。
-- **V5 审批与企业审批系统集成**　Workspace 启动时自动执行 `V5__principals_and_approvals.sql`（仅新增 `ws_principal`、`ws_approval`）。接入时配置 `governance.oaWebhookUrl` 和 `governance.oaWebhookSecretName`，由企业审批系统回调 `POST /ws/api/v1/approvals/oa-callback`。请求头 `X-Uqp-Signature: sha256=<hex>` 的计算方法与请求示例见[审批通知、回调与签名](contracts/README.md#enterprise-approvals)。
+- **平台内置审批**　Workspace 启动时自动执行已有的 `V5__principals_and_approvals.sql` 迁移。默认使用[平台内置审批](contracts/README.md#built-in-approvals)，无需部署独立审批服务。验收时由申请人提交，再由另一名有审批权的管理员从「待处理申请」批准，最后由申请人在「我的申请」执行并核对审计记录。
 
 <a id="git-airflow3"></a>
 

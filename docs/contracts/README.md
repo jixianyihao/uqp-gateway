@@ -1,12 +1,11 @@
 # 企业接入边界
 
-企业提供身份、组织与数据授权事实。UQP 负责使用这些事实作出准入决定，检查租户、角色、资产、作业和数据权限，记录审计。这里不保存企业人员主数据，不新增授权库。本文所述契约已在仓库定义，尚未用企业真实地址和凭据验收。
+用户沿用企业身份认证和角色。申请、审批、执行和审计由 UQP 在平台内完成，见[平台内置审批](#built-in-approvals)。下表列出各功能的对接边界，企业真实环境尚未联调。
 
 | 交接对象 | 企业侧提供 | 核对入口 |
 | --- | --- | --- |
 | 身份、组织与权限中心 | 令牌内省、部门路径、数据角色、表授权 | [四项 HTTP 契约](enterprise-identity-and-grants.openapi.yaml) |
 | 统一登录团队 | 浏览器授权码流程、客户端注册与回调地址 | [浏览器登录](#browser-login) |
-| 企业审批系统团队 | 接收审批摘要，按审批单回传决定 | [审批通知、回调与签名](#enterprise-approvals) |
 | Git 平台团队 | 审核适配器、受保护分支与目录审核规则 | [Java 接口与发布配置](../deploy.md#git-airflow3) |
 | 调度与计算团队 | Airflow 执行 DAG、服务身份、原生 Kubernetes Spark 执行环境 | [部署模式](../../uqp-platform/deploy/k8s-workspace-production/chart/README.md) · [执行与回执](../../integrations/airflow/README.md) |
 | 数据产物管理团队 | 局部重跑所需的不可变输入及产物证明 | [RepairEvidence 接口](../architecture/workspace-repair-evidence.md) |
@@ -52,30 +51,24 @@ Console 与 Workspace 分别注册 OIDC 回调。下表为默认路径，按各�
 
 Trino 分析网关与 Spark Connect 共用 [TableAuthorizer](../../uqp-platform/uqp-authorization/src/main/java/io/uqp/authorization/TableAuthorizer.java)。角色与表授权默认缓存 60 秒，缺项拒绝，缓存未命中且上游不可用时拒绝放行。发布后执行边界见 [JobRunPolicy](../../uqp-platform/uqp-workspace/src/main/java/io/uqp/workspace/domain/governance/JobRunPolicy.java)。
 
-<a id="enterprise-approvals"></a>
+<a id="built-in-approvals"></a>
 
-## 企业审批系统
+## 平台内置审批
 
-在 Workspace Chart 中，`governance.oaWebhookUrl` 指向企业接收通知的完整地址，`governance.oaWebhookSecretName` 引用含 `webhook-secret` 的 Secret。对应环境变量为 `UQP_GOVERNANCE_OA_WEBHOOK_URL` 和 `UQP_GOVERNANCE_OA_WEBHOOK_SECRET`。只配置地址时，出站通知不带签名，入站回调不可用。联调双向签名时应同时配置两项。
+申请人和审批人用企业账号登录，平台根据账号和当前租户判定审批权限。审批流程无需外部审批服务。
 
-**发送审批申请**　创建本地审批单后，Workspace 异步向企业审批系统 POST 一份 JSON 摘要，字段为 `approvalId`、`tenant`、`kind`、`title`、`riskLevel`、`requesterAccount`、`targetSummary`、`payloadSha256`。请求超时设为 5 秒。当前发送端不根据响应重试，创建审批单成功不能证明对方已收件。双方可用 `approvalId` 对账。
+**角色范围**　外部数据角色用于校验表级读写。管理权限沿用 [Console 的角色映射](../../uqp-platform/uqp-console/src/main/java/io/uqp/console/auth/ConsoleUsers.java)，平台管理员来自 `UQP_CONSOLE_ADMINS`，租户管理员来自 `uqp_tenant_admin`。Workspace 复用 Console 返回的管理范围。拥有表写权不会自动获得审批权。
 
-**回传审批结果**　企业审批系统调用 Workspace 的 `POST /ws/api/v1/approvals/oa-callback`，使用 `Content-Type: application/json`。必填 `approvalId` 和 `decision`，决定取 `APPROVE` 或 `REJECT`。建议同时发送稳定的外部审批单号、审核人主账号与审批意见，方便重试和审计。示例中的审批 ID 应替换为通知中的原值。
+| 场景 | 申请与审批入口 | 批准后 |
+| --- | --- | --- |
+| Workspace 的表变更、入湖、导出和常规 ETL 发布 | 用户从业务页面提交。本租户管理员或平台管理员在当前租户的「审批与主体 → 待处理申请」处理。默认禁止自批 | 申请人在「我的申请」执行、发布或凭票下载。票据默认有效 24 小时，只能核销一次 |
+| Console 的租户配额、临时提额、资源隔离和扩容 | 租户管理员在「我的资源」提交，平台管理员在「审批与变更」处理 | 平台可直接应用的变更随批准生效。需要运维交付的申请进入 `DELIVERY_PENDING`，完成后由平台管理员确认交付 |
 
-```json
-{"approvalId":"apr-0123456789ab","externalOaId":"APP-2026-001","decision":"APPROVE","approverAccount":"reviewer01","comment":"同意"}
-```
+**Workspace**　使用 `POST /ws/api/v1/approvals` 提交，`GET /ws/api/v1/approvals?scope=pending` 读取待办。以 `/ws/api/v1/approvals/{id}` 为前缀，分别 POST 到 `/approve`、`/reject`、`/withdraw` 或 `/execute`。审批意见字段为 `comment`。导出在下载时核销，常规 ETL 发布绑定已审批版本，调度执行沿用租户服务主体。
 
-**签名**　双方分别对各自发送的 UTF-8 JSON 原文计算 HMAC-SHA256，密钥按 UTF-8 编码。请求头 `X-Uqp-Signature` 的值为 `sha256=` 加 64 位小写十六进制摘要。签名后保持空格、字段顺序和换行不变。`payloadSha256` 标识审批载荷，不能用作消息签名。
+**Console**　使用 `POST /api/v1/approvals` 提交，`GET /api/v1/approvals?status=PENDING` 读取待办。以 `/api/v1/approvals/{id}` 为前缀，分别 POST 到 `/approve`、`/reject`、`/cancel` 或 `/deliver`。审批意见字段为 `note`，操作回执中的 `requestStatus` 表示工单状态。
 
-| 回调结果 | 调用方处理 |
-| --- | --- |
-| 200 | 读取审批单 `status`，批准为 `APPROVED`，驳回为 `REJECTED`。后续执行仍须经过执行入口。当前状态仍与原决定一致且 `externalOaId` 相同时，重复回调返回原记录。 |
-| 400 / 401 | 分别核查 JSON 与必填字段、签名头与原文。 |
-| 404 / 409 | 核对审批单 ID、当前状态、原决定和外部审批单号。作业已删除或送审快照不一致时也会阻止批准。先对账，避免反复提交。 |
-| 503 | 核对 Workspace 是否已加载回调密钥。 |
-
-联调至少覆盖错误签名、批准、驳回和重复回调。处理逻辑见 [ApprovalService](../../uqp-platform/uqp-workspace/src/main/java/io/uqp/workspace/domain/governance/ApprovalService.java) 与 [ApprovalStore](../../uqp-platform/uqp-workspace/src/main/java/io/uqp/workspace/domain/governance/ApprovalStore.java)，回调样例见 [审批集成测试](../../uqp-platform/uqp-workspace/src/test/java/io/uqp/workspace/GovernanceAndApprovalsTest.java)。
+两端分别记录审批和操作审计。启用企业 Git 发布后，ETL 发布按仓库审核规则处理，其他审批仍在平台内完成。
 
 ## 调度侧交接
 
