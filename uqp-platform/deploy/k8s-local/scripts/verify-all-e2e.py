@@ -14,6 +14,7 @@ Options:
     --skip-new-gateway           skip the sections that require the analytic/serving gateway extensions
     --skip-new-console           skip the sections that need the HTTPS console with session login
     --tenancy                    also run E7 (tenant quotas and scopes); needs the tenancy-wired gateway and console
+    --include-retired            also check retired Serving, DB adapter and Spark adapter deployments
     --no-outage                  skip E3 (scales the console to 0 for about a minute and restarts the serving gateway)
     --fail-fast                  stop at the first failed section
     --in-pod                     run inside the uqp-client pod; sections that need kubectl are skipped
@@ -1226,6 +1227,18 @@ def step_workspace_cli():
     ok("CLI create / retry -> browser list / read-only run / edit -> CLI latest version")
 
 
+def _check_draft_run(cookie: str, job_id: str) -> None:
+    # Hosted Airflow accepts only approved releases, even for an entirely read-only task graph.
+    url = f"{WORKSPACE}/ws/api/v1/jobs/{job_id}"
+    run = http_req(f"{url}/run", method="POST", headers=_ws_headers(cookie, json_body=True, mutating=True), body="{}")
+    expect(run.status == 403 and run.code() == "ETL_APPROVAL_REQUIRED",
+           f"unapproved draft must return 403 ETL_APPROVAL_REQUIRED, got {run}")
+    history = http_req(f"{url}/runs", headers=_ws_headers(cookie))
+    expect(history.status == 200 and history.json().get("runs") == [],
+           f"rejected draft must have empty run history, got {history}")
+    ok("Workspace refused the unapproved draft with ETL_APPROVAL_REQUIRED and created no run")
+
+
 def step_workspace():
     # 1. Workspace SPA, CSP (Monaco worker-src blob:), healthz/readyz
     r = http_req(f"{WORKSPACE}/healthz")
@@ -1244,7 +1257,8 @@ def step_workspace():
     r_gov_denied = console_login("person-alice")
     expect(r_gov_denied.status == 403 and r_gov_denied.code() == "NOT_ADMIN",
            f"regular analyst alice must be refused by Console: {r_gov_denied.status}")
-    r_internal = http_req(f"{WORKSPACE}/internal/v1/datasources/48/connection", headers={"Cookie": alice_cookie})
+    internal_path = "/internal/v1/datasources/48/connection" if FLAGS.get("include_retired") else "/internal/v1/workspace/identity/alice"
+    r_internal = http_req(f"{WORKSPACE}{internal_path}", headers={"Cookie": alice_cookie})
     expect(r_internal.status in (403, 404), f"/internal must never be proxied, got {r_internal.status}")
     ok("alice can use Workspace and is refused by Console")
 
@@ -1272,10 +1286,12 @@ def step_workspace():
     cats = r_cats.json().get("catalogs", [])
     expect(len(cats) >= 1, f"no catalogs returned: {cats}")
     by_engine = {c["engine"]: c for c in cats}
+    if not FLAGS.get("include_retired"):
+        expect(set(by_engine) == {"TRINO"}, f"gateway catalogs must all use TRINO, got {sorted(by_engine)}")
     ok(f"real gateway catalogs loaded ({len(cats)} entries; engines={sorted(by_engine.keys())})")
 
-    trino_ds = next((c for c in cats if c["engine"] == "TRINO" and c["catalog"] == "tpch"), by_engine.get("TRINO"))
-    expect(trino_ds is not None, f"no TRINO catalog found in {cats}")
+    trino_ds = next((c for c in cats if c["engine"] == "TRINO" and c["catalog"] == "tpch"), None)
+    expect(trino_ds is not None, f"no Trino tpch catalog found in {cats}")
     r_sch = http_req(f"{WORKSPACE}/ws/api/v1/catalogs/{trino_ds['cid']}/schemas?engine=TRINO&catalog={trino_ds['catalog']}",
                      headers={"Cookie": alice_cookie})
     expect(r_sch.status == 200 and "tiny" in r_sch.json().get("schemas", []), f"Trino schemas: {r_sch}")
@@ -1462,7 +1478,7 @@ def step_workspace():
                f"alert evaluate failed: {r_eval}")
         ok("V2 SQL Alert live Trino evaluation accurately triggered (observed=5 > 3)")
 
-        # 9d. Multi-task Job create + live run + global Runs history
+        # 9d. Create a new multi-task draft and check the hosted release gate.
         r_job = http_req(f"{WORKSPACE}/ws/api/v1/jobs", method="POST",
                          headers=alice_mut,
                          body=json.dumps({
@@ -1475,11 +1491,7 @@ def step_workspace():
         expect(r_job.status == 201, f"job create failed: {r_job}")
         job_id = r_job.json()["id"]
         cleanup_v2.append((f"/ws/api/v1/jobs/{job_id}", alice_cookie))
-        r_jrun = http_req(f"{WORKSPACE}/ws/api/v1/jobs/{job_id}/run", method="POST",
-                          headers=alice_mut, body="{}")
-        expect(r_jrun.status == 200 and r_jrun.json().get("status") == "SUCCEEDED" and len(r_jrun.json().get("taskResults", [])) == 2,
-               f"job run failed: {r_jrun}")
-        ok("V2 Multi-Task Job executed 2 Trino tasks sequentially and persisted to ws_job_run")
+        _check_draft_run(alice_cookie, job_id)
 
         # 9e. Visual Data Prep compile + live Trino preview
         r_prep = http_req(f"{WORKSPACE}/ws/api/v1/prep-flows/preview", method="POST",
@@ -1631,6 +1643,17 @@ def kafka_tool(script: str, topic: str, extra: str = "", stdin: str | None = Non
     return kubectl("exec", "-i", "statefulset/uqp-kafka", "--", "sh", "-c", cmd, stdin=stdin, timeout=timeout).stdout
 
 
+def _check_audit_topics(topics: str) -> None:
+    required = ["uqp-audit-gateway", "uqp-audit-trino"]
+    if FLAGS.get("include_retired"):
+        required.append("uqp-audit-adapter")
+    for t in required:
+        m = re.search(rf"Topic: {t}\s.*PartitionCount: (\d+).*Configs: (.*)", topics)
+        expect(m and m.group(1) == "3" and "max.message.bytes=5242880" in m.group(2) and "retention.ms=604800000" in m.group(2),
+               f"Kafka topic {t}: {m.group(0) if m else 'missing'}")
+    ok("Kafka audit topics: 3 partitions, 5 MiB messages, 7 days")
+
+
 def host_infra():
     p = kubectl("get", "job/uqp-postgres-setup", "-o", "json")
     expect((json.loads(p.stdout).get("status") or {}).get("succeeded", 0) >= 1, "job uqp-postgres-setup is not Complete")
@@ -1669,12 +1692,7 @@ def host_infra():
                           'has_schema_privilege(\'uqp_admin\', \'public\', \'USAGE\')"').stdout.strip()
     expect(admin_check == "t,f,f", f"uqp_admin privileges: {admin_check}")
     ok("platform role uqp_admin: uqp_gateway only, nothing on trino_rg")
-    topics = kubectl("logs", "job/uqp-kafka-topics").stdout
-    for t in ("uqp-audit-gateway", "uqp-audit-adapter", "uqp-audit-trino"):
-        m = re.search(rf"Topic: {t}\s.*PartitionCount: (\d+).*Configs: (.*)", topics)
-        expect(m and m.group(1) == "3" and "max.message.bytes=5242880" in m.group(2) and "retention.ms=604800000" in m.group(2),
-               f"Kafka topic {t}: {m.group(0) if m else 'missing'}")
-    ok("Kafka audit topics: 3 partitions, 5 MiB messages, 7 days")
+    _check_audit_topics(kubectl("logs", "job/uqp-kafka-topics").stdout)
     ping = kubectl("exec", "statefulset/uqp-redis", "--", "redis-cli", "ping").stdout.strip()
     noauth = kubectl("exec", "statefulset/uqp-redis", "--", "sh", "-c", "env -u REDISCLI_AUTH redis-cli get x", check=False).stdout
     expect(ping == "PONG" and "NOAUTH" in noauth, f"Redis auth: ping={ping} without password={noauth}")
