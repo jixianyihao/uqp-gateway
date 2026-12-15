@@ -303,6 +303,7 @@ public class BdHistoryCommand
                 }
             }
             if (remote) {
+                requireTrinoEngine(query.engine);
                 try (BdWorkspaceClient client = new BdWorkspaceClient(connectionOptions)) {
                     ObjectNode saved = client.save(query, requestId);
                     if (agent) {
@@ -369,6 +370,7 @@ public class BdHistoryCommand
                 try (BdHistoryStore store = openStore()) {
                     query = store.saved(name).orElseThrow(() -> new ParameterException(spec.commandLine(), "找不到书签：" + name));
                 }
+                requireTrinoEngine(query.engine);
             }
             String sql;
             try {
@@ -415,6 +417,7 @@ public class BdHistoryCommand
             if (entry.sqlTruncated) {
                 throw new ParameterException(spec.commandLine(), "这条历史的 SQL 超过 64KB，只保存了开头，不能重跑");
             }
+            requireTrinoEngine(entry.engine);
             return BdCli.runStatement(entry.sql, entry.cid, entry.catalog, entry.schema, queryOptions, dryRun);
         }
     }
@@ -452,6 +455,15 @@ public class BdHistoryCommand
             printTable(List.of("cid", "catalog", "engine", "dialect", "name"),
                     List.of("varchar", "varchar", "varchar", "varchar", "varchar"), rows);
             return 0;
+        }
+    }
+
+    // Older history may have no engine. An explicit engine survives even when the catalog is reassigned.
+    static void requireTrinoEngine(String engine)
+            throws IOException
+    {
+        if (engine != null && !engine.isBlank() && !"TRINO".equalsIgnoreCase(engine.strip())) {
+            throw new IOException("该查询的原引擎为 " + engine.strip() + "，bd-cli 仅支持运行和转存 TRINO 分析查询");
         }
     }
 

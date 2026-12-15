@@ -171,11 +171,9 @@ final class BdWorkspaceClient
             throws IOException
     {
         JsonNode result = fetch(resolveId(nameOrId));
-        String engine = result.path("engine").asText("").trim();
-        if (!engine.isEmpty() && !"TRINO".equalsIgnoreCase(engine)) {
-            throw new IOException("该工作台查询引擎为 " + engine + "，bd-cli 仅支持运行 TRINO 分析查询");
-        }
         BdHistoryStore.SavedQuery query = new BdHistoryStore.SavedQuery();
+        query.engine = result.path("engine").asText("");
+        BdHistoryCommand.requireTrinoEngine(query.engine);
         query.sql = result.path("sql").asText("");
         query.cid = result.path("cid").asText("");
         query.catalog = result.path("catalog").asText("");

@@ -205,6 +205,7 @@ public final class BdRepl
                 return Action.DONE;
             }
             query = saved.get();
+            BdHistoryCommand.requireTrinoEngine(query.engine);
             sql = BdSqlText.substitute(query.sql, variables);
             restoreTarget(runner, query.cid, query.catalog, query.schema, override, schemaChanged);
             store.markUsed(query.name, System.currentTimeMillis() / 1000);
@@ -230,6 +231,7 @@ public final class BdRepl
             }
             entry = found.get();
         }
+        BdHistoryCommand.requireTrinoEngine(entry.engine);
         restoreTarget(runner, entry.cid, entry.catalog, entry.schema, override, schemaChanged);
         return new Action(false, Optional.of(entry.sql + ";"));
     }

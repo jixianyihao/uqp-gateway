@@ -35,6 +35,9 @@ import static org.assertj.core.api.Assertions.assertThat;
 class TestBdSubcommands
 {
     private static final ObjectMapper MAPPER = new ObjectMapper();
+    private static final String TRINO_CATALOGS = """
+            [{"cid":"48","catalog":"mysql","engine":"TRINO"},{"cid":"10","catalog":"tpch","engine":"TRINO"}]
+            """;
     private static final String WORKSPACE_QUERY = """
             {"id":"qry-0123456789ab","name":"日报","owner":"alice","tenantId":"a","source":"bd-cli",
              "cid":"10","catalog":"memory","schema":"tiny","sql":"SELECT 88","versions":[{"sql":"SELECT 77"}]}
@@ -219,6 +222,8 @@ class TestBdSubcommands
         assertThat(run("run", id).stderr).contains("缺少");
         gateway.workspaceQuery = WORKSPACE_QUERY.replace("\"catalog\":\"memory\",", "");
         assertThat(run("run", id).stderr).contains("缺少");
+        gateway.workspaceQuery = WORKSPACE_QUERY.replace("\"cid\":", "\"engine\":\"SPARK\",\"cid\":");
+        assertThat(run("run", id).stderr).contains("SPARK", "TRINO");
         assertThat(gateway.calls("POST")).hasSize(1);
     }
 
@@ -429,6 +434,7 @@ class TestBdSubcommands
     void historyEntryCanBeSavedAndRerunOnItsOwnDatasource()
             throws Exception
     {
+        gateway.catalogsBody = TRINO_CATALOGS;
         assertThat(run("--cid", "48", "--schema", "uqp_biz", "--execute", "SELECT * FROM daily_sales").code).isZero();
         long id;
         try (BdHistoryStore store = store()) {
@@ -444,15 +450,79 @@ class TestBdSubcommands
         CliRun rerun = run("rerun", String.valueOf(id), "--output-format", "TSV");
         assertThat(rerun.code).as(rerun.toString()).isZero();
         assertThat(gateway.calls("POST")).hasSize(2).allSatisfy(c -> assertThat(c.headers())
-                .containsEntry("x-trino-catalog", "c48")
+                .containsEntry("x-trino-catalog", "mysql")
                 .containsEntry("x-trino-schema", "uqp_biz"));
         assertThat(rerun.lines()).hasSize(10).first().isEqualTo("1\t" + gateway.text(1));
 
         // an explicit target wins over the saved one
-        assertThat(run("run", "sales", "--cid", "spark_default").code).isZero();
-        assertThat(gateway.calls("POST").get(2).headers()).containsEntry("x-trino-catalog", "spark_default");
+        assertThat(run("run", "sales", "--cid", "10").code).isZero();
+        assertThat(gateway.calls("POST").get(2).headers()).containsEntry("x-trino-catalog", "tpch");
 
         assertThat(run("rerun", "999").code).isEqualTo(2);
+    }
+
+    private String recordLegacyQuery(String engine)
+            throws Exception
+    {
+        try (BdHistoryStore store = store()) {
+            BdHistoryStore.Entry entry = new BdHistoryStore.Entry();
+            entry.cid = "10";
+            entry.catalog = "memory";
+            entry.engine = engine;
+            entry.sql = "SELECT 88";
+            entry.status = BdHistoryStore.SUCCEEDED;
+            entry.executedAt = System.currentTimeMillis() / 1000;
+            return Long.toString(store.record(entry));
+        }
+    }
+
+    @Test
+    void nonTrinoHistoryCanBeArchivedLocallyButNotReplayedOrSentToWorkspace()
+            throws Exception
+    {
+        env.put(BdEnv.WORKSPACE_URL, gateway.url());
+        for (String engine : new String[] {"SPARK", "MYSQL"}) {
+            String id = recordLegacyQuery(engine);
+            assertThat(run("save", "old", "--local", "--from", id).code).isZero();
+            for (CliRun blocked : new CliRun[] {
+                    run("run", "old", "--local"),
+                    run("rerun", id, "--catalog", "tpch"),
+                    run("save", "old", "--workspace", "--from", id)}) {
+                assertThat(blocked.code).isNotZero();
+                assertThat(blocked.stderr).contains(engine, "TRINO");
+            }
+            try (BdHistoryStore store = store()) {
+                BdHistoryStore.SavedQuery saved = store.saved("old").orElseThrow();
+                assertThat(saved.engine).isEqualTo(engine);
+                assertThat(saved.useCount).isZero();
+            }
+        }
+        assertThat(gateway.calls).isEmpty();
+    }
+
+    @Test
+    void replRejectsNonTrinoTargetsBeforeChangingSessionOrReturningSql()
+            throws Exception
+    {
+        String id = recordLegacyQuery("SPARK");
+        BdEnv.override(env);
+        Console console = new Console();
+        CommandLine.ParseResult parsed = Trino.createCommandLine(console).parseArgs("--catalog", "tpch");
+        BdCli.prepare(console.clientOptions, parsed);
+        TrinoUri uri = console.clientOptions.getTrinoUri();
+        try (QueryRunner runner = new QueryRunner(Theme.NONE, uri, console.clientOptions.toClientSession(uri), false, 100, 100)) {
+            BdCli.attach(uri, runner);
+            assertThat(BdRepl.handle("SAVE old " + id, runner, () -> {}).handled()).isTrue();
+            for (String command : new String[] {"RUN old --catalog memory", "RERUN " + id}) {
+                assertThat(capture(() -> {
+                    BdRepl.Action action = BdRepl.handle(command, runner, () -> {});
+                    assertThat(action.handled()).isTrue();
+                    assertThat(action.statement()).isEmpty();
+                })).contains("SPARK", "TRINO");
+                assertThat(runner.getSession().getCatalog()).contains("tpch");
+            }
+        }
+        assertThat(gateway.calls).isEmpty();
     }
 
     @Test
@@ -537,6 +607,7 @@ class TestBdSubcommands
     void exportAndImportCarryHistoryToAnotherHome()
             throws Exception
     {
+        gateway.catalogsBody = TRINO_CATALOGS;
         assertThat(run("--cid", "48", "--execute", "SELECT * FROM uqp_biz.daily_sales").code).isZero();
         assertThat(run("save", "daily", "--sql", "SELECT 1", "--cid", "48").code).isZero();
         Path file = temp.resolve("history-export.json");
