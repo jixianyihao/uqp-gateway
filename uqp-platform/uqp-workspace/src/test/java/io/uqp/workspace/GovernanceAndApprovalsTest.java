@@ -1459,6 +1459,114 @@ class GovernanceAndApprovalsTest
         assertEquals(WorkspaceJson.MAPPER.valueToTree(Map.of("tasks", List.of())), WorkspaceJson.tryParse(response.body()));
     }
 
+    private static Map<String, Object> dailyNode(String key, String... parents)
+    {
+        return Map.of("name", key, "taskKey", key, "dependsOn", List.of(parents), "cid", "10", "businessDateOffsetDays", -1,
+                "sql", "SELECT COUNT(*) FROM datalake.terminal_ops.fold_fingerprint WHERE dt = DATE '${business_date}'");
+    }
+
+    @Test
+    void repairPreviewUsesThePublishedGraphAndLiveFailureWithoutChangingRuns() throws Exception
+    {
+        var upstream = new GitReleaseUpstream();
+        var release = publishDateJob(upstream, ZoneId.of("Asia/Shanghai"), List.of(
+                dailyNode("samples"), dailyNode("attempts"), dailyNode("rollup", "samples", "attempts"),
+                dailyNode("publish", "rollup"), dailyNode("audit")));
+        String runner = loginCookie("runner");
+        String acl = "/ws/api/v1/acl/job/" + release.id();
+        assertEquals(200, put(acl, aliceCookie, Map.of("entries", List.of(
+                Map.of("granteeId", "runner", "permission", "VIEWER")))).statusCode());
+        tableChecks.clear();
+        denyTableAccess = true;
+        upstream.failedDate = "2024-02-29";
+        var failed = post(release.path() + "/run", aliceCookie, Map.of("businessDate", upstream.failedDate));
+        assertEquals(200, failed.statusCode(), failed.body());
+        var run = WorkspaceJson.tryParse(failed.body());
+        assertEquals("FAILED", run.path("status").asText());
+        String path = "/ws/api/v1/runs/" + run.path("id").asText() + "/repair-preview";
+        var selection = Map.of("selectedKeys", List.of("samples"));
+        upstream.taskOrigin = Instant.now();
+        upstream.taskStates = Map.of("node_samples", "failed", "node_attempts", "failed",
+                "node_rollup", "upstream_failed", "node_publish", "upstream_failed", "node_audit", "success");
+        var draft = put(release.path(), aliceCookie, Map.of("tasks", List.of(dailyNode("next_draft"))));
+        assertEquals(200, draft.statusCode(), draft.body());
+        var original = repairRunSnapshot(release.id());
+        assertEquals(1, original.size());
+        assertEquals(404, post(path, otherTenantCookie, selection).statusCode());
+        assertEquals(404, post(path, leadCookie, selection).statusCode());
+        assertEquals(403, post(path, runner, selection).statusCode());
+        assertFalse(upstream.polled);
+        assertTrue(upstream.taskReads.isEmpty());
+
+        assertEquals(200, put(acl, aliceCookie, Map.of("entries", List.of(
+                Map.of("granteeId", "runner", "permission", "EDITOR", "actions", List.of("RUN"))))).statusCode());
+        var partial = post(path, runner, selection);
+        assertEquals(200, partial.statusCode(), partial.body());
+        assertTrue(upstream.polled);
+        assertEquals(List.of("limit=100&offset=0&order_by=id"), upstream.taskReads);
+        assertEquals(WorkspaceJson.tryParse("""
+                {"selectedKeys":["samples"],"effectiveKeys":["samples","rollup","publish"],
+                 "blockers":["attempts"],"outsideKeys":["attempts","audit"]}
+                """), WorkspaceJson.tryParse(partial.body()));
+        var both = post(path, runner, Map.of("selectedKeys", List.of("samples", "attempts")));
+        assertEquals(200, both.statusCode(), both.body());
+        assertEquals(WorkspaceJson.tryParse("""
+                {"selectedKeys":["samples","attempts"],"effectiveKeys":["samples","attempts","rollup","publish"],
+                 "blockers":[],"outsideKeys":["audit"]}
+                """), WorkspaceJson.tryParse(both.body()));
+        for (var invalid : List.of(Map.of("selectedKeys", List.of("audit")),
+                Map.of("selectedKeys", List.of("publish")), Map.of("selectedKeys", List.of("next_draft")),
+                Map.of("selectedKeys", List.of("samples"), "sql", "SELECT 123"))) {
+            assertEquals(400, post(path, runner, invalid).statusCode(), invalid::toString);
+        }
+
+        // A successful repair performed directly in Airflow supersedes our local FAILED status.
+        upstream.failedDate = null;
+        assertEquals(409, post(path, runner, selection).statusCode());
+        upstream.failedDate = "2024-02-29";
+        upstream.onTaskRead = () -> jdbi.useHandle(h -> h.execute(
+                "UPDATE ws_acl SET job_run=false WHERE resource_kind='job' AND resource_id=? AND grantee_id='runner'", release.id()));
+        assertEquals(403, post(path, runner, selection).statusCode(), "Run grant revoked during the task read");
+        int reads = upstream.taskReads.size();
+        jdbi.useHandle(h -> h.execute("UPDATE ws_job SET approved_approval_id=NULL,approved_payload_sha256=NULL WHERE id=?", release.id()));
+        assertEquals(409, post(path, aliceCookie, selection).statusCode());
+        assertEquals(reads, upstream.taskReads.size());
+        assertEquals(original, repairRunSnapshot(release.id()));
+        assertEquals(1, upstream.mutations.size(), "Only the original manual trigger may write to Airflow");
+        assertTrue(airflowConfs.isEmpty());
+        assertTrue(tableChecks.isEmpty(), tableChecks::toString);
+    }
+
+    private List<String> repairRunSnapshot(String jobId)
+    {
+        return jdbi.withHandle(h -> h.createQuery("SELECT CAST(to_jsonb(r) AS TEXT) FROM ws_job_run r WHERE job_id=:id ORDER BY id")
+                .bind("id", jobId).mapTo(String.class).list());
+    }
+
+    @Test
+    void repairPreviewRejectsSuccessfulAndUndispatchedRunsBeforeReadingAirflow() throws Exception
+    {
+        var upstream = new GitReleaseUpstream();
+        var release = publishDateJob(upstream, ZoneId.of("Asia/Shanghai"), List.of(dailyNode("samples")));
+        tableChecks.clear();
+        denyTableAccess = true;
+        for (boolean loaded : List.of(false, true)) {
+            upstream.loaded = loaded;
+            var response = post(release.path() + "/run", aliceCookie, Map.of("businessDate", "2024-02-29"));
+            assertEquals(200, response.statusCode(), response.body());
+            var run = WorkspaceJson.tryParse(response.body());
+            assertEquals(loaded ? "success" : "dispatch_rejected", run.at("/taskResults/0/airflowState").asText());
+            upstream.polled = false;
+            String path = "/ws/api/v1/runs/" + run.path("id").asText() + "/repair-preview";
+            assertEquals(409, post(path, aliceCookie, Map.of("selectedKeys", List.of("samples"))).statusCode());
+            assertFalse(upstream.polled);
+        }
+        assertTrue(upstream.taskReads.isEmpty());
+        assertEquals(1, upstream.mutations.size());
+        assertEquals(2, repairRunSnapshot(release.id()).size());
+        assertTrue(tableChecks.isEmpty());
+    }
+
     @Test
     void publishedGitDateAndTimezoneSurviveRemovingDatesFromTheNextDraft() throws Exception
     {
@@ -1916,6 +2024,8 @@ class GovernanceAndApprovalsTest
         private final List<SubmittedDag> submissions = new CopyOnWriteArrayList<>();
         private final List<JsonNode> triggers = new CopyOnWriteArrayList<>();
         private final List<String> taskReads = new CopyOnWriteArrayList<>();
+        private final List<String> mutations = new CopyOnWriteArrayList<>();
+        private volatile Map<String, String> taskStates = Map.of();
         private volatile Instant taskOrigin;
         private volatile Runnable onTaskRead = () -> {};
         private volatile boolean failCommit;
@@ -1953,6 +2063,7 @@ class GovernanceAndApprovalsTest
         private void airflow(HttpExchange ex, String dagId, String digest)
                 throws IOException
         {
+            if (!"GET".equals(ex.getRequestMethod())) mutations.add(ex.getRequestMethod() + " " + ex.getRequestURI().getPath());
             if (!"Bearer mock-airflow".equals(ex.getRequestHeaders().getFirst("Authorization")) ||
                     ex.getRequestHeaders().containsKey("Cookie")) {
                 reply(ex, 401, "{}");
@@ -1985,11 +2096,12 @@ class GovernanceAndApprovalsTest
                     return;
                 }
                 onTaskRead.run();
-                var instances = List.of(
+                var instances = taskStates.isEmpty() ? List.of(
                         instance(dagId, run, "node_samples", 1, 1),
                         instance(dagId, run, "node_rollup", 4, 2),
                         instance(dagId, run, "node_next_draft", 5, 1),
-                        instance(dagId, run, "samples", 6, 1));
+                        instance(dagId, run, "samples", 6, 1))
+                        : taskStates.keySet().stream().map(key -> instance(dagId, run, key, 1, 1)).toList();
                 reply(ex, 200, WorkspaceJson.write(Map.of("task_instances", instances, "total_entries", instances.size())));
                 return;
             }
@@ -2022,7 +2134,7 @@ class GovernanceAndApprovalsTest
             Instant start = taskOrigin.plusSeconds(offsetSeconds);
             return WorkspaceJson.MAPPER.createObjectNode()
                     .put("dag_id", dagId).put("dag_run_id", runId).put("task_id", taskId).put("map_index", -1)
-                    .put("state", "success").put("try_number", attempt)
+                    .put("state", taskStates.getOrDefault(taskId, "success")).put("try_number", attempt)
                     .put("queued_when", start.minusMillis(500).toString()).put("start_date", start.toString())
                     .put("end_date", start.plusMillis(1250).toString()).put("duration", 1.25)
                     .put("rendered_fields", "SELECT private_sql").put("note", "private_log")

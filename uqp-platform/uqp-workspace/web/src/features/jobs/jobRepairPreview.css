@@ -1,0 +1,68 @@
+.job-repair {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 8px;
+  overflow-wrap: anywhere;
+}
+.job-repair__header,
+.job-repair__choices,
+.job-repair__choices label {
+  display: flex;
+  align-items: center;
+  gap: 6px 10px;
+}
+.job-repair__header,
+.job-repair__choices {
+  flex-wrap: wrap;
+}
+.job-repair__header button {
+  margin-left: auto;
+}
+.job-repair__choices {
+  max-height: 108px;
+  overflow-y: auto;
+}
+.job-repair__choices label {
+  min-width: 0;
+  padding: 4px 6px;
+  border: 1px solid var(--db-border-base);
+  border-radius: var(--db-radius-sm);
+  cursor: pointer;
+}
+.job-repair__choices input {
+  margin: 0;
+  flex: none;
+  accent-color: var(--db-accent-text);
+  cursor: pointer;
+}
+.job-repair__choices label:has(:checked) {
+  border-color: var(--db-accent-border);
+  background: var(--db-accent-surface-subtle);
+}
+.job-repair__impact {
+  margin: 0;
+  padding: 10px;
+  font-size: 12px;
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: 8px 14px;
+  border-radius: var(--db-radius-sm);
+  background: var(--db-surface-subtle);
+}
+.job-repair__impact dt {
+  color: var(--db-text-secondary);
+}
+.job-repair__impact dd {
+  margin: 0;
+  max-height: 90px;
+  overflow-y: auto;
+}
+.job-repair__impact strong {
+  color: var(--db-danger-text);
+}
+@media (max-width: 500px) {
+  .job-repair__impact {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 4px;
+  }
+}

@@ -18,6 +18,7 @@ import { useAppStore } from '../../store/appStore';
 import { jobAccessLost, readRunDetail } from './jobAccess';
 import { ManualJobRun, recordedBusinessDate, type RunnableJob } from './ManualJobRun';
 import { JobRunComparison } from './JobRunComparison';
+import { JobRepairPreview } from './JobRepairPreview';
 import { JobRunTimeline, readJobTimeline, type TimelineSnapshot } from './JobRunTimeline';
 
 function showBusinessDate(run: JobRunItem) {
@@ -367,6 +368,11 @@ function RunBrowser({ tenantId, userAccount, jobFilter }: {
               ]}
             />
             <JobRunTimeline run={selectedRun} snapshot={timeline} onRefresh={() => void openRunDetail(selectedRun)} />
+            <JobRepairPreview key={JSON.stringify(['repair', tenantId, userAccount, selectedRun.id])}
+              run={selectedRun} snapshot={timeline} onAccessLost={() => {
+                void loadAll();
+                toast.warning('作业运行权限已变化，已刷新列表');
+              }} />
             <JobRunComparison key={JSON.stringify([tenantId, userAccount, selectedRun.id])}
               selected={selectedRun} runs={runs} snapshot={timeline} onSelect={openRunDetail}
               onAccessLost={() => {

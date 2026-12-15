@@ -425,13 +425,32 @@ public final class EngineeringStore
                 .mapToMap().findOne().orElseThrow(() -> WorkspaceApiException.notFound("运行记录不存在或不可见"));
     }
 
-    record TimelineBinding(String dagId, String dagRunId, Instant origin, Set<String> taskKeys) {}
+    record TimelineBinding(String dagId, String dagRunId, Instant origin, Set<String> taskKeys,
+            Map<String, List<String>> dependencies) {}
 
     /** Null means no verified per-task timeline. Inaccessible runs still raise the normal 404. */
     TimelineBinding timelineBinding(AuthenticatedUser user, String runId)
     {
+        return runBinding(user, runId, false);
+    }
+
+    TimelineBinding repairBinding(AuthenticatedUser user, String runId)
+    {
+        var binding = runBinding(user, runId, true);
+        if (binding == null) {
+            throw new WorkspaceApiException(409, "JOB_REPAIR_UNAVAILABLE",
+                    "仅支持预览当前发布版本中由 Airflow 确认失败的任务图，请刷新后检查运行和发布状态");
+        }
+        return binding;
+    }
+
+    private TimelineBinding runBinding(AuthenticatedUser user, String runId, boolean repair)
+    {
         return jdbi.inTransaction(TransactionIsolationLevel.REPEATABLE_READ, h -> {
             var run = visibleRun(h, user, runId);
+            if (repair && !canDispatch(run)) {
+                throw WorkspaceApiException.forbidden("JOB_FORBIDDEN", "预览修复影响需具备作业运行权限");
+            }
             String approval = str(run.get("git_release_id"));
             String job = str(run.get("job_id"));
             Instant origin = toInstant(run.get("started_at"));
@@ -440,6 +459,8 @@ public final class EngineeringStore
             JsonNode task = results.get(0);
             String dagRun = task.path("airflowRunId").textValue();
             String state = task.path("airflowState").asText("");
+            if (repair && (!"FAILED".equals(run.get("status")) || !"FAILED".equals(task.path("status").textValue())
+                    || !"failed".equals(state) || !task.has("payloadSha256"))) return null;
             if (!"AIRFLOW3".equals(task.path("scheduler").textValue())
                     || !approval.equals(task.path("approvalId").textValue())
                     || !str(run.get("id")).matches("[a-zA-Z0-9_-]{1,40}")
@@ -471,17 +492,40 @@ public final class EngineeringStore
                     || !snapshot.path("repositoryId").isTextual() || snapshot.path("repositoryId").textValue().isBlank()
                     || !dag.equals(snapshot.path("dagId").textValue())
                     || !dag.equals(task.path("airflowDagId").textValue())) return null;
+            if (repair && !currentRelease(h, user.tenant(), job, approval, sha, snapshot)) return null;
             try {
                 JobGraph graph = JobGraph.parse(snapshot.get("tasks"));
                 if (!graph.explicit()) return null;
+                // Keep the timeline in author order and visit upstream tasks first for impact analysis.
                 var keys = new LinkedHashSet<String>();
                 for (int i = 0; i < graph.order().size(); i++) keys.add(graph.key(i));
-                return new TimelineBinding(dag, dagRun, origin, Collections.unmodifiableSet(keys));
+                var dependencies = new LinkedHashMap<String, List<String>>();
+                for (int i : graph.order()) dependencies.put(graph.key(i), graph.parents(i));
+                return new TimelineBinding(dag, dagRun, origin, Collections.unmodifiableSet(keys),
+                        Collections.unmodifiableMap(dependencies));
             }
             catch (WorkspaceApiException malformed) {
                 return null;
             }
         });
+    }
+
+    // The current draft can diverge from the published DAG. Check only the production binding.
+    private static boolean currentRelease(Handle h, String tenant, String job, String approval, String sha, JsonNode snapshot)
+    {
+        return h.createQuery("""
+                        SELECT EXISTS (
+                            SELECT 1 FROM ws_job j JOIN ws_principal p ON p.tenant=j.tenant AND p.id=j.service_principal_id
+                            WHERE j.tenant=:tenant AND j.id=:job AND j.approved_approval_id=:approval
+                              AND j.approved_payload_sha256=:sha AND COALESCE(j.project_id,'')=:project
+                              AND p.kind='SERVICE_PRINCIPAL' AND p.status='ACTIVE'
+                              AND p.id=:principal AND p.oauth_client_id=:client
+                        )
+                        """).bind("tenant", tenant).bind("job", job).bind("approval", approval).bind("sha", sha)
+                .bind("project", snapshot.path("projectId").asText(""))
+                .bind("principal", snapshot.path("servicePrincipalId").asText(""))
+                .bind("client", snapshot.path("servicePrincipalClientId").asText(""))
+                .mapTo(Boolean.class).one();
     }
 
     JsonNode logTasks(AuthenticatedUser user, String runId)
@@ -779,6 +823,11 @@ public final class EngineeringStore
 
     /* ==================== Row Mappers ==================== */
 
+    private static boolean canDispatch(Map<String, Object> row)
+    {
+        return Boolean.TRUE.equals(row.get("run_allowed")) || Boolean.TRUE.equals(row.get("release_run_allowed"));
+    }
+
     private static Map<String, Object> jobRow(Map<String, Object> r)
     {
         Map<String, Object> m = new LinkedHashMap<>();
@@ -796,7 +845,7 @@ public final class EngineeringStore
         m.put("tags", parseJsonOr(r.get("tags_json"), List.of()));
         m.put("projectId", r.get("project_id"));
         m.put("canEdit", r.get("edit_allowed"));
-        m.put("canRun", Boolean.TRUE.equals(r.get("run_allowed")) || Boolean.TRUE.equals(r.get("release_run_allowed")));
+        m.put("canRun", canDispatch(r));
         m.put("canViewLogs", r.get("log_allowed"));
         m.put("canDelete", r.get("manage_allowed"));
         m.put("canManageAcl", r.get("manage_allowed"));
@@ -838,7 +887,8 @@ public final class EngineeringStore
         m.put("startedAt", toInstant(r.get("started_at")));
         m.put("finishedAt", toInstant(r.get("finished_at")));
         m.put("durationMs", r.get("duration_ms"));
-        m.put("canRun", r.get("run_allowed"));
+        // Published Git runs use the approved snapshot, not the reader's access to current draft queries.
+        m.put("canRun", str(r.get("git_release_id")).isBlank() ? r.get("run_allowed") : canDispatch(r));
         m.put("canViewLogs", r.get("log_allowed"));
         // Historical JSON can contain raw Airflow output, URLs, SQL, table names and exceptions.
         // Even a LOG grant must use the separate, re-authorized and redacted endpoint.

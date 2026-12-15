@@ -278,6 +278,15 @@ public final class GitReleaseService implements AutoCloseable
                 payload.path("dagId").asText(), t.bundle(), payload.path("timezone").asText());
     }
 
+    public List<Map<String, Object>> failedRunTimeline(String dagId, String dagRunId, java.time.Instant origin,
+            java.util.Set<String> taskKeys)
+    {
+        if (!"failed".equals(airflow.getDagRun(dagId, dagRunId).state())) {
+            throw new WorkspaceApiException(409, "JOB_REPAIR_UNAVAILABLE", "远端运行已不处于失败状态，请核对调度器");
+        }
+        return taskTimeline(dagId, dagRunId, origin, taskKeys);
+    }
+
     public List<Map<String, Object>> taskTimeline(String dagId, String dagRunId, java.time.Instant origin,
             java.util.Set<String> taskKeys)
     {
