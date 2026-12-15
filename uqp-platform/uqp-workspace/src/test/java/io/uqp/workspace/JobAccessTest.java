@@ -59,7 +59,7 @@ class JobAccessTest
     private static final String MEMBERS = "/job-projects/retail/members";
     private static final String RUN = "/runs/run-visible";
     private static final String LOGS = RUN + "/airflow-logs";
-    private static final String DAG_RUN = "/api/v1/dags/shared/dagRuns/uqp_run-visible";
+    private static final String DAG_RUN = "/api/v2/dags/shared/dagRuns/uqp_run-visible";
     private static final String PRIVATE = "{\"projectId\":null,\"entries\":[]}";
     private static final String SHARED = """
             {"projectId":null,"entries":[
@@ -146,30 +146,40 @@ class JobAccessTest
                     {"grants":[{"permissionName":"spark","schema":"default","table":"orders","read":["reader"],"write":[]}]}
                     """);
         });
-        upstream.createContext("/api/v1/dags/", ex -> {
+        upstream.createContext("/auth/token", ex -> reply(ex, 201, "{\"access_token\":\"shared-token\"}"));
+        upstream.createContext("/api/v2/dags/", ex -> {
+            if (!"Bearer shared-token".equals(ex.getRequestHeaders().getFirst("Authorization"))) {
+                reply(ex, 401, "{}");
+                return;
+            }
             String path = ex.getRequestURI().getPath();
             airflowCalls.add(path);
-            if (path.matches("/api/v1/dags/shared/dagRuns/uqp_run-[a-f0-9]{12}")) {
+            if (path.matches("/api/v2/dags/shared/dagRuns/uqp_run-[a-f0-9]{12}")) {
                 handoff.add("status");
                 String id = path.substring(path.lastIndexOf('/') + 1);
                 reply(ex, 200, WorkspaceJson.write(Map.of("dag_id", "shared", "dag_run_id", id, "state", "success")));
                 return;
             }
             switch (path) {
-                case "/api/v1/dags/shared" -> reply(ex, 200, "{\"dag_id\":\"shared\",\"is_paused\":false,\"is_active\":true}");
-                case "/api/v1/dags/shared/dagRuns" -> {
+                case "/api/v2/dags/shared" -> reply(ex, 200, """
+                        {"dag_id":"shared","is_paused":false,"is_stale":false,"has_import_errors":false,"scheduling_state":"active"}
+                        """);
+                case "/api/v2/dags/shared/dagRuns" -> {
                     JsonNode body = WorkspaceJson.tryParse(new String(ex.getRequestBody().readAllBytes(), StandardCharsets.UTF_8));
                     handoff.add("submit");
                     submissions.add(body);
-                    reply(ex, 200, WorkspaceJson.write(Map.of("dag_run_id", body.get("dag_run_id"), "state", "queued")));
+                    reply(ex, 200, WorkspaceJson.write(Map.of("dag_id", "shared", "dag_run_id", body.get("dag_run_id"), "state", "queued")));
                 }
                 case DAG_RUN -> reply(ex, 200, """
                         {"dag_id":"shared","dag_run_id":"uqp_run-visible","state":"failed"}
                         """);
                 case DAG_RUN + "/taskInstances" -> reply(ex, 200, """
-                        {"task_instances":[{"task_id":"work","state":"failed","try_number":1}]}
+                        {"task_instances":[{"dag_id":"shared","dag_run_id":"uqp_run-visible","map_index":-1,
+                            "task_id":"work","state":"failed","try_number":1}]}
                         """);
-                case DAG_RUN + "/taskInstances/work/logs/1" -> reply(ex, 200, "live-progress\nAuthorization: Bearer live-secret-token");
+                case DAG_RUN + "/taskInstances/work/logs/1" -> reply(ex, 200, """
+                        {"content":[{"event":"live-progress"},{"event":"Authorization: Bearer live-secret-token"}],"continuation_token":null}
+                        """);
                 default -> reply(ex, 404, "{}");
             }
         });
@@ -181,13 +191,13 @@ class JobAccessTest
         }
         auth = new WorkspaceAuth(new byte[32], null, redis, console, url + "/sso", "uqp-gateway", http, Clock.systemUTC());
         var airflow = test.getTags().contains("direct") ? null :
-                new AirflowClient(new WorkspaceConfig.AirflowConfig(url, "", "", "shared", "https://airflow.invalid"), http);
+                new AirflowClient(new WorkspaceConfig.AirflowConfig(url, "runner", "fixture", "shared", "https://airflow.invalid"), http);
         var workspace = new WorkspaceStore(db);
         var access = new ResourceAclService(db);
         var store = new EngineeringStore(db);
         bridge = new TrinoStatementBridge(url, Set.of(), http, db, 50, 90, temp);
         spark = new SparkEtlClient(WorkspaceConfig.SparkConnectConfig.DISABLED, url + "/authz", redis, http);
-        var service = new EngineeringService(store, workspace, auth, bridge, airflow, spark, null, "");
+        var service = new EngineeringService(store, workspace, auth, bridge, airflow, spark, null);
         var hubStore = new HubStore(db);
         var hub = new HubService(hubStore, workspace, new AnalyticsStore(db), store, new AiStore(db), new MlStore(db), auth, null, console);
         app = WorkspaceApp.createServer(auth, workspace, null, console, null, db, null, "", "",
@@ -797,6 +807,7 @@ class JobAccessTest
         assertEquals("SUCCEEDED", run.path("status").asText(), run::toString);
         assertEquals(List.of("spark", "trino", "submit", "status"), handoff);
         JsonNode submitted = submissions.getFirst();
+        assertTrue(submitted.path("logical_date").isNull());
         JsonNode conf = submitted.path("conf");
         assertEquals("uqp_" + run.path("id").asText(), submitted.path("dag_run_id").asText());
         assertEquals(run.path("id"), conf.path("runId"));

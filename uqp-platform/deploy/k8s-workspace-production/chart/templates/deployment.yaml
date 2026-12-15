@@ -26,9 +26,27 @@
   {{- $sparkTokenSecret = include "uqp-workspace.assertIsolatedSecret" $spark.tokenSecretName -}}
 {{- end -}}
 {{- $airflow := .Values.airflow | default dict -}}
+{{- if omit $airflow "url" "authSecretName" "defaultDagId" "publicUrl" "hostedDags" "runnerSecretName" -}}
+  {{- fail "Unknown airflow setting. Store API credentials and runner digests in Secrets" -}}
+{{- end -}}
+{{- if and (hasKey $airflow "hostedDags") (not (kindIs "bool" $airflow.hostedDags)) -}}
+  {{- fail "airflow.hostedDags must be a boolean" -}}
+{{- end -}}
+{{- range $name := list "url" "publicUrl" -}}
+  {{- $value := get $airflow $name -}}
+  {{- if not (regexMatch `^(|https?://([A-Za-z0-9][A-Za-z0-9.-]*|\[[A-Fa-f0-9:]+\])(:[0-9]{1,5})?(/[^\s?#\\]*)?)$` $value) -}}
+    {{- fail (printf "airflow.%s must be an HTTP(S) base URL without credentials, query or fragment" $name) -}}
+  {{- end -}}
+{{- end -}}
+{{- if regexMatch "/(api/v[12]|auth/token)/*$" (get $airflow "url") -}}
+  {{- fail "airflow.url must omit API and token endpoint suffixes" -}}
+{{- end -}}
+{{- if and (hasKey $airflow "defaultDagId") (or (not (regexMatch "^[A-Za-z0-9_.-]{1,250}$" $airflow.defaultDagId)) (has $airflow.defaultDagId (list "." ".."))) -}}
+  {{- fail "Invalid airflow.defaultDagId" -}}
+{{- end -}}
 {{- $airflowAuthSecret := "" -}}
-{{- if $airflow.authSecretName -}}
-  {{- $airflowAuthSecret = include "uqp-workspace.assertIsolatedSecret" $airflow.authSecretName -}}
+{{- if or $airflow.url $airflow.authSecretName -}}
+  {{- $airflowAuthSecret = include "uqp-workspace.airflowSecret" (required "airflow.url requires airflow.authSecretName" $airflow.authSecretName) -}}
 {{- end -}}
 {{- $jupyter := .Values.jupyter | default dict -}}
 {{- $jupyterTokenSecret := "" -}}
@@ -54,6 +72,7 @@
 {{- end -}}
 {{- $gitRelease := .Values.gitRelease | default dict -}}
 {{- $gitReleaseSecret := "" -}}
+{{- $runnerSecret := "" -}}
 {{- if omit $gitRelease "enabled" "secretName" "runnerCallbacks" -}}
   {{- fail "gitRelease accepts only enabled, secretName and runnerCallbacks. Use the dedicated Secret for credentials" -}}
 {{- end -}}
@@ -63,14 +82,21 @@
 {{- if and $gitRelease.runnerCallbacks (not (eq $gitRelease.enabled true)) -}}
   {{- fail "gitRelease.runnerCallbacks requires gitRelease.enabled" -}}
 {{- end -}}
-{{- if eq $gitRelease.enabled true -}}
+{{- if $airflow.hostedDags -}}
+  {{- if $gitRelease.enabled -}}{{ fail "airflow.hostedDags and gitRelease.enabled are mutually exclusive" }}{{- end -}}
+  {{- if not $airflow.url -}}{{ fail "airflow.hostedDags requires airflow.url" }}{{- end -}}
+  {{- $runnerSecret = include "uqp-workspace.airflowSecret" (required "airflow.hostedDags requires airflow.runnerSecretName" $airflow.runnerSecretName) -}}
+{{- else if eq $gitRelease.enabled true -}}
   {{- $gitReleaseSecret = include "uqp-workspace.assertIsolatedSecret" (required "gitRelease.enabled requires gitRelease.secretName" ($gitRelease.secretName | default "" | trim)) -}}
+  {{- if $gitRelease.runnerCallbacks -}}{{ $runnerSecret = $gitReleaseSecret }}{{- end -}}
+{{- end -}}
+{{- if or $gitReleaseSecret $runnerSecret -}}
   {{- $otherSecrets := list $dbSecret $redisSecret $tlsSecret $sessionSecret $consoleTokenSecret $tokenCryptoSecret $sparkTokenSecret $airflowAuthSecret $jupyterTokenSecret $oidcSecret $spillS3Secret $oaSecret -}}
   {{- range (.Values.ingress | default dict).tls -}}
     {{- $otherSecrets = append $otherSecrets .secretName -}}
   {{- end -}}
-  {{- if has $gitReleaseSecret (concat $otherSecrets (.Values.imagePullSecrets | default list)) -}}
-    {{- fail "gitRelease.secretName must reference a dedicated Secret not used elsewhere in this chart" -}}
+  {{- if has (coalesce $gitReleaseSecret $runnerSecret) (concat $otherSecrets (.Values.imagePullSecrets | default list)) -}}
+    {{- fail "The Git release or hosted runner must reference a dedicated Secret not used elsewhere in this chart" -}}
   {{- end -}}
 {{- end -}}
 {{- $authz := .Values.authz | default dict -}}
@@ -314,7 +340,6 @@ spec:
             - name: UQP_AIRFLOW_PUBLIC_URL
               value: {{ $airflow.publicUrl | quote }}
             {{- end }}
-            {{- if $airflowAuthSecret }}
             - name: UQP_AIRFLOW_USER
               valueFrom:
                 secretKeyRef:
@@ -325,6 +350,9 @@ spec:
                 secretKeyRef:
                   name: {{ $airflowAuthSecret | quote }}
                   key: api-password
+            {{- if $airflow.hostedDags }}
+            - name: UQP_AIRFLOW_HOSTED_DAGS
+              value: "true"
             {{- end }}
             {{- end }}
             {{- if $gitReleaseSecret }}
@@ -338,13 +366,13 @@ spec:
                 secretKeyRef:
                   name: {{ $gitReleaseSecret | quote }}
                   key: airflow-token
-            {{- if $gitRelease.runnerCallbacks }}
+            {{- end }}
+            {{- if $runnerSecret }}
             - name: UQP_ETL_RUNNER_CREDENTIALS
               valueFrom:
                 secretKeyRef:
-                  name: {{ $gitReleaseSecret | quote }}
+                  name: {{ $runnerSecret | quote }}
                   key: runner-credentials
-            {{- end }}
             {{- end }}
             {{- if $jupyter.url }}
             - name: UQP_JUPYTER_MODE

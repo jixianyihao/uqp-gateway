@@ -36,7 +36,7 @@
 
 - `GET /ws/api/v1/runs/{runId}/timeline` 只接受运行 ID。调用前后各查一次作业查看权限与发布绑定，不在访问外部服务期间占用数据库连接。不可见时返回 404。不支持分节点核验的运行返回空数组。调度器不可用时显示读取失败。
 - 以运行原有的租户、作业和 Git 审批编号定位已执行的审批，核对原文摘要、DAG ID、运行 ID 和快照中的显式图。已发布任务仍归租户，既不读取最新草稿替代原图，也不重新验证发布人的个人表权限。节点详情不能用于读 SQL、错误正文、主机名、操作参数或日志。日志沿用独立授权。
-- 按 [Airflow 3.0.6 的任务实例接口](https://github.com/apache/airflow/blob/3.0.6/airflow-core/src/airflow/api_fastapi/core_api/openapi/v2-rest-api-generated.yaml#L5181) 分页，只返回已发布、未做动态映射的 `node_<taskKey>` 节点。校验实例所属 DAG 和调度运行，拒绝同键重复和不一致的分页。返回键、状态及可核实的开始偏移、排队时间、耗时和尝试次数。时间单位均为毫秒。工作台与调度器时钟若有偏差，负的相对时间不会展示。
+- 按 [Airflow 3.4.1 任务实例接口](https://airflow.apache.org/docs/apache-airflow/3.4.1/stable-rest-api-ref.html) 分页，只返回已发布、未做动态映射的 `node_<taskKey>` 节点。校验实例所属 DAG 和调度运行，拒绝同键重复和不一致的分页。返回键、状态及可核实的开始偏移、排队时间、耗时和尝试次数。时间单位均为毫秒。工作台与调度器时钟若有偏差，负的相对时间不会展示。
 - 时间线沿用 `ws_job_run.task_results_json`。新直连摘要可选 `offsetMs`，新 Git 手工运行同步记录既有的 `payloadSha256`。不回填历史记录，不缓存远端任务实例。局部重跑关联保存在 `ws_job_repair`。
 
 ## 回归入口

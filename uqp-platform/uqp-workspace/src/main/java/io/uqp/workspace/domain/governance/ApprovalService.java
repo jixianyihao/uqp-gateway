@@ -505,6 +505,7 @@ public final class ApprovalService
                     return gitReleases.submit(user, clientIp, reqPid, title.isBlank() ? "作业 " + str(job.get("name")) : title,
                             reason, job, sp, checked, payloadNode);
                 }
+                preflight.requireHostedTarget(job, str(sp.get("oauthClientId")), checked);
                 canonicalPayload.putAll(EtlRelease.snapshot(job, sp, preflight.releaseDagId(), checked));
                 sha256 = ApprovalStore.sha256Hex(ApprovalStore.canonicalJson(canonicalPayload));
                 riskLevel = "HIGH";
@@ -770,7 +771,8 @@ public final class ApprovalService
         String spId = payload.path("servicePrincipalId").asText("");
         Map<String, Object> sp = principalStore.requireActiveServicePrincipal(user.tenant(), spId);
         Map<String, Object> job = engineeringStore.requirePublishableJob(user, jobId);
-        EtlRelease.verify(approvalId, sha256, payload, job, sp, preflight.releaseDagId());
+        var release = EtlRelease.verify(approvalId, sha256, payload, job, sp, preflight.releaseDagId());
+        preflight.requireHostedTarget(job, release.clientId(), release.tasks());
         engineeringStore.markJobApproved(user, jobId, approvalId, sha256, spId, payload.path("definitionSha256").asText());
         return Map.of(
                 "jobId", jobId,

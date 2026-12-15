@@ -37,14 +37,16 @@ class AirflowGovernanceTest
 {
     private static final String DAGS = "/ws/api/v1/airflow/dags";
     private static final String PAUSE = DAGS + "/shared/pause";
-    private static final String DAG = "/api/v1/dags/shared";
-    private static final String ACTIVE = "{\"dag_id\":\"shared\",\"is_active\":true,\"is_paused\":false}";
+    private static final String DAG = "/api/v2/dags/shared";
+    private static final String ACTIVE = """
+            {"dag_id":"shared","is_stale":false,"has_import_errors":false,"is_paused":false,"scheduling_state":"active"}
+            """;
     private final HttpClient http = HttpClient.newHttpClient();
     private final List<String> calls = new CopyOnWriteArrayList<>();
     private final List<JsonNode> patches = new CopyOnWriteArrayList<>();
     private volatile boolean platformAdmin;
     private volatile String dag = ACTIVE;
-    private volatile String receipt = "{\"dag_run_id\":\"r1\",\"state\":\"queued\"}";
+    private volatile String receipt = "{\"dag_id\":\"shared\",\"dag_run_id\":\"r1\",\"state\":\"queued\"}";
     private volatile int readStatus = 200;
     private volatile boolean confirmPatch = true;
     private HttpServer upstream;
@@ -65,7 +67,12 @@ class AirflowGovernanceTest
                     "adminTenants", user.equals("lead") ? List.of("sales") : List.of(),
                     "platformAdmin", platformAdmin)));
         });
-        upstream.createContext("/api/v1/dags", ex -> {
+        upstream.createContext("/auth/token", ex -> reply(ex, 201, "{\"access_token\":\"shared-token\"}"));
+        upstream.createContext("/api/v2/dags", ex -> {
+            if (!"Bearer shared-token".equals(ex.getRequestHeaders().getFirst("Authorization"))) {
+                reply(ex, 401, "{}");
+                return;
+            }
             String path = ex.getRequestURI().toString();
             calls.add(ex.getRequestMethod() + " " + path);
             if ("PATCH".equals(ex.getRequestMethod())) {
@@ -86,8 +93,8 @@ class AirflowGovernanceTest
         String url = "http://127.0.0.1:" + upstream.getAddress().getPort();
         var console = new ConsoleInternalClient(url, Files.writeString(temp.resolve("token"), "fixture"), http);
         auth = new WorkspaceAuth(new byte[32], null, null, console, url, "", http, Clock.systemUTC());
-        airflow = new AirflowClient(new WorkspaceConfig.AirflowConfig(url, "", "", "shared", ""), http);
-        service = new EngineeringService(null, null, auth, null, airflow, null, null, "");
+        airflow = new AirflowClient(new WorkspaceConfig.AirflowConfig(url, "runner", "fixture", "shared", ""), http);
+        service = new EngineeringService(null, null, auth, null, airflow, null, null);
         app = WorkspaceApp.createServer(auth, null, null, console, null, null, null, "", "",
                 List.of(new EngineeringRoutes(auth, null, service)::register), null).start("127.0.0.1", 0);
         cookie = session("alice");
@@ -149,12 +156,15 @@ class AirflowGovernanceTest
         assertThrows(WorkspaceApiException.class, () -> airflow.triggerDagRun("foreign", "r1", Map.of()));
         assertTrue(calls.isEmpty());
         for (String details : List.of(
-                "{\"dag_id\":\"shared\",\"is_active\":true,\"is_paused\":true}",
-                "{\"dag_id\":\"shared\",\"is_active\":false,\"is_paused\":false}",
-                "{\"dag_id\":\"shared\",\"is_active\":true}",
-                "{\"dag_id\":\"shared\",\"is_paused\":false}",
-                "{\"dag_id\":\"other\",\"is_active\":true,\"is_paused\":false}",
-                "{\"dag_id\":\"shared\",\"is_active\":true,\"is_paused\":\"false\"}", "bad-json")) {
+                ACTIVE.replace("\"is_paused\":false", "\"is_paused\":true"),
+                ACTIVE.replace("\"active\"", "\"draining\""),
+                ACTIVE.replace("\"is_stale\":false", "\"is_stale\":true"),
+                ACTIVE.replace("\"has_import_errors\":false", "\"has_import_errors\":true"),
+                ACTIVE.replace("\"is_paused\":false,", ""),
+                ACTIVE.replace("\"is_stale\":false,", ""),
+                ACTIVE.replace("\"has_import_errors\":false,", ""),
+                ACTIVE.replace("\"shared\"", "\"other\""),
+                ACTIVE.replace("\"is_paused\":false", "\"is_paused\":\"false\""), "bad-json")) {
             dag = details;
             assertNoSubmission();
         }

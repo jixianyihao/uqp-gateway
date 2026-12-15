@@ -15,6 +15,14 @@
 {{- . -}}
 {{- end -}}
 
+{{/* Keep the Airflow Secret checks when schema validation is disabled. */}}
+{{- define "uqp-workspace.airflowSecret" -}}
+{{- if or (gt (len .) 253) (not (regexMatch `^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$` .)) -}}
+  {{- fail "Invalid Airflow Secret name" -}}
+{{- end -}}
+{{- include "uqp-workspace.assertIsolatedSecret" . -}}
+{{- end -}}
+
 {{/* Validate release namespace matches values.namespace when set. */}}
 {{- define "uqp-workspace.validateNamespace" -}}
 {{- if or (gt (len .Release.Namespace) 63) (not (regexMatch "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$" .Release.Namespace)) -}}

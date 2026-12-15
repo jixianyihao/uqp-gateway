@@ -7,6 +7,7 @@ import io.uqp.workspace.WorkspaceJson;
 import io.uqp.workspace.api.SavedQueryParameters;
 import io.uqp.workspace.auth.WorkspaceAuth;
 import io.uqp.workspace.auth.WorkspaceAuth.AuthenticatedUser;
+import io.uqp.workspace.domain.governance.GitDagFile;
 import io.uqp.workspace.gateway.TrinoStatementBridge;
 import io.uqp.workspace.store.WorkspaceStore;
 import io.uqp.workspace.support.RouteSupport;
@@ -29,17 +30,25 @@ public final class JobTaskPreflight
     private final TrinoStatementBridge bridge;
     private final AirflowClient airflow;
     private final SparkEtlClient sparkEtl;
-    private final String demoCallbackUrl;
+    private final RunnerCredentials hosted;
+    private final boolean localTrinoOnly;
     private final EngineeringStore engineeringStore;
 
     public JobTaskPreflight(WorkspaceStore workspaceStore, WorkspaceAuth auth, TrinoStatementBridge bridge,
-            AirflowClient airflow, SparkEtlClient sparkEtl, String demoCallbackUrl)
+            AirflowClient airflow, SparkEtlClient sparkEtl)
     {
-        this(workspaceStore, auth, bridge, airflow, sparkEtl, demoCallbackUrl, null);
+        this(workspaceStore, auth, bridge, airflow, sparkEtl, null);
     }
 
     public JobTaskPreflight(WorkspaceStore workspaceStore, WorkspaceAuth auth, TrinoStatementBridge bridge,
-            AirflowClient airflow, SparkEtlClient sparkEtl, String demoCallbackUrl, EngineeringStore engineeringStore)
+            AirflowClient airflow, SparkEtlClient sparkEtl, EngineeringStore engineeringStore)
+    {
+        this(workspaceStore, auth, bridge, airflow, sparkEtl, engineeringStore, null, false);
+    }
+
+    public JobTaskPreflight(WorkspaceStore workspaceStore, WorkspaceAuth auth, TrinoStatementBridge bridge,
+            AirflowClient airflow, SparkEtlClient sparkEtl, EngineeringStore engineeringStore,
+            RunnerCredentials hosted, boolean localTrinoOnly)
     {
         this.engineeringStore = engineeringStore;
         this.workspaceStore = workspaceStore;
@@ -47,18 +56,38 @@ public final class JobTaskPreflight
         this.bridge = bridge;
         this.airflow = airflow;
         this.sparkEtl = sparkEtl;
-        this.demoCallbackUrl = demoCallbackUrl == null ? "" : demoCallbackUrl.strip().replaceAll("/+$", "");
+        this.hosted = hosted;
+        this.localTrinoOnly = localTrinoOnly;
     }
 
-    String demoCallbackUrl()
+    public boolean hostedDags()
     {
-        return demoCallbackUrl;
+        return hosted != null;
     }
 
-    /** Local callbacks and direct execution cannot be promoted to an enterprise release. */
+    /** Validate scheduler capabilities without asking for any personal grant at runtime. */
+    public void requireHostedTarget(Map<String, Object> job, String client, List<Map<String, Object>> tasks)
+    {
+        if (!hostedDags()) return;
+        if (releaseDagId().isBlank() || !hosted.configured(str(job.get("tenantId")), client)) {
+            throw new WorkspaceApiException(503, "HOSTED_RUNNER_NOT_CONFIGURED", "当前租户的服务主体尚未绑定 Airflow 执行器");
+        }
+        GitDagFile.validateSchedule(str(job.get("scheduleCron")), str(job.get("timezone")));
+        if (localTrinoOnly && tasks.stream().anyMatch(t -> !"TRINO".equals(t.get("engine")) || t.containsKey("quality"))) {
+            throw WorkspaceApiException.badRequest("LOCAL_AIRFLOW_UNSUPPORTED_TASK",
+                    "当前本地 Airflow 执行器支持 Trino SQL。Spark 和质量回调任务需配置企业执行器");
+        }
+    }
+
+    boolean localTrinoOnly()
+    {
+        return localTrinoOnly;
+    }
+
+    /** Direct execution has no Airflow release binding. */
     public String releaseDagId()
     {
-        return airflow != null && airflow.isEnabled() && demoCallbackUrl.isBlank() ? airflow.defaultDagId() : "";
+        return airflow != null && airflow.isEnabled() ? airflow.defaultDagId() : "";
     }
 
     public record CheckedTasks(List<Map<String, Object>> tasks, @JsonIgnore String ssoToken)

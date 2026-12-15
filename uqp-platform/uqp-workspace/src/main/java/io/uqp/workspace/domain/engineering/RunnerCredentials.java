@@ -15,13 +15,13 @@ import java.util.LinkedHashMap;
 import java.util.Map;
 
 /** Service-to-service only. The request can narrow a credential to its own scope, never choose another. */
-final class RunnerCredentials
+public final class RunnerCredentials
 {
     private static final int BODY_LIMIT = 8192;
-    private record Principal(String tenant, String client) {}
+    record Principal(String tenant, String client) {}
     private final Map<Principal, String> digests = new LinkedHashMap<>();
 
-    RunnerCredentials(String config)
+    public RunnerCredentials(String config)
     {
         if (config == null || config.isBlank()) return;
         var rows = decode(config);
@@ -40,6 +40,11 @@ final class RunnerCredentials
     boolean configured(String tenant, String client)
     {
         return digests.containsKey(new Principal(tenant, client));
+    }
+
+    java.util.Set<Principal> principals()
+    {
+        return java.util.Set.copyOf(digests.keySet());
     }
 
     private static IllegalArgumentException invalidConfig()

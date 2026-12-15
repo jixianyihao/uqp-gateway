@@ -15,14 +15,17 @@ usage() {
     网关镜像带 Prometheus JMX 代理（9404 端口，配置见 docker/gateway-jmx-exporter.yaml）。
   - 默认跑单元测试；网关只跑平台自己的测试（uqp-gateway-plugin 和扩展点契约测试）。
   - bd-cli 把平台内部 CA（.generated/ca.crt，公开的证书）打进 jar 作为内置信任；缺少时先生成。
-  - 成功后把每个镜像的标签写进 deploy/k8s-local/.generated/image-tags.json。
+  - 五个业务镜像的标签写进 deploy/k8s-local/.generated/image-tags.json。
+  - Airflow 固定为 3.4.1（Python 3.12、Linux x86_64），使用官方 slim 镜像构建，不推送。
+    默认下载两份锁定的 PostgreSQL 驱动。可设置 UQP_AIRFLOW_WHEEL_DIR 使用已下载的 wheel。
 
 选项:
   --only <list>        只构建指定组件（逗号分隔，可重复），可选:
                        gateway, console, workspace, meter, client, jupyter, airflow
                        （默认构建前 5 个业务镜像；jupyter/airflow 按需显式指定）
   --skip-tests         跳过单元测试
-  --tag <tag>          镜像标签（默认当前时间 yyyyMMdd-HHmmss）
+  --tag <tag>          业务镜像标签（默认当前时间 yyyyMMdd-HHmmss）
+  --check-airflow      单独核对本地 Airflow 镜像版本，成功时输出完整镜像名
   --builder <image>    Maven 构建镜像（默认 uqp-maven-builder:25）
   --m2-volume <volume> Maven 依赖缓存 Docker 卷（默认 uqp-m2-cache）
   -h, --help           显示此帮助信息
@@ -30,6 +33,7 @@ usage() {
 示例:
   ./build.sh
   ./build.sh --only gateway,workspace --skip-tests
+  ./build.sh --only airflow
 EOF
 }
 
@@ -91,6 +95,51 @@ component_image() {
   esac
 }
 
+readonly AIRFLOW_LOCAL_IMAGE='localhost:30500/uqp-airflow:3.4.1'
+
+# Inspect installed distributions, not the tag. Never pull an image during deployment.
+check_airflow_image() {
+  local image="$1" installed
+  installed="$(docker run --rm --pull=never --network=none --entrypoint python "$image" -c '
+from importlib.metadata import version
+import asyncpg, psycopg2
+import sys
+print(version("apache-airflow"), version("apache-airflow-core"), "%d.%d" % sys.version_info[:2],
+      version("asyncpg"), version("psycopg2-binary"))
+')" || die "无法验证本机镜像 $image，请先运行 ./build.sh --only airflow"
+  [[ "$installed" == "3.4.1 3.4.1 3.12 0.32.0 2.9.13" ]] ||
+    die "镜像 $image 需要 Airflow 和 Core 3.4.1、Python 3.12、asyncpg 0.32.0、psycopg2-binary 2.9.13，检测到 $installed"
+}
+
+build_airflow_image() {
+  local wheel_dir="${UQP_AIRFLOW_WHEEL_DIR:-}" wheel image
+  local -a inputs=(-C "$DOCKER_DIR" Dockerfile.airflow airflow-postgres.txt)
+  local -a options=(--platform=linux/amd64 -f Dockerfile.airflow)
+  [[ -z "${UQP_AIRFLOW_BASE_IMAGE:-}" ]] ||
+    die "Airflow 3.4.1 已锁定官方 slim 基础镜像，请移除 UQP_AIRFLOW_BASE_IMAGE 覆盖"
+  if [[ -n "$wheel_dir" ]]; then
+    wheel_dir="$(cd "$wheel_dir" && pwd)" || die "找不到 Airflow 驱动目录"
+    inputs+=(-C "$wheel_dir")
+    for wheel in asyncpg-0.32.0-cp312-cp312-manylinux_2_28_x86_64.whl \
+        psycopg2_binary-2.9.13-cp312-cp312-manylinux2014_x86_64.manylinux_2_17_x86_64.whl; do
+      [[ -s "$wheel_dir/$wheel" && ! -L "$wheel_dir/$wheel" ]] || die "缺少本地驱动文件 $wheel"
+      inputs+=("$wheel")
+    done
+    options+=(--build-arg OFFLINE_WHEELS=1 --network=none)
+  fi
+  # No mutable local tag until the built image itself passes the deployment probe.
+  image="$(tar -cf - "${inputs[@]}" | docker build -q "${options[@]}" -)"
+  check_airflow_image "$image"
+  docker tag "$image" "$AIRFLOW_LOCAL_IMAGE"
+}
+
+if [[ "${1:-}" == "--check-airflow" ]]; then
+  (($# == 1)) || die "--check-airflow 不接受其他选项" 2
+  check_airflow_image "$AIRFLOW_LOCAL_IMAGE"
+  printf '%s\n' "$AIRFLOW_LOCAL_IMAGE"
+  exit 0
+fi
+
 component_dockerfile() {
   case "$1" in
     gateway) printf 'Dockerfile.gateway' ;;
@@ -99,7 +148,7 @@ component_dockerfile() {
     meter) printf 'Dockerfile.meter' ;;
     client) printf 'Dockerfile.client' ;;
     jupyter) printf 'Dockerfile.jupyter' ;;
-    airflow) printf '' ;;
+    airflow) printf 'Dockerfile.airflow' ;;
     *) return 1 ;;
   esac
 }
@@ -337,13 +386,8 @@ for name in "${ONLY[@]}"; do
     continue
   fi
   if [[ "$name" == "airflow" ]]; then
-    ref="localhost:30500/uqp-airflow:2.10.5"
-    base_airflow="${UQP_AIRFLOW_BASE_IMAGE:-apache/airflow:2.10.5-python3.12}"
-    write_step "准备镜像 $ref（基于 $base_airflow）"
-    if ! docker image inspect "$base_airflow" >/dev/null 2>&1; then
-      docker pull "$base_airflow"
-    fi
-    docker tag "$base_airflow" "$ref"
+    write_step "构建 $AIRFLOW_LOCAL_IMAGE（Airflow 3.4.1 slim + PostgreSQL 驱动）"
+    build_airflow_image
     continue
   fi
   image="$(component_image "$name")"
@@ -378,4 +422,4 @@ tag_file.write_text(json.dumps(tags, indent=2) + "\n", encoding="utf-8")
 PY
 fi
 
-write_step "完成。镜像标签已记入 $TAG_FILE，下一步运行 ./deploy.sh"
+write_step "镜像准备完成，下一步运行 ./deploy.sh"

@@ -160,14 +160,22 @@ def test_kafka_audit_topics_are_explicit():
     assert size >= 5 * 1024 * 1024
 
 
-def test_setup_job_can_take_over_a_rotated_root_password_and_requires_airflow_secret():
+def test_setup_job_can_take_over_a_rotated_root_password():
     job = container(one("infra/08-postgres-setup.yaml", "Job", "uqp-postgres-setup"))
     ref = env(job)["POSTGRES_PREVIOUS_SUPERUSER_PASSWORD"]["valueFrom"]["secretKeyRef"]
     assert ref == {"name": "uqp-postgres-secret", "key": "previous-superuser-password", "optional": True}
-    airflow_ref = env(job)["AIRFLOW_DB_PASSWORD"]["valueFrom"]["secretKeyRef"]
-    assert airflow_ref == {"name": "uqp-airflow-secret", "key": "db-password"}
     script = one("infra/08-postgres-setup.yaml", "ConfigMap", "uqp-postgres-setup")["data"]["setup.sh"]
     assert "ALTER ROLE postgres WITH PASSWORD '${POSTGRES_SUPERUSER_PASSWORD}';" in script
+
+
+def test_platform_postgres_setup_leaves_legacy_airflow_database_and_role_untouched():
+    path = "infra/08-postgres-setup.yaml"
+    # No credentials in the Job, no creation, ownership, grants or cleanup in its SQL.
+    assert "airflow" not in json.dumps(load(path)).lower()
+    script = one(path, "ConfigMap", "uqp-postgres-setup")["data"]["setup.sh"]
+    assert not re.search(r"\bDROP\s+(ROLE|DATABASE)\b", script, re.I)
+    for name in ("uqp_gateway", "trino_rg", "uqp_workspace"):
+        assert f"REVOKE ALL ON DATABASE {name} FROM PUBLIC;" in script
 
 
 # name, memory, max queued, max running, policy, weight ('' for the root), environment
@@ -234,7 +242,7 @@ def test_console_has_its_own_account_on_trino_rg():
     assert f"GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO {user};" in script
     assert f"GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO {user};" in script
     assert "GRANT ALL PRIVILEGES ON DATABASE uqp_gateway TO uqp_admin;" in script
-    assert "REVOKE ALL ON DATABASE trino_rg FROM uqp_admin, uqp_workspace_app, uqp_airflow_app;" in script
+    assert "REVOKE ALL ON DATABASE trino_rg FROM uqp_admin, uqp_workspace_app;" in script
 
 
 def test_workspace_isolates_db_secrets_and_internal_token_scope():
@@ -255,9 +263,59 @@ def test_workspace_isolates_db_secrets_and_internal_token_scope():
     assert token_mount["subPath"] == "workspace"
 
 
-def test_airflow_and_jupyter_security_hardening():
-    airflow_cm = one("infra/11-airflow.yaml", "ConfigMap", "uqp-airflow-dags")["data"]["uqp_workspace_runner.py"]
-    assert "_create_unverified_context" not in airflow_cm
+def test_airflow3_uses_a_private_metadata_database_and_matches_workspace():
+    path = "infra/11-airflow.yaml"
+    app = one(path, "Deployment", "uqp-airflow3")
+    service = one(path, "Service", "uqp-airflow3")
+    pod = app["spec"]["template"]
+    assert app["spec"]["strategy"]["type"] == "Recreate"
+    assert service["spec"]["selector"] == pod["metadata"]["labels"] == {"app": "uqp-airflow3"}
+    assert [p["port"] for p in service["spec"]["ports"]] == [8080]
+    containers = {c["name"]: c for c in pod["spec"]["containers"]}
+    db, runner = containers["postgres"], containers["airflow"]
+    assert "listen_addresses=127.0.0.1" in db["args"]
+    assert "@127.0.0.1:5432/airflow" in env(runner)["AIRFLOW__DATABASE__SQL_ALCHEMY_CONN"]["value"]
+    assert secret_ref(env(db)["POSTGRES_PASSWORD"]) == secret_ref(env(runner)["AIRFLOW_DB_PASSWORD"])
+    assert runner["image"] == "localhost:30500/uqp-airflow:3.4.1"
+    assert runner["readinessProbe"]["httpGet"]["path"] == "/api/v2/monitor/health"
+    startup = " ".join(runner["args"])
+    for component in ("airflow api-server", "airflow scheduler", "airflow dag-processor", "sync_releases.py"):
+        assert component in startup
+    assert "airflow webserver" not in startup
+    workspace = env(container(one("apps/09-workspace.yaml", "Deployment", "uqp-workspace")))
+    assert workspace["UQP_AIRFLOW_URL"]["value"] == "http://uqp-airflow3.uqp.svc.cluster.local:8080"
+    assert workspace["UQP_AIRFLOW_DEFAULT_DAG_ID"]["value"] == "uqp_workspace_runner"
+    assert workspace["UQP_AIRFLOW_HOSTED_DAGS"]["value"] == "true"
+    assert workspace["UQP_AIRFLOW_LOCAL_TRINO_ONLY"]["value"] == "true"
+    assert secret_ref(workspace["UQP_ETL_RUNNER_CREDENTIALS"]) == ("uqp-airflow3-hosted", "credentials")
+
+
+def test_airflow3_runner_uses_separate_read_only_bindings_and_verified_tls():
+    pod = one("infra/11-airflow.yaml", "Deployment", "uqp-airflow3")["spec"]["template"]["spec"]
+    assert pod["automountServiceAccountToken"] is False
+    containers = {c["name"]: c for c in pod["containers"]}
+    volumes = {v["name"]: v for v in pod["volumes"]}
+    assert volumes["code"]["configMap"]["name"] == "uqp-airflow3-code"
+    assert volumes["runner"]["secret"]["secretName"] == "uqp-airflow3-local-runner"
+    callback = volumes["hosted"]["secret"]
+    assert callback["secretName"] == "uqp-airflow3-hosted"
+    assert callback["items"] == [{"key": "token", "path": "token"}]
+    assert volumes["runtime"]["emptyDir"]["medium"] == "Memory"
+    assert volumes["state"]["persistentVolumeClaim"]["claimName"] == "uqp-airflow3-data"
+    runner = containers["airflow"]
+    mounts = {m["name"]: m for m in runner["volumeMounts"]}
+    for name, mount in (("code", "/opt/uqp"), ("ca-bundle", "/etc/uqp/ca"),
+                        ("runner", "/etc/uqp/runner"), ("hosted", "/etc/uqp/hosted")):
+        assert mounts[name]["mountPath"] == mount and mounts[name]["readOnly"]
+    assert not {"runner", "hosted"} & {m["name"] for m in containers["postgres"]["volumeMounts"]}
+    assert env(runner)["UQP_CA_CERT_FILE"]["value"] == "/etc/uqp/ca/ca.crt"
+    for name in ("execute.py", "sync_releases.py"):
+        code = (K8S / "airflow3" / name).read_text(encoding="utf-8")
+        assert "_create_unverified_context" not in code
+        assert "ssl.create_default_context" in code
+
+
+def test_jupyter_security_hardening():
     jp = one("infra/12-jupyter.yaml", "Deployment", "uqp-jupyter")
     jc = container(jp)
     assert jc["imagePullPolicy"] == "IfNotPresent"

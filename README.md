@@ -18,7 +18,7 @@ UQP 面向企业内部团队提供**自助分析、数据开发与统一治理**
 | --- | --- |
 | **交互式 SQL 分析** | `uqp-gateway` 将 Trino SQL 路由至 Trino 集群，按租户与资源组控制并发和 1d/7d 用量（外部数据库统一挂载为 Trino Catalog）。 |
 | **交互式数据开发** | Workspace 直连 Spark Connect 与 JupyterLab，与分析网关共用同一字节码 [TableAuthorizer](uqp-platform/uqp-authorization/src/main/java/io/uqp/authorization/TableAuthorizer.java) 校验表级读写权限。 |
-| **批量作业调度** | Workspace 将通过预检的作业交由企业共享 Airflow，调度企业已有的 Kubernetes 原生 Spark 算力。 |
+| **批量作业调度** | [Airflow 3.4.1 托管 DAG 与调度](docs/architecture/airflow-hosting.md)。Workspace 提审、查看运行和受控日志。发布后由租户服务主体执行，企业可对接已有 Kubernetes 原生 Spark。 |
 
 生产通过**分析核心**（[Chart #1](uqp-platform/deploy/k8s-production/chart)）与 **Workspace 工作台**（[Chart #2](uqp-platform/deploy/k8s-workspace-production/chart)）两套独立 Helm Chart 与独立数据库隔离发布；新增业务线在现有部署中配置租户、成员与配额即可。
 

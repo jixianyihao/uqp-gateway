@@ -269,6 +269,10 @@ class WorkspaceProductionHelmTest(unittest.TestCase):
         self.assertEqual(env["UQP_TLS_ENABLED"]["value"], "true")
         self.assertEqual(env["UQP_WORKSPACE_PORT"]["value"], "8443")
         self.assertEqual(env["UQP_AIRFLOW_URL"]["value"], "https://airflow.uqp-etl.svc:8080")
+        for variable, key in (("UQP_AIRFLOW_USER", "api-user"), ("UQP_AIRFLOW_PASSWORD", "api-password")):
+            self.assertEqual(env[variable]["valueFrom"]["secretKeyRef"], {"name": "ws-airflow-auth", "key": key})
+        self.assertNotIn("UQP_AIRFLOW_HOSTED_DAGS", env)
+        self.assertNotIn("UQP_ETL_RUNNER_CREDENTIALS", env)
         self.assertNotIn("UQP_AIRFLOW_DEMO_CALLBACK_URL", env)
         self.assertEqual(env["UQP_JUPYTER_MODE"]["value"], "hub")
         self.assertEqual(env["UQP_JUPYTER_URL"]["value"], "https://jupyterhub.uqp-ws.svc:8888")
@@ -295,15 +299,72 @@ class WorkspaceProductionHelmTest(unittest.TestCase):
         bad_oidc["sso"]["oidc"] = {"enabled": True, "issuerUrl": "https://idp.corp.local"}
         self.helm("template", "uqp-workspace", CHART, "--namespace", "uqp-workspace", "-f", self.write_values(bad_oidc), ok=False)
 
+    def test_hosted_airflow_only_adds_opt_in_and_a_scoped_digest_ref(self):
+        vals = base_values()
+        airflow = vals["airflow"] = {
+            "url": "https://airflow.corp.local:8080/platform",
+            "authSecretName": "ws-airflow-auth",
+            "runnerSecretName": "ws-hosted-runner",
+        }
+        baseline = self.render(vals)
+        airflow["hostedDags"] = True
+        self.helm("lint", CHART, "--strict", "--namespace", "uqp-workspace", "-f", self.write_values(vals))
+        enabled = self.render(vals)
+        container, = enabled[("Deployment", "uqp-workspace")]["spec"]["template"]["spec"]["containers"]
+        added = {"UQP_AIRFLOW_HOSTED_DAGS", "UQP_ETL_RUNNER_CREDENTIALS"}
+        self.assertCountEqual([e for e in container["env"] if e["name"] in added], [
+            {"name": "UQP_AIRFLOW_HOSTED_DAGS", "value": "true"},
+            {"name": "UQP_ETL_RUNNER_CREDENTIALS", "valueFrom": {"secretKeyRef": {
+                "name": "ws-hosted-runner", "key": "runner-credentials"}}},
+        ])
+        names = {e["name"] for e in container["env"]}
+        self.assertTrue(names.isdisjoint({"UQP_GIT_RELEASE_CONFIG", "UQP_AIRFLOW3_TOKEN", "UQP_AIRFLOW_DEMO_CALLBACK_URL"}))
+        container["env"] = [item for item in container["env"] if item["name"] not in added]
+        self.assertEqual(enabled, baseline)
+
+    def test_airflow_rejects_unusable_or_ambiguous_configuration_even_without_schema(self):
+        vals = base_values()
+        vals["imagePullSecrets"] = ["ws-registry-pull"]
+        vals["ingress"] = {"tls": [{"secretName": "ws-ingress-tls"}]}
+        api = {"url": "https://airflow.corp.local", "authSecretName": "ws-airflow-auth"}
+        hosted = {**api, "hostedDags": True, "runnerSecretName": "ws-hosted-runner"}
+        invalid = [
+            {"airflow": {"url": api["url"]}},
+            {"airflow": {**api, "authSecretName": " "}},
+            {"airflow": {**api, "authSecretName": "uqp-internal-tokens"}},
+            {"airflow": {**api, "url": "https://u:p@airflow.corp.local"}},
+            {"airflow": {**api, "url": "https://airflow.corp.local/api/v1/"}},
+            {"airflow": {**api, "url": "https://airflow.corp.local/platform/api/v2"}},
+            {"airflow": {**api, "url": "https://airflow.corp.local/auth/token"}},
+            {"airflow": {**api, "publicUrl": "https://airflow.corp.local?token=x"}},
+            {"airflow": {**api, "defaultDagId": "../other"}},
+            {"airflow": {**api, "demoCallbackUrl": "https://workspace.corp.local"}},
+            {"airflow": {**api, "hostedDags": True}},
+            {"airflow": {**hosted, "url": ""}},
+            {"airflow": {**hosted, "hostedDags": "true"}},
+            {"airflow": {**hosted, "runnerCredentials": []}},
+            {"airflow": hosted, "gitRelease": {"enabled": True, "secretName": "ws-git-release"}},
+        ]
+        invalid.extend({"airflow": {**hosted, "runnerSecretName": name}} for name in (
+            " ", "uqp-internal-tokens", "ws-airflow-auth", "ws-pg-secret", "ws-registry-pull", "ws-ingress-tls",
+        ))
+        no_schema = shutil.copytree(CHART, self.tmp / "chart", ignore=shutil.ignore_patterns("values.schema.json"))
+        for chart in (CHART, no_schema):
+            args = ("template", "uqp-workspace", chart, "--namespace", "uqp-workspace", "-f")
+            self.helm(*args, self.write_values({**vals, "airflow": hosted}))
+            for case in invalid:
+                with self.subTest(config=case, chart=chart):
+                    self.helm(*args, self.write_values({**vals, **case}), ok=False)
+
     def test_git_release_only_adds_config_and_airflow_token_refs_when_enabled(self):
         refs = {
             "UQP_GIT_RELEASE_CONFIG": "config-json",
             "UQP_AIRFLOW3_TOKEN": "airflow-token",
         }
-        for legacy in (False, True):
-            with self.subTest(legacy=legacy):
+        for shared_api in (False, True):
+            with self.subTest(shared_api=shared_api):
                 vals = base_values()
-                if legacy:
+                if shared_api:
                     vals["airflow"] = {"url": "https://airflow.corp.local", "authSecretName": "ws-airflow-auth"}
                 baseline = self.render(vals)
                 dep = baseline[("Deployment", "uqp-workspace")]
@@ -322,7 +383,7 @@ class WorkspaceProductionHelmTest(unittest.TestCase):
                     [{"name": name, "valueFrom": {"secretKeyRef": {"name": "ws-git-release", "key": key}}}
                      for name, key in refs.items()],
                 )
-                # No other changes, including legacy Airflow, Console, volumes or network policies.
+                # No other changes to the Airflow API, Console, volumes or network policies.
                 container["env"] = [e for e in container["env"] if e["name"] not in refs]
                 self.assertEqual(enabled, baseline)
 

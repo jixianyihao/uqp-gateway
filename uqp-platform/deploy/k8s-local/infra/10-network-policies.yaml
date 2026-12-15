@@ -15,7 +15,7 @@ spec:
       from:
         - podSelector:
             matchExpressions:
-              - {key: app, operator: In, values: [uqp-client, uqp-console, uqp-workspace, uqp-airflow, uqp-jupyter]}
+              - {key: app, operator: In, values: [uqp-client, uqp-console, uqp-workspace, uqp-airflow3, uqp-jupyter]}
         - podSelector:
             matchLabels:
               uqp.io/relay: "true"
@@ -108,17 +108,17 @@ spec:
       from:
         - podSelector:
             matchExpressions:
-              - {key: app, operator: In, values: [uqp-workspace, uqp-airflow, uqp-jupyter]}
+              - {key: app, operator: In, values: [uqp-workspace, uqp-airflow3, uqp-jupyter]}
 ---
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
-  name: uqp-airflow
+  name: uqp-airflow3
   namespace: uqp
 spec:
   podSelector:
     matchLabels:
-      app: uqp-airflow
+      app: uqp-airflow3
   policyTypes: ["Ingress"]
   ingress:
     - ports:
@@ -180,7 +180,7 @@ spec:
       from:
         - podSelector:
             matchExpressions:
-              - {key: app, operator: In, values: [uqp-gateway, uqp-console, uqp-trino, uqp-postgres-setup, uqp-workspace, uqp-airflow]}
+              - {key: app, operator: In, values: [uqp-gateway, uqp-console, uqp-trino, uqp-postgres-setup, uqp-workspace]}
 ---
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
@@ -218,7 +218,7 @@ spec:
       from:
         - podSelector:
             matchExpressions:
-              - {key: app, operator: In, values: [uqp-client, uqp-airflow]}
+              - {key: app, operator: In, values: [uqp-client, uqp-airflow3]}
         - namespaceSelector:
             matchLabels:
               uqp.io/console-client: "true"

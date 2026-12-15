@@ -98,19 +98,21 @@ class Airflow3TaskTimelineTest
     @Test
     void keepsNullAndUnknownStatesDistinctFromSuccessAndNeverInventsElapsedTime()
     {
-        page(6, task("a", "running").put("start_date", ORIGIN.toString()).putNull("end_date"),
+        page(7, task("a", "running").put("start_date", ORIGIN.toString()).putNull("end_date"),
                 task("b", "failed").put("duration", 0.375),
                 task("c", "up_for_retry").put("try_number", 1),
                 task("d", null), task("e", "secret status"),
-                task("f", "skipped").put("start_date", ORIGIN.toString()).put("end_date", ORIGIN.plusMillis(120).toString()));
+                task("f", "skipped").put("start_date", ORIGIN.toString()).put("end_date", ORIGIN.plusMillis(120).toString()),
+                task("g", "awaiting_input"));
         assertEquals(List.of(
                 Map.of("taskKey", "a", "status", "RUNNING", "offsetMs", 0L),
                 Map.of("taskKey", "b", "status", "FAILED", "durationMs", 375L),
                 Map.of("taskKey", "c", "status", "QUEUED", "attempts", 1L),
                 Map.of("taskKey", "d", "status", "UNKNOWN"),
                 Map.of("taskKey", "e", "status", "UNKNOWN"),
-                Map.of("taskKey", "f", "status", "SKIPPED", "offsetMs", 0L, "durationMs", 120L)),
-                timeline("a", "b", "c", "d", "e", "f"));
+                Map.of("taskKey", "f", "status", "SKIPPED", "offsetMs", 0L, "durationMs", 120L),
+                Map.of("taskKey", "g", "status", "QUEUED")),
+                timeline("a", "b", "c", "d", "e", "f", "g"));
     }
 
     @Test

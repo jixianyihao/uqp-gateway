@@ -8,6 +8,7 @@ import io.uqp.workspace.auth.WorkspaceAuth.AuthenticatedUser;
 import io.uqp.workspace.domain.governance.ApprovalStore;
 import io.uqp.workspace.domain.governance.EtlRelease;
 import io.uqp.workspace.domain.governance.GitReleaseService;
+import io.uqp.workspace.domain.governance.HostedRelease;
 import io.uqp.workspace.domain.governance.ScheduledRunRegistry;
 import io.uqp.workspace.store.WorkspaceStore;
 import io.uqp.workspace.support.JobAccess;
@@ -108,6 +109,35 @@ public final class EngineeringStore
     Map<String, Object> prepareRun(AuthenticatedUser user, String id, boolean enterprise)
     {
         return jdbi.withHandle(h -> runRow(JobAccess.requireJob(h, user, id, enterprise ? Action.DISPATCH : Action.RUN)));
+    }
+
+    /** One consistent read. The current job pointer, not approval history, selects the live release. */
+    static List<HostedRelease> hostedReleases(Jdbi db, String tenant, String client, String dag)
+    {
+        return db.withHandle(h -> hostedReleases(h, tenant, client, dag, null));
+    }
+
+    static List<HostedRelease> hostedReleases(Handle h, String tenant, String client, String dag, String lockJob)
+    {
+        var query = h.createQuery("""
+                        SELECT j.*, a.payload_json AS release_payload
+                        FROM ws_job j
+                        JOIN ws_approval a ON a.tenant=j.tenant AND a.id=j.approved_approval_id
+                          AND a.payload_sha256=j.approved_payload_sha256 AND a.kind='ETL_RELEASE'
+                          AND a.status='EXECUTED' AND a.git_job_id IS NULL
+                        JOIN ws_principal p ON p.tenant=j.tenant AND p.id=j.service_principal_id
+                          AND p.kind='SERVICE_PRINCIPAL' AND p.status='ACTIVE' AND p.oauth_client_id=:client
+                        WHERE j.tenant=:tenant AND NOT EXISTS (
+                            SELECT 1 FROM ws_principal other
+                            WHERE other.tenant=p.tenant AND other.oauth_client_id=p.oauth_client_id AND other.id<>p.id
+                              AND other.kind='SERVICE_PRINCIPAL' AND other.status='ACTIVE')
+                        """ + (lockJob == null ? " ORDER BY j.id" : " AND j.id=:job FOR UPDATE OF j, a, p"))
+                .bind("tenant", tenant).bind("client", client);
+        if (lockJob != null) query.bind("job", lockJob);
+        return query
+                .mapToMap().stream()
+                .flatMap(row -> HostedRelease.verify(runRow(row), str(row.get("release_payload")), client, dag).stream())
+                .toList();
     }
 
     // Internal use only. The definition is needed to verify the release, never returned to the operator.
@@ -301,6 +331,12 @@ public final class EngineeringStore
     String insertJobRunStart(AuthenticatedUser user, String jobId, Map<String, Object> prepared, String triggerType,
             boolean released, String gitReleaseId, LocalDate businessDate)
     {
+        return insertJobRunStart(user, jobId, prepared, triggerType, released, gitReleaseId, businessDate, null);
+    }
+
+    String insertJobRunStart(AuthenticatedUser user, String jobId, Map<String, Object> prepared, String triggerType,
+            boolean released, String gitReleaseId, LocalDate businessDate, EtlRelease hosted)
+    {
         String tenant = user.tenant();
         String runId = newId("run");
         jdbi.useTransaction(h -> {
@@ -315,9 +351,17 @@ public final class EngineeringStore
             if (businessDate != null || gitReleaseId != null) {
                 RepairStore.requireAvailable(h, tenant, jobId, businessDate == null ? "" : businessDate.toString(), false);
             }
-            if (businessDate != null) {
-                initial = WorkspaceJson.write(List.of(Map.of("taskName", current.get("name"), "status", "RUNNING",
-                        "businessDate", businessDate.toString())));
+            if (businessDate != null || hosted != null) {
+                Map<String, Object> task = new LinkedHashMap<>();
+                task.put("taskName", current.get("name"));
+                task.put("status", "RUNNING");
+                if (businessDate != null) task.put("businessDate", businessDate.toString());
+                if (hosted != null) {
+                    // Persist the identity before POST so a process restart can only reconcile, never re-submit.
+                    HostedLogBinding.bindManual(task, runId, hosted);
+                    task.put("airflowState", "unknown");
+                }
+                initial = WorkspaceJson.write(List.of(task));
             }
             h.createUpdate("""
                             INSERT INTO ws_job_run (id, job_id, job_name, tenant, trigger_type, triggered_by, status,
@@ -555,13 +599,23 @@ public final class EngineeringStore
                 .mapTo(Boolean.class).one();
     }
 
-    JsonNode logTasks(AuthenticatedUser user, String runId)
+    record LogTasks(JsonNode tasks, HostedLogBinding binding) {}
+
+    LogTasks logTasks(AuthenticatedUser user, String runId, String hostedDag)
     {
-        var row = visibleRun(user, runId);
-        if (!Boolean.TRUE.equals(row.get("log_allowed"))) {
-            throw WorkspaceApiException.forbidden("JOB_LOG_FORBIDDEN", "未获授权查看此作业的日志");
-        }
-        return taskResults(row);
+        return jdbi.withHandle(h -> {
+            var row = visibleRun(h, user, runId);
+            if (!Boolean.TRUE.equals(row.get("log_allowed"))) {
+                throw WorkspaceApiException.forbidden("JOB_LOG_FORBIDDEN", "未获授权查看此作业的日志");
+            }
+            JsonNode tasks = taskResults(row);
+            if (hostedDag != null && row.get("git_release_id") == null) {
+                if (tasks.size() != 1 || !tasks.get(0).path("hosted").booleanValue()) throw HostedLogBinding.invalid();
+                return new LogTasks(tasks, HostedLogBinding.from(h, row, tasks.get(0), hostedDag));
+            }
+            if (tasks.valueStream().anyMatch(t -> t.has("hosted"))) throw HostedLogBinding.invalid();
+            return new LogTasks(tasks, null);
+        });
     }
 
     private static JsonNode taskResults(Map<String, Object> row)

@@ -135,7 +135,7 @@ public final class EngineeringRoutes
         var body = parseBody(ctx);
         String trigger = body.path("triggerType").asText("MANUAL");
         var date = body.has("businessDate") ? JobBusinessDate.parse(body.path("businessDate").asText("")) : null;
-        ctx.json(service.runJob(u, clientIp(ctx), id, trigger, ctx.cookie(WorkspaceAuth.COOKIE_NAME), date));
+        ctx.json(service.runJob(u, clientIp(ctx), id, trigger, date));
     }
 
     private void getRunAirflowLogs(Context ctx)

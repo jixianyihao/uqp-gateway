@@ -97,10 +97,12 @@ mvn -f uqp-platform/pom.xml -B -ntp -pl uqp-console -am package
 
 ### 3.1 构建、部署与访问入口
 
+先按[本机 Airflow 托管说明](architecture/airflow-hosting.md)准备执行主体和凭据。调度器健康只说明服务在线，验收还需检查是否载入已批准的作业。
+
 ```bash
 cd uqp-platform/deploy/k8s-local/scripts
 ./build.sh                       # 默认构建 gateway,console,workspace,meter,client（支持 --only / --skip-tests）
-./build.sh --only jupyter,airflow # 首次联调按需准备本地 JupyterLab 与 Airflow 演示镜像
+./build.sh --only jupyter,airflow # 准备 JupyterLab 及版本固定的 Airflow 3.4.1 镜像
 ./deploy.sh                      # 依次初始化 Secret/依赖并部署最新镜像（指定版本用 --tag "$TAG"）
 ```
 
@@ -125,7 +127,8 @@ kubectl --context docker-desktop -n uqp exec deploy/uqp-client -- bd-cli --acces
 | `master-key` | 新增下一版本并设为活跃版本，旧版保留供解密，重加密完成后再清理 |
 | `forward-sign` / `console-sign` | 新增下一 `kid`，切换生效且旧 Token 过期后删除旧文件再部署 |
 | `internal-token-workspace` / `session-key` / `airflow-api-password` / `airflow-webserver-secret` / `jupyter-token` / `scs-token` / `redis-password` / `trino-shared-secret` | 重新生成对应 Secret 并重启消费方 |
-| `postgres-admin-password` / `trino-rg-password` / `console-trino-rg-password` / `workspace-db-password` / `airflow-db-password` / `postgres-superuser-password` | 重新生成后由 `uqp-postgres-setup` 在部署时同步至 PostgreSQL（superuser 会暂存 `.previous`，部署完前勿二次轮换） |
+| `airflow-db-password` | 本机 Airflow 3.4.1 的独立 PostgreSQL 仅在首次初始化时使用该值。轮换时须同步修改库内角色密码并更新 Secret 和 Pod，保留数据卷 |
+| `postgres-admin-password` / `trino-rg-password` / `console-trino-rg-password` / `workspace-db-password` / `postgres-superuser-password` | 重新生成后由 `uqp-postgres-setup` 在部署时同步至 PostgreSQL（superuser 会暂存 `.previous`，部署完前勿二次轮换） |
 
 - **常用诊断**：
   - Redis：`kubectl --context docker-desktop -n uqp exec statefulset/uqp-redis -- redis-cli PING`（上限 `256MB`、`noeviction`）。

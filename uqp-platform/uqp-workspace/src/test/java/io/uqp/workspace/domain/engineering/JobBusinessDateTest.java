@@ -59,7 +59,7 @@ class JobBusinessDateTest
         other.put(FIELD, -1);
         rejected(mixed);
         other.put(FIELD, 0).put("queryId", "private");
-        var preflight = new JobTaskPreflight(null, null, null, null, null, "");
+        var preflight = new JobTaskPreflight(null, null, null, null, null);
         var error = assertThrows(WorkspaceApiException.class,
                 () -> preflight.check(null, "", Map.of("tasks", mixed), false));
         assertEquals("INVALID_BUSINESS_DATE", error.code());

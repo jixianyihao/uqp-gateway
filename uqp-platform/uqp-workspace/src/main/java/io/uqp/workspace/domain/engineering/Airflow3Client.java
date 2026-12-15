@@ -18,7 +18,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 
-/** Airflow 3 public API v2. Only the configured service identity may access the scheduler. */
+/** Airflow 3.4.1 public API v2. Only the configured service identity may access the scheduler. */
 public final class Airflow3Client
 {
     public record Dag(String dagId, String bundleName, String bundleVersion, boolean paused) {}
@@ -53,6 +53,11 @@ public final class Airflow3Client
     /** A paused DAG can still be verified. Only an explicit trigger requires it to be unpaused. */
     public Dag verifyDag(String dagId, String bundleName, String sha256)
     {
+        return verifyDag(dagId, bundleName, sha256, false);
+    }
+
+    private Dag verifyDag(String dagId, String bundleName, String sha256, boolean forTrigger)
+    {
         validateDagId(dagId);
         if (bundleName == null || bundleName.isBlank() || sha256 == null || !sha256.matches("[0-9a-f]{64}")) {
             throw WorkspaceApiException.badRequest("AIRFLOW_INVALID_RELEASE", "请指定 Airflow bundle 名称和有效的 SHA-256 发布摘要");
@@ -64,6 +69,7 @@ public final class Airflow3Client
         JsonNode dag = WorkspaceJson.tryParse(response.body());
         if (response.statusCode() != 200 || dag == null || !dagId.equals(dag.path("dag_id").textValue())
                 || !dag.path("is_paused").isBoolean() || !dag.path("is_stale").isBoolean()
+                || (dag.hasNonNull("bundle_version") && !dag.path("bundle_version").isTextual())
                 || !dag.path("has_import_errors").isBoolean()) {
             throw new WorkspaceApiException(502, "AIRFLOW_DAG_UNVERIFIED", "无法核实 Airflow DAG 信息（HTTP " + response.statusCode() + "）");
         }
@@ -73,19 +79,44 @@ public final class Airflow3Client
         if (!bundleName.equals(dag.path("bundle_name").textValue()) || !matchesRelease(dag.path("tags"), dagId, sha256)) {
             throw new WorkspaceApiException(409, "AIRFLOW_RELEASE_MISMATCH", "Airflow 加载的 bundle 或发布摘要与指定版本不符");
         }
-        return new Dag(dagId, bundleName, bundleVersion(dag), dag.path("is_paused").booleanValue());
+        Dag verified = new Dag(dagId, bundleName, bundleVersion(dag), dag.path("is_paused").booleanValue());
+        if (forTrigger) requireTriggerable(verified, dag);
+        return verified;
+    }
+
+    private static void requireTriggerable(Dag dag, JsonNode response)
+    {
+        // Airflow 3.4.1 reports is_paused=false while a DAG drains unfinished runs.
+        String state = response.path("scheduling_state").asText("");
+        if (dag.paused() || "paused".equals(state)) {
+            throw new WorkspaceApiException(409, "AIRFLOW_DAG_PAUSED", "Airflow DAG 已暂停，本次未提交");
+        }
+        if ("draining".equals(state)) {
+            throw new WorkspaceApiException(409, "AIRFLOW_DAG_UNAVAILABLE", "Airflow DAG 正在等待已有运行结束，本次未提交");
+        }
+        if (response.has("scheduling_state") && !"active".equals(state)) {
+            throw new WorkspaceApiException(502, "AIRFLOW_DAG_UNVERIFIED", "无法核实 Airflow DAG 调度状态");
+        }
+        JsonNode allowed = response.path("allowed_run_types");
+        if (response.hasNonNull("allowed_run_types") && (!allowed.isArray()
+                || allowed.valueStream().anyMatch(value -> !value.isTextual())
+                || allowed.valueStream().noneMatch(value -> "manual".equals(value.textValue())))) {
+            throw new WorkspaceApiException(409, "AIRFLOW_DAG_UNAVAILABLE", "Airflow DAG 未允许手动触发，本次未提交");
+        }
+        if (dag.bundleVersion().isBlank()) {
+            throw new WorkspaceApiException(409, "AIRFLOW_DAG_UNVERIFIED", "无法锁定 Git DAG 的 bundle 版本，本次未提交");
+        }
     }
 
     public Run triggerDagRun(String dagId, String bundleName, String sha256, String dagRunId, Map<String, Object> conf)
     {
         validateRunId(dagRunId);
-        Dag dag = verifyDag(dagId, bundleName, sha256);
-        if (dag.paused()) {
-            throw new WorkspaceApiException(409, "AIRFLOW_DAG_PAUSED", "Airflow DAG 已暂停，本次未提交");
-        }
+        Dag dag = verifyDag(dagId, bundleName, sha256, true);
         Map<String, Object> body = new LinkedHashMap<>();
         body.put("dag_run_id", dagRunId);
-        body.put("logical_date", null); // Required, nullable in Airflow 3.0.
+        body.put("logical_date", null); // Required but nullable for manual runs.
+        // Bind the version that carried the approved tag. Never retry against the latest bundle.
+        body.put("bundle_version", dag.bundleVersion());
         body.put("conf", conf == null ? Map.of() : conf);
         HttpResponse<String> response;
         try {
@@ -98,19 +129,39 @@ public final class Airflow3Client
         if (response.statusCode() == 409) {
             throw new WorkspaceApiException(409, "AIRFLOW_RUN_CONFLICT", "Airflow 运行记录冲突，请核对已有运行");
         }
+        if (isTriggerRejection(response)) {
+            throw new WorkspaceApiException(502, "AIRFLOW_TRIGGER_REJECTED",
+                    "Airflow 拒绝触发（HTTP " + response.statusCode() + "），请核对发布版本、配置和调度权限");
+        }
         return parseRun(response, dagId, dagRunId, dag);
+    }
+
+    // In 3.4.1 disabled bundle versioning returns 400 and a missing version returns 404.
+    // A proxy error page or an empty body does not prove that the scheduler rejected the run.
+    private static boolean isTriggerRejection(HttpResponse<String> response)
+    {
+        int status = response.statusCode();
+        if (status != 400 && status != 401 && status != 403 && status != 404 && status != 422) return false;
+        JsonNode error = WorkspaceJson.tryParse(response.body());
+        if (error == null || !error.hasNonNull("detail") || error.has("dag_run_id")) return false;
+        JsonNode detail = error.get("detail");
+        if (status == 422) {
+            return detail.isArray() && !detail.isEmpty() && detail.valueStream().allMatch(issue ->
+                    issue.path("loc").isArray() && issue.path("msg").isTextual() && issue.path("type").isTextual());
+        }
+        return (detail.isTextual() && !detail.textValue().isBlank()) || (detail.isObject() && !detail.isEmpty());
     }
 
     public static String submissionFailureState(WorkspaceApiException failure)
     {
-        // Only failures known to precede the POST are terminal. A conflict or lost response
+        // Only local refusals and confirmed scheduler rejections are terminal. A conflict or lost response
         // must be reconciled by GitReleaseLedger against the original remote ID.
         return switch (failure.code()) {
             case "AIRFLOW_RELEASE_MISMATCH" -> "release_changed";
             case "AIRFLOW_DAG_PAUSED", "AIRFLOW_DAG_NOT_LOADED", "AIRFLOW_DAG_UNAVAILABLE",
                  "AIRFLOW_DAG_UNVERIFIED", "AIRFLOW_INVALID_DAG_ID", "AIRFLOW_INVALID_RUN_ID",
                  "AIRFLOW_INVALID_RELEASE", "AIRFLOW_NOT_CONFIGURED", "AIRFLOW_UNREACHABLE",
-                 "AIRFLOW_INTERRUPTED" -> "dispatch_rejected";
+                 "AIRFLOW_INTERRUPTED", "AIRFLOW_TRIGGER_REJECTED" -> "dispatch_rejected";
             default -> "unknown";
         };
     }
@@ -222,7 +273,7 @@ public final class Airflow3Client
             case "failed" -> "FAILED";
             case "skipped", "upstream_failed", "removed" -> "SKIPPED";
             case "running", "restarting" -> "RUNNING";
-            case "queued", "scheduled", "up_for_retry", "up_for_reschedule", "deferred" -> "QUEUED";
+            case "queued", "scheduled", "up_for_retry", "up_for_reschedule", "deferred", "awaiting_input" -> "QUEUED";
             default -> "UNKNOWN";
         });
         JsonNode tries = task.path("try_number");
@@ -298,9 +349,9 @@ public final class Airflow3Client
                     "无法核实 Airflow 运行记录（HTTP " + response.statusCode() + "），请先核查调度器，避免重复提交");
         }
         String version = bundleVersion(run);
-        // Airflow 3.0 cannot pin a bundle version in a trigger request. Detect changes without resubmitting.
+        // Verify the server actually honored the requested pin. A mismatch never authorizes another POST.
         if (expected != null) {
-            if (!expected.bundleVersion().isEmpty() && !expected.bundleVersion().equals(version)) {
+            if (!expected.bundleVersion().equals(version)) {
                 throw new WorkspaceApiException(502, "AIRFLOW_RUN_VERSION_MISMATCH", "Airflow 返回的运行版本与提交前不符，请核查运行，避免重复提交");
             }
             for (JsonNode entry : run.path("dag_versions")) {
@@ -324,9 +375,11 @@ public final class Airflow3Client
     private HttpResponse<String> send(String path, String body)
     {
         if (!isEnabled()) {
-            throw new WorkspaceApiException(503, "AIRFLOW_NOT_CONFIGURED", "请检查 Airflow 3 服务地址、服务令牌和 HTTP 客户端配置");
+            throw new WorkspaceApiException(503, "AIRFLOW_NOT_CONFIGURED", "请检查 Airflow 3.4.1 服务地址、服务令牌和 HTTP 客户端配置");
         }
         HttpRequest.Builder request = HttpRequest.newBuilder(URI.create(dagsUrl + path))
+                // Uvicorn rejects JDK h2c upgrade requests with a body before authentication.
+                .version(HttpClient.Version.HTTP_1_1)
                 .timeout(Duration.ofSeconds(15))
                 .header("Accept", "application/json")
                 .header("Authorization", "Bearer " + bearerToken);

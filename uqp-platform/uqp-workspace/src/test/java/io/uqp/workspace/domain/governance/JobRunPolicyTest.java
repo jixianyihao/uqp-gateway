@@ -21,7 +21,7 @@ class JobRunPolicyTest
     @Test
     void incompleteReleaseBindingsCannotFallBackToPersonalExecution()
     {
-        JobTaskPreflight preflight = new JobTaskPreflight(null, null, null, null, null, "");
+        JobTaskPreflight preflight = new JobTaskPreflight(null, null, null, null, null);
         JobRunPolicy policy = new JobRunPolicy(preflight, null);
         for (String field : List.of("approvedApprovalId", "approvedPayloadSha256")) {
             WorkspaceApiException denied = assertThrows(WorkspaceApiException.class,
@@ -40,14 +40,14 @@ class JobRunPolicyTest
                 """.formatted(url);
         try (HttpClient http = HttpClient.newHttpClient();
                 GitReleaseService git = new GitReleaseService(null, null, null, null, null, http, config, null, "fixture")) {
-            AirflowClient airflow = new AirflowClient(new AirflowConfig(url, "", "", "shared", ""), http);
-            JobTaskPreflight demo = new JobTaskPreflight(null, null, null, airflow, null, "http://localhost/demo/");
-            assertEquals("", demo.releaseDagId());
-            assertEquals("shared", new JobTaskPreflight(null, null, null, airflow, null, "").releaseDagId());
+            AirflowClient airflow = new AirflowClient(new AirflowConfig(url, "runner", "fixture", "shared", ""), http);
+            JobTaskPreflight direct = new JobTaskPreflight(null, null, null, null, null);
+            assertEquals("", direct.releaseDagId());
+            assertEquals("shared", new JobTaskPreflight(null, null, null, airflow, null).releaseDagId());
 
             ApprovalService approvals = new ApprovalService(
-                    null, null, null, null, demo, null, null, null, http, null, "");
-            JobRunPolicy policy = new JobRunPolicy(demo, approvals);
+                    null, null, null, null, direct, null, null, null, http, null, "");
+            JobRunPolicy policy = new JobRunPolicy(direct, approvals);
             assertFalse(policy.enterprise());
             approvals.enableGitReleases(git);
             assertTrue(policy.enterprise());

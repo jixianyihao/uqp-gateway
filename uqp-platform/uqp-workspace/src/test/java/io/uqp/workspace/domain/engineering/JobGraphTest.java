@@ -60,7 +60,7 @@ class JobGraphTest
     @Test
     void rejectsPartialDuplicateInvalidAndCyclicGraphsBeforeLookingUpAnyQueries()
     {
-        var preflight = new JobTaskPreflight(null, null, null, null, null, "");
+        var preflight = new JobTaskPreflight(null, null, null, null, null);
         String root = """
                 {"taskKey":"root","dependsOn":[],"queryId":"private"}
                 """;

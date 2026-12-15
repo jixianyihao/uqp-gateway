@@ -215,26 +215,46 @@ class ProductionHardeningAndBackendsTest
             throws Exception
     {
         HttpServer srv = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
-        srv.createContext("/health", ex -> sendJson(ex, 200, "{\"metadatabase\":{\"status\":\"healthy\"},\"scheduler\":{\"status\":\"healthy\"}}"));
-        srv.createContext("/api/v1/dags", ex -> {
+        srv.createContext("/auth/token", ex -> sendJson(ex, 201, "{\"access_token\":\"shared-token\"}"));
+        srv.createContext("/api/v2/monitor/health", ex -> sendJson(ex, 200, """
+                {"metadatabase":{"status":"healthy"},"scheduler":{"status":"healthy"}}
+                """));
+        srv.createContext("/api/v2/dags", ex -> {
+            if (!"Bearer shared-token".equals(ex.getRequestHeaders().getFirst("Authorization"))) {
+                sendJson(ex, 401, "{}");
+                return;
+            }
             String path = ex.getRequestURI().getPath();
             if (path.endsWith("/logs/1")) {
-                sendText(ex, 200, "[UQP-Airflow] Trino 子任务完成，返回 25 行");
+                sendJson(ex, 200, """
+                        {"content":[{"event":"[UQP-Airflow] Trino 子任务完成，返回 25 行"}],"continuation_token":null}
+                        """);
             }
             else if (path.endsWith("/taskInstances")) {
-                sendJson(ex, 200, "{\"task_instances\":[{\"task_id\":\"execute_uqp_workload\",\"state\":\"success\",\"try_number\":1,\"duration\":1.2}]}");
+                sendJson(ex, 200, """
+                        {"task_instances":[{"dag_id":"uqp_workspace_runner","dag_run_id":"uqp_run_1","map_index":-1,
+                        "task_id":"execute_uqp_workload","state":"success","try_number":1,"duration":1.2}]}
+                        """);
             }
             else if (path.contains("/dagRuns/")) {
-                sendJson(ex, 200, "{\"dag_run_id\":\"uqp_run_1\",\"state\":\"success\",\"start_date\":\"2026-12-11T00:00:00Z\",\"end_date\":\"2026-12-11T00:00:02Z\"}");
+                sendJson(ex, 200, """
+                        {"dag_id":"uqp_workspace_runner","dag_run_id":"uqp_run_1","state":"success",
+                         "start_date":"2026-12-11T00:00:00Z","end_date":"2026-12-11T00:00:02Z"}
+                        """);
             }
             else if (path.endsWith("/dagRuns")) {
-                sendJson(ex, 200, "{\"dag_run_id\":\"uqp_run_1\",\"state\":\"queued\"}");
+                sendJson(ex, 200, """
+                        {"dag_id":"uqp_workspace_runner","dag_run_id":"uqp_run_1","state":"queued"}
+                        """);
             }
             else if ("PATCH".equals(ex.getRequestMethod())) {
                 sendJson(ex, 200, "{\"dag_id\":\"uqp_workspace_runner\",\"is_paused\":false}");
             }
             else {
-                sendJson(ex, 200, "{\"dag_id\":\"uqp_workspace_runner\",\"description\":\"UQP DAG\",\"is_paused\":false,\"is_active\":true}");
+                sendJson(ex, 200, """
+                        {"dag_id":"uqp_workspace_runner","description":"UQP DAG","is_paused":false,"is_stale":false,
+                         "has_import_errors":false,"scheduling_state":"active"}
+                        """);
             }
         });
         srv.createContext("/api/status", ex -> sendJson(ex, 200, "{\"connections\":1,\"started\":\"2026-12-11T00:00:00Z\"}"));

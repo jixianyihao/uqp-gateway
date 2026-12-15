@@ -30,19 +30,39 @@ public final class EtlRunnerRoutes
     private final QualityObservationStore quality;
     private final RunnerCredentials credentials;
     private final Jdbi db;
+    private final String hostedDag;
 
     public EtlRunnerRoutes(WorkspaceAuth auth, Jdbi db, Supplier<GitReleaseService> git, String credentialConfig)
+    {
+        this(auth, db, git, credentialConfig, "");
+    }
+
+    public EtlRunnerRoutes(WorkspaceAuth auth, Jdbi db, Supplier<GitReleaseService> git, String credentialConfig, String hostedDag)
+    {
+        this(auth, db, git, new RunnerCredentials(credentialConfig), hostedDag);
+    }
+
+    public EtlRunnerRoutes(WorkspaceAuth auth, Jdbi db, Supplier<GitReleaseService> git, RunnerCredentials credentials, String hostedDag)
     {
         this.auth = auth;
         this.db = db;
         this.git = git;
+        this.hostedDag = hostedDag;
         this.quality = new QualityObservationStore(db);
-        this.credentials = new RunnerCredentials(credentialConfig);
+        this.credentials = credentials;
     }
 
     boolean configured(String tenant, String client)
     {
         return credentials.configured(tenant, client);
+    }
+
+    public HostedRunSync startHostedSync(AirflowClient airflow)
+    {
+        if (hostedDag == null || hostedDag.isBlank() || git.get() != null || credentials.principals().isEmpty()) return null;
+        var sync = new HostedRunSync(db, airflow, credentials);
+        sync.start();
+        return sync;
     }
 
     public void register(JavalinDefaultRoutingApi app)
@@ -54,6 +74,19 @@ public final class EtlRunnerRoutes
                 throw WorkspaceApiException.badRequest("INVALID_QUALITY_LIMIT", "请选择最近 10、30 或 100 次运行");
             }
             ctx.json(quality.history(user, ctx.pathParam("id"), limit == null ? 30 : Integer.parseInt(limit)));
+        });
+        app.post(BASE + "hosted/releases", ctx -> {
+            ctx.header("Cache-Control", "no-store");
+            var body = credentials.authenticate(ctx);
+            // Authentication has already checked both text fields against this credential's scope.
+            if (body.size() != 2) {
+                throw WorkspaceApiException.badRequest("INVALID_HOSTED_REQUEST", "仅接受租户和执行主体标识");
+            }
+            if (hostedDag == null || hostedDag.isBlank() || git.get() != null) {
+                throw new WorkspaceApiException(503, "HOSTED_RELEASES_UNAVAILABLE", "未启用共享执行器托管发布");
+            }
+            ctx.json(Map.of("releases", EngineeringStore.hostedReleases(db, body.get("tenant").textValue(),
+                    body.get("servicePrincipalClientId").textValue(), hostedDag)));
         });
         app.post(BASE + "scheduled/runs", ctx -> {
             var body = credentials.authenticate(ctx);

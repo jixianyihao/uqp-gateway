@@ -29,12 +29,13 @@ class Airflow3ClientTest
     private static final String PATH = "/airflow/api/v2/dags/warehouse.daily";
     private static final String DAG = """
             {"dag_id":"warehouse.daily","is_paused":false,"is_stale":false,"has_import_errors":false,
+             "scheduling_state":"active","allowed_run_types":["scheduled","manual"],
              "bundle_name":"sales-git","bundle_version":"commit-a",
              "tags":[{"name":"sales"},{"name":"uqp-sha256:%s","dag_id":"warehouse.daily"}]}
             """.formatted(SHA);
     private static final String RUN = """
             {"dag_id":"warehouse.daily","dag_run_id":"uqp_123","state":"queued","bundle_version":"commit-a",
-             "dag_versions":[{"dag_id":"warehouse.daily","bundle_name":"sales-git"}]}
+             "dag_versions":[{"dag_id":"warehouse.daily","bundle_name":"sales-git","bundle_version":"commit-a"}]}
             """;
 
     private record Response(int status, String body) {}
@@ -56,6 +57,9 @@ class Airflow3ClientTest
                 calls.add(exchange.getRequestMethod() + " " + exchange.getRequestURI());
                 bodies.add(new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8));
                 Response response = responses.poll();
+                if (exchange.getRequestHeaders().containsKey("Upgrade")) {
+                    response = new Response(400, "Unsupported upgrade request");
+                }
                 if (!List.of("Bearer service.token").equals(exchange.getRequestHeaders().get("Authorization"))) {
                     response = new Response(401, "invalid credentials");
                 }
@@ -91,7 +95,7 @@ class Airflow3ClientTest
         assertEquals("success", client.getDagRun(run.dagId(), run.dagRunId()).state());
         assertEquals(List.of("GET " + PATH, "POST " + PATH + "/dagRuns", "GET " + PATH + "/dagRuns/uqp_123"), calls);
         assertEquals(WorkspaceJson.tryParse("""
-                {"dag_run_id":"uqp_123","logical_date":null,"conf":{"jobId":"123"}}
+                {"dag_run_id":"uqp_123","logical_date":null,"bundle_version":"commit-a","conf":{"jobId":"123"}}
                 """), WorkspaceJson.tryParse(bodies.get(1)));
         assertTrue(bodies.getFirst().isEmpty());
         assertTrue(bodies.getLast().isEmpty());
@@ -100,13 +104,52 @@ class Airflow3ClientTest
     @Test
     void pausedDagCanBeInspectedButIsNeverUnpausedOrTriggered()
     {
-        Response paused = new Response(200, DAG.replaceFirst("false", "true").replace("\"commit-a\"", "null"));
+        Response paused = new Response(200, DAG.replaceFirst("false", "true")
+                .replace("\"active\"", "\"paused\"").replace("\"commit-a\"", "null"));
         responses.add(paused);
         responses.add(paused);
         assertEquals(new Airflow3Client.Dag("warehouse.daily", "sales-git", "", true),
                 client.verifyDag("warehouse.daily", "sales-git", SHA));
         assertEquals("AIRFLOW_DAG_PAUSED", assertThrows(WorkspaceApiException.class, this::trigger).code());
         assertEquals(List.of("GET " + PATH, "GET " + PATH), calls);
+    }
+
+    @Test
+    void drainingAndRestrictedDagsCanStillBeInspectedButNeverTriggered()
+    {
+        for (String dag : List.of(
+                DAG.replace("\"active\"", "\"draining\""),
+                DAG.replace("\"active\"", "\"paused\""),
+                DAG.replace("\"active\"", "\"unknown\""),
+                DAG.replace("\"active\"", "null"),
+                DAG.replace("[\"scheduled\",\"manual\"]", "[\"scheduled\"]"),
+                DAG.replace("[\"scheduled\",\"manual\"]", "[]"),
+                DAG.replace("[\"scheduled\",\"manual\"]", "\"manual\""),
+                DAG.replace("[\"scheduled\",\"manual\"]", "[null,\"manual\"]"),
+                DAG.replace("\"commit-a\"", "null"),
+                DAG.replace("\"commit-a\"", "\" \""),
+                DAG.replace("\"bundle_version\":\"commit-a\",", ""))) {
+            responses.add(new Response(200, dag));
+            responses.add(new Response(200, dag));
+            client.verifyDag("warehouse.daily", "sales-git", SHA);
+            var error = assertThrows(WorkspaceApiException.class, this::trigger);
+            assertEquals("dispatch_rejected", Airflow3Client.submissionFailureState(error));
+        }
+        responses.add(new Response(200, RUN.replace("queued", "success")));
+        assertEquals("success", client.getDagRun("warehouse.daily", "uqp_123").state());
+        assertTrue(calls.stream().allMatch(call -> call.startsWith("GET ")));
+    }
+
+    @Test
+    void permitsUnrestrictedRunsAndPinsEachVerifiedVersionIndependently()
+    {
+        for (String version : List.of("commit-a", "commit-b")) {
+            responses.add(new Response(200, DAG.replace("[\"scheduled\",\"manual\"]", "null").replace("commit-a", version)));
+            responses.add(new Response(200, RUN.replace("commit-a", version)));
+            assertEquals(version, trigger().bundleVersion());
+            assertEquals(version, WorkspaceJson.tryParse(bodies.getLast()).path("bundle_version").textValue());
+        }
+        assertEquals(List.of("GET " + PATH, "POST " + PATH + "/dagRuns", "GET " + PATH, "POST " + PATH + "/dagRuns"), calls);
     }
 
     @Test
@@ -118,6 +161,7 @@ class Airflow3ClientTest
                 DAG.replace("warehouse.daily", "other.dag"),
                 DAG.replace("sales-git", "hr-git"),
                 DAG.replace("\"sales-git\"", "null"),
+                DAG.replace("\"commit-a\"", "123"),
                 DAG.replace("uqp-sha256:", "old:"),
                 DAG.replace(SHA, SHA + "0"),
                 DAG.replace("sales\"", "uqp-sha256:" + "0".repeat(64) + "\""),
@@ -127,7 +171,8 @@ class Airflow3ClientTest
                 DAG.replace("\"is_paused\":false,", ""),
                 "invalid")) {
             responses.add(new Response(200, response));
-            assertThrows(WorkspaceApiException.class, this::trigger);
+            var error = assertThrows(WorkspaceApiException.class, this::trigger);
+            assertFalse("unknown".equals(Airflow3Client.submissionFailureState(error)));
         }
         assertTrue(calls.stream().allMatch(("GET " + PATH)::equals));
     }
@@ -152,11 +197,35 @@ class Airflow3ClientTest
     }
 
     @Test
+    void confirmedAirflowRejectionsAreTerminalAndNeverCauseAnUnpinnedRetry()
+    {
+        for (int status : List.of(400, 401, 403, 404, 422)) {
+            calls.clear();
+            responses.add(new Response(200, DAG));
+            responses.add(new Response(status, status == 422
+                    ? "{\"detail\":[{\"loc\":[\"body\"],\"msg\":\"private payload\",\"type\":\"missing\"}]}"
+                    : "{\"detail\":\"private payload\"}"));
+            var error = assertThrows(WorkspaceApiException.class, this::trigger);
+            assertEquals("AIRFLOW_TRIGGER_REJECTED", error.code());
+            assertEquals("dispatch_rejected", Airflow3Client.submissionFailureState(error));
+            assertFalse(error.getMessage().contains("private payload"));
+            assertEquals(List.of("GET " + PATH, "POST " + PATH + "/dagRuns"), calls);
+            assertEquals("commit-a", WorkspaceJson.tryParse(bodies.getLast()).path("bundle_version").textValue());
+        }
+    }
+
+    @Test
     void neverResubmitsAfterConflictVersionDriftOrUncertainOutcome()
     {
         for (Response response : List.of(
                 new Response(200, RUN.replace("commit-a", "commit-b")),
+                new Response(200, RUN.replaceFirst("\"commit-a\"", "null")),
+                new Response(200, RUN.replaceFirst("\"commit-a\"", "123")),
                 new Response(200, RUN.replace("sales-git", "hr-git")),
+                new Response(400, "{}"),
+                new Response(404, "private payload"),
+                new Response(422, "{\"detail\":[]}"),
+                new Response(408, "{\"detail\":\"private payload\"}"),
                 new Response(409, "private payload"),
                 new Response(503, "private payload"))) {
             calls.clear();
@@ -164,6 +233,7 @@ class Airflow3ClientTest
             responses.add(response);
             WorkspaceApiException error = assertThrows(WorkspaceApiException.class, this::trigger);
             assertEquals(response.status() == 409 ? 409 : 502, error.status());
+            assertEquals("unknown", Airflow3Client.submissionFailureState(error));
             assertFalse(error.getMessage().contains("private payload"));
             assertEquals(List.of("GET " + PATH, "POST " + PATH + "/dagRuns"), calls);
         }

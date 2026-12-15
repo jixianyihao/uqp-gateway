@@ -1,0 +1,17 @@
+# Airflow's slim distribution plus the sync and async PostgreSQL drivers.
+FROM apache/airflow:slim-3.4.1-python3.12@sha256:905da62be50f8121ff4ee61efd567bf196ac575dd86f5fce487fdb53ef06f4f8
+ARG OFFLINE_WHEELS=0
+# The build context contains only the lock file, Dockerfile and optional wheels.
+# Keep packages out of the image layers and verify hashes even in offline mode.
+RUN --mount=type=bind,target=/tmp/uqp-drivers --mount=type=tmpfs,target=/tmp/downloads \
+    set -eu; \
+    if [ "$OFFLINE_WHEELS" = 1 ]; then \
+        packages=/tmp/uqp-drivers; \
+    else \
+        packages="$(mktemp -d /tmp/downloads/uqp-XXXXXXXX)"; \
+        python -m pip download --disable-pip-version-check --no-cache-dir --no-deps --only-binary=:all: \
+            --require-hashes -r /tmp/uqp-drivers/airflow-postgres.txt -d "$packages"; \
+    fi; \
+    python -m pip install --no-index --no-deps --no-cache-dir --only-binary=:all: --require-hashes \
+        --find-links "$packages" -r /tmp/uqp-drivers/airflow-postgres.txt; \
+    python -c 'import airflow, asyncpg, psycopg2, sys; sys.exit(airflow.__version__ != "3.4.1" or sys.version_info[:2] != (3, 12))'

@@ -80,15 +80,23 @@ spec:
               value: "4"
             - name: UQP_ARROW_MEMORY_MB
               value: "64"
-            # Local demo only. This runner calls the interactive APIs with the user's session.
-            - name: UQP_AIRFLOW_DEMO_CALLBACK_URL
-              value: "https://uqp-workspace.uqp.svc.cluster.local:8443"
+            # Only approved tenant releases may be published to the local Airflow bundle.
+            - name: UQP_AIRFLOW_HOSTED_DAGS
+              value: "true"
+            - name: UQP_AIRFLOW_LOCAL_TRINO_ONLY
+              value: "true"
+            - name: UQP_ETL_RUNNER_CREDENTIALS
+              valueFrom:
+                secretKeyRef:
+                  name: uqp-airflow3-hosted
+                  key: credentials
+                  optional: true
             - name: UQP_CONSOLE_PUBLIC_URL
               value: "https://localhost:8443/ui/"
             - name: UQP_CONSOLE_PROXY_ENABLED
               value: "false"
             - name: UQP_AIRFLOW_URL
-              value: "http://uqp-airflow.uqp.svc.cluster.local:8080"
+              value: "http://uqp-airflow3.uqp.svc.cluster.local:8080"
             - name: UQP_AIRFLOW_PUBLIC_URL
               value: "http://localhost:28082"
             - name: UQP_AIRFLOW_USER
@@ -138,7 +146,7 @@ spec:
             - name: UQP_LOGIN_RATE_LIMIT_PER_MIN
               value: "30"
             - name: UQP_OUTBOUND_ALLOWLIST
-              value: "uqp-mock-enterprise.uqp.svc.cluster.local,uqp-airflow.uqp.svc.cluster.local,uqp-jupyter.uqp.svc.cluster.local"
+              value: "uqp-mock-enterprise.uqp.svc.cluster.local,uqp-airflow3.uqp.svc.cluster.local,uqp-jupyter.uqp.svc.cluster.local"
             - name: UQP_RESULT_CACHE_TTL_SEC
               value: "60"
             - name: UQP_RETENTION_DAYS

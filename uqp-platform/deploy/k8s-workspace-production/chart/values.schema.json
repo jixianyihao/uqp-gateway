@@ -3,6 +3,13 @@
   "type": "object",
   "additionalProperties": false,
   "required": ["image", "database", "redis", "session", "console", "gateway", "sso"],
+  "not": {
+    "required": ["airflow", "gitRelease"],
+    "properties": {
+      "airflow": {"required": ["hostedDags"], "properties": {"hostedDags": {"const": true}}},
+      "gitRelease": {"required": ["enabled"], "properties": {"enabled": {"const": true}}}
+    }
+  },
   "properties": {
     "namespace": {"type": "string", "maxLength": 63, "pattern": "^(|[a-z0-9]([-a-z0-9]*[a-z0-9])?)$"},
     "image": {"$ref": "#/definitions/image"},
@@ -136,11 +143,25 @@
     "airflow": {
       "type": "object", "additionalProperties": false,
       "properties": {
-        "url": {"type": "string"},
+        "url": {"allOf": [{"$ref": "#/definitions/airflowUrl"}, {"not": {"pattern": "/(api/v[12]|auth/token)/*$"}}]},
         "authSecretName": {"oneOf": [{"const": ""}, {"$ref": "#/definitions/isolatedSecretName"}]},
-        "defaultDagId": {"type": "string"},
-        "publicUrl": {"type": "string"}
-      }
+        "defaultDagId": {"type": "string", "pattern": "^[A-Za-z0-9_.-]{1,250}$", "not": {"enum": [".", ".."]}},
+        "publicUrl": {"$ref": "#/definitions/airflowUrl"},
+        "hostedDags": {"type": "boolean"},
+        "runnerSecretName": {"oneOf": [{"const": ""}, {"$ref": "#/definitions/isolatedSecretName"}]}
+      },
+      "allOf": [
+        {
+          "if": {"required": ["url"], "properties": {"url": {"minLength": 1}}},
+          "then": {"required": ["authSecretName"], "properties": {"authSecretName": {"minLength": 1}}}
+        },
+        {
+          "if": {"required": ["hostedDags"], "properties": {"hostedDags": {"const": true}}},
+          "then": {"required": ["url", "runnerSecretName"], "properties": {
+            "url": {"minLength": 1}, "runnerSecretName": {"minLength": 1}
+          }}
+        }
+      ]
     },
     "gitRelease": {
       "type": "object", "additionalProperties": false,
@@ -303,6 +324,10 @@
     }
   },
   "definitions": {
+    "airflowUrl": {
+      "type": "string",
+      "pattern": "^(|https?://([A-Za-z0-9][A-Za-z0-9.-]*|\\[[A-Fa-f0-9:]+\\])(:[0-9]{1,5})?(/[^\\s?#\\\\]*)?)$"
+    },
     "image": {
       "type": "string",
       "pattern": "^([a-z0-9-]+(\\.[a-z0-9-]+)+(:[0-9]+)?|[a-z0-9-]+:[0-9]+)/[a-z0-9]+([._/-][a-z0-9]+)*@sha256:[0-9a-f]{64}$"

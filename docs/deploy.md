@@ -247,19 +247,19 @@ helm upgrade --install uqp-workspace ./chart --kube-context "$CTX" -n uqp-worksp
 ```
 
 - **接入 Spark Connect**：在 `values.workspace.yaml` 配置 `sparkConnect.url`、`sparkConnect.tokenSecretName`（键 `token`）、`authz.url` 与 `sparkConnect.catalogPermissions`（与网关 `permissionName` 完全一致），并双验有权/无权表。
-- **接入企业 Airflow**：配置 `airflow.url` 与凭据，确认企业 DAG 可独立运行；新版不再透传 `bearerToken`/`sessionCookie`/`workspaceUrl`，**生产严禁设置本地演示用的 `UQP_AIRFLOW_DEMO_CALLBACK_URL`**，并限制调度后台/元数据库访问。
+- **接入企业 Airflow 3.4.1**。按 [Workspace Helm 部署说明](../uqp-platform/deploy/k8s-workspace-production/chart/README.md) 配置受控 HTTPS 地址、API 身份与执行器。仅配置 API 地址不会产生周期 DAG。共享托管与企业 Git 选择其一。任务使用租户服务主体，禁止透传个人令牌和会话。参见[本地托管与验收](architecture/airflow-hosting.md)。
 - **V5 审批与 OA 集成**：Workspace 启动自动执行 `V5__principals_and_approvals.sql`（仅新增 `ws_principal`、`ws_approval`）；若接入企业 OA，在 `governance.oaWebhookUrl` / `oaWebhookSecretName` 配置并让 OA 回调 `POST /ws/api/v1/approvals/oa-callback`（请求头 `X-Uqp-Signature: sha256=<hex>`）。
 
 <a id="git-airflow3"></a>
 
-### 可选接入企业 Git 与 Airflow 3
+### 可选接入企业 Git 与 Airflow 3.4.1
 
 **当前交付边界**。默认 `gitRelease.enabled: false`，保留原有手动调度路径。企业 Git 由现场实现 [GitReviewAdapter](../uqp-platform/uqp-workspace/src/main/java/io/uqp/workspace/domain/governance/GitReviewAdapter.java)。没有内置的企业接口地址、Git 凭据或推送脚本。启用配置但未安装适配器时，仓库查询返回 `connected=false`，提交返回 `503 GIT_REVIEW_NOT_CONFIGURED`，不创建发布单。启用开关会切换整个 Workspace 实例的 ETL 发布和作业运行入口，原有本地审批不能代替 Git 发布。请先核对各租户仓库及存量作业的迁移安排。
 
 **1. 准备仓库与调度环境**
 
 - 在企业 Git 将目标分支设为受保护分支。按仓库和目录强制指定成员审核，禁止申请人自审、服务账号直推和绕过审核。审批通过后提交内容如有变化，须重新审核。限制仓库、Airflow 元数据库与日志读者，生成的 Python 文件含可还原的 SQL，Base64 只提供编码。
-- 每个仓库在共享 Airflow 3 中预配 [DAG Bundle](https://airflow.apache.org/docs/apache-airflow/3.0.6/administration-and-deployment/dag-bundles.html)，跟踪受保护分支，扫描范围包含发布目录。Workspace 不会替 Airflow 注册仓库。每个作业一个 Python 文件，由 [GitDagFile](../uqp-platform/uqp-workspace/src/main/java/io/uqp/workspace/domain/governance/GitDagFile.java) 生成。新建 DAG 默认不暂停，已有暂停状态保持不变。
+- 每个仓库在共享 Airflow 3 中预配 [DAG Bundle](https://airflow.apache.org/docs/apache-airflow/3.4.1/administration-and-deployment/dag-bundles.html)，跟踪受保护分支，扫描范围包含发布目录。Workspace 不会替 Airflow 注册仓库。每个作业一个 Python 文件，由 [GitDagFile](../uqp-platform/uqp-workspace/src/main/java/io/uqp/workspace/domain/governance/GitDagFile.java) 生成。新建 DAG 默认不暂停，已有暂停状态保持不变。
 - 现场须提供 `runnerDagId` 指向的执行 DAG，并安装支持 [TriggerDagRunOperator](https://airflow.apache.org/docs/apache-airflow-providers-standard/stable/_api/airflow/providers/standard/operators/trigger_dagrun/index.html) 的标准 Provider。生成的作业 DAG 传递冻结的 `tenant`、`jobId`、`servicePrincipalId`、`servicePrincipalClientId`、`tasks`、`approvalId`、`payloadSha256` 与运行标识。执行 DAG 负责租户服务身份映射和原生 Kubernetes Spark 等实际计算。限制直接触发执行 DAG 的权限，避免任意用户传入自定义 SQL。调度不需要个人令牌。
 
 **2. 实现一个 Java 服务提供者**

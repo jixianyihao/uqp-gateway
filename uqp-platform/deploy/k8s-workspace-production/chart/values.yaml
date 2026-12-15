@@ -98,14 +98,20 @@ sparkConnect:
   maxConcurrency: 4
   arrowMemoryMb: 128
 
-# Independent Apache Airflow scheduler (with its own uqp_airflow metadata database).
+# External Airflow 3.4.1 API server base URL. Omit /api/v2 and /auth/token.
 airflow:
   url: ""
+  # Required with url. This Workspace Secret contains api-user and api-password.
   authSecretName: ""
   defaultDagId: "uqp_workspace_runner"
   publicUrl: ""
+  # Opt in only after installing the enterprise release mirror and DAG runner (see README.md).
+  # Airflow owns the timetable. This mode is mutually exclusive with gitRelease.enabled.
+  hostedDags: false
+  # Required for hostedDags. Dedicated Secret key runner-credentials contains scoped digests only.
+  runnerSecretName: ""
 
-# Optional Git releases with Airflow 3, independent of the legacy Airflow integration.
+# Optional Git releases with Airflow 3.4.1 and a site-provided Git adapter.
 gitRelease:
   enabled: false
   # Optional runner-credentials entry in this Secret contains tenant/client token digests only.

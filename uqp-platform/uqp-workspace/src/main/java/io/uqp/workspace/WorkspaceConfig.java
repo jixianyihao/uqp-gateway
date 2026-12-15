@@ -94,6 +94,20 @@ public record WorkspaceConfig(
     {
         public static final AirflowConfig DISABLED = new AirflowConfig("", "", "", "uqp_workspace_runner", "");
 
+        public AirflowConfig
+        {
+            if (url != null && !url.isBlank()
+                    && (user == null || user.isBlank() || password == null || password.isBlank())) {
+                throw new IllegalArgumentException("Airflow 3.4.1 requires UQP_AIRFLOW_USER and UQP_AIRFLOW_PASSWORD");
+            }
+        }
+
+        @Override
+        public String toString()
+        {
+            return "AirflowConfig[enabled=" + enabled() + "]";
+        }
+
         public boolean enabled()
         {
             return url != null && !url.isBlank();

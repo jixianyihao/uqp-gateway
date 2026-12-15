@@ -186,12 +186,21 @@ class GovernanceAndApprovalsTest
                     "stats", Map.of("state", "FINISHED"))));
         });
         // Airflow DAG trigger
-        mockUpstream.createContext("/api/v1/dags", ex -> {
+        mockUpstream.createContext("/auth/token", ex -> reply(ex, 201, "{\"access_token\":\"shared-token\"}"));
+        mockUpstream.createContext("/api/v2/dags/shared", ex -> {
+            if (!"Bearer shared-token".equals(ex.getRequestHeaders().getFirst("Authorization"))) {
+                reply(ex, 401, "{}");
+                return;
+            }
             String path = ex.getRequestURI().getPath();
             if ("POST".equals(ex.getRequestMethod()) && path.endsWith("/dagRuns")) {
                 JsonNode req = WorkspaceJson.tryParse(new String(ex.getRequestBody().readAllBytes(), StandardCharsets.UTF_8));
+                if (!req.path("logical_date").isNull()) {
+                    reply(ex, 422, "{}");
+                    return;
+                }
                 airflowConfs.add(req.path("conf"));
-                reply(ex, 200, WorkspaceJson.write(Map.of("dag_run_id", req.path("dag_run_id").asText("r1"), "state", "success")));
+                reply(ex, 200, WorkspaceJson.write(Map.of("dag_id", "shared", "dag_run_id", req.path("dag_run_id").asText("r1"), "state", "queued")));
             }
             else if (path.contains("/taskInstances")) {
                 reply(ex, 200, WorkspaceJson.write(Map.of("task_instances", List.of())));
@@ -201,7 +210,8 @@ class GovernanceAndApprovalsTest
                 reply(ex, 200, WorkspaceJson.write(Map.of("dag_id", "shared", "dag_run_id", runId, "state", "success")));
             }
             else {
-                reply(ex, 200, WorkspaceJson.write(Map.of("dag_id", "shared", "is_active", true, "is_paused", false)));
+                reply(ex, 200, WorkspaceJson.write(Map.of("dag_id", "shared", "is_stale", false,
+                        "has_import_errors", false, "is_paused", false, "scheduling_state", "active")));
             }
         });
         mockUpstream.start();
@@ -219,7 +229,7 @@ class GovernanceAndApprovalsTest
                 upUrl, Set.of("127.0.0.1"), http, jdbi, 500, 300, temp.resolve("spills"));
         engStore = new EngineeringStore(jdbi);
         AirflowClient airflow = new AirflowClient(new WorkspaceConfig.AirflowConfig(upUrl, "af", "af", "shared", upUrl), http);
-        JobTaskPreflight preflight = new JobTaskPreflight(store, auth, bridge, airflow, null, "", engStore);
+        JobTaskPreflight preflight = new JobTaskPreflight(store, auth, bridge, airflow, null, engStore);
         principalStore = new PrincipalStore(jdbi);
         approvalStore = new ApprovalStore(jdbi);
         GovernanceConfig govCfg = new GovernanceConfig(
@@ -2286,7 +2296,7 @@ class GovernanceAndApprovalsTest
         JsonNode result = WorkspaceJson.tryParse(run.body());
         assertEquals("SUCCEEDED", result.path("status").asText(), run.body());
         assertTrue(tableChecks.isEmpty(), tableChecks::toString);
-        assertTrue(airflowConfs.isEmpty(), "A Git release must not fall back to the v1 runner");
+        assertTrue(airflowConfs.isEmpty(), "A Git release must not fall back to the shared runner");
         assertEquals(1, upstream.triggers.size());
         JsonNode request = upstream.triggers.getFirst();
         assertEquals(WorkspaceJson.MAPPER.valueToTree(Map.of(

@@ -28,14 +28,14 @@ REQUIRED = [
     ("uqp-client", "uqp-console", 8443),
     ("uqp-client", "uqp-workspace", 8443),
     ("uqp-client", "uqp-trino", 8080),
-    ("uqp-client", "uqp-airflow", 8080),
+    ("uqp-client", "uqp-airflow3", 8080),
     ("uqp-client", "uqp-jupyter", 8888),
     ("uqp-workspace", "uqp-console", 8443),
     ("uqp-workspace", "uqp-gateway", 8443),
     ("uqp-workspace", "uqp-postgres", 5432),
     ("uqp-workspace", "uqp-redis", 6379),
     ("uqp-workspace", "uqp-spark-connect", 15002),
-    ("uqp-workspace", "uqp-airflow", 8080),
+    ("uqp-workspace", "uqp-airflow3", 8080),
     ("uqp-workspace", "uqp-jupyter", 8888),
     ("uqp-console", "uqp-gateway", 8443),
     ("uqp-console", "uqp-postgres", 5432),
@@ -46,10 +46,9 @@ REQUIRED = [
     ("uqp-usage-meter", "uqp-redis", 6379),
     ("uqp-trino", "uqp-postgres", 5432),
     ("uqp-postgres-setup", "uqp-postgres", 5432),
-    ("uqp-airflow", "uqp-postgres", 5432),
-    ("uqp-airflow", "uqp-gateway", 8443),
-    ("uqp-airflow", "uqp-workspace", 8443),
-    ("uqp-airflow", "uqp-spark-connect", 15002),
+    ("uqp-airflow3", "uqp-gateway", 8443),
+    ("uqp-airflow3", "uqp-workspace", 8443),
+    ("uqp-airflow3", "uqp-spark-connect", 15002),
     ("uqp-jupyter", "uqp-gateway", 8443),
     ("uqp-jupyter", "uqp-spark-connect", 15002),
     *[(src, "uqp-kafka", 9092) for src in ("uqp-gateway", "uqp-trino", "uqp-usage-meter", "uqp-kafka-topics", "uqp-kafka")],
@@ -67,8 +66,12 @@ FORBIDDEN = [
     ("uqp-gateway", "uqp-usage-meter", 8081),
     ("uqp-workspace", "uqp-kafka", 9092),
     ("uqp-workspace", "uqp-trino", 8080),
-    ("uqp-airflow", "uqp-console", 8443),
-    ("uqp-airflow", "uqp-redis", 6379),
+    ("uqp-airflow3", "uqp-console", 8443),
+    ("uqp-airflow3", "uqp-redis", 6379),
+    # Airflow owns a Pod-local PostgreSQL instance. Only its HTTP API is exposed.
+    ("uqp-airflow3", "uqp-postgres", 5432),
+    ("uqp-client", "uqp-airflow3", 5432),
+    ("uqp-workspace", "uqp-airflow3", 5432),
     ("uqp-jupyter", "uqp-console", 8443),
     ("uqp-jupyter", "uqp-postgres", 5432),
     ("uqp-jupyter", "uqp-redis", 6379),
@@ -132,6 +135,16 @@ def test_forbidden_flow_is_blocked(policies, src, dst, port):
     assert not allowed(policies, src, dst, port)
 
 
+def test_airflow_service_and_policy_target_the_same_deployment(policies):
+    app = "uqp-airflow3"
+    deployment, = [d for d in docs(K8S / "infra/11-airflow.yaml") if d["kind"] == "Deployment"]
+    labels = deployment["spec"]["template"]["metadata"]["labels"]
+    assert deployment["metadata"]["name"] == labels["app"] == services()[app] == app
+    assert selects(deployment["spec"]["selector"], labels)
+    policy, = [p for p in policies if p["metadata"]["name"] == app]
+    assert selects(policy["spec"]["podSelector"], labels)
+
+
 def test_every_service_url_in_our_manifests_is_allowed(policies):
     svc = services()
     checked = 0
@@ -148,8 +161,8 @@ def test_every_service_url_in_our_manifests_is_allowed(policies):
             for host, port in SERVICE_URL.findall(text):
                 assert host in svc, f"{name}: unknown service {host}"
                 if src == "uqp-workspace" and svc[host] == "uqp-workspace" and int(port) == 8443:
-                    # UQP_AIRFLOW_DEMO_CALLBACK_URL is handed to uqp-airflow, which calls back into uqp-workspace:8443.
-                    assert allowed(policies, "uqp-airflow", "uqp-workspace", 8443)
+                    # The Airflow sync process reads approved releases via the internal HTTPS route.
+                    assert allowed(policies, "uqp-airflow3", "uqp-workspace", 8443)
                     continue
                 assert allowed(policies, src, svc[host], int(port)), f"{src} -> {host}:{port} is blocked"
                 checked += 1

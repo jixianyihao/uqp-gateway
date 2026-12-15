@@ -29,10 +29,28 @@ with log_file.open("a", encoding="utf-8") as fh:
     fh.write(json_line := __import__("json").dumps(sys.argv[1:]) + "\\n")
 
 args = sys.argv[1:]
+missing = set(filter(None, os.environ.get("MOCK_MISSING_IMAGES", "").split(",")))
 if len(args) >= 3 and args[0] == "image" and args[1] == "inspect":
-    missing = set(filter(None, os.environ.get("MOCK_MISSING_IMAGES", "").split(",")))
     if args[2] in missing:
         sys.exit(1)
+if args[0] == "build" and "Dockerfile.airflow" in args:
+    import tarfile
+    assert args[-1] == "-" and "-t" not in args
+    with tarfile.open(fileobj=sys.stdin.buffer, mode="r|") as context:
+        names = [member.name for member in context]
+    assert names[:2] == ["Dockerfile.airflow", "airflow-postgres.txt"]
+    if "OFFLINE_WHEELS=1" in args:
+        assert "--network=none" in args
+        assert len(names) == 4 and all(name.endswith(".whl") for name in names[2:])
+    else:
+        assert len(names) == 2
+    print("sha256:" + "a" * 64)
+if args[:6] == ["run", "--rm", "--pull=never", "--network=none", "--entrypoint", "python"]:
+    if args[6] in missing and args[6].startswith("localhost:"):
+        sys.exit(1)
+    assert args[7] == "-c"
+    compile(args[8], "<version-check>", "exec")
+    print(os.environ.get("MOCK_AIRFLOW_VERSIONS", "3.4.1 3.4.1 3.12 0.32.0 2.9.13"))
 sys.exit(0)
 """
 
@@ -81,8 +99,36 @@ if rest[:2] == ["config", "get-contexts"]:
         sys.exit(1)
     sys.exit(0)
 
+if rest[:2] == ["create", "--dry-run=client"]:
+    assert rest[rest.index("-f") + 1].endswith("11-airflow.yaml")
+    assert 'containers[?(@.name=="airflow")].image' in rest[-1]
+    print("ConfigMap/uqp-airflow-dags=")
+    print("Deployment/uqp-airflow3=" + os.environ.get("MOCK_AIRFLOW_IMAGE", "localhost:30500/uqp-airflow:3.4.1"))
+    print("Service/" + os.environ.get("MOCK_AIRFLOW_SERVICE", "uqp-airflow3") + "=")
+    sys.exit(0)
+
+if rest[:3] == ["create", "configmap", "uqp-airflow3-code"]:
+    assert rest[-3:] == ["--dry-run=client", "-o", "yaml"]
+    for arg in rest[3:-3]:
+        option, key, source = arg.split("=", 2)
+        assert option == "--from-file" and Path(source).name == key and Path(source).is_file()
+    print("kind: ConfigMap")
+    print("metadata: {name: uqp-airflow3-code}")
+    sys.exit(0)
+
 if rest and rest[0] == "get":
     target = rest[1] if len(rest) > 1 else ""
+    if target == "deployment/uqp-airflow3":
+        assert "jsonpath={.spec.template}" in rest
+        if state.get("airflow_applied"):
+            print("current")
+        else:
+            print(os.environ.get("MOCK_OLD_AIRFLOW_TEMPLATE", ""))
+        sys.exit(0)
+    if target == "configmap/uqp-airflow3-code":
+        assert "jsonpath={.data}" in rest
+        print("current" if state.get("airflow_code_applied") else os.environ.get("MOCK_OLD_AIRFLOW_CODE", ""))
+        sys.exit(0)
     if target == "secret":
         print(json.dumps({"kind": "List", "items": []}))
         sys.exit(0)
@@ -126,6 +172,14 @@ if rest and rest[0] == "get":
         sys.exit(0)
 
 if rest and rest[0] == "apply":
+    if rest == ["apply", "-f", "-"]:
+        assert "uqp-airflow3-code" in sys.stdin.read()
+        state["airflow_code_applied"] = True
+        save_state()
+    if any(path.endswith("11-airflow.yaml") for path in rest):
+        assert state.get("airflow_code_applied")
+        state["airflow_applied"] = True
+        save_state()
     if "-f" in rest:
         idx = rest.index("-f")
         if idx + 1 < len(rest) and rest[idx + 1].endswith("04-trino.yaml"):
@@ -166,6 +220,9 @@ class ShellScriptsTest(unittest.TestCase):
 
         for d in (scripts, docker_dir, infra_dir, apps_dir, parser_dir):
             d.mkdir(parents=True, exist_ok=True)
+        (k8s / "airflow3").mkdir()
+        for name in ("execute.py", "hosted.py", "sync_releases.py"):
+            (k8s / "airflow3" / name).write_text(f"# {name}\n", encoding="utf-8")
 
         for module in ("uqp-console", "uqp-workspace"):
             web = platform / module / "web"
@@ -177,6 +234,8 @@ class ShellScriptsTest(unittest.TestCase):
         shutil.copy2(SCRIPTS_DIR / "init-certs-and-secrets.py", scripts / "init-certs-and-secrets.py")
         (docker_dir / "Dockerfile.builder").write_text("FROM scratch\n", encoding="utf-8")
         (docker_dir / "gateway-jmx-exporter.yaml").write_text("rules: []\n", encoding="utf-8")
+        for name in ("Dockerfile.airflow", "airflow-postgres.txt"):
+            shutil.copy2(K8S_LOCAL_DIR / "docker" / name, docker_dir / name)
         for df in ("Dockerfile.gateway", "Dockerfile.console", "Dockerfile.workspace", "Dockerfile.meter", "Dockerfile.client", "Dockerfile.jupyter"):
             (docker_dir / df).write_text("FROM scratch\n", encoding="utf-8")
         for yaml_name in (
@@ -203,6 +262,8 @@ class ShellScriptsTest(unittest.TestCase):
         env["MOCK_DOCKER_LOG"] = str(docker_log)
         env["MOCK_PNPM_LOG"] = str(self.root / "pnpm.log")
         env.pop("VITE_OUT_DIR", None)
+        env.pop("UQP_AIRFLOW_BASE_IMAGE", None)
+        env.pop("UQP_AIRFLOW_WHEEL_DIR", None)
         env["MOCK_KUBECTL_LOG"] = str(kubectl_log)
         env["MOCK_KUBECTL_STATE"] = str(kubectl_state)
         return repo, scripts, env
@@ -366,14 +427,74 @@ class ShellScriptsTest(unittest.TestCase):
     def test_build_optional_jupyter_and_airflow_without_builder(self):
         repo, scripts, env = self.make_workspace()
         res = subprocess.run(
-            [str(scripts / "build.sh"), "--only", "jupyter,airflow"],
+            [str(scripts / "build.sh"), "--only", "jupyter,airflow", "--tag", "app-tag"],
             capture_output=True, text=True, env=env,
         )
         self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
         cmds = self.read_log(Path(env["MOCK_DOCKER_LOG"]))
         self.assertTrue(any(c[:4] == ["build", "-q", "-t", "localhost:30500/uqp-jupyter:4.0.5"] for c in cmds))
-        self.assertTrue(any(c[:2] == ["tag", "apache/airflow:2.10.5-python3.12"] and c[2] == "localhost:30500/uqp-airflow:2.10.5" for c in cmds))
+        self.assertIn(["build", "-q", "--platform=linux/amd64", "-f", "Dockerfile.airflow", "-"], cmds)
+        image = "sha256:" + "a" * 64
+        tag = ["tag", image, "localhost:30500/uqp-airflow:3.4.1"]
+        self.assertIn(tag, cmds)
+        probe = next(c for c in cmds if c[0] == "run" and image in c)
+        self.assertLess(cmds.index(probe), cmds.index(tag))
+        self.assertFalse(any(c[0] == "push" for c in cmds))
         self.assertFalse(any("Dockerfile.builder" in c for c in cmds))
+
+    def test_airflow_offline_build_requires_both_wheels_and_excludes_other_files(self):
+        _, scripts, env = self.make_workspace()
+        wheel_dir = self.root / "local packages"
+        wheel_dir.mkdir()
+        env["UQP_AIRFLOW_WHEEL_DIR"] = str(wheel_dir)
+        (wheel_dir / "unrelated-file").write_text("not included", encoding="utf-8")
+        (wheel_dir / "asyncpg-0.32.0-cp312-cp312-manylinux_2_28_x86_64.whl").write_bytes(b"fixture")
+        command = [str(scripts / "build.sh"), "--only", "airflow"]
+        missing = subprocess.run(command, capture_output=True, text=True, env=env)
+        self.assertNotEqual(missing.returncode, 0)
+        self.assertIn("psycopg2_binary", missing.stderr)
+        self.assertEqual([], self.read_log(Path(env["MOCK_DOCKER_LOG"])))
+        (wheel_dir / "psycopg2_binary-2.9.13-cp312-cp312-manylinux2014_x86_64.manylinux_2_17_x86_64.whl").write_bytes(b"fixture")
+        res = subprocess.run(command, capture_output=True, text=True, env=env)
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        commands = self.read_log(Path(env["MOCK_DOCKER_LOG"]))
+        self.assertIn("OFFLINE_WHEELS=1", commands[0])
+        self.assertEqual([c[0] for c in commands], ["build", "run", "tag"])
+
+    def test_build_rejects_airflow_override_and_wrong_installed_versions_before_tagging(self):
+        _, scripts, env = self.make_workspace()
+        for change in ({"UQP_AIRFLOW_BASE_IMAGE": "apache/airflow:latest"},
+                       {"MOCK_AIRFLOW_VERSIONS": "3.4.0 3.4.0 3.12 0.32.0 2.9.13"},
+                       {"MOCK_AIRFLOW_VERSIONS": "3.4.1 3.4.0 3.12 0.32.0 2.9.13"},
+                       {"MOCK_AIRFLOW_VERSIONS": "3.4.1 3.4.1 3.11 0.32.0 2.9.13"},
+                       {"MOCK_AIRFLOW_VERSIONS": "3.4.1 3.4.1 3.12 0.31.0 2.9.13"},
+                       {"MOCK_AIRFLOW_VERSIONS": "3.4.1 3.4.1 3.12 0.32.0 2.9.12"}):
+            with self.subTest(change=change):
+                res = subprocess.run([str(scripts / "build.sh"), "--only", "airflow"],
+                                     capture_output=True, text=True, env=dict(env, **change))
+                self.assertNotEqual(res.returncode, 0)
+                self.assertIn("3.4.1", res.stderr)
+        self.assertFalse(any(c[0] in {"tag", "push", "pull"} for c in self.read_log(Path(env["MOCK_DOCKER_LOG"]))))
+
+    def test_airflow_deploy_checks_local_image_and_manifest_before_writes(self):
+        _, scripts, env = self.make_workspace()
+        for change in ({"MOCK_MISSING_IMAGES": "localhost:30500/uqp-airflow:3.4.1"},
+                       {"MOCK_AIRFLOW_VERSIONS": "3.4.0 3.4.0 3.12 0.32.0 2.9.13"},
+                       {"MOCK_AIRFLOW_IMAGE": "localhost:30500/uqp-airflow:latest"},
+                       {"MOCK_AIRFLOW_SERVICE": "uqp-airflow"}):
+            with self.subTest(change=change):
+                res = subprocess.run([str(scripts / "deploy.sh"), "--tag", "test"],
+                                     capture_output=True, text=True, env=dict(env, **change))
+                self.assertNotEqual(res.returncode, 0)
+                self.assertIn("airflow", res.stderr)
+        (scripts.parent / "airflow3" / "hosted.py").unlink()
+        res = subprocess.run([str(scripts / "deploy.sh"), "--tag", "test"],
+                             capture_output=True, text=True, env=env)
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("hosted.py", res.stderr)
+        for cmd in self.read_log(Path(env["MOCK_KUBECTL_LOG"])):
+            self.assertTrue(cmd[:2] == ["config", "get-contexts"] or "--dry-run=client" in cmd, cmd)
+        self.assertFalse(any(c[0] in {"pull", "tag", "push"} for c in self.read_log(Path(env["MOCK_DOCKER_LOG"]))))
 
     def test_deploy_error_guards(self):
         repo, scripts, env = self.make_workspace()
@@ -421,10 +542,30 @@ class ShellScriptsTest(unittest.TestCase):
         k_cmds = [" ".join(c) for c in self.read_log(Path(env["MOCK_KUBECTL_LOG"]))]
         self.assertTrue(any("rollout restart deployment/uqp-trino" in c for c in k_cmds))
         self.assertTrue(any("rollout status deployment/uqp-workspace --timeout=10m" in c for c in k_cmds))
-        self.assertTrue(any("rollout status deployment/uqp-airflow --timeout=10m" in c for c in k_cmds))
+        self.assertTrue(any("rollout status deployment/uqp-airflow3 --timeout=10m" in c for c in k_cmds))
+        self.assertFalse(any("rollout restart deployment/uqp-airflow3" in c for c in k_cmds))
+        code_cmd = next(c for c in k_cmds if "create configmap uqp-airflow3-code" in c)
+        self.assertIn("--context test-ctx -n uqp", code_cmd)
+        self.assertEqual(3, code_cmd.count("--from-file="))
+        for name in ("execute.py", "hosted.py", "sync_releases.py"):
+            self.assertIn(f"--from-file={name}={scripts.parent}/airflow3/{name}", code_cmd)
+        self.assertFalse(any("deployment/uqp-airflow " in c or "service/uqp-airflow " in c for c in k_cmds))
         self.assertTrue(any("rollout status deployment/uqp-jupyter --timeout=10m" in c for c in k_cmds))
         self.assertTrue(any("delete secret/uqp-internal-api-token --ignore-not-found" in c for c in k_cmds))
         self.assertFalse(any("delete secret/uqp-mysql-secret" in c for c in k_cmds))
+
+    def test_airflow_restarts_only_when_code_changes_without_a_template_change(self):
+        _, scripts, env = self.make_workspace()
+        for template, code, restarts in (("current", "current", 0), ("old", "old", 0), ("current", "old", 1)):
+            with self.subTest(template=template, code=code):
+                Path(env["MOCK_KUBECTL_LOG"]).unlink(missing_ok=True)
+                Path(env["MOCK_KUBECTL_STATE"]).unlink(missing_ok=True)
+                res = subprocess.run([str(scripts / "deploy.sh"), "--tag", "test"],
+                                     capture_output=True, text=True,
+                                     env=dict(env, MOCK_OLD_AIRFLOW_TEMPLATE=template, MOCK_OLD_AIRFLOW_CODE=code))
+                self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+                cmds = self.read_log(Path(env["MOCK_KUBECTL_LOG"]))
+                self.assertEqual(restarts, sum(c[-3:] == ["rollout", "restart", "deployment/uqp-airflow3"] for c in cmds))
 
     def test_deploy_prints_logs_and_fails_when_setup_job_fails(self):
         _, scripts, env = self.make_workspace()

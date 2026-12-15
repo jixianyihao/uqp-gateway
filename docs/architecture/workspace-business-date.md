@@ -11,7 +11,7 @@ GROUP BY model
 
 | 场景 | 日期来源 |
 | --- | --- |
-| Git 发布的 Airflow 3 定时运行 | [数据区间结束时间](https://airflow.apache.org/docs/apache-airflow/3.0.6/templates-ref.html)转换到批准时区，再按日历偏移。例如上海 3 月 1 日 08:00、偏移 -1，2024 年取 2 月 29 日。缺少带时区的区间时失败。 |
+| Airflow 3.4.1 托管或 Git 发布的定时运行 | [数据区间结束时间](https://airflow.apache.org/docs/apache-airflow/3.4.1/templates-ref.html)转换到批准时区，再按日历偏移。例如上海 3 月 1 日 08:00、偏移 -1，2024 年取 2 月 29 日。缺少带时区的区间时失败。 |
 | Workspace 立即运行 | 在服务端按生效版本的时区取当天并偏移。显式日期是最终业务日，不再偏移。 |
 | 从记录重跑 | 默认选原业务日期，但执行当前生效版本。可改成作业默认或指定日期。历史日期冲突或新版本已取消日期时不直接重跑。 |
 | 直接在企业 Airflow 手动触发参数化 DAG | 必须通过受控通道给出最终 `businessDate`。计划触发不接受日期覆盖。 |

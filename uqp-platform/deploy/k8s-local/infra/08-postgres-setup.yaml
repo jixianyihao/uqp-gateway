@@ -47,55 +47,38 @@ data:
       IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'uqp_workspace_app') THEN
         CREATE ROLE uqp_workspace_app LOGIN PASSWORD '${WORKSPACE_DB_PASSWORD}';
       END IF;
-      IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'uqp_airflow_app') THEN
-        CREATE ROLE uqp_airflow_app LOGIN PASSWORD '${AIRFLOW_DB_PASSWORD}';
-      END IF;
     END
     \$\$;
     ALTER ROLE uqp_admin WITH LOGIN PASSWORD '${UQP_ADMIN_PASSWORD}';
     ALTER ROLE trino_rg WITH LOGIN PASSWORD '${TRINO_RG_PASSWORD}';
     ALTER ROLE uqp_console_rg WITH LOGIN PASSWORD '${CONSOLE_RG_PASSWORD}';
     ALTER ROLE uqp_workspace_app WITH LOGIN PASSWORD '${WORKSPACE_DB_PASSWORD}';
-    ALTER ROLE uqp_airflow_app WITH LOGIN PASSWORD '${AIRFLOW_DB_PASSWORD}';
     SELECT 'CREATE DATABASE uqp_gateway OWNER uqp_admin ENCODING ''UTF8'''
     WHERE NOT EXISTS (SELECT 1 FROM pg_database WHERE datname = 'uqp_gateway')\gexec
     SELECT 'CREATE DATABASE trino_rg OWNER trino_rg ENCODING ''UTF8'''
     WHERE NOT EXISTS (SELECT 1 FROM pg_database WHERE datname = 'trino_rg')\gexec
     SELECT 'CREATE DATABASE uqp_workspace OWNER uqp_workspace_app ENCODING ''UTF8'''
     WHERE NOT EXISTS (SELECT 1 FROM pg_database WHERE datname = 'uqp_workspace')\gexec
-    SELECT 'CREATE DATABASE uqp_airflow OWNER uqp_airflow_app ENCODING ''UTF8'''
-    WHERE NOT EXISTS (SELECT 1 FROM pg_database WHERE datname = 'uqp_airflow')\gexec
     ALTER DATABASE uqp_gateway OWNER TO uqp_admin;
     ALTER DATABASE trino_rg OWNER TO trino_rg;
     ALTER DATABASE uqp_workspace OWNER TO uqp_workspace_app;
-    ALTER DATABASE uqp_airflow OWNER TO uqp_airflow_app;
     REVOKE ALL ON DATABASE uqp_gateway FROM PUBLIC;
-    REVOKE ALL ON DATABASE uqp_gateway FROM uqp_workspace_app, uqp_airflow_app;
+    REVOKE ALL ON DATABASE uqp_gateway FROM uqp_workspace_app;
     REVOKE ALL ON DATABASE trino_rg FROM PUBLIC;
-    REVOKE ALL ON DATABASE trino_rg FROM uqp_admin, uqp_workspace_app, uqp_airflow_app;
+    REVOKE ALL ON DATABASE trino_rg FROM uqp_admin, uqp_workspace_app;
     REVOKE ALL ON DATABASE uqp_workspace FROM PUBLIC;
-    REVOKE ALL ON DATABASE uqp_workspace FROM uqp_admin, uqp_airflow_app;
-    REVOKE ALL ON DATABASE uqp_airflow FROM PUBLIC;
-    REVOKE ALL ON DATABASE uqp_airflow FROM uqp_admin, uqp_workspace_app;
+    REVOKE ALL ON DATABASE uqp_workspace FROM uqp_admin;
     GRANT ALL PRIVILEGES ON DATABASE uqp_gateway TO uqp_admin;
     GRANT ALL PRIVILEGES ON DATABASE trino_rg TO trino_rg;
     GRANT CONNECT ON DATABASE trino_rg TO uqp_console_rg;
     GRANT ALL PRIVILEGES ON DATABASE uqp_workspace TO uqp_workspace_app;
-    GRANT ALL PRIVILEGES ON DATABASE uqp_airflow TO uqp_airflow_app;
     SQL
 
     psql_run -d uqp_workspace <<SQL
     ALTER SCHEMA public OWNER TO uqp_workspace_app;
     REVOKE ALL ON SCHEMA public FROM PUBLIC;
-    REVOKE ALL ON SCHEMA public FROM uqp_admin, uqp_airflow_app;
+    REVOKE ALL ON SCHEMA public FROM uqp_admin;
     GRANT ALL ON SCHEMA public TO uqp_workspace_app;
-    SQL
-
-    psql_run -d uqp_airflow <<SQL
-    ALTER SCHEMA public OWNER TO uqp_airflow_app;
-    REVOKE ALL ON SCHEMA public FROM PUBLIC;
-    REVOKE ALL ON SCHEMA public FROM uqp_admin, uqp_workspace_app;
-    GRANT ALL ON SCHEMA public TO uqp_airflow_app;
     SQL
 
     psql_run -d uqp_gateway <<SQL
@@ -250,11 +233,6 @@ spec:
                 secretKeyRef:
                   name: uqp-workspace-db-secret
                   key: password
-            - name: AIRFLOW_DB_PASSWORD # isolated Airflow DB role uqp_airflow_app (Secret uqp-airflow-secret)
-              valueFrom:
-                secretKeyRef:
-                  name: uqp-airflow-secret
-                  key: db-password
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true

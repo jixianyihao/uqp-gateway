@@ -28,6 +28,7 @@ import io.uqp.workspace.domain.engineering.EtlRunnerRoutes;
 import io.uqp.workspace.domain.engineering.EngineeringService;
 import io.uqp.workspace.domain.engineering.EngineeringStore;
 import io.uqp.workspace.domain.engineering.JobTaskPreflight;
+import io.uqp.workspace.domain.engineering.RunnerCredentials;
 import io.uqp.workspace.domain.engineering.SparkEtlClient;
 import io.uqp.workspace.domain.governance.ApprovalService;
 import io.uqp.workspace.domain.governance.ApprovalStore;
@@ -173,20 +174,26 @@ public final class WorkspaceApp
         PrincipalStore principalStore = new PrincipalStore(jdbi);
         ApprovalStore approvalStore = new ApprovalStore(jdbi);
 
-        String demoCallbackUrl = System.getenv("UQP_AIRFLOW_DEMO_CALLBACK_URL");
+        boolean hostedDags = Boolean.parseBoolean(System.getenv("UQP_AIRFLOW_HOSTED_DAGS"));
+        boolean localTrinoOnly = Boolean.parseBoolean(System.getenv("UQP_AIRFLOW_LOCAL_TRINO_ONLY"));
+        String gitConfig = System.getenv("UQP_GIT_RELEASE_CONFIG");
+        if ((hostedDags && (!airflowClient.isEnabled() || gitConfig != null)) || (localTrinoOnly && !hostedDags)) {
+            throw new IllegalStateException("Hosted DAGs require a configured Airflow endpoint and cannot share Git release mode");
+        }
+        var runnerCredentials = new RunnerCredentials(System.getenv("UQP_ETL_RUNNER_CREDENTIALS"));
         String defaultOidcIssuer = (config.oidc().issuerUrl() == null || config.oidc().issuerUrl().isBlank())
                 ? "corp-oidc" : config.oidc().issuerUrl();
         AiGatewayService aiService = new AiGatewayService(aiStore, auth, bridge, tlsHttp, analyticsStore::listAlerts);
         AnalyticsService analyticsService = new AnalyticsService(analyticsStore, workspaceStore, auth, bridge, aiService, tlsHttp);
         JobTaskPreflight preflight = new JobTaskPreflight(
-                workspaceStore, auth, bridge, airflowClient, sparkEtlClient, demoCallbackUrl, engineeringStore);
+                workspaceStore, auth, bridge, airflowClient, sparkEtlClient, engineeringStore,
+                hostedDags ? runnerCredentials : null, localTrinoOnly);
         ApprovalService approvalService = new ApprovalService(
                 principalStore, approvalStore, workspaceStore, engineeringStore, preflight,
                 auth, bridge, sparkEtlClient, tlsHttp, config.governance(), defaultOidcIssuer);
         EngineeringService engineeringService = new EngineeringService(
                 engineeringStore, workspaceStore, auth, bridge, airflowClient, sparkEtlClient, metrics,
                 preflight, approvalService, principalStore);
-        String gitConfig = System.getenv("UQP_GIT_RELEASE_CONFIG");
         if (gitConfig != null) {
             var adapters = java.util.ServiceLoader.load(GitReviewAdapter.class).stream().toList();
             if (adapters.size() > 1) throw new IllegalStateException("Configure exactly one GitReviewAdapter");
@@ -196,7 +203,9 @@ public final class WorkspaceApp
             if (adapter == null) log.warn("GitReviewAdapter not installed. Git submissions are disabled.");
         }
         GitReleaseService gitReleases = approvalService.gitReleases();
-        var runnerRoutes = new EtlRunnerRoutes(auth, jdbi, approvalService::gitReleases, System.getenv("UQP_ETL_RUNNER_CREDENTIALS"));
+        String hostedDag = hostedDags ? preflight.releaseDagId() : "";
+        var runnerRoutes = new EtlRunnerRoutes(auth, jdbi, approvalService::gitReleases,
+                runnerCredentials, hostedDag);
         MlService mlService = new MlService(mlStore, auth, bridge, tlsHttp);
         HubService hubService = new HubService(hubStore, workspaceStore, analyticsStore, engineeringStore, aiStore, mlStore, auth, bridge, consoleClient);
 
@@ -238,9 +247,11 @@ public final class WorkspaceApp
             log.info("uqp-workspace listening on HTTP port {} (pod={}, TLS offloaded to ingress)", config.port(), config.podName());
         }
         if (gitReleases != null && gitReleases.connected()) gitReleases.start();
+        var hostedSync = runnerRoutes.startHostedSync(airflowClient);
 
         Runtime.getRuntime().addShutdownHook(new Thread(() -> {
             server.stop();
+            if (hostedSync != null) hostedSync.close();
             if (gitReleases != null) gitReleases.close();
             retentionCleaner.close();
             sparkEtlClient.close();

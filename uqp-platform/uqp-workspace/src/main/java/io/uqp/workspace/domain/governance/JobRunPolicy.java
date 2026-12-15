@@ -28,7 +28,12 @@ public final class JobRunPolicy
 
     public boolean enterprise()
     {
-        return gitEnabled() || !preflight.releaseDagId().isEmpty();
+        return gitEnabled() || preflight.hostedDags() || !preflight.releaseDagId().isEmpty();
+    }
+
+    public boolean hosted()
+    {
+        return preflight.hostedDags() && !gitEnabled();
     }
 
     public record Plan(EtlRelease dispatch, JobTaskPreflight.CheckedTasks personal)
@@ -46,12 +51,18 @@ public final class JobRunPolicy
 
     public Plan authorize(AuthenticatedUser user, String clientIp, Map<String, Object> job)
     {
+        if (hosted() && (approvals == null || preflight.releaseDagId().isBlank()
+                || str(job.get("approvedApprovalId")).isBlank() || str(job.get("approvedPayloadSha256")).isBlank()
+                || str(job.get("servicePrincipalId")).isBlank())) {
+            throw EtlRelease.approvalRequired();
+        }
         boolean hasBinding = job.get("approvedApprovalId") != null || job.get("approvedPayloadSha256") != null;
         if ((hasBinding && approvals == null) || (gitEnabled() && !hasBinding)) {
             throw EtlRelease.approvalRequired();
         }
         EtlRelease release = hasBinding ? approvals.verifiedJobRelease(job) : null;
         if (release != null && enterprise()) {
+            if (hosted()) preflight.requireHostedTarget(job, release.clientId(), release.tasks());
             return new Plan(release, null);
         }
 

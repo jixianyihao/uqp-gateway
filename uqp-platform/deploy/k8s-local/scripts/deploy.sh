@@ -15,9 +15,10 @@ usage() {
   2. 命名空间、Secret 和网络隔离规则 -> PostgreSQL、Redis、Kafka 等基础服务 -> 建 Kafka 审计主题
      -> 建库建用户任务与 Trino -> 平台服务 -> 删除已退役的 Secret。
   3. 平台镜像用 build.sh 记下的标签（或 --tag 指定的标签），每一步都等就绪后再继续。
+  4. 请先用 ./build.sh --only airflow 准备固定版本的 Airflow 3.4.1。原 Airflow 环境保留供回退。
 
 选项:
-  --tag <tag>          使用指定镜像标签部署全部 6 个平台镜像（默认读取 image-tags.json）
+  --tag <tag>          使用指定标签部署 5 个业务镜像（默认读取 image-tags.json），不影响 Airflow
   --context <context>  kubectl 上下文名称（默认 docker-desktop）
   -h, --help           显示此帮助信息
 
@@ -238,6 +239,21 @@ for img in "${PLATFORM_IMAGES[@]}"; do
   IMAGE_REFS+=("${img}:${img_tag}")
 done
 
+airflow_image="$(bash "$SCRIPT_DIR/build.sh" --check-airflow)"
+# Read the named container only. Other containers in this manifest use separate images.
+airflow_resources="$(kube create --dry-run=client --validate=false -f "$INFRA/11-airflow.yaml" \
+  -o 'jsonpath={.kind}/{.metadata.name}{"="}{.spec.template.spec.containers[?(@.name=="airflow")].image}{"\n"}')"
+grep -Fxq "Deployment/uqp-airflow3=$airflow_image" <<< "$airflow_resources" ||
+  die "11-airflow.yaml 的 uqp-airflow3 部署必须使用 $airflow_image"
+grep -Fxq 'Service/uqp-airflow3=' <<< "$airflow_resources" ||
+  die "11-airflow.yaml 缺少 Service/uqp-airflow3"
+IMAGE_REFS+=("$airflow_image")
+airflow_files=()
+for file in execute.py hosted.py sync_releases.py; do
+  [[ -s "$K8S/airflow3/$file" ]] || die "缺少 Airflow 3 脚本 $K8S/airflow3/$file"
+  airflow_files+=("--from-file=$file=$K8S/airflow3/$file")
+done
+
 write_step "部署到 $CONTEXT，镜像：$(join_by ', ' "${IMAGE_REFS[@]}")"
 
 # ---- 1. 证书、密钥与密码，网络隔离 -------------------------------------------------------------------------
@@ -284,17 +300,28 @@ if [[ -n "$trino_cfg_before" && "$trino_cfg_before" != "$trino_cfg_after" ]]; th
   kube rollout restart deployment/uqp-trino
 fi
 wait_setup_job uqp-postgres-setup 15
-write_step '部署真实 Apache Airflow 调度器与真实 JupyterLab 实例'
+write_step '部署 Apache Airflow 3.4.1 调度器与 JupyterLab 实例'
+# Running Python processes retain imported modules. Ignore ConfigMap metadata-only updates.
+airflow_template_before="$(kube get deployment/uqp-airflow3 --ignore-not-found -o 'jsonpath={.spec.template}')"
+airflow_code_before="$(kube get configmap/uqp-airflow3-code --ignore-not-found -o 'jsonpath={.data}')"
+kube create configmap uqp-airflow3-code "${airflow_files[@]}" --dry-run=client -o yaml | kube apply -f -
 kube apply \
   -f "$INFRA/11-airflow.yaml" \
   -f "$INFRA/12-jupyter.yaml"
+if [[ -n "$airflow_template_before" ]]; then
+  airflow_code_after="$(kube get configmap/uqp-airflow3-code -o 'jsonpath={.data}')"
+  airflow_template_after="$(kube get deployment/uqp-airflow3 -o 'jsonpath={.spec.template}')"
+  if [[ "$airflow_code_before" != "$airflow_code_after" && "$airflow_template_before" == "$airflow_template_after" ]]; then
+    kube rollout restart deployment/uqp-airflow3
+  fi
+fi
 wait_rollout 10m \
   deployment/uqp-trino \
   statefulset/uqp-redis \
   deployment/uqp-mock-enterprise \
   deployment/uqp-biz-mysql \
   deployment/uqp-spark-connect \
-  deployment/uqp-airflow \
+  deployment/uqp-airflow3 \
   deployment/uqp-jupyter
 
 # ---- 5. 平台服务（kustomize 覆盖层写入镜像标签） ------------------------------------------------------------

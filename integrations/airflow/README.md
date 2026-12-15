@@ -1,4 +1,6 @@
-# Airflow 3 定时运行登记、质量检查与节点修复
+# Airflow 3.4.1 定时运行登记、质量检查与节点修复
+
+本目录提供企业 Git 发布后的回调接口。本地按审批快照生成定时 DAG 的步骤见[托管说明](../../docs/architecture/airflow-hosting.md)。
 
 [uqp_quality.py](uqp_quality.py) 处理由 Workspace 数据准备流程生成、审批发布后带有 `quality` 的只读节点。父 DAG 用 `TriggerDagRunOperator` 等待企业执行 DAG。检查未通过或回执未确认时，执行 DAG 必须失败，后续 `all_success` 节点才会被阻断。
 
@@ -44,7 +46,7 @@ def run_quality(open_readonly_cursor):
 
 在已有 Python 任务中执行 `run_quality(open_readonly_cursor)`。示例的 `open_readonly_cursor` 由现场注入，须以配置绑定的租户服务主体为 TRINO 或 SPARK 打开只读游标，校验允许的集群与路由，执行单条查询并等待完成。接入异步 Spark 时适配器须等到成功终态，并能识别截断和失败。不要用个人账号兜底，也不要重新检查发布人的表权限。禁止将凭据、请求头、完整上下文、SQL 或结果明细写到日志或 XCom。
 
-调用使用 [Airflow 3 任务上下文与 Connection 接口](https://airflow.apache.org/docs/apache-airflow/3.0.6/public-airflow-interface.html)。永久拒绝会抛出 [AirflowFailException](https://github.com/apache/airflow/blob/3.0.6/airflow-core/src/airflow/exceptions.py#L105)，请保留其失败语义。任务超时与重试上限按审批配置设置，避免由无条件成功的末尾任务掩盖失败。
+调用使用 [Airflow 3 任务上下文与 Connection 接口](https://airflow.apache.org/docs/apache-airflow/3.4.1/public-airflow-interface.html)。永久拒绝会抛出 [AirflowFailException](https://github.com/apache/airflow/blob/3.4.1/airflow-core/src/airflow/exceptions.py)，请保留其失败语义。任务超时与重试上限按审批配置设置，避免由无条件成功的末尾任务掩盖失败。
 
 ## 执行与回执
 
@@ -86,7 +88,7 @@ def scheduled_notifier(release):
 
 现场提供与该次运行对应的受信发布快照 `release`。仅为周期运行调用，可选两种接法。
 
-- 在父 DAG 的首个任务执行前，以及父 DAG 成功或失败时，调用 `scheduled_notifier(release)(context)`。首个任务使用 `on_execute_callback`，DAG 结束使用 `on_success_callback` 和 `on_failure_callback`。按 [Airflow 3 回调说明](https://airflow.apache.org/docs/apache-airflow/3.0.6/administration-and-deployment/logging-monitoring/callbacks.html)，手工修改状态可能不会触发回调。现场需要监控回调失败并补发原事件。
+- 在父 DAG 的首个任务执行前，以及父 DAG 成功或失败时，调用 `scheduled_notifier(release)(context)`。首个任务使用 `on_execute_callback`，DAG 结束使用 `on_success_callback` 和 `on_failure_callback`。按 [Airflow 3 回调说明](https://airflow.apache.org/docs/apache-airflow/3.4.1/administration-and-deployment/logging-monitoring/callbacks.html)，手工修改状态可能不会触发回调。现场需要监控回调失败并补发原事件。
 - 已有受信调度事件通道时，直接调用 `scheduled_notifier(release).notify(dag_id=parent_dag_id, source_run_id=parent_run_id)`。这两个值取自已核验的父 DAG 事件。外部进程可将 `read_secret` 替换为企业密钥管理器的读取函数。
 
 开始、成功和失败统一 POST `/ws/api/v1/internal/etl/scheduled/runs`，只发送 `tenant, jobId, approvalId, payloadSha256, servicePrincipalClientId, sourceRunId`。仅接受父 DAG 的 `scheduled__` 编号。Workspace 向 Airflow 核实实际状态，请求不携带运行状态、SQL、表数据或个人令牌。仅当 HTTP 200 响应只包含与本次运行对应的 `runId` 时确认登记。返回编号使用上文周期运行的哈希规则。超时重发保持原绑定和原运行编号，不触发作业重跑。
