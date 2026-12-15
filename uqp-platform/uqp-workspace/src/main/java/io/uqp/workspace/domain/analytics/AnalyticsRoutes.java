@@ -1,9 +1,13 @@
 package io.uqp.workspace.domain.analytics;
 
+import com.fasterxml.jackson.core.JsonProcessingException;
+import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectReader;
 import io.javalin.http.Context;
 import io.javalin.router.JavalinDefaultRoutingApi;
 import io.uqp.workspace.WorkspaceApiException;
+import io.uqp.workspace.WorkspaceJson;
 import io.uqp.workspace.auth.WorkspaceAuth;
 import io.uqp.workspace.auth.WorkspaceAuth.AuthenticatedUser;
 import io.uqp.workspace.support.OutboundUrlGuard;
@@ -19,6 +23,10 @@ import static io.uqp.workspace.support.RouteSupport.*;
  */
 public final class AnalyticsRoutes
 {
+    private static final ObjectReader BENCHMARK_BODY = WorkspaceJson.MAPPER.readerFor(JsonNode.class)
+            .with(DeserializationFeature.FAIL_ON_READING_DUP_TREE_KEY)
+            .with(DeserializationFeature.FAIL_ON_TRAILING_TOKENS);
+
     private final WorkspaceAuth auth;
     private final AnalyticsStore store;
     private final AnalyticsService service;
@@ -88,6 +96,7 @@ public final class AnalyticsRoutes
         app.put("/ws/api/v1/genie/spaces/{id}", this::updateGenieSpace);
         app.delete("/ws/api/v1/genie/spaces/{id}", this::deleteGenieSpace);
         app.post("/ws/api/v1/genie/spaces/{id}/ask", this::askGenie);
+        app.post("/ws/api/v1/genie/spaces/{id}/benchmark", this::benchmarkGenie);
     }
 
     private void listNotebooks(Context ctx)
@@ -357,4 +366,18 @@ public final class AnalyticsRoutes
         ctx.json(service.askGenie(requireUser(auth, ctx), clientIp(ctx), ctx.pathParam("id"), parseBody(ctx)));
     }
 
+    private void benchmarkGenie(Context ctx)
+    {
+        AuthenticatedUser user = requireUser(auth, ctx);
+        ctx.header("Cache-Control", "no-store");
+        JsonNode body;
+        try {
+            // Reject duplicate identity fields and additional JSON values before projecting the question.
+            body = BENCHMARK_BODY.readValue(ctx.body());
+        }
+        catch (JsonProcessingException malformed) {
+            throw WorkspaceApiException.badRequest("INVALID_GENIE_BENCHMARK", "请提供一个字段不重复的评测请求");
+        }
+        ctx.json(service.benchmarkGenie(user, clientIp(ctx), ctx.pathParam("id"), body));
+    }
 }

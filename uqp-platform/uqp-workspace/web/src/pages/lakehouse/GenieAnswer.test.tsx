@@ -2,6 +2,7 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { GenieMessageItem, GenieSpaceItem } from '../../api/lakehouse/analytics';
 import { toast } from '../../components';
+import * as store from '../../store/appStore';
 import { useAppStore } from '../../store/appStore';
 import { SEED_WAREHOUSES } from '../../store/seed';
 import { GenieAnswer, openAnswerQuery } from './GenieAnswer';
@@ -188,6 +189,9 @@ describe('conversational answer', () => {
   });
 
   it('renders cards for the bound tables and a weekly date picker without guessing a pending grouping', () => {
+    const state = { ...useAppStore.getState(), tenantId: space.tenantId, userAccount: 'me' };
+    vi.spyOn(store, 'useAppStore').mockImplementation(selector => selector(state));
+    expect(renderToStaticMarkup(<GenieConversation space={{ ...space, tenantId: 'other' }} onBack={vi.fn()} />)).toBe('');
     const html = renderToStaticMarkup(<GenieConversation space={{ ...space, tables: ['app_weekly', 'device_activation'] }} onBack={vi.fn()} />);
     expect(html).toContain('上周 Top 5 应用有哪些？');
     expect(html).toContain('上周 OPPO 最新上市产品的激活量');

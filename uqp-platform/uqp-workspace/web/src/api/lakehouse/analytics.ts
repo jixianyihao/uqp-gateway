@@ -268,6 +268,10 @@ export const analyticsApi = {
   createGenieSpace: (body: Record<string, unknown>) => lhRequest<GenieSpaceItem>('POST', '/ws/api/v1/genie/spaces', body),
   updateGenieSpace: (id: string, body: Record<string, unknown>) => lhRequest<GenieSpaceItem>('PUT', `/ws/api/v1/genie/spaces/${enc(id)}`, body),
   deleteGenieSpace: (id: string) => lhRequest<void>('DELETE', `/ws/api/v1/genie/spaces/${enc(id)}`),
+  benchmarkGenie: (spaceId: string, question: string, context: GenieContext | undefined,
+    expectedAccount: string, expectedTenantId: string) =>
+    lhRequest<GenieMessageItem>('POST', `/ws/api/v1/genie/spaces/${enc(spaceId)}/benchmark`,
+      { question, context, expectedAccount, expectedTenantId }),
   askGenie: (spaceId: string, question: string, context?: GenieContext) =>
     lhRequest<GenieMessageItem>('POST', `/ws/api/v1/genie/spaces/${enc(spaceId)}/ask`, { question, context }),
 };

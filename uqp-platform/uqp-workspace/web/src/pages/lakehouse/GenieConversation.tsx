@@ -6,6 +6,8 @@ import { WorkspaceHttpError } from '../../api/httpBackend';
 import { Button, Field, Input, Spinner, Tag, Textarea, toast } from '../../components';
 import { PageBackHeader, safeErrMsg } from './shared';
 import { GenieAnswer } from './GenieAnswer';
+import { GenieBenchmarkPanel } from './GenieBenchmarkPanel';
+import { useBenchmark } from './useBenchmark';
 import { completeTurn, contextTags, followUps, starterCards, usesWeekEnd, type Thread } from './genieThread';
 import './genieConversation.css';
 
@@ -49,6 +51,13 @@ export function FollowUpActions({ context, onAsk, pending }: {
 }
 
 export function GenieConversation({ space, onBack }: { space: GenieSpaceItem; onBack: () => void }) {
+  const account = useAppStore(state => state.userAccount);
+  const tenant = useAppStore(state => state.tenantId);
+  if (!account || tenant !== space.tenantId) return null;
+  return <Conversation key={JSON.stringify([tenant, account, space.id])} space={space} onBack={onBack} />;
+}
+
+function Conversation({ space, onBack }: { space: GenieSpaceItem; onBack: () => void }) {
   const [thread, setThread] = useState<Thread>({ turns: [] });
   const [question, setQuestion] = useState('');
   const [busy, setBusy] = useState(false);
@@ -76,6 +85,11 @@ export function GenieConversation({ space, onBack }: { space: GenieSpaceItem; on
     latest.current?.scrollIntoView({ block: 'start' });
   }, [messages.length, busy]);
 
+  const assessment = useBenchmark(space, () => {
+    reset();
+    toast.warning('身份、空间或访问权限发生变化。已清除本页对话和评测记录，请重新打开空间。');
+    onBack();
+  });
   const ask = async (text: string, base?: GenieContext) => {
     const q = text.trim();
     if (!q || waiting.current) return;
@@ -89,24 +103,26 @@ export function GenieConversation({ space, onBack }: { space: GenieSpaceItem; on
       const response = await lakehouseApi.askGenie(space.id, q, base);
       if (request.current !== id) return;
       const current = useAppStore.getState();
-      if (current.tenantId !== space.tenantId || current.userAccount !== response.account) {
-        reset();
-        toast.error('登录身份已发生变化，请重新打开问数空间');
-        onBack();
+      if (current.tenantId !== space.tenantId || current.userAccount !== response.account || response.spaceId !== space.id) {
+        assessment.invalidate();
         return;
       }
       setThread(completeTurn(started, id, space.id, response));
     } catch (error) {
       if (request.current !== id) return;
       const denied = error instanceof WorkspaceHttpError && [401, 403, 404].includes(error.status);
+      if (denied) {
+        assessment.invalidate();
+        return;
+      }
       setThread({
-        confirmed: denied ? undefined : thread.confirmed,
+        confirmed: thread.confirmed,
         turns: [
-          ...(denied ? [] : messages),
+          ...messages,
           {
             id,
             question: q,
-            context: denied ? undefined : base,
+            context: base,
             failure: safeErrMsg(error),
           },
         ],
@@ -126,11 +142,17 @@ export function GenieConversation({ space, onBack }: { space: GenieSpaceItem; on
         subtitle="只读问数 · 按你的表权限执行 · 离开空间即清空本页对话"
         onBack={onBack}
         actions={
-          <Button icon="plus" onClick={reset} disabled={!messages.length && !question}>
-            新对话
-          </Button>
+          <div className="row gap-2">
+            <Button onClick={assessment.show} disabled={busy || assessment.pending}>
+              问数评测{assessment.count ? ` · ${assessment.count}` : ''}
+            </Button>
+            <Button icon="plus" onClick={reset} disabled={!messages.length && !question}>
+              新对话
+            </Button>
+          </div>
         }
       />
+      {assessment.open && <GenieBenchmarkPanel {...assessment.panel} />}
       <div className="db-page__body uqp-thread-body">
         <div className="uqp-thread-layout">
           <section className="lh-pane uqp-thread-panel" aria-label="当前对话">
@@ -183,6 +205,12 @@ export function GenieConversation({ space, onBack }: { space: GenieSpaceItem; on
                         <div className="uqp-wait" role="status">
                           <Spinner size={16} label="问题已发送，正在等待问数服务返回…" />
                         </div>
+                      )}
+                      {answer?.status === 'SUCCEEDED' && answer.engineMode === 'SCHEMA_ENGINE'
+                        && !!answer.analysis?.context?.metric && !answer.result?.truncated && (
+                        <Button size="small" variant="ghost" disabled={busy || assessment.pending}
+                          title="核对回答后，将问题和本次口径设为个人评测基准"
+                          onClick={() => void assessment.capture(turn)}>设为基准</Button>
                       )}
                       {isLast && !busy && context && answer?.analysis?.context === context && (
                         <FollowUpActions context={context} pending={answer.status === 'NEEDS_CLARIFICATION'}
@@ -246,7 +274,7 @@ export function GenieConversation({ space, onBack }: { space: GenieSpaceItem; on
                   ))}
                 </code>
               ))}
-              <p className="muted">每次提问都会重新检查表权限。绑定表不会授予访问权。</p>
+              <p className="muted">空间未配置授权或清空全部授权时，同租户成员默认可见。绑定表不会授予访问权，每次提问和评测都重新检查表权限。</p>
               {space.instructions && (
                 <>
                   <strong>业务说明</strong>

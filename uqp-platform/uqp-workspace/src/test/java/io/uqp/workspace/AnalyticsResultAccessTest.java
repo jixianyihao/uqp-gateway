@@ -16,7 +16,9 @@ import org.flywaydb.core.Flyway;
 import org.jdbi.v3.core.Jdbi;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.TestInfo;
 import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
 import org.junit.jupiter.api.io.TempDir;
 import org.postgresql.ds.PGSimpleDataSource;
@@ -75,7 +77,7 @@ class AnalyticsResultAccessTest
     private TrinoStatementBridge bridge;
 
     @BeforeEach
-    void start(@TempDir Path dir) throws Exception
+    void start(@TempDir Path dir, TestInfo test) throws Exception
     {
         PGSimpleDataSource data = new PGSimpleDataSource();
         data.setUrl(System.getenv("UQP_WORKSPACE_TEST_PG_URL"));
@@ -110,7 +112,9 @@ class AnalyticsResultAccessTest
         redis = WorkspaceApp.openRedis(System.getenv("UQP_WORKSPACE_TEST_REDIS_URI"), new GenericObjectPoolConfig<>(), 2000);
         auth = new WorkspaceAuth(new byte[32], null, redis, console, url + "/sso", "", http, Clock.systemUTC());
         viewer = auth.encodeCookie(auth.loginWithSsoToken("viewer-credential").cookie());
-        bridge = new TrinoStatementBridge(url, Set.of(), http, db, 50, 90, dir);
+        bridge = test.getTags().contains("result-cache")
+                ? new TrinoStatementBridge(url, Set.of(), http, db, 50, 90, dir, redis, null, null, schema, 60)
+                : new TrinoStatementBridge(url, Set.of(), http, db, 50, 90, dir);
         var workspace = new WorkspaceStore(db);
         var acl = new ResourceAclService(db);
         var store = new AnalyticsStore(db);
@@ -550,6 +554,138 @@ class AnalyticsResultAccessTest
     }
 
     @Test
+    void benchmarkUsesOnlyViewerAggregatesAndRechecksEachTurn() throws Exception
+    {
+        String space = shared("/genie/spaces", "genie", """
+                {"name":"指纹评测","cid":"10","tables":["datalake.terminal_ops.fold_fingerprint"],
+                 "aiEndpointId":"offline-endpoint"}
+                """);
+        String benchmark = space + "/benchmark";
+        var body = WorkspaceJson.MAPPER.createObjectNode().put("expectedAccount", "viewer")
+                .put("expectedTenantId", "sales").put("question", "统计每日尝试次数中位数");
+        var clarification = run(benchmark, body.toString());
+        assertEquals("NEEDS_CLARIFICATION", clarification.path("status").asText(), clarification::toString);
+        assertEquals("SCHEMA_ENGINE", clarification.path("engineMode").asText());
+        assertFalse(clarification.hasNonNull("result"));
+        assertTrue(describedTables.isEmpty());
+        assertTrue(checkedSql.isEmpty());
+
+        var first = run(benchmark, body.put("question", "2026-12-13 指纹解锁率是多少？").toString());
+        assertRate(first, 1, "2026-12-13", "2026-12-13", List.of("model"));
+        assertEquals("viewer", first.path("account").asText());
+        assertEquals(space, "/genie/spaces/" + first.path("spaceId").asText());
+        assertEquals("SCHEMA_ENGINE", first.path("engineMode").asText());
+        assertEquals(97.5, first.at("/result/rows/0/1").asDouble());
+        body.put("question", "按版本呢？").set("context", first.at("/analysis/context"));
+        var second = run(benchmark, body.toString());
+        assertRate(second, 2, "2026-12-13", "2026-12-13", List.of("model", "os_build"));
+        assertTrue(second.at("/result/rows/1/2").isNull());
+        assertTrue(request("alice", "GET", space, null, 200).path("messages").isEmpty());
+
+        denyTableAccess = true;
+        var denied = request("viewer", "POST", benchmark, body.toString(), 403);
+        assertFalse(denied.hasNonNull("result"));
+        assertEquals(3, checkedSql.size());
+        assertEquals(second.path("generatedSql").asText(), checkedSql.getLast());
+        assertEquals(2, statements.size());
+        denyTableAccess = false;
+        String acl = "/acl/genie/" + first.path("spaceId").asText();
+        request("alice", "PUT", acl, GRANT.replace("viewer", "stranger"), 200);
+        request("viewer", "POST", benchmark, body.toString(), 403);
+        assertEquals(3, checkedSql.size());
+        assertEquals(2, statements.size());
+
+        // The shared resource ACL defaults to same-tenant viewer when all entries are removed.
+        request("alice", "PUT", acl, "{\"entries\":[]}", 200);
+        run(benchmark, body.toString());
+        assertEquals(4, checkedSql.size());
+        assertEquals(3, statements.size());
+    }
+
+    @Test
+    void benchmarkRejectsIdentityChangesAndUntrustedFieldsBeforeQuerying() throws Exception
+    {
+        String path = fingerprintSpace() + "/benchmark";
+        var body = WorkspaceJson.MAPPER.createObjectNode().put("question", "2026-12-13 指纹解锁率是多少？")
+                .put("expectedAccount", "viewer").put("expectedTenantId", "sales");
+        var anonymous = HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + app.port() + "/ws/api/v1" + path))
+                .header("Content-Type", "application/json").POST(HttpRequest.BodyPublishers.ofString("{")).build();
+        assertEquals(401, http.send(anonymous, HttpResponse.BodyHandlers.ofString()).statusCode());
+        for (String actor : List.of("alice", "other")) {
+            var changed = request(actor, "POST", path, body.toString(), 403);
+            assertEquals("GENIE_BENCHMARK_IDENTITY_CHANGED", changed.path("code").asText());
+        }
+        var tenant = request("viewer", "POST", path, body.deepCopy().put("expectedTenantId", "hr").toString(), 403);
+        assertEquals("GENIE_BENCHMARK_IDENTITY_CHANGED", tenant.path("code").asText());
+        request("stranger", "POST", path, body.deepCopy().put("expectedAccount", "stranger").toString(), 403);
+        request("other", "POST", path,
+                body.deepCopy().put("expectedAccount", "other").put("expectedTenantId", "hr").toString(), 404);
+
+        for (String field : List.of("question", "expectedAccount", "expectedTenantId")) {
+            request("viewer", "POST", path, body.deepCopy().without(field).toString(), 400);
+            request("viewer", "POST", path, body.deepCopy().put(field, 1).toString(), 400);
+        }
+        for (String field : List.of("sql", "queryId", "spaceId", "account", "tenantId", "aiEndpointId", "cid", "bypassCache")) {
+            request("viewer", "POST", path, body.deepCopy().put(field, "SELECT 123").toString(), 400);
+        }
+        request("viewer", "POST", path, body.deepCopy().put("aggregateOnly", false).toString(), 400);
+        request("viewer", "POST", path, body.deepCopy().putNull("context").toString(), 400);
+        request("viewer", "POST", path, "{\"expectedAccount\":\"alice\"," + body.toString().substring(1), 400);
+        request("viewer", "POST", path, body + " {}", 400);
+        var pastedSql = run(path, body.deepCopy().put("question", "SELECT attempts FROM " + FINGERPRINT).toString());
+        assertEquals("NEEDS_CLARIFICATION", pastedSql.path("status").asText());
+        assertTrue(pastedSql.path("generatedSql").asText("").isBlank());
+        var context = body.putObject("context").put("metric", "fingerprint_rate").put("table", FINGERPRINT);
+        context.put("sql", "SELECT 123");
+        request("viewer", "POST", path, body.toString(), 400);
+        context.remove("sql");
+        context.putArray("groupBy").add("model, secret_column");
+        request("viewer", "POST", path, body.toString(), 400);
+        context.putArray("groupBy").add("model");
+        String another = shared("/genie/spaces", "genie", """
+                {"name":"独立评测","cid":"10","tables":["archive.terminal_ops.fold_fingerprint"]}
+                """);
+        var outside = request("viewer", "POST", another + "/benchmark", body.toString(), 403);
+        assertEquals("GENIE_TABLE_FORBIDDEN", outside.path("code").asText());
+        assertTrue(describedTables.isEmpty());
+        assertTrue(checkedSql.isEmpty());
+        assertTrue(statements.isEmpty());
+    }
+
+    @Test
+    @Tag("result-cache")
+    void benchmarkAlwaysExecutesTheSameSqlEvenWithAWarmInteractiveCache() throws Exception
+    {
+        // A per-test data source keeps this live Redis entry separate from every other test run.
+        String space = shared("/genie/spaces", "genie", """
+                {"name":"结果缓存验证","cid":"%s","tables":["%s"]}
+                """.formatted(schema, FINGERPRINT));
+        String question = "2026-12-13 指纹解锁率是多少？";
+        String interactive = WorkspaceJson.write(Map.of("question", question));
+        var first = run(space + "/ask", interactive);
+        assertRate(first, 1, "2026-12-13", "2026-12-13", List.of("model"));
+        // Cache publication follows query completion. Establish an actual hit before testing bypass.
+        boolean warm = false;
+        for (int attempt = 0; !warm && attempt < 5; attempt++) {
+            int before = statements.size();
+            var answer = run(space + "/ask", interactive);
+            assertEquals("SUCCEEDED", answer.path("status").asText());
+            warm = statements.size() == before;
+        }
+        assertTrue(warm, "Interactive query never hit Redis");
+        int before = statements.size();
+        String body = WorkspaceJson.write(Map.of("question", question, "expectedAccount", "viewer", "expectedTenantId", "sales"));
+        for (int i = 1; i <= 2; i++) {
+            var answer = run(space + "/benchmark", body);
+            assertEquals(first.path("generatedSql"), answer.path("generatedSql"));
+            assertEquals(first.at("/result/rows"), answer.at("/result/rows"));
+            assertEquals(before + i, statements.size());
+            assertEquals("rate-" + (before + i), answer.at("/analysis/queryId").asText());
+            assertEquals(checkedSql.getLast(), statements.getLast());
+        }
+    }
+
+    @Test
     void nativeAggregateOnlyBypassesConfiguredModelBeforeAnyQuery() throws Exception
     {
         String path = shared("/genie/spaces", "genie", """
@@ -663,6 +799,9 @@ class AnalyticsResultAccessTest
         var response = http.send(request.build(), HttpResponse.BodyHandlers.ofString());
         String context = user + " " + method + " " + path;
         assertEquals(expected, response.statusCode(), () -> context + " " + response.body());
+        if (path.endsWith("/benchmark") && expected == 200) {
+            assertTrue(response.headers().firstValue("Cache-Control").orElse("").contains("no-store"));
+        }
         assertFalse(response.body().contains("old-copy") || response.body().contains("viewer-credential"), context);
         return WorkspaceJson.tryParse(response.body());
     }

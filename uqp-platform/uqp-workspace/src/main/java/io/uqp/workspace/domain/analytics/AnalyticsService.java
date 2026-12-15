@@ -296,7 +296,31 @@ public final class AnalyticsService
 
     /* ==================== Genie Controlled NL2SQL ==================== */
 
+    public Map<String, Object> benchmarkGenie(AuthenticatedUser user, String clientIp, String spaceId, JsonNode body)
+    {
+        if (body == null || !body.isObject() || !body.path("expectedAccount").isTextual()
+                || !body.path("expectedTenantId").isTextual() || !body.path("question").isTextual()
+                || (body.has("context") && !body.get("context").isObject())
+                || body.size() != (body.has("context") ? 4 : 3)) {
+            throw WorkspaceApiException.badRequest("INVALID_GENIE_BENCHMARK", "评测仅接受问题、可选的分析上下文、预期账号和租户");
+        }
+        // These values only detect a session switch between cases. They never select an execution identity.
+        if (!user.account().equals(body.get("expectedAccount").textValue())
+                || !user.tenant().equals(body.get("expectedTenantId").textValue())) {
+            throw WorkspaceApiException.forbidden("GENIE_BENCHMARK_IDENTITY_CHANGED", "当前账号或租户已变化，请重新开始评测");
+        }
+        var ask = WorkspaceJson.MAPPER.createObjectNode().put("question", body.get("question").textValue())
+                .put("aggregateOnly", true);
+        if (body.has("context")) ask.set("context", body.get("context"));
+        return askGenie(user, clientIp, spaceId, ask, true);
+    }
+
     public Map<String, Object> askGenie(AuthenticatedUser user, String clientIp, String spaceId, JsonNode body)
+    {
+        return askGenie(user, clientIp, spaceId, body, false);
+    }
+
+    private Map<String, Object> askGenie(AuthenticatedUser user, String clientIp, String spaceId, JsonNode body, boolean bypassCache)
     {
         String question = body.path("question").isTextual() ? body.get("question").textValue().strip() : "";
         if (question.isEmpty() || question.length() > 2000) {
@@ -370,7 +394,7 @@ public final class AnalyticsService
         // The current viewer's live authorization remains mandatory for every turn, including a repeat or drill-down.
         ExecutionSession exec = bridge.executeSync(
                 user.tenant(), user.account(), ssoToken, clientIp, user.identity().dedicatedEndpoint(),
-                null, "智能问数:" + str(space.get("name")), cid, engine, source.catalog(), source.schema(), sql, true, 100, 30_000L);
+                null, "智能问数:" + str(space.get("name")), cid, engine, source.catalog(), source.schema(), sql, true, 100, 30_000L, bypassCache);
         analysis.put("queryId", nonBlank(exec.gatewayQueryId, exec.id));
         if (!"SUCCEEDED".equals(exec.status)) {
             return genieAnswer(spaceId, user.account(), question, "查询未能完成，请核对数据源及访问权限。", sql, mode,
