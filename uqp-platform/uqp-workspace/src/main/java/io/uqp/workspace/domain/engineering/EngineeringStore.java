@@ -5,6 +5,7 @@ import io.uqp.workspace.WorkspaceApiException;
 import io.uqp.workspace.WorkspaceJson;
 import io.uqp.workspace.api.SavedQueryParameters;
 import io.uqp.workspace.auth.WorkspaceAuth.AuthenticatedUser;
+import io.uqp.workspace.domain.governance.ApprovalStore;
 import io.uqp.workspace.domain.governance.EtlRelease;
 import io.uqp.workspace.store.WorkspaceStore;
 import io.uqp.workspace.support.JobAccess;
@@ -14,14 +15,18 @@ import io.uqp.workspace.support.ResourceAclService;
 import io.uqp.workspace.support.RouteSupport;
 import org.jdbi.v3.core.Handle;
 import org.jdbi.v3.core.Jdbi;
+import org.jdbi.v3.core.transaction.TransactionIsolationLevel;
 
 import java.time.Instant;
 import java.time.LocalDate;
+import java.util.Collections;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 import java.util.function.ToIntFunction;
 
 import static io.uqp.workspace.support.StoreSupport.*;
@@ -411,8 +416,72 @@ public final class EngineeringStore
 
     private Map<String, Object> visibleRun(AuthenticatedUser user, String runId)
     {
-        return jdbi.withHandle(h -> JobAccess.runs(h, user, " AND r.id=:id").bind("id", runId)
-                .mapToMap().findOne().orElseThrow(() -> WorkspaceApiException.notFound("运行记录不存在或不可见")));
+        return jdbi.withHandle(h -> visibleRun(h, user, runId));
+    }
+
+    private static Map<String, Object> visibleRun(Handle h, AuthenticatedUser user, String runId)
+    {
+        return JobAccess.runs(h, user, " AND r.id=:id").bind("id", runId)
+                .mapToMap().findOne().orElseThrow(() -> WorkspaceApiException.notFound("运行记录不存在或不可见"));
+    }
+
+    record TimelineBinding(String dagId, String dagRunId, Instant origin, Set<String> taskKeys) {}
+
+    /** Null means no verified per-task timeline. Inaccessible runs still raise the normal 404. */
+    TimelineBinding timelineBinding(AuthenticatedUser user, String runId)
+    {
+        return jdbi.inTransaction(TransactionIsolationLevel.REPEATABLE_READ, h -> {
+            var run = visibleRun(h, user, runId);
+            String approval = str(run.get("git_release_id"));
+            String job = str(run.get("job_id"));
+            Instant origin = toInstant(run.get("started_at"));
+            JsonNode results = taskResults(run);
+            if (approval.isBlank() || origin == null || results.size() != 1 || "QUEUED".equals(run.get("status"))) return null;
+            JsonNode task = results.get(0);
+            String dagRun = task.path("airflowRunId").textValue();
+            String state = task.path("airflowState").asText("");
+            if (!"AIRFLOW3".equals(task.path("scheduler").textValue())
+                    || !approval.equals(task.path("approvalId").textValue())
+                    || !str(run.get("id")).matches("[a-zA-Z0-9_-]{1,40}")
+                    || !("uqp_" + run.get("id")).equals(dagRun)
+                    || !Set.of("queued", "running", "success", "failed").contains(state)
+                    // Legacy pre-submission failures used "failed" without recording a scheduler receipt.
+                    || ("failed".equals(state) && task.has("error") && !task.has("bundleVersion"))) {
+                return null;
+            }
+            // Historical executions retain their original graph after the draft or active release changes.
+            var release = h.createQuery("""
+                            SELECT payload_json, payload_sha256 FROM ws_approval
+                            WHERE tenant=:tenant AND git_job_id=:job AND id=:approval
+                              AND kind='ETL_RELEASE' AND status='EXECUTED'
+                            """).bind("tenant", user.tenant()).bind("job", job).bind("approval", approval)
+                    .mapToMap().findOne().orElse(null);
+            if (release == null) return null;
+            String raw = str(release.get("payload_json"));
+            String sha = str(release.get("payload_sha256"));
+            if (!ApprovalStore.sha256Hex(raw).equals(sha)
+                    || ("BACKFILL".equals(run.get("trigger_type")) && !task.has("payloadSha256"))
+                    || (task.has("payloadSha256") && !sha.equals(task.get("payloadSha256").textValue()))) return null;
+            JsonNode snapshot = WorkspaceJson.tryParse(raw);
+            // GitTarget.dagId is scoped to a tenant and job. Never route to an ID supplied by a task alone.
+            String dag = EtlRelease.gitDagId(user.tenant(), job);
+            if (snapshot == null || !EtlRelease.VERSION.equals(snapshot.path("version").textValue())
+                    || !user.tenant().equals(snapshot.path("tenant").textValue())
+                    || !job.equals(snapshot.path("jobId").textValue())
+                    || !snapshot.path("repositoryId").isTextual() || snapshot.path("repositoryId").textValue().isBlank()
+                    || !dag.equals(snapshot.path("dagId").textValue())
+                    || !dag.equals(task.path("airflowDagId").textValue())) return null;
+            try {
+                JobGraph graph = JobGraph.parse(snapshot.get("tasks"));
+                if (!graph.explicit()) return null;
+                var keys = new LinkedHashSet<String>();
+                for (int i = 0; i < graph.order().size(); i++) keys.add(graph.key(i));
+                return new TimelineBinding(dag, dagRun, origin, Collections.unmodifiableSet(keys));
+            }
+            catch (WorkspaceApiException malformed) {
+                return null;
+            }
+        });
     }
 
     JsonNode logTasks(AuthenticatedUser user, String runId)
@@ -779,6 +848,11 @@ public final class EngineeringStore
             var node = summary.addObject();
             String key = task.path("taskKey").textValue();
             if (JobGraph.validKey(key)) node.put("taskKey", key);
+            JsonNode offset = task.path("offsetMs");
+            if ("DIRECT".equals(task.path("scheduler").textValue()) && offset.isIntegralNumber() && offset.canConvertToLong()
+                    && offset.longValue() >= 0 && offset.longValue() <= 9_007_199_254_740_991L) {
+                node.put("offsetMs", offset.longValue());
+            }
             var date = JobBusinessDate.tryParse(task.path("businessDate").textValue());
             if (date != null) node.put("businessDate", date.toString());
             for (String field : List.of("taskName", "engine", "scheduler", "channel", "status",

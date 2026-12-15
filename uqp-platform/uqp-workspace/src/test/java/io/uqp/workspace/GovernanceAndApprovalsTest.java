@@ -45,6 +45,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Clock;
+import java.time.Instant;
 import java.time.LocalDate;
 import java.time.ZoneId;
 import java.util.HexFormat;
@@ -1370,11 +1371,17 @@ class GovernanceAndApprovalsTest
 
     private PublishedDateJob publishDateJob(GitReleaseUpstream upstream, ZoneId publishedZone) throws Exception
     {
-        enableGitReleases(upstream);
         String sql = "SELECT COUNT(*) FROM datalake.terminal_ops.fold_fingerprint WHERE dt = DATE '${business_date}'";
+        return publishDateJob(upstream, publishedZone,
+                List.of(Map.of("name", "汇总", "cid", "10", "sql", sql, "businessDateOffsetDays", -1)));
+    }
+
+    private PublishedDateJob publishDateJob(GitReleaseUpstream upstream, ZoneId publishedZone, List<?> tasks) throws Exception
+    {
+        enableGitReleases(upstream);
         var created = post("/ws/api/v1/jobs", aliceCookie, Map.of(
                 "name", "指纹日批次", "timezone", publishedZone.getId(), "scheduleCron", "0 6 * * *",
-                "tasks", List.of(Map.of("name", "汇总", "cid", "10", "sql", sql, "businessDateOffsetDays", -1))));
+                "tasks", tasks));
         assertEquals(201, created.statusCode(), created.body());
         var draft = WorkspaceJson.tryParse(created.body());
         assertEquals(-1, draft.path("businessDateOffsetDays").asInt());
@@ -1388,6 +1395,68 @@ class GovernanceAndApprovalsTest
         upstream.loaded = true;
         assertGitPhase("/ws/api/v1/approvals/" + approval.path("id").asText(), "PUBLISHED");
         return new PublishedDateJob(id, approval.path("id").asText(), digest);
+    }
+
+    @Test
+    void gitTimelineUsesTheDispatchedGraphAndRechecksViewerAccessAfterAirflowResponds() throws Exception
+    {
+        var upstream = new GitReleaseUpstream();
+        String source = " FROM datalake.terminal_ops.fold_fingerprint WHERE dt = DATE '${business_date}'";
+        var release = publishDateJob(upstream, ZoneId.of("Asia/Shanghai"), List.of(
+                Map.of("name", "检查样本", "cid", "10", "sql", "SELECT COUNT(*)" + source,
+                        "taskKey", "samples", "dependsOn", List.of(), "businessDateOffsetDays", -1),
+                Map.of("name", "汇总解锁", "cid", "10", "sql", "SELECT SUM(successes)" + source,
+                        "taskKey", "rollup", "dependsOn", List.of("samples"), "businessDateOffsetDays", -1)));
+        String reader = loginCookie("runner");
+        var grant = put("/ws/api/v1/acl/job/" + release.id(), aliceCookie,
+                Map.of("entries", List.of(Map.of("granteeId", "runner", "permission", "VIEWER"))));
+        assertEquals(200, grant.statusCode(), grant.body());
+        tableChecks.clear();
+        denyTableAccess = true;
+        String day = "2024-02-29";
+        var queued = backfillResponse(post(release.path() + "/backfills", aliceCookie,
+                release.confirm(Map.of("from", day, "to", day, "failedOnly", false), day)));
+        String id = queued.at("/days/0/runId").asText();
+        String run = "/ws/api/v1/runs/" + id;
+        String timeline = run + "/timeline";
+        assertEmptyTimeline(get(timeline, reader));
+        assertTrue(upstream.triggers.isEmpty());
+
+        gitReleases.refresh();
+        assertEquals("uqp_" + id, upstream.triggers.getFirst().path("dag_run_id").asText());
+        upstream.taskOrigin = jdbi.withHandle(h -> h.createQuery("SELECT started_at FROM ws_job_run WHERE id=:id")
+                .bind("id", id).map((rs, ctx) -> rs.getTimestamp(1).toInstant()).one());
+        var draft = put(release.path(), aliceCookie, Map.of("tasks", List.of(
+                Map.of("name", "下一版", "sql", "SELECT 123", "taskKey", "next_draft", "dependsOn", List.of()))));
+        assertEquals(200, draft.statusCode(), draft.body());
+        assertEquals(404, get(timeline, otherTenantCookie).statusCode());
+        assertEquals(404, get(timeline, leadCookie).statusCode());
+        assertEquals(403, get(run + "/airflow-logs", reader).statusCode());
+        assertTrue(upstream.taskReads.isEmpty());
+
+        var result = get(timeline, reader);
+        assertEquals(200, result.statusCode(), result.body());
+        // Exact projection excludes rendered SQL, logs, operator credentials, and unpublished nodes.
+        assertEquals(WorkspaceJson.tryParse("""
+                {"tasks":[
+                    {"taskKey":"samples","status":"SUCCEEDED","attempts":1,"offsetMs":1000,"queueMs":500,"durationMs":1250},
+                    {"taskKey":"rollup","status":"SUCCEEDED","attempts":2,"offsetMs":4000,"queueMs":500,"durationMs":1250}
+                ]}
+                """), WorkspaceJson.tryParse(result.body()));
+        assertEquals(List.of("limit=100&offset=0&order_by=id"), upstream.taskReads);
+
+        upstream.onTaskRead = () -> jdbi.useHandle(h -> h.execute(
+                "DELETE FROM ws_acl WHERE resource_kind='job' AND resource_id=? AND grantee_id='runner'", release.id()));
+        assertEquals(404, get(timeline, reader).statusCode(), "Read grant revoked during the request");
+        assertEquals(404, get(timeline, reader).statusCode());
+        assertEquals(2, upstream.taskReads.size(), "Access must be checked before contacting Airflow");
+        assertTrue(tableChecks.isEmpty(), tableChecks::toString);
+    }
+
+    private static void assertEmptyTimeline(HttpResponse<String> response)
+    {
+        assertEquals(200, response.statusCode(), response.body());
+        assertEquals(WorkspaceJson.MAPPER.valueToTree(Map.of("tasks", List.of())), WorkspaceJson.tryParse(response.body()));
     }
 
     @Test
@@ -1415,6 +1484,9 @@ class GovernanceAndApprovalsTest
         assertEquals(200, manual.statusCode(), manual.body());
         assertEquals(selected, WorkspaceJson.tryParse(manual.body()).at("/taskResults/0/businessDate").asText());
         assertEquals(selected, upstream.triggers.getFirst().at("/conf/businessDate").asText());
+        String legacyId = WorkspaceJson.tryParse(manual.body()).path("id").asText();
+        assertEmptyTimeline(get("/ws/api/v1/runs/" + legacyId + "/timeline", aliceCookie));
+        assertTrue(upstream.taskReads.isEmpty(), "Legacy task names cannot identify Airflow nodes");
         var earliest = LocalDate.now(publishedZone).minusDays(1);
         var automatic = post(job + "/run", aliceCookie, Map.of());
         var latest = LocalDate.now(publishedZone).minusDays(1);
@@ -1760,6 +1832,9 @@ class GovernanceAndApprovalsTest
         private final String reviewUrl = "https://git.example.test/sales/dags/reviews/7";
         private final List<SubmittedDag> submissions = new CopyOnWriteArrayList<>();
         private final List<JsonNode> triggers = new CopyOnWriteArrayList<>();
+        private final List<String> taskReads = new CopyOnWriteArrayList<>();
+        private volatile Instant taskOrigin;
+        private volatile Runnable onTaskRead = () -> {};
         private volatile boolean failCommit;
         private volatile boolean loseResponse;
         private volatile boolean pending;
@@ -1814,6 +1889,26 @@ class GovernanceAndApprovalsTest
                         "tags", List.of(Map.of("name", "uqp-sha256:" + digest, "dag_id", dagId)))));
                 return;
             }
+            if ("GET".equals(method) && path.endsWith("/taskInstances")) {
+                taskReads.add(ex.getRequestURI().getRawQuery());
+                if (triggers.isEmpty() || taskOrigin == null) {
+                    reply(ex, 404, "{}");
+                    return;
+                }
+                String run = triggers.getLast().path("dag_run_id").asText();
+                if (!path.equals(dag + "/dagRuns/" + run + "/taskInstances")) {
+                    reply(ex, 404, "{}");
+                    return;
+                }
+                onTaskRead.run();
+                var instances = List.of(
+                        instance(dagId, run, "node_samples", 1, 1),
+                        instance(dagId, run, "node_rollup", 4, 2),
+                        instance(dagId, run, "node_next_draft", 5, 1),
+                        instance(dagId, run, "samples", 6, 1));
+                reply(ex, 200, WorkspaceJson.write(Map.of("task_instances", instances, "total_entries", instances.size())));
+                return;
+            }
             if ("POST".equals(method) && path.equals(dag + "/dagRuns")) {
                 triggers.add(WorkspaceJson.MAPPER.readTree(ex.getRequestBody()));
                 if (loseResponse) {
@@ -1836,6 +1931,18 @@ class GovernanceAndApprovalsTest
             reply(ex, 200, WorkspaceJson.write(Map.of(
                     "dag_id", dagId, "dag_run_id", triggers.getLast().path("dag_run_id").asText(),
                     "bundle_version", MERGE, "state", state)));
+        }
+
+        private JsonNode instance(String dagId, String runId, String taskId, int offsetSeconds, int attempt)
+        {
+            Instant start = taskOrigin.plusSeconds(offsetSeconds);
+            return WorkspaceJson.MAPPER.createObjectNode()
+                    .put("dag_id", dagId).put("dag_run_id", runId).put("task_id", taskId).put("map_index", -1)
+                    .put("state", "success").put("try_number", attempt)
+                    .put("queued_when", start.minusMillis(500).toString()).put("start_date", start.toString())
+                    .put("end_date", start.plusMillis(1250).toString()).put("duration", 1.25)
+                    .put("rendered_fields", "SELECT private_sql").put("note", "private_log")
+                    .put("executor_config", "private_credentials");
         }
     }
 

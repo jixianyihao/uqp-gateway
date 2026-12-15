@@ -255,6 +255,7 @@ public final class EngineeringService
             task.put("taskName", jobName);
             task.put("scheduler", "AIRFLOW3");
             task.put("approvalId", release.approvalId());
+            task.put("payloadSha256", release.payloadSha256());
             task.put("airflowDagId", release.dagId());
             task.put("airflowRunId", "uqp_" + runId);
             try {
@@ -398,6 +399,7 @@ public final class EngineeringService
                     failed.add(graph.key(index));
                     continue;
                 }
+                result.put("offsetMs", (System.nanoTime() - t0Ns) / 1_000_000L);
                 executeDirectTask(user, clientIp, jobId, jobName, ssoToken, maxRetries, timeoutMs, task, result);
                 if (!"SUCCEEDED".equals(result.get("status"))) {
                     allOk = false;
@@ -507,6 +509,22 @@ public final class EngineeringService
                 metrics.recordBackend("spark", "SUCCEEDED".equals(result.get("status")) ? "success" : "error", duration);
             }
         }
+    }
+
+    Map<String, Object> getRunTimeline(AuthenticatedUser user, String runId)
+    {
+        var binding = store.timelineBinding(user, runId);
+        if (binding == null) return Map.of("tasks", List.of());
+        var releases = approvalService == null ? null : approvalService.gitReleases();
+        if (releases == null) {
+            throw new WorkspaceApiException(503, "TIMELINE_UNAVAILABLE", "未配置 Airflow 3 节点查询");
+        }
+        var tasks = releases.taskTimeline(binding.dagId(), binding.dagRunId(), binding.origin(), binding.taskKeys());
+        // Never hold the DB connection while waiting on Airflow. A viewer can lose access during the call.
+        if (!binding.equals(store.timelineBinding(user, runId))) {
+            throw new WorkspaceApiException(404, "RUN_NOT_FOUND", "运行记录不存在");
+        }
+        return Map.of("tasks", tasks);
     }
 
     public Map<String, Object> getRunAirflowLogs(AuthenticatedUser user, String runId)

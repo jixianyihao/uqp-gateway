@@ -54,6 +54,8 @@ public final class EngineeringRoutes
                 ctx.json(Map.of("batches", store.backfills().list(requireUser(auth, ctx), ctx.pathParam("id")))));
         app.get("/ws/api/v1/runs", this::listAllRuns);
         app.get("/ws/api/v1/runs/{runId}", this::getRun);
+        app.get("/ws/api/v1/runs/{runId}/timeline", ctx ->
+                ctx.json(service.getRunTimeline(requireUser(auth, ctx), ctx.pathParam("runId"))));
         app.get("/ws/api/v1/runs/{runId}/airflow-logs", this::getRunAirflowLogs);
 
         /* ---- Real Apache Airflow Scheduler Control ---- */

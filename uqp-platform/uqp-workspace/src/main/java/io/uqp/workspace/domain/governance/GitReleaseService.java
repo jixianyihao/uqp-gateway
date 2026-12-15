@@ -278,6 +278,12 @@ public final class GitReleaseService implements AutoCloseable
                 payload.path("dagId").asText(), t.bundle(), payload.path("timezone").asText());
     }
 
+    public List<Map<String, Object>> taskTimeline(String dagId, String dagRunId, java.time.Instant origin,
+            java.util.Set<String> taskKeys)
+    {
+        return airflow.taskTimeline(dagId, dagRunId, origin, taskKeys);
+    }
+
     public Airflow3Client.Run trigger(EtlRelease release, String runId)
     {
         return trigger(release, runId, null);

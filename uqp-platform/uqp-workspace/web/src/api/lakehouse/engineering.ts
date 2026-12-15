@@ -115,14 +115,17 @@ async function projectMembers(projectId: string, members?: string[], revision?: 
 export interface JobTaskRunResult {
   businessDate?: string;
   taskKey?: string;
-  taskName: string;
+  taskName?: string;
   engine?: string;
   scheduler?: string;
   channel?: string;
   status: string;
   attempts?: number;
-  durationMs: number;
-  rowCount: number;
+  /** Execution starts this many milliseconds after this run's startedAt. */
+  offsetMs?: number;
+  queueMs?: number;
+  durationMs?: number;
+  rowCount?: number;
   airflowState?: string;
 }
 
@@ -311,6 +314,8 @@ export const engineeringApi = {
     return (await lhRequest<{ runs?: JobRunItem[] }>('GET', `/ws/api/v1/runs${qs}`)).runs ?? [];
   },
   getRun: (id: string) => lhRequest<JobRunItem>('GET', `/ws/api/v1/runs/${enc(id)}`),
+  getRunTimeline: (id: string) =>
+    lhRequest<{ runId?: string; tasks: JobTaskRunResult[] }>('GET', `/ws/api/v1/runs/${enc(id)}/timeline`),
   getRunAirflowLogs: (runId: string) => lhRequest<AirflowLogsResp>('GET', `/ws/api/v1/runs/${enc(runId)}/airflow-logs`),
   airflowStatus: () => lhRequest<AirflowStatus>('GET', '/ws/api/v1/airflow/status'),
   listAirflowDags: async () => (await lhRequest<{ dags?: AirflowDagItem[] }>('GET', '/ws/api/v1/airflow/dags')).dags ?? [],

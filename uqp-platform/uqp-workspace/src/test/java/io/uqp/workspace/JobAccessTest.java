@@ -254,6 +254,7 @@ class JobAccessTest
         }
         assertPublicRun(get("bob", RUN), false, false);
         request("bob", "GET", "/runs/run-newer-private", null, 404);
+        request("bob", "GET", "/runs/run-newer-private/timeline", null, 404);
         request("bob", "GET", acl, null, 403);
         request("bob", "PUT", acl, "{\"owner\":\"bob\",\"projectId\":null,\"entries\":[]}", 403);
         assertEquals(5, get("alice", acl).get("entries").size());
@@ -751,6 +752,18 @@ class JobAccessTest
         assertFalse(run.toString().contains("private-gate-failure"));
         assertFalse(run.toString().contains("SELECT"));
         assertEquals(7, run.path("taskResults").size());
+        assertTrue(get("bob", path + "/timeline").required("tasks").isEmpty());
+        assertTrue(airflowCalls.isEmpty());
+        long lastOffset = 0;
+        for (JsonNode task : run.path("taskResults")) {
+            if ("SKIPPED".equals(task.path("status").asText())) {
+                assertFalse(task.has("offsetMs"));
+                continue;
+            }
+            long offset = task.required("offsetMs").asLong(-1);
+            assertTrue(offset >= lastOffset && offset <= run.required("durationMs").asLong());
+            lastOffset = offset;
+        }
         var keyed = WorkspaceJson.MAPPER.createObjectNode();
         for (JsonNode task : run.path("taskResults")) {
             keyed.set(task.path("taskKey").asText(), task);

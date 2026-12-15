@@ -17,6 +17,8 @@ import { FilterChip, KpiStrip, RunStatusTag, safeErrMsg } from '../../pages/lake
 import { useAppStore } from '../../store/appStore';
 import { jobAccessLost, readRunDetail } from './jobAccess';
 import { ManualJobRun, recordedBusinessDate, type RunnableJob } from './ManualJobRun';
+import { JobRunComparison } from './JobRunComparison';
+import { JobRunTimeline, readJobTimeline, type TimelineSnapshot } from './JobRunTimeline';
 
 function showBusinessDate(run: JobRunItem) {
   const date = recordedBusinessDate(run.taskResults);
@@ -65,6 +67,16 @@ export const RunsPage: React.FC = () => {
   const jobFilter = useAppStore((s) => s.navParams.id ?? '');
   const tenantId = useAppStore((s) => s.tenantId);
   const userAccount = useAppStore((s) => s.userAccount);
+  // Drop old details, task timelines and logs at render time when changing identities.
+  return <RunBrowser key={JSON.stringify([tenantId, userAccount, jobFilter])}
+    tenantId={tenantId} userAccount={userAccount} jobFilter={jobFilter} />;
+};
+
+function RunBrowser({ tenantId, userAccount, jobFilter }: {
+  tenantId: string;
+  userAccount: string;
+  jobFilter: string;
+}) {
   const setNavParam = useAppStore((s) => s.setNavParam);
   const navigate = useAppStore((s) => s.navigate);
 
@@ -75,6 +87,7 @@ export const RunsPage: React.FC = () => {
   const [statusFilter, setStatusFilter] = useState<string>('');
   const [search, setSearch] = useState('');
   const [selectedRun, setSelectedRun] = useState<JobRunItem | null>(null);
+  const [timeline, setTimeline] = useState<TimelineSnapshot>();
   const [afLogs, setAfLogs] = useState<AirflowLogsResp | null>(null);
   const [afLogsLoading, setAfLogsLoading] = useState(false);
   const [rerunning, setRerunning] = useState(false);
@@ -84,6 +97,7 @@ export const RunsPage: React.FC = () => {
   const closeDetail = useCallback(() => {
     ++detailRequest.current;
     setSelectedRun(null);
+    setTimeline(undefined);
     setAfLogs(null);
     setAfLogsLoading(false);
   }, []);
@@ -119,13 +133,25 @@ export const RunsPage: React.FC = () => {
   }, [loadAll, tenantId, userAccount]);
 
   const openRunDetail = async (row: JobRunItem) => {
+    if (row.tenantId !== tenantId) return;
     closeDetail();
     const ticket = detailRequest.current;
-    const current = () => ticket === detailRequest.current;
+    const current = () => {
+      const identity = useAppStore.getState();
+      return ticket === detailRequest.current && identity.tenantId === tenantId && identity.userAccount === userAccount;
+    };
     setAfLogsLoading(true);
     try {
       const logs = await readRunDetail(row.id, current, (fresh) => {
+        if (fresh.tenantId !== tenantId || fresh.jobId !== row.jobId) throw new Error('运行所属作业或租户已变化');
         setSelectedRun(fresh);
+        void readJobTimeline(fresh, current).then((snapshot) => {
+          if (!snapshot || !current()) return;
+          if (snapshot.status === 'denied') {
+            void loadAll();
+            toast.warning('运行记录访问权限已变化，已刷新列表');
+          } else setTimeline(snapshot);
+        });
         setRuns((list) => list.map((r) => {
           if (r.id === fresh.id) return fresh;
           return r.jobId === fresh.jobId ? { ...r, canRun: fresh.canRun, canViewLogs: fresh.canViewLogs } : r;
@@ -313,7 +339,7 @@ export const RunsPage: React.FC = () => {
         open={Boolean(selectedRun) || afLogsLoading}
         onClose={closeDetail}
         title={selectedRun ? `运行详情 · ${selectedRun.jobName}` : '运行详情'}
-        width={600}
+        width={760}
       >
         {!selectedRun && afLogsLoading && <Spinner label="正在核对当前运行记录…" />}
         {selectedRun ? (
@@ -340,28 +366,13 @@ export const RunsPage: React.FC = () => {
                 { label: '总耗时', value: selectedRun.status === 'QUEUED' ? '—' : formatDuration(selectedRun.durationMs) },
               ]}
             />
-            <div className="db-drawersection">
-              <div className="db-drawersection__title">执行明细</div>
-              {(selectedRun.taskResults ?? []).map((tr, idx) => (
-                <div key={idx} className="lh-step-card" style={{ flexDirection: 'column', alignItems: 'stretch' }}>
-                  <div className="row" style={{ justifyContent: 'space-between', flexWrap: 'wrap', gap: 6 }}>
-                    <div className="row gap-1">
-                      <strong>
-                        #{idx + 1} {tr.taskName}
-                      </strong>
-                      {tr.engine ? <Tag tone="accent">{tr.engine === 'SPARK' ? 'Spark ETL' : 'Trino 分析'}</Tag> : null}
-                      {tr.scheduler ? <Tag>{tr.scheduler === 'AIRFLOW3' ? 'Airflow 3 · 整单' : tr.scheduler === 'AIRFLOW' ? 'Apache Airflow' : '直连执行'}</Tag> : null}
-                    </div>
-                    <RunStatusTag status={tr.status} />
-                  </div>
-                  <div className="muted" style={{ fontSize: 12, marginTop: 4 }}>
-                    {tr.scheduler === 'AIRFLOW3'
-                      ? (tr.status === 'QUEUED' ? '等待投递' : `调度状态 · ${tr.airflowState ?? '等待回执'}`)
-                      : <>耗时 {formatDuration(tr.durationMs)} · 返回 {tr.rowCount} 行 · 尝试 {tr.attempts ?? 1} 次</>}
-                  </div>
-                </div>
-              ))}
-            </div>
+            <JobRunTimeline run={selectedRun} snapshot={timeline} onRefresh={() => void openRunDetail(selectedRun)} />
+            <JobRunComparison key={JSON.stringify([tenantId, userAccount, selectedRun.id])}
+              selected={selectedRun} runs={runs} snapshot={timeline} onSelect={openRunDetail}
+              onAccessLost={() => {
+                void loadAll();
+                toast.warning('历史运行的访问权限已变化，已刷新列表');
+              }} />
 
             {!selectedRun.canViewLogs && selectedRun.taskResults.some((task) => task.scheduler === 'AIRFLOW' || task.scheduler === 'AIRFLOW3') && (
               <Alert tone="info" title="当前账号没有日志查看权限" />
@@ -435,4 +446,4 @@ export const RunsPage: React.FC = () => {
       </Drawer>
     </div>
   );
-};
+}

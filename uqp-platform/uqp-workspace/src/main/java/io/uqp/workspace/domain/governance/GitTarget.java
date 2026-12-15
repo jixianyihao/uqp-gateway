@@ -72,7 +72,7 @@ record GitTarget(String id, String tenant, String label, String project, String 
 
     String dagId(String job)
     {
-        return "uqp_" + ApprovalStore.sha256Hex(tenant + "/" + job).substring(0, 32);
+        return EtlRelease.gitDagId(tenant, job);
     }
 
     String path(String folder, String job)
