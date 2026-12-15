@@ -13,6 +13,8 @@
  */
 package io.trino.gateway.uqp.api;
 
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.jakarta.rs.json.JacksonJsonProvider;
 import com.sun.net.httpserver.HttpServer;
 import io.trino.gateway.ha.router.QueryHistoryManager;
 import io.trino.gateway.uqp.UqpTestSupport.RecordingAuditPublisher;
@@ -25,6 +27,12 @@ import io.trino.gateway.uqp.config.UqpModels.AnalyticSnapshot;
 import io.trino.gateway.uqp.quota.RedisQuotaManager;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.ws.rs.core.Response;
+import org.eclipse.jetty.ee11.servlet.ServletContextHandler;
+import org.eclipse.jetty.ee11.servlet.ServletHolder;
+import org.eclipse.jetty.server.Server;
+import org.eclipse.jetty.server.ServerConnector;
+import org.glassfish.jersey.server.ResourceConfig;
+import org.glassfish.jersey.servlet.ServletContainer;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -32,9 +40,14 @@ import org.junit.jupiter.api.io.TempDir;
 
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
+import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.time.Duration;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -66,6 +79,7 @@ class TestUqpPlatformResource
     private RedisQuotaManager quota;
     private QueryHistoryManager history;
     private UqpPlatformResource resource;
+    private UqpPathGuardFilter guard;
 
     @BeforeAll
     static void createKeyFiles()
@@ -91,7 +105,55 @@ class TestUqpPlatformResource
         audit = new RecordingAuditPublisher();
         quota = mock(RedisQuotaManager.class);
         history = mock(QueryHistoryManager.class);
-        resource = new UqpPlatformResource(new UqpAuthService(config, store, null, audit), null, quota, history, new UqpForwardJwtSigner(config));
+        UqpAuthService auth = new UqpAuthService(config, store, null, audit);
+        resource = new UqpPlatformResource(auth, null, quota, history, new UqpForwardJwtSigner(config));
+        guard = new UqpPathGuardFilter(config, auth);
+    }
+
+    @Test
+    void consoleCanResetUsageAndReleaseSlotsOverHttp()
+            throws Exception
+    {
+        String queryId = "20261201_101500_00042_abcde";
+        when(quota.resetUsage("rg_default", "alice", "cpu", 7)).thenReturn(1234L);
+        when(quota.isEnabled()).thenReturn(true);
+        when(quota.releaseSlot(queryId, false)).thenReturn(true);
+
+        Server server = new Server();
+        ServerConnector connector = new ServerConnector(server);
+        connector.setHost("127.0.0.1");
+        connector.setPort(0);
+        server.addConnector(connector);
+        ResourceConfig config = new ResourceConfig().registerInstances(resource, guard).register(JacksonJsonProvider.class);
+        ServletContextHandler context = new ServletContextHandler();
+        context.setContextPath("/");
+        context.addServlet(new ServletHolder(new ServletContainer(config)), "/*");
+        server.setHandler(context);
+        try (HttpClient client = HttpClient.newBuilder().proxy(HttpClient.Builder.NO_PROXY).version(HttpClient.Version.HTTP_1_1).build()) {
+            server.start();
+            URI base = URI.create("http://127.0.0.1:" + connector.getLocalPort() + "/uqp/v1/");
+            ObjectMapper json = new ObjectMapper();
+            record Call(String path, Map<String, Object> body, Map<String, Object> expected) {}
+            for (Call call : List.of(
+                    new Call("usage/reset", Map.of("rg", "rg_default", "account", "alice", "meter", "cpu", "scope", "7d"),
+                            Map.of("resourceGroup", "rg_default", "account", "alice", "meter", "cpu", "days", 7, "clearedMs", 1234)),
+                    new Call("slots/release", Map.of("queryId", queryId), Map.of("queryId", queryId, "released", true)))) {
+                HttpRequest request = HttpRequest.newBuilder(base.resolve(call.path()))
+                        .timeout(Duration.ofSeconds(10))
+                        .header("Authorization", "Bearer " + keys.consoleAdminToken())
+                        .header("Content-Type", "application/json")
+                        .POST(HttpRequest.BodyPublishers.ofByteArray(json.writeValueAsBytes(call.body())))
+                        .build();
+                HttpResponse<String> reply = client.send(request, HttpResponse.BodyHandlers.ofString());
+                assertThat(reply.statusCode()).as(call.path()).isEqualTo(200);
+                assertThat(json.readTree(reply.body())).as(call.path()).isEqualTo(json.valueToTree(call.expected()));
+            }
+            verify(quota).resetUsage("rg_default", "alice", "cpu", 7);
+            verify(quota).releaseSlot(queryId, false);
+        }
+        finally {
+            server.stop();
+        }
     }
 
     @Test

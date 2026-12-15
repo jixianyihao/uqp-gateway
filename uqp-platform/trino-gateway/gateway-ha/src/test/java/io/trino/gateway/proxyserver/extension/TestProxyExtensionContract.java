@@ -60,11 +60,14 @@ import jakarta.ws.rs.core.Response;
 import jakarta.ws.rs.core.StreamingOutput;
 import okhttp3.mockwebserver.MockResponse;
 import okhttp3.mockwebserver.MockWebServer;
+import okhttp3.mockwebserver.RecordedRequest;
 import okio.Buffer;
 import org.jdbi.v3.core.Jdbi;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
@@ -560,7 +563,91 @@ final class TestProxyExtensionContract
         assertThat(interceptor.events).containsExactly("heartbeat " + queryId);
     }
 
+    @ParameterizedTest
+    @ValueSource(strings = {"queued", "executing"})
+    void testStatementPageThroughRouter(String phase)
+            throws Exception
+    {
+        String queryId = "20261201_000000_00001_abcde";
+        String path = "/v1/statement/" + phase + "/" + queryId + "/slug/1";
+        boolean queued = phase.equals("queued");
+        String body = PAGE_PREFIX + (queued
+                ? "\"nextUri\":\"https://gw/v1/statement/executing/" + queryId + "/slug/2\",\"stats\":{\"state\":\"QUEUED\"}}"
+                : "\"data\":[[42]],\"stats\":{\"state\":\"FINISHED\"}}");
+        RecordingInterceptor interceptor = new RecordingInterceptor(pagingResult());
+        RouteToBackendResource resource = pagingResource(queryId, interceptor);
+        backend.enqueue(json(200, body));
+        CapturingAsyncResponse response = new CapturingAsyncResponse(true);
+        resource.getHandler(request("GET", path, null, Map.of()), response);
+        assertThat(response.status()).isEqualTo(200);
+        assertThat(response.body()).isEqualTo(body.getBytes(StandardCharsets.UTF_8));
+        assertForwarded("GET", path);
+        assertThat(interceptor.events).containsExactly("page " + queryId + " 200 " + queued);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"queued", "executing"})
+    void testStatementHeartbeatThroughRouter(String phase)
+            throws Exception
+    {
+        String queryId = "20261201_000000_00001_abcde";
+        String path = "/v1/statement/" + phase + "/" + queryId + "/slug/1";
+        RecordingInterceptor interceptor = new RecordingInterceptor(pagingResult());
+        RouteToBackendResource resource = pagingResource(queryId, interceptor);
+        backend.enqueue(new MockResponse().setResponseCode(200));
+        CapturingAsyncResponse response = new CapturingAsyncResponse(true);
+        resource.headHandler(request("HEAD", path, null, Map.of()), response);
+        assertThat(response.status()).isEqualTo(200);
+        assertThat(response.body()).isEmpty();
+        assertForwarded("HEAD", path);
+        assertThat(interceptor.events).containsExactly("heartbeat " + queryId);
+    }
+
+    @Test
+    void testPartialCancelThroughRouterKeepsTheQueryRunning()
+            throws Exception
+    {
+        String queryId = "20261201_000000_00001_abcde";
+        String stage = "/v1/statement/executing/partialCancel/" + queryId + "/3/slug/1";
+        String query = "/v1/statement/executing/" + queryId + "/slug/1";
+        RecordingInterceptor interceptor = new RecordingInterceptor(pagingResult());
+        RouteToBackendResource resource = pagingResource(queryId, interceptor);
+        for (String path : List.of(stage, query)) {
+            backend.enqueue(new MockResponse().setResponseCode(204));
+            CapturingAsyncResponse response = new CapturingAsyncResponse(true);
+            resource.deleteHandler(request("DELETE", path, null, Map.of()), response);
+            assertThat(response.status()).isEqualTo(204);
+            assertForwarded("DELETE", path);
+            if (path.equals(stage)) {
+                assertThat(interceptor.events).isEmpty();
+            }
+        }
+        assertThat(interceptor.events).containsExactly("canceled " + queryId);
+    }
+
     // ---- fixtures
+
+    private RouteToBackendResource pagingResource(String queryId, RecordingInterceptor interceptor)
+    {
+        HaGatewayConfiguration config = new HaGatewayConfiguration();
+        config.getRouting().setForwardedHeadersEnabled(false);
+        QueryHistoryManager history = mock(QueryHistoryManager.class);
+        RoutingManager manager = new StochasticRoutingManager(mock(GatewayBackendManager.class), history, config.getRouting());
+        manager.setBackendForQueryId(queryId, backendHost() + "/tenant-a/trino");
+        ProxyRequestHandler proxy = new ProxyRequestHandler(httpClient, manager, history, new NoopOAuth2RoutingStore(), config, interceptor);
+        handlers.add(proxy);
+        RoutingTargetHandler router = routingHandler(manager, interceptor, config.getRouting());
+        return new RouteToBackendResource(new ProxyHandlerStats(), proxy, router, new NoopProxyRequestAuthenticator());
+    }
+
+    private void assertForwarded(String method, String path)
+            throws InterruptedException
+    {
+        RecordedRequest forwarded = backend.takeRequest(5, TimeUnit.SECONDS);
+        assertThat(forwarded).isNotNull();
+        assertThat(forwarded.getMethod()).isEqualTo(method);
+        assertThat(forwarded.getPath()).isEqualTo("/tenant-a/trino" + path);
+    }
 
     private void delete(ProxyRequestHandler handler, String path, String queryString)
             throws Exception
