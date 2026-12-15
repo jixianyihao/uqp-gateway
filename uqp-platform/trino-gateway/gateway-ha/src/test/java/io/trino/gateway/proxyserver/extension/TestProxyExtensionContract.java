@@ -93,6 +93,7 @@ import static io.airlift.units.DataSize.Unit.MEGABYTE;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.argThat;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
@@ -290,6 +291,35 @@ final class TestProxyExtensionContract
             assertThat(response.status()).isEqualTo(200);
         }
         verify(history, times(1)).submitQueryDetail(org.mockito.ArgumentMatchers.any());
+    }
+
+    @Test
+    void testF3QueryRoutingKeepsTheBackendBasePathExactlyOnce()
+            throws Exception
+    {
+        String queryId = "20261201_000000_00001_abcde";
+        String base = backendHost() + "/tenant-a/trino";
+        String nextPath = "/v1/statement/executing/" + queryId + "/slug/1";
+        QueryHistoryManager history = mock(QueryHistoryManager.class);
+        HaGatewayConfiguration config = new HaGatewayConfiguration();
+        config.getRouting().setForwardedHeadersEnabled(false);
+        RoutingManager manager = new StochasticRoutingManager(mock(GatewayBackendManager.class), history, config.getRouting());
+        RecordingInterceptor interceptor = new RecordingInterceptor(pagingResult());
+        ProxyRequestHandler proxy = new ProxyRequestHandler(httpClient, manager, history, new NoopOAuth2RoutingStore(), config, interceptor);
+        handlers.add(proxy);
+
+        backend.enqueue(json(200, PAGE_PREFIX + "\"nextUri\":\"https://gw" + nextPath + "\",\"stats\":{}}"));
+        CapturingAsyncResponse response = new CapturingAsyncResponse(true);
+        RoutingDestination destination = new RoutingDestination("adhoc", base, URI.create(base + "/v1/statement"), "https://public.example");
+        proxy.postRequest("SELECT 1", request("POST", "/v1/statement", null, Map.of()), response, destination);
+        assertThat(response.status()).isEqualTo(200);
+        verify(history).submitQueryDetail(argThat(detail -> queryId.equals(detail.getQueryId()) && base.equals(detail.getBackendUrl())));
+
+        RoutingTargetHandler router = routingHandler(manager, interceptor, config.getRouting());
+        for (String method : List.of("GET", "HEAD", "DELETE")) {
+            assertThat(router.resolveRouting(page(method, queryId)).routingDestination().clusterUri()).isEqualTo(URI.create(base + nextPath));
+        }
+        verify(history, never()).getBackendForQueryId(queryId);
     }
 
     // ---- F4: streamed paging and the 4KB peek

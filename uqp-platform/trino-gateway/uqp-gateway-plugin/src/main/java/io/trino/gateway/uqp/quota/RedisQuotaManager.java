@@ -555,6 +555,8 @@ public class RedisQuotaManager
         String now = String.valueOf(Instant.now().getEpochSecond());
         String ttl = String.valueOf(PENDING_TTL_SECONDS);
         boolean attempted = false;
+        // Once Redis has refused admission, a rollback or connection close failure cannot change that decision.
+        AcquireResult refused = null;
         try (Jedis jedis = pool.getResource()) {
             attempted = true;
             List<?> reply = (List<?>) eval(jedis, ACQUIRE, acquireKeys(rg.name(), account, meter, rgEngine, today()), List.of(
@@ -570,7 +572,8 @@ public class RedisQuotaManager
                     String.valueOf(acct7d),
                     ttl));
             if (isRejection(reply)) {
-                return rejection(reply);
+                refused = rejection(reply);
+                return refused;
             }
             if (tenantQuota != null) {
                 List<String> keys = new ArrayList<>(List.of(tenantSetKey(slot.tenant(), slot.engine())));
@@ -582,8 +585,9 @@ public class RedisQuotaManager
                                 String.valueOf(tenantQuota.extraExpiresAtEpochMillis()), EXTRA_SET_TTL,
                                 String.valueOf(tenantQuota.sharedExtraSlots()), String.valueOf(tenantQuota.sharedExtraExpiresAtEpochMillis())));
                 if (isRejection(tenantReply)) {
+                    refused = rejection(tenantReply);
                     eval(jedis, REMOVE_MEMBER, groupKeys(rg.name(), account, rgEngine), List.of(pendingId));
-                    return rejection(tenantReply);
+                    return refused;
                 }
                 if ("EXTRA".equals(tenantReply.getFirst())) {
                     slot = new SlotRef(slot.rg(), slot.account(), slot.tenant(), slot.engine(), slot.pool(), true, slot.rgEngine());
@@ -593,9 +597,10 @@ public class RedisQuotaManager
                 List<?> poolReply = (List<?>) eval(jedis, ACQUIRE_POOL, List.of(poolSetKey(slot.pool())),
                         List.of(now, pendingId, String.valueOf(maxPoolConc), ttl));
                 if (isRejection(poolReply)) {
+                    refused = rejection(poolReply);
                     // Takes back {rg} and {tenant}
                     removeMembers(jedis, new SlotRef(slot.rg(), slot.account(), slot.tenant(), slot.engine(), "", slot.tenantExtra(), slot.rgEngine()), pendingId);
-                    return rejection(poolReply);
+                    return refused;
                 }
             }
             eval(jedis, PUT_RECORD, List.of(slotKey(pendingId, true)), recordArgs(slot, PENDING_TTL_SECONDS));
@@ -606,7 +611,13 @@ public class RedisQuotaManager
             warnRateLimited("No Redis replica acknowledged the pending quota slot; refusing admission");
         }
         catch (RuntimeException e) {
-            if (!failClosed) {
+            if (refused != null) {
+                warnRateLimited("Redis cleanup failed after " + refused.reason() + "; retrying pending slot cleanup");
+            }
+            else if (failClosed) {
+                warnRateLimited("Redis could not confirm the pending quota slot (" + e.getClass().getSimpleName() + "); refusing admission");
+            }
+            else {
                 if (attempted) {
                     cleanupUnconfirmed(pool, slot, pendingId, tenantQuota != null && tenantQuota.extraSlots() > 0);
                 }
@@ -614,12 +625,11 @@ public class RedisQuotaManager
                 warnRateLimited("Redis acquire_slot failed (" + e.getMessage() + "); admitting without a slot");
                 return AcquireResult.bypassedResult();
             }
-            warnRateLimited("Redis could not confirm the pending quota slot (" + e.getClass().getSimpleName() + "); refusing admission");
         }
         if (attempted) {
             cleanupUnconfirmed(pool, slot, pendingId, tenantQuota != null && tenantQuota.extraSlots() > 0);
         }
-        return unavailable(protectedTenant);
+        return refused != null ? refused : unavailable(protectedTenant);
     }
 
     private static AcquireResult unavailable(boolean protectedTenant)

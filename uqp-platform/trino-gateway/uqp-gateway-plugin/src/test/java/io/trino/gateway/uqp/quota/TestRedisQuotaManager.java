@@ -610,6 +610,52 @@ class TestRedisQuotaManager
     }
 
     @Test
+    void rollbackFailureCannotTurnAQuotaRejectionIntoAdmission()
+            throws IOException
+    {
+        AtomicBoolean failRollback = new AtomicBoolean();
+        RedisServer server = RedisServer.newRedisServer().setOptions(ServiceOptions.withInterceptor((connection, command, arguments) -> {
+            // REMOVE_MEMBER takes just the group and account keys and a pending id.
+            if ((command.equalsIgnoreCase("EVAL") || command.equalsIgnoreCase("EVALSHA"))
+                    && arguments.size() == 5 && arguments.get(2).toString().startsWith("uqp:conc:rg_z:")
+                    && failRollback.compareAndSet(true, false)) {
+                return Response.error("ERR simulated rollback failure");
+            }
+            return MockExecutor.proceed(connection, command, arguments);
+        }));
+        server.start();
+        try {
+            runAgainst(URI.create("redis://127.0.0.1:" + server.getBindPort() + "/0"), redis -> {
+                var rg = group(10, 5, null);
+                var tenant = new TenantQuota("bi", "trino", 1);
+                assertThat(manager.acquireSlot("t1", rg, "alice", tenant, null, 0, "cpu").admitted()).isTrue();
+                failRollback.set(true);
+                AcquireResult tenantFull = manager.acquireSlot("t2", rg, "bob", tenant, null, 0, "cpu");
+                assertThat(failRollback.get()).isFalse();
+                assertThat(tenantFull).isEqualTo(new AcquireResult(false, false, TENANT_QUOTA_FULL, 1, 1, 0, 1L));
+
+                assertThat(manager.acquireSlot("s1", rg, "alice", BI_SPARK, "pool-a", 1, "spark").admitted()).isTrue();
+                failRollback.set(true);
+                AcquireResult poolFull = manager.acquireSlot("s2", rg, "bob", BI_SPARK, "pool-a", 1, "spark");
+                assertThat(failRollback.get()).isFalse();
+                assertThat(poolFull).isEqualTo(new AcquireResult(false, false, "POOL_FULL", 1, 1, 0));
+
+                assertThat(manager.getSlotBypassed()).isZero();
+                for (String engine : List.of("trino", "spark")) {
+                    String active = engine.equals("trino") ? "t1" : "s1";
+                    assertThat(redis.zrange(rgSetKey(rg.name(), engine), 0, -1)).containsExactly(active);
+                    assertThat(redis.zrange(tenantSetKey("bi", engine), 0, -1)).containsExactly(active);
+                    assertThat(redis.zcard(accountSetKey(rg.name(), engine, "bob"))).isZero();
+                }
+                assertThat(redis.zrange(poolSetKey("pool-a"), 0, -1)).containsExactly("s1");
+            });
+        }
+        finally {
+            server.stop();
+        }
+    }
+
+    @Test
     void failOpenPartialAcquireFailureCleansUpEarlierDimensions()
     {
         withRedis(redis -> {

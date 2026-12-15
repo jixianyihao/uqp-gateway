@@ -841,6 +841,8 @@ public class ProxyRequestHandler
         }
 
         QueryHistoryManager.QueryDetail queryDetail = getQueryDetailsFromRequest(request, username);
+        // Follow-up requests append their own statement path to the configured proxyTo, including its base path.
+        queryDetail.setBackendUrl(routingDestination.clusterHost());
 
         if (log.isDebugEnabled()) {
             log.debug("Extracting proxy destination : [%s] for request : [%s]", queryDetail.getBackendUrl(), redactUriForLog(request.getUri()));
