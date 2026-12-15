@@ -9,6 +9,7 @@ import './jobQualityTrend.css';
 
 const policies = { KEEP: '保留并计数', DROP: '剔除异常行', FAIL: '异常时阻断' };
 const triggers = new Map([
+  ['REPAIR', '局部重跑'],
   ['BACKFILL', '区间补数'], ['RERUN', '重跑'], ['MANUAL', '手动'], ['SCHEDULE', '调度'], ['SCHEDULED', '调度'],
 ]);
 const limits = [10, 30, 100] as const;

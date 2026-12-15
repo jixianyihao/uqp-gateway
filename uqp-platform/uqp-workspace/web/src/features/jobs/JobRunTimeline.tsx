@@ -3,6 +3,7 @@ import { Alert, Button, Spinner, Tag } from '../../components';
 import { formatDuration, formatNumber } from '../../lib/format';
 import { RunStatusTag } from '../../pages/lakehouse/shared';
 import { jobAccessLost } from './jobAccess';
+import { repairScope } from './jobRepair';
 import './jobRunTimeline.css';
 
 export type TimelineSnapshot = { runId: string; tenantId: string } & (
@@ -28,6 +29,8 @@ const nodeStates = new Set(['SUCCEEDED', 'FAILED', 'SKIPPED', 'RUNNING', 'QUEUED
 export async function readJobTimeline(run: JobRunItem, current: () => boolean): Promise<TimelineSnapshot | undefined> {
   if (!current() || !airflow3(run) || run.status === 'QUEUED' || dispatchNotes.has(airflow3(run)?.airflowState ?? '')) return;
   const identity = { runId: run.id, tenantId: run.tenantId };
+  const scope = repairScope(run);
+  if (run.triggerType === 'REPAIR' && !scope) return { ...identity, status: 'error' };
   try {
     const data = await engineeringApi.getRunTimeline(run.id);
     if (!current()) return;
@@ -37,7 +40,9 @@ export async function readJobTimeline(run: JobRunItem, current: () => boolean): 
         || new Set(data.tasks.map((task) => task.taskKey)).size !== data.tasks.length) {
       return { ...identity, status: 'error' };
     }
-    const tasks = data.tasks.map(({ taskKey, status, attempts, offsetMs, queueMs, durationMs }) =>
+    // Airflow may mark a bypassed operator successful. It did not execute the original task.
+    const rows = scope ? data.tasks.filter((row) => scope.effectiveKeys.includes(row.taskKey!)) : data.tasks;
+    const tasks = rows.map(({ taskKey, status, attempts, offsetMs, queueMs, durationMs }) =>
       ({ taskKey, status, attempts, offsetMs, queueMs, durationMs }));
     return { ...identity, status: 'ready', tasks };
   } catch (err) {
@@ -145,6 +150,7 @@ export function JobRunTimeline({ run, snapshot, onRefresh }: {
   onRefresh: () => void;
 }) {
   const remote = airflow3(run);
+  const label = run.triggerType === 'REPAIR' ? '局部重跑' : '整单';
   const valid = snapshot?.runId === run.id && snapshot.tenantId === run.tenantId ? snapshot : undefined;
   const note = dispatchNotes.get(remote?.airflowState ?? '');
   const loading = !!remote && !note && run.status !== 'QUEUED' && !valid;
@@ -152,18 +158,18 @@ export function JobRunTimeline({ run, snapshot, onRefresh }: {
     <section className="db-drawersection run-time" aria-label="节点时间线">
       <div className="run-time-title">
         <strong>节点时间线</strong>
-        {remote && <Tag tone="accent">Airflow 3 · 整单{run.status === 'QUEUED' ? '待投递' :
+        {remote && <Tag tone="accent">Airflow 3 · {label}{run.status === 'QUEUED' ? '待投递' :
           dagStates.get(remote.airflowState ?? '') ?? '状态待核实'}</Tag>}
         {(remote || run.status === 'RUNNING') && (
           <Button size="small" variant="ghost" icon="refresh" disabled={loading} onClick={onRefresh}>刷新详情</Button>
         )}
       </div>
       {!remote ? <TaskRows run={run} tasks={run.taskResults} /> :
-        run.status === 'QUEUED' ? <div className="db-field__hint">整单正在排队，投递到 Airflow 后可刷新节点记录。</div> :
+        run.status === 'QUEUED' ? <div className="db-field__hint">{label}正在排队，投递到 Airflow 后可刷新节点记录。</div> :
         note ? <Alert tone="warning">{note}</Alert> :
         !valid ? <Spinner label="正在获取 Airflow 节点记录…" /> :
         valid.status === 'ready' ? <TaskRows run={run} tasks={valid.tasks} /> :
-          <Alert tone="warning">暂时无法核对节点时间线，请刷新详情。整单状态以运行记录为准。</Alert>}
+          <Alert tone="warning">暂时无法核对节点时间线，请刷新详情。{label}状态以运行记录为准。</Alert>}
     </section>
   );
 }

@@ -20,9 +20,16 @@ public final class EngineeringRoutes
     private final WorkspaceAuth auth;
     private final EngineeringStore store;
     private final EngineeringService service;
+    private final RepairService repairs;
 
     public EngineeringRoutes(WorkspaceAuth auth, EngineeringStore store, EngineeringService service)
     {
+        this(auth, store, service, null);
+    }
+
+    public EngineeringRoutes(WorkspaceAuth auth, EngineeringStore store, EngineeringService service, EtlRunnerRoutes runner)
+    {
+        this.repairs = new RepairService(store, service, runner);
         this.auth = auth;
         this.store = store;
         this.service = service;
@@ -55,7 +62,11 @@ public final class EngineeringRoutes
         app.get("/ws/api/v1/runs", this::listAllRuns);
         app.get("/ws/api/v1/runs/{runId}", this::getRun);
         app.post("/ws/api/v1/runs/{runId}/repair-preview", ctx ->
-                ctx.json(service.previewRepair(requireUser(auth, ctx), ctx.pathParam("runId"), parseBody(ctx))));
+                ctx.json(repairs.preview(requireUser(auth, ctx), ctx.pathParam("runId"), parseBody(ctx))));
+        app.post("/ws/api/v1/runs/{runId}/repair", ctx -> {
+            var result = repairs.confirm(requireUser(auth, ctx), clientIp(ctx), ctx.pathParam("runId"), parseBody(ctx));
+            ctx.status(Boolean.TRUE.equals(result.get("created")) ? 201 : 200).json(result);
+        });
         app.get("/ws/api/v1/runs/{runId}/timeline", ctx ->
                 ctx.json(service.getRunTimeline(requireUser(auth, ctx), ctx.pathParam("runId"))));
         app.get("/ws/api/v1/runs/{runId}/airflow-logs", this::getRunAirflowLogs);

@@ -27,13 +27,20 @@ public final class EtlRunnerRoutes
     private final Supplier<GitReleaseService> git;
     private final QualityObservationStore quality;
     private final RunnerCredentials credentials;
+    private final Jdbi db;
 
     public EtlRunnerRoutes(WorkspaceAuth auth, Jdbi db, Supplier<GitReleaseService> git, String credentialConfig)
     {
         this.auth = auth;
+        this.db = db;
         this.git = git;
         this.quality = new QualityObservationStore(db);
         this.credentials = new RunnerCredentials(credentialConfig);
+    }
+
+    boolean configured(String tenant, String client)
+    {
+        return credentials.configured(tenant, client);
     }
 
     public void register(JavalinDefaultRoutingApi app)
@@ -45,6 +52,11 @@ public final class EtlRunnerRoutes
                 throw WorkspaceApiException.badRequest("INVALID_QUALITY_LIMIT", "请选择最近 10、30 或 100 次运行");
             }
             ctx.json(quality.history(user, ctx.pathParam("id"), limit == null ? 30 : Integer.parseInt(limit)));
+        });
+        app.post(BASE + "repair/decision", ctx -> {
+            var identity = credentials.authenticate(ctx);
+            var result = db.inTransaction(h -> RepairGuard.decision(h, identity));
+            ctx.json(result);
         });
         app.post(BASE + "quality/resolve", ctx -> ctx.json(resolve(credentials.authenticate(ctx))));
         app.post(BASE + "quality/observations", ctx -> {
@@ -68,7 +80,7 @@ public final class EtlRunnerRoutes
             throw WorkspaceApiException.forbidden("QUALITY_RUNNER_MISMATCH", "执行节点与原运行不匹配");
         }
         String runId;
-        if (source.matches("uqp_run-[0-9a-f]{12}")) {
+        if (source.matches("uqp_run-(?:fix-)?[0-9a-f]{12}")) {
             runId = source.substring(4);
         }
         else if (source.startsWith("scheduled__") && git.get() != null) {

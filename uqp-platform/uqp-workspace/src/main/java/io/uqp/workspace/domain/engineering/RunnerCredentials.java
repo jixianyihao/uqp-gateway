@@ -37,6 +37,11 @@ final class RunnerCredentials
         }
     }
 
+    boolean configured(String tenant, String client)
+    {
+        return digests.containsKey(new Principal(tenant, client));
+    }
+
     private static IllegalArgumentException invalidConfig()
     {
         return new IllegalArgumentException("Invalid UQP_ETL_RUNNER_CREDENTIALS; expected unique tenant/client pairs and token digests");

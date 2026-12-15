@@ -78,6 +78,43 @@ class JobRunStateTest
     }
 
     @Test
+    void retentionKeepsTheSourceThroughConcurrentEnqueueAndUntilTheLastRepairExpires() throws Exception
+    {
+        db.useHandle(h -> h.execute("""
+                INSERT INTO ws_job_run (id,job_id,job_name,tenant,triggered_by,trigger_type,status,started_at)
+                VALUES ('source','job','日报','sales','alice','MANUAL','FAILED',now() - INTERVAL '100 days')
+                """));
+        try (var cleaner = new RetentionCleaner(db, 30, 30); var h = db.open()) {
+            h.begin();
+            // The queue holds a shared source lock. The cleaner cannot see the uncommitted link yet.
+            h.createQuery("SELECT id FROM ws_job_run WHERE id='source' FOR SHARE").mapTo(String.class).one();
+            h.execute("""
+                    INSERT INTO ws_job_run (id,job_id,job_name,tenant,triggered_by,trigger_type,status,started_at)
+                    SELECT id,'job','日报','sales','alice','REPAIR',status,now() - age * INTERVAL '1 day'
+                    FROM (VALUES ('expired','FAILED',90),('queued','QUEUED',90),('recent','SUCCEEDED',1))
+                        AS fixture(id,status,age)
+                    """);
+            h.execute("""
+                    INSERT INTO ws_job_repair (repair_run_id,source_run_id,request_key,request_sha256,selected_keys,effective_keys)
+                    SELECT id,'source',gen_random_uuid(),repeat('a',64),'["daily"]','["daily"]'
+                    FROM ws_job_run WHERE trigger_type='REPAIR'
+                    """);
+            var overlapping = CompletableFuture.supplyAsync(cleaner::runOnce);
+            assertEquals(0, overlapping.get(5, TimeUnit.SECONDS).get("ws_job_run"));
+            h.commit();
+            assertEquals(1, cleaner.runOnce().get("ws_job_run"));
+            assertEquals(List.of("queued", "recent", "source"),
+                    h.createQuery("SELECT id FROM ws_job_run ORDER BY id").mapTo(String.class).list());
+            h.execute("UPDATE ws_job_run SET status='FAILED' WHERE id='queued'");
+            assertEquals(1, cleaner.runOnce().get("ws_job_run"));
+            assertEquals(List.of("source"), h.createQuery("SELECT source_run_id FROM ws_job_repair").mapTo(String.class).list());
+            h.execute("UPDATE ws_job_run SET started_at=now()-INTERVAL '60 days' WHERE id='recent'");
+            assertEquals(2, cleaner.runOnce().get("ws_job_run"));
+            assertEquals(0, h.createQuery("SELECT count(*) FROM ws_job_run").mapTo(int.class).one());
+        }
+    }
+
+    @Test
     void manualStartWaitsForCommittedBackfillAndReservesOnlyItsOwnDate() throws Exception
     {
         var owner = new AuthenticatedUser(null, new IdentitySnapshot("alice", List.of(), "sales", "sales", "",

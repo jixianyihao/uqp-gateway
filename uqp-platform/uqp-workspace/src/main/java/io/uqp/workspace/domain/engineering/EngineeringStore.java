@@ -7,6 +7,7 @@ import io.uqp.workspace.api.SavedQueryParameters;
 import io.uqp.workspace.auth.WorkspaceAuth.AuthenticatedUser;
 import io.uqp.workspace.domain.governance.ApprovalStore;
 import io.uqp.workspace.domain.governance.EtlRelease;
+import io.uqp.workspace.domain.governance.GitReleaseService;
 import io.uqp.workspace.domain.governance.ScheduledRunRegistry;
 import io.uqp.workspace.store.WorkspaceStore;
 import io.uqp.workspace.support.JobAccess;
@@ -51,6 +52,11 @@ public final class EngineeringStore
     BackfillStore backfills()
     {
         return new BackfillStore(jdbi);
+    }
+
+    RepairStore repairs()
+    {
+        return new RepairStore(jdbi);
     }
 
     public List<Map<String, Object>> listJobs(AuthenticatedUser user)
@@ -306,16 +312,10 @@ public final class EngineeringStore
                 }
             }
             String initial = "[]";
+            if (businessDate != null || gitReleaseId != null) {
+                RepairStore.requireAvailable(h, tenant, jobId, businessDate == null ? "" : businessDate.toString(), false);
+            }
             if (businessDate != null) {
-                // Reserve before any external submission, including manual runs racing a backfill.
-                if (h.createQuery("""
-                                SELECT EXISTS (SELECT 1 FROM ws_job_run WHERE tenant=:t AND job_id=:job
-                                    AND status IN ('QUEUED','RUNNING')
-                                    AND CAST(task_results_json AS jsonb)->0->>'businessDate'=:day)
-                                """).bind("t", tenant).bind("job", jobId).bind("day", businessDate.toString())
-                        .mapTo(Boolean.class).one()) {
-                    throw new WorkspaceApiException(409, "JOB_DATE_IN_PROGRESS", "该业务日期已有排队中或运行中的任务");
-                }
                 initial = WorkspaceJson.write(List.of(Map.of("taskName", current.get("name"), "status", "RUNNING",
                         "businessDate", businessDate.toString())));
             }
@@ -421,96 +421,120 @@ public final class EngineeringStore
         return jdbi.withHandle(h -> visibleRun(h, user, runId));
     }
 
-    private static Map<String, Object> visibleRun(Handle h, AuthenticatedUser user, String runId)
+    static Map<String, Object> visibleRun(Handle h, AuthenticatedUser user, String runId)
     {
         return JobAccess.runs(h, user, " AND r.id=:id").bind("id", runId)
                 .mapToMap().findOne().orElseThrow(() -> WorkspaceApiException.notFound("运行记录不存在或不可见"));
     }
 
     record TimelineBinding(String dagId, String dagRunId, Instant origin, Set<String> taskKeys,
-            Map<String, List<String>> dependencies) {}
+            Map<String, List<String>> dependencies, String jobId, String approvalId, String payloadSha256,
+            String clientId, String businessDate, boolean repairEnabled) {}
 
     /** Null means no verified per-task timeline. Inaccessible runs still raise the normal 404. */
     TimelineBinding timelineBinding(AuthenticatedUser user, String runId)
     {
-        return runBinding(user, runId, false);
+        return jdbi.inTransaction(TransactionIsolationLevel.REPEATABLE_READ, h -> runBinding(h, user, runId, false));
     }
 
     TimelineBinding repairBinding(AuthenticatedUser user, String runId)
     {
-        var binding = runBinding(user, runId, true);
+        return jdbi.inTransaction(TransactionIsolationLevel.REPEATABLE_READ, h -> repairBinding(h, user, runId));
+    }
+
+    static TimelineBinding repairBinding(Handle h, AuthenticatedUser user, String runId)
+    {
+        var binding = runBinding(h, user, runId, true);
         if (binding == null) {
             throw new WorkspaceApiException(409, "JOB_REPAIR_UNAVAILABLE",
-                    "仅支持预览当前发布版本中由 Airflow 确认失败的任务图，请刷新后检查运行和发布状态");
+                    "仅支持当前发布版本中由 Airflow 确认失败的原始运行，请刷新后检查运行和发布状态");
         }
         return binding;
     }
 
-    private TimelineBinding runBinding(AuthenticatedUser user, String runId, boolean repair)
+    private static TimelineBinding runBinding(Handle h, AuthenticatedUser user, String runId, boolean repair)
     {
-        return jdbi.inTransaction(TransactionIsolationLevel.REPEATABLE_READ, h -> {
-            var run = visibleRun(h, user, runId);
-            if (repair && !canDispatch(run)) {
-                throw WorkspaceApiException.forbidden("JOB_FORBIDDEN", "预览修复影响需具备作业运行权限");
+        var run = visibleRun(h, user, runId);
+        if (repair && !canDispatch(run)) {
+            throw WorkspaceApiException.forbidden("JOB_FORBIDDEN", "预览修复影响需具备作业运行权限");
+        }
+        String approval = str(run.get("git_release_id"));
+        String job = str(run.get("job_id"));
+        Instant origin = toInstant(run.get("started_at"));
+        JsonNode results = taskResults(run);
+        if (approval.isBlank() || origin == null || results.size() != 1 || "QUEUED".equals(run.get("status"))) return null;
+        JsonNode task = results.get(0);
+        String dagRun = task.path("airflowRunId").textValue();
+        String state = task.path("airflowState").asText("");
+        if (repair && ("REPAIR".equals(run.get("trigger_type")) || !"FAILED".equals(run.get("status")) || !"FAILED".equals(task.path("status").textValue())
+                || !"failed".equals(state) || !task.has("payloadSha256"))) return null;
+        if (!"AIRFLOW3".equals(task.path("scheduler").textValue())
+                || !approval.equals(task.path("approvalId").textValue())
+                || !str(run.get("id")).matches("[a-zA-Z0-9_-]{1,40}")
+                || (!("uqp_" + run.get("id")).equals(dagRun) && !("SCHEDULED".equals(run.get("trigger_type"))
+                    && ScheduledRunRegistry.matches(user.tenant(), job, str(run.get("id")), dagRun)))
+                || !Set.of("queued", "running", "success", "failed").contains(state)
+                // Legacy pre-submission failures used "failed" without recording a scheduler receipt.
+                || ("failed".equals(state) && task.has("error") && !task.has("bundleVersion"))) {
+            return null;
+        }
+        // Historical executions retain their original graph after the draft or active release changes.
+        var release = h.createQuery("""
+                        SELECT payload_json, payload_sha256 FROM ws_approval
+                        WHERE tenant=:tenant AND git_job_id=:job AND id=:approval
+                          AND kind='ETL_RELEASE' AND status='EXECUTED'
+                        """).bind("tenant", user.tenant()).bind("job", job).bind("approval", approval)
+                .mapToMap().findOne().orElse(null);
+        if (release == null) return null;
+        String raw = str(release.get("payload_json"));
+        String sha = str(release.get("payload_sha256"));
+        if (!ApprovalStore.sha256Hex(raw).equals(sha)
+                || (Set.of("BACKFILL", "REPAIR").contains(run.get("trigger_type")) && !task.has("payloadSha256"))
+                || (task.has("payloadSha256") && !sha.equals(task.get("payloadSha256").textValue()))) return null;
+        JsonNode snapshot = WorkspaceJson.tryParse(raw);
+        // GitTarget.dagId is scoped to a tenant and job. Never route to an ID supplied by a task alone.
+        String dag = EtlRelease.gitDagId(user.tenant(), job);
+        if (snapshot == null || !EtlRelease.VERSION.equals(snapshot.path("version").textValue())
+                || !user.tenant().equals(snapshot.path("tenant").textValue())
+                || !job.equals(snapshot.path("jobId").textValue())
+                || !snapshot.path("repositoryId").isTextual() || snapshot.path("repositoryId").textValue().isBlank()
+                || !dag.equals(snapshot.path("dagId").textValue())
+                || !dag.equals(task.path("airflowDagId").textValue())) return null;
+        if (repair && !currentRelease(h, user.tenant(), job, approval, sha, snapshot)) return null;
+        try {
+            JobGraph graph = JobGraph.parse(snapshot.get("tasks"));
+            if (!graph.explicit()) return null;
+            boolean enabled = GitReleaseService.REPAIR_PROTOCOL.equals(snapshot.path("repairProtocol").textValue());
+            LocalDate date = JobBusinessDate.tryParse(task.path("businessDate").textValue());
+            if (repair && enabled) {
+                boolean dated = JobBusinessDate.offset(snapshot.get("tasks")) != null;
+                if (dated ? date == null : task.has("businessDate")) return null;
             }
-            String approval = str(run.get("git_release_id"));
-            String job = str(run.get("job_id"));
-            Instant origin = toInstant(run.get("started_at"));
-            JsonNode results = taskResults(run);
-            if (approval.isBlank() || origin == null || results.size() != 1 || "QUEUED".equals(run.get("status"))) return null;
-            JsonNode task = results.get(0);
-            String dagRun = task.path("airflowRunId").textValue();
-            String state = task.path("airflowState").asText("");
-            if (repair && (!"FAILED".equals(run.get("status")) || !"FAILED".equals(task.path("status").textValue())
-                    || !"failed".equals(state) || !task.has("payloadSha256"))) return null;
-            if (!"AIRFLOW3".equals(task.path("scheduler").textValue())
-                    || !approval.equals(task.path("approvalId").textValue())
-                    || !str(run.get("id")).matches("[a-zA-Z0-9_-]{1,40}")
-                    || (!("uqp_" + run.get("id")).equals(dagRun) && !("SCHEDULED".equals(run.get("trigger_type"))
-                        && ScheduledRunRegistry.matches(user.tenant(), job, str(run.get("id")), dagRun)))
-                    || !Set.of("queued", "running", "success", "failed").contains(state)
-                    // Legacy pre-submission failures used "failed" without recording a scheduler receipt.
-                    || ("failed".equals(state) && task.has("error") && !task.has("bundleVersion"))) {
-                return null;
+            // Keep the timeline in author order and visit upstream tasks first for impact analysis.
+            var keys = new LinkedHashSet<String>();
+            for (int i = 0; i < graph.order().size(); i++) keys.add(graph.key(i));
+            var dependencies = new LinkedHashMap<String, List<String>>();
+            for (int i : graph.order()) dependencies.put(graph.key(i), graph.parents(i));
+            if ("REPAIR".equals(run.get("trigger_type"))) {
+                // Airflow reports a successful control task even where no engine work was submitted.
+                String rawScope = h.createQuery("""
+                                SELECT CAST(effective_keys AS text) FROM ws_job_repair
+                                WHERE repair_run_id=:id AND source_run_id=:source
+                                """).bind("id", runId).bind("source", task.path("sourceRunId").asText(""))
+                        .mapTo(String.class).findOne().orElse("");
+                var scope = WorkspaceJson.tryParse(rawScope);
+                if (scope == null || !scope.isArray() || scope.isEmpty() || !scope.equals(task.path("effectiveKeys"))) return null;
+                var executed = scope.valueStream().map(JsonNode::textValue).toList();
+                keys.retainAll(executed);
+                if (keys.size() != executed.size()) return null;
             }
-            // Historical executions retain their original graph after the draft or active release changes.
-            var release = h.createQuery("""
-                            SELECT payload_json, payload_sha256 FROM ws_approval
-                            WHERE tenant=:tenant AND git_job_id=:job AND id=:approval
-                              AND kind='ETL_RELEASE' AND status='EXECUTED'
-                            """).bind("tenant", user.tenant()).bind("job", job).bind("approval", approval)
-                    .mapToMap().findOne().orElse(null);
-            if (release == null) return null;
-            String raw = str(release.get("payload_json"));
-            String sha = str(release.get("payload_sha256"));
-            if (!ApprovalStore.sha256Hex(raw).equals(sha)
-                    || ("BACKFILL".equals(run.get("trigger_type")) && !task.has("payloadSha256"))
-                    || (task.has("payloadSha256") && !sha.equals(task.get("payloadSha256").textValue()))) return null;
-            JsonNode snapshot = WorkspaceJson.tryParse(raw);
-            // GitTarget.dagId is scoped to a tenant and job. Never route to an ID supplied by a task alone.
-            String dag = EtlRelease.gitDagId(user.tenant(), job);
-            if (snapshot == null || !EtlRelease.VERSION.equals(snapshot.path("version").textValue())
-                    || !user.tenant().equals(snapshot.path("tenant").textValue())
-                    || !job.equals(snapshot.path("jobId").textValue())
-                    || !snapshot.path("repositoryId").isTextual() || snapshot.path("repositoryId").textValue().isBlank()
-                    || !dag.equals(snapshot.path("dagId").textValue())
-                    || !dag.equals(task.path("airflowDagId").textValue())) return null;
-            if (repair && !currentRelease(h, user.tenant(), job, approval, sha, snapshot)) return null;
-            try {
-                JobGraph graph = JobGraph.parse(snapshot.get("tasks"));
-                if (!graph.explicit()) return null;
-                // Keep the timeline in author order and visit upstream tasks first for impact analysis.
-                var keys = new LinkedHashSet<String>();
-                for (int i = 0; i < graph.order().size(); i++) keys.add(graph.key(i));
-                var dependencies = new LinkedHashMap<String, List<String>>();
-                for (int i : graph.order()) dependencies.put(graph.key(i), graph.parents(i));
-                return new TimelineBinding(dag, dagRun, origin, Collections.unmodifiableSet(keys),
-                        Collections.unmodifiableMap(dependencies));
-            }
-            catch (WorkspaceApiException malformed) {
-                return null;
-            }
-        });
+            return new TimelineBinding(dag, dagRun, origin, Collections.unmodifiableSet(keys),
+                    Collections.unmodifiableMap(dependencies), job, approval, sha,
+                    snapshot.path("servicePrincipalClientId").asText(""), date == null ? "" : date.toString(), enabled);
+        }
+        catch (WorkspaceApiException malformed) {
+            return null;
+        }
     }
 
     // The current draft can diverge from the published DAG. Check only the production binding.
@@ -897,7 +921,11 @@ public final class EngineeringStore
         // Even a LOG grant must use the separate, re-authorized and redacted endpoint.
         var summary = WorkspaceJson.MAPPER.createArrayNode();
         boolean airflow = false;
-        for (JsonNode task : taskResults(r)) {
+        var results = taskResults(r);
+        if ("REPAIR".equals(r.get("trigger_type")) && results.size() == 1) {
+            RepairStore.project(m, results.get(0));
+        }
+        for (JsonNode task : results) {
             var node = summary.addObject();
             String key = task.path("taskKey").textValue();
             if (JobGraph.validKey(key)) node.put("taskKey", key);

@@ -196,13 +196,14 @@ public final class WorkspaceApp
             if (adapter == null) log.warn("GitReviewAdapter not installed. Git submissions are disabled.");
         }
         GitReleaseService gitReleases = approvalService.gitReleases();
+        var runnerRoutes = new EtlRunnerRoutes(auth, jdbi, approvalService::gitReleases, System.getenv("UQP_ETL_RUNNER_CREDENTIALS"));
         MlService mlService = new MlService(mlStore, auth, bridge, tlsHttp);
         HubService hubService = new HubService(hubStore, workspaceStore, analyticsStore, engineeringStore, aiStore, mlStore, auth, bridge, consoleClient);
 
         List<Consumer<JavalinDefaultRoutingApi>> domainRoutes = new ArrayList<>(List.of(
                 new AnalyticsRoutes(auth, analyticsStore, analyticsService, jupyterClient, aclService, metrics)::register,
-                new EngineeringRoutes(auth, engineeringStore, engineeringService)::register,
-                new EtlRunnerRoutes(auth, jdbi, approvalService::gitReleases, System.getenv("UQP_ETL_RUNNER_CREDENTIALS"))::register,
+                new EngineeringRoutes(auth, engineeringStore, engineeringService, runnerRoutes)::register,
+                runnerRoutes::register,
                 new AiRoutes(auth, aiStore, aiService)::register,
                 new MlRoutes(auth, mlStore, mlService)::register,
                 new HubRoutes(auth, hubStore, hubService)::register,

@@ -1,6 +1,8 @@
 package io.uqp.workspace.support;
 
+import org.jdbi.v3.core.Handle;
 import org.jdbi.v3.core.Jdbi;
+import org.jdbi.v3.core.transaction.TransactionIsolationLevel;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -91,18 +93,43 @@ public final class RetentionCleaner
         }
     }
 
-    private static int deleteOlder(org.jdbi.v3.core.Handle h, String table, String col, Timestamp cutoff)
+    private static int deleteOlder(Handle h, String table, String col, Timestamp cutoff)
     {
         try {
-            // Queued backfills and live executions may have been reserved before the cutoff.
-            String guard = table.equals("ws_job_run") ? " AND status NOT IN ('QUEUED','RUNNING')" : "";
-            return h.createUpdate("DELETE FROM " + table + " WHERE " + col + " < :cutoff" + guard)
+            if (table.equals("ws_job_run")) return deleteExpiredRuns(h, cutoff);
+            return h.createUpdate("DELETE FROM " + table + " WHERE " + col + " < :cutoff")
                     .bind("cutoff", cutoff)
                     .execute();
         }
         catch (RuntimeException e) {
             log.warn("Retention delete failed for {}.{}: {}", table, col, e.getMessage());
             return 0;
+        }
+    }
+
+    private static int deleteExpiredRuns(Handle h, Timestamp cutoff)
+    {
+        // Delete expired repairs first. The FK cascade removes their links, so an expired
+        // source becomes eligible on a later pass only when its last repair has gone.
+        int total = 0;
+        while (true) {
+            int removed = h.inTransaction(TransactionIsolationLevel.READ_COMMITTED, tx -> {
+                var ids = tx.createQuery("""
+                                SELECT r.id FROM ws_job_run r
+                                WHERE r.started_at < :cutoff AND r.status NOT IN ('QUEUED','RUNNING')
+                                  AND NOT EXISTS (SELECT 1 FROM ws_job_repair f WHERE f.source_run_id=r.id)
+                                ORDER BY r.started_at, r.id LIMIT 500 FOR UPDATE OF r SKIP LOCKED
+                                """).bind("cutoff", cutoff).mapTo(String.class).list();
+                if (ids.isEmpty()) return 0;
+                // A repair may have committed just before the row lock. Re-read its link
+                // in a new snapshot while the lock prevents any further FK references.
+                return tx.createUpdate("""
+                                DELETE FROM ws_job_run r WHERE r.id IN (<ids>)
+                                  AND NOT EXISTS (SELECT 1 FROM ws_job_repair f WHERE f.source_run_id=r.id)
+                                """).bindList("ids", ids).execute();
+            });
+            if (removed == 0) return total;
+            total += removed;
         }
     }
 

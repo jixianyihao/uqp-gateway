@@ -231,13 +231,14 @@ class GovernanceAndApprovalsTest
                 engStore, store, auth, bridge, airflow, null, null, preflight, approvalService, principalStore);
 
         SecurityGuards guards = new SecurityGuards(false, 1000, false, null, null);
+        var runnerRoutes = new EtlRunnerRoutes(auth, jdbi, () -> gitReleases, WorkspaceJson.write(List.of(
+                Map.of("tenant", "sales", "servicePrincipalClientId", "sa-sales-etl",
+                        "tokenSha256", ApprovalStore.sha256Hex(runnerToken)))));
         app = WorkspaceApp.createServer(
                 auth, store, bridge, console, null, jdbi, null,
                 upUrl, "", List.of(
-                        new EngineeringRoutes(auth, engStore, engService)::register,
-                        new EtlRunnerRoutes(auth, jdbi, () -> gitReleases, WorkspaceJson.write(List.of(
-                                Map.of("tenant", "sales", "servicePrincipalClientId", "sa-sales-etl",
-                                        "tokenSha256", ApprovalStore.sha256Hex(runnerToken)))))::register,
+                        new EngineeringRoutes(auth, engStore, engService, runnerRoutes)::register,
+                        runnerRoutes::register,
                         new GovernanceRoutes(auth, principalStore, approvalStore, approvalService, console, "https://idp.corp.internal")::register),
                 null, guards, new ResourceAclService(jdbi), null, null,
                 principalStore, approvalService, "https://idp.corp.internal",
@@ -1605,6 +1606,28 @@ class GovernanceAndApprovalsTest
                 "sql", "SELECT COUNT(*) FROM datalake.terminal_ops.fold_fingerprint WHERE dt = DATE '${business_date}'");
     }
 
+    private static ObjectNode repairPreview(HttpResponse<String> response, boolean canSubmit)
+    {
+        assertEquals(200, response.statusCode(), response.body());
+        var preview = (ObjectNode) WorkspaceJson.tryParse(response.body());
+        assertTrue(preview.path("canSubmit").isBoolean(), response.body());
+        assertEquals(canSubmit, preview.get("canSubmit").asBoolean(), response.body());
+        if (!canSubmit) assertFalse(preview.path("reason").asText("").isBlank(), response.body());
+        if (canSubmit) assertTrue(preview.path("previewSha256").asText().matches("[0-9a-f]{64}"), response.body());
+        else assertEquals("", preview.path("previewSha256").textValue());
+        assertTrue(preview.path("inheritedKeys").isArray(), response.body());
+        assertFalse(response.body().contains("SELECT"));
+        assertFalse(response.body().contains("sa-sales-etl"));
+        return preview;
+    }
+
+    private static ObjectNode confirmRepair(JsonNode preview)
+    {
+        var request = WorkspaceJson.MAPPER.createObjectNode().put("requestKey", UUID.randomUUID().toString());
+        for (String key : List.of("selectedKeys", "effectiveKeys", "previewSha256")) request.set(key, preview.get(key));
+        return request;
+    }
+
     @Test
     void repairPreviewUsesThePublishedGraphAndLiveFailureWithoutChangingRuns() throws Exception
     {
@@ -1641,19 +1664,28 @@ class GovernanceAndApprovalsTest
         assertEquals(200, put(acl, aliceCookie, Map.of("entries", List.of(
                 Map.of("granteeId", "runner", "permission", "EDITOR", "actions", List.of("RUN"))))).statusCode());
         var partial = post(path, runner, selection);
-        assertEquals(200, partial.statusCode(), partial.body());
+        var blocked = repairPreview(partial, false);
         assertTrue(upstream.polled);
         assertEquals(List.of("limit=100&offset=0&order_by=id"), upstream.taskReads);
         assertEquals(WorkspaceJson.tryParse("""
                 {"selectedKeys":["samples"],"effectiveKeys":["samples","rollup","publish"],
                  "blockers":["attempts"],"outsideKeys":["attempts","audit"]}
-                """), WorkspaceJson.tryParse(partial.body()));
+                """), blocked.retain("selectedKeys", "effectiveKeys", "blockers", "outsideKeys"));
         var both = post(path, runner, Map.of("selectedKeys", List.of("samples", "attempts")));
-        assertEquals(200, both.statusCode(), both.body());
+        var complete = repairPreview(both, true);
         assertEquals(WorkspaceJson.tryParse("""
                 {"selectedKeys":["samples","attempts"],"effectiveKeys":["samples","attempts","rollup","publish"],
                  "blockers":[],"outsideKeys":["audit"]}
-                """), WorkspaceJson.tryParse(both.body()));
+                """), complete.retain("selectedKeys", "effectiveKeys", "blockers", "outsideKeys"));
+
+        // The sibling is green, but without a durable data artifact the join cannot reuse its result.
+        upstream.taskStates = Map.of("node_samples", "failed", "node_attempts", "success",
+                "node_rollup", "upstream_failed", "node_publish", "upstream_failed", "node_audit", "success");
+        var missingProof = repairPreview(post(path, runner, selection), false);
+        assertEquals(WorkspaceJson.tryParse("[\"attempts\"]"), missingProof.path("inheritedKeys"));
+        assertTrue(missingProof.path("blockers").isEmpty());
+        var forgedApproval = confirmRepair(missingProof).put("previewSha256", "0".repeat(64));
+        assertEquals(409, post(path.replace("/repair-preview", "/repair"), runner, forgedApproval).statusCode());
         for (var invalid : List.of(Map.of("selectedKeys", List.of("audit")),
                 Map.of("selectedKeys", List.of("publish")), Map.of("selectedKeys", List.of("next_draft")),
                 Map.of("selectedKeys", List.of("samples"), "sql", "SELECT 123"))) {
@@ -1673,6 +1705,149 @@ class GovernanceAndApprovalsTest
         assertEquals(reads, upstream.taskReads.size());
         assertEquals(original, repairRunSnapshot(release.id()));
         assertEquals(1, upstream.mutations.size(), "Only the original manual trigger may write to Airflow");
+        assertTrue(airflowConfs.isEmpty());
+        assertTrue(tableChecks.isEmpty(), tableChecks::toString);
+    }
+
+    @Test
+    void repairDispatchesOnlyTheConfirmedFailedBranchAndKeepsTheOriginalRun() throws Exception
+    {
+        var upstream = new GitReleaseUpstream();
+        var release = publishDateJob(upstream, ZoneId.of("Asia/Shanghai"), List.of(
+                dailyNode("fingerprints"), dailyNode("rates", "fingerprints"),
+                dailyNode("activations"), dailyNode("totals", "activations")));
+        String viewer = loginCookie("runner");
+        assertEquals(200, put("/ws/api/v1/acl/job/" + release.id(), aliceCookie, Map.of("entries", List.of(
+                Map.of("granteeId", "runner", "permission", "VIEWER")))).statusCode());
+        tableChecks.clear();
+        denyTableAccess = true;
+        String day = "2024-02-29";
+        upstream.failedDate = day;
+        var manual = post(release.path() + "/run", aliceCookie, Map.of("businessDate", day));
+        assertEquals(200, manual.statusCode(), manual.body());
+        var failed = WorkspaceJson.tryParse(manual.body());
+        assertEquals("FAILED", failed.path("status").asText());
+        String parent = failed.path("id").asText();
+        var original = repairRunSnapshot(release.id()).getFirst();
+        upstream.taskOrigin = Instant.now();
+        upstream.taskStates = Map.of("node_fingerprints", "failed", "node_rates", "upstream_failed",
+                "node_activations", "failed", "node_totals", "upstream_failed");
+        String submit = "/ws/api/v1/runs/" + parent + "/repair";
+        var preview = repairPreview(post(submit + "-preview", aliceCookie, Map.of("selectedKeys", List.of("fingerprints"))), true);
+        assertEquals(WorkspaceJson.tryParse("[\"fingerprints\",\"rates\"]"), preview.path("effectiveKeys"));
+        assertEquals(WorkspaceJson.tryParse("[\"activations\",\"totals\"]"), preview.path("outsideKeys"));
+        assertTrue(preview.path("inheritedKeys").isEmpty());
+        var confirm = confirmRepair(preview);
+        var other = confirmRepair(repairPreview(post(submit + "-preview", aliceCookie,
+                Map.of("selectedKeys", List.of("activations"))), true)).put("requestKey", confirm.get("requestKey").asText());
+
+        int reads = upstream.taskReads.size();
+        assertEquals(403, post(submit, viewer, confirm).statusCode());
+        assertEquals(404, post(submit, otherTenantCookie, confirm).statusCode());
+        assertEquals(404, post(submit, leadCookie, confirm).statusCode());
+        assertEquals(reads, upstream.taskReads.size());
+        assertEquals(400, post(release.path() + "/run", aliceCookie, Map.of("triggerType", "REPAIR")).statusCode());
+        assertEquals(400, post(submit, aliceCookie, confirm.deepCopy().put("sql", "SELECT 123")).statusCode());
+        assertEquals(409, post(submit, aliceCookie, confirm.deepCopy().put("previewSha256", "0".repeat(64))).statusCode());
+        var narrower = confirm.deepCopy();
+        narrower.putArray("effectiveKeys").add("fingerprints");
+        assertEquals(409, post(submit, aliceCookie, narrower).statusCode());
+        assertEquals(List.of(original), repairRunSnapshot(release.id()));
+
+        var accepted = post(submit, aliceCookie, confirm);
+        assertEquals(201, accepted.statusCode(), accepted.body());
+        var receipt = WorkspaceJson.tryParse(accepted.body());
+        String id = receipt.path("runId").asText();
+        assertTrue(id.matches("run-fix-[0-9a-f]{12}"), accepted.body());
+        assertEquals(parent, receipt.path("sourceRunId").asText());
+        assertTrue(receipt.path("created").asBoolean());
+        var replay = post(submit, aliceCookie, confirm);
+        assertEquals(200, replay.statusCode(), replay.body());
+        assertEquals(id, WorkspaceJson.tryParse(replay.body()).path("runId").asText());
+        assertFalse(WorkspaceJson.tryParse(replay.body()).path("created").asBoolean(true));
+        for (var reused : List.of(other, confirm.deepCopy().put("previewSha256", "0".repeat(64)))) {
+            var conflict = post(submit, aliceCookie, reused);
+            assertEquals(409, conflict.statusCode(), conflict.body());
+            assertEquals("REQUEST_ID_CONFLICT", WorkspaceJson.tryParse(conflict.body()).path("code").asText());
+        }
+        assertEquals(409, post(release.path() + "/run", aliceCookie, Map.of("businessDate", day)).statusCode());
+        assertEquals(1, upstream.triggers.size(), "The request handler must not dispatch to Airflow");
+        int lineage = jdbi.withHandle(h -> h.createQuery("""
+                        SELECT count(*) FROM ws_job_repair f
+                        JOIN ws_audit_log a ON a.resource_id=f.repair_run_id AND a.resource_kind='job_run'
+                        WHERE f.repair_run_id=:child AND f.source_run_id=:parent AND f.request_key=CAST(:key AS uuid)
+                          AND f.selected_keys=CAST(:selected AS jsonb) AND f.effective_keys=CAST(:effective AS jsonb)
+                          AND a.tenant='sales' AND a.account='alice' AND a.action='JOB_REPAIR' AND a.approval_id=:approval
+                        """).bind("child", id).bind("parent", parent).bind("key", confirm.get("requestKey").asText())
+                .bind("selected", confirm.get("selectedKeys").toString()).bind("effective", confirm.get("effectiveKeys").toString())
+                .bind("approval", release.approvalId()).mapTo(int.class).one());
+        assertEquals(1, lineage, "A replay must not duplicate either the repair plan or its audit entry");
+
+        String path = "/ws/api/v1/runs/" + id;
+        assertEquals(404, get(path, otherTenantCookie).statusCode());
+        var queued = WorkspaceJson.tryParse(get(path, aliceCookie).body());
+        assertEquals("REPAIR", queued.path("triggerType").asText(), queued::toString);
+        assertEquals("QUEUED", queued.path("status").asText());
+        assertEquals(parent, queued.path("sourceRunId").asText());
+        for (String field : List.of("selectedKeys", "effectiveKeys", "inheritedKeys")) {
+            assertEquals(preview.get(field), queued.path(field), field);
+        }
+        assertEquals(preview.get("outsideKeys"), queued.path("excludedKeys"));
+        for (String internal : List.of("evidenceSha256", "previewSha256", "sa-sales-etl", "SELECT", runnerToken)) {
+            assertFalse(queued.toString().contains(internal));
+        }
+
+        var decision = WorkspaceJson.MAPPER.createObjectNode()
+                .put("tenant", "sales").put("servicePrincipalClientId", "sa-sales-etl")
+                .put("jobId", release.id()).put("approvalId", release.approvalId())
+                .put("payloadSha256", release.digest()).put("taskKey", "fingerprints")
+                .put("sourceRunId", "uqp_" + id).put("businessDate", day);
+        String route = "repair/decision";
+        assertEquals(409, runnerPost(route, decision).statusCode(), "An undispatched plan cannot authorize execution");
+        upstream.pending = true;
+        // On this same business day only the original Airflow run failed.
+        upstream.failedRunId = "uqp_" + parent;
+        gitReleases.refresh();
+        assertEquals(2, upstream.triggers.size());
+        var dispatched = upstream.triggers.getLast();
+        assertEquals("uqp_" + id, dispatched.path("dag_run_id").asText());
+        assertEquals(WorkspaceJson.MAPPER.valueToTree(Map.of("businessDate", day, "runId", id,
+                "approvalId", release.approvalId(), "payloadSha256", release.digest())), dispatched.path("conf"));
+        assertEquals("RUNNING", WorkspaceJson.tryParse(get(path, aliceCookie).body()).path("status").asText());
+        assertEquals(403, post("/ws/api/v1/internal/etl/" + route, aliceCookie, decision).statusCode());
+        assertEquals(403, runnerPost(route, decision.deepCopy().put("tenant", "finance")).statusCode());
+        assertEquals(403, runnerPost(route, decision.deepCopy().put("servicePrincipalClientId", "another")).statusCode());
+        assertEquals(400, runnerPost(route, decision.deepCopy().put("sql", "SELECT 123")).statusCode());
+        assertEquals(409, runnerPost(route, decision.deepCopy().put("businessDate", "2024-02-28")).statusCode());
+        for (String key : List.of("fingerprints", "rates", "activations", "totals")) {
+            var result = runnerPost(route, decision.deepCopy().put("taskKey", key));
+            assertEquals(200, result.statusCode(), result.body());
+            String action = Set.of("fingerprints", "rates").contains(key) ? "EXECUTE" : "EXCLUDE";
+            assertEquals(WorkspaceJson.MAPPER.valueToTree(Map.of("action", action, "taskKey", key,
+                    "sourceRunId", "uqp_" + id)), WorkspaceJson.tryParse(result.body()));
+        }
+
+        // Only the new run completes. The original branch failure and its history must survive.
+        upstream.pending = false;
+        jdbi.useHandle(h -> h.execute("UPDATE ws_job_run SET started_at=NOW()-INTERVAL '1 minute' WHERE id=?", id));
+        gitReleases.refresh();
+        var done = WorkspaceJson.tryParse(get(path, aliceCookie).body());
+        assertEquals("SUCCEEDED", done.path("status").asText(), done::toString);
+        assertEquals(parent, done.path("sourceRunId").asText());
+        // Non-executed control tasks return success in Airflow. They must not appear as engine work.
+        upstream.taskOrigin = Instant.now();
+        upstream.taskStates = Map.of("node_fingerprints", "success", "node_rates", "success",
+                "node_activations", "success", "node_totals", "success");
+        var timeline = get(path + "/timeline", aliceCookie);
+        assertEquals(200, timeline.statusCode(), timeline.body());
+        var visible = WorkspaceJson.tryParse(timeline.body()).path("tasks").valueStream()
+                .map(t -> t.path("taskKey").asText()).sorted().toList();
+        assertEquals(List.of("fingerprints", "rates"), visible);
+        assertEquals(200, post(submit, aliceCookie, confirm).statusCode());
+        var stored = repairRunSnapshot(release.id());
+        assertEquals(2, stored.size());
+        assertTrue(stored.contains(original));
+        assertEquals(2, upstream.mutations.size(), "No clear, retry or duplicate dispatch");
         assertTrue(airflowConfs.isEmpty());
         assertTrue(tableChecks.isEmpty(), tableChecks::toString);
     }
@@ -2173,6 +2348,7 @@ class GovernanceAndApprovalsTest
         private volatile boolean runConflict;
         private volatile boolean pending;
         private volatile String failedDate;
+        private volatile String failedRunId;
         private volatile String approver;
         private volatile boolean loaded;
         private volatile int dagReads;
@@ -2261,7 +2437,8 @@ class GovernanceAndApprovalsTest
                 return;
             }
             String state = !polled || pending ? "queued" : "success";
-            if (failedDate != null && failedDate.equals(triggers.getLast().at("/conf/businessDate").asText())) {
+            if (failedDate != null && failedDate.equals(triggers.getLast().at("/conf/businessDate").asText())
+                    && (failedRunId == null || failedRunId.equals(triggers.getLast().path("dag_run_id").asText()))) {
                 state = "failed";
             }
             reply(ex, 200, WorkspaceJson.write(Map.of(

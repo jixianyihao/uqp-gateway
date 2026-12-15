@@ -131,11 +131,25 @@ export interface JobTaskRunResult {
   airflowState?: string;
 }
 
-export interface RepairImpact {
+export interface RepairRequest {
   selectedKeys: string[];
   effectiveKeys: string[];
+  requestKey: string;
+  previewSha256: string;
+}
+
+export interface RepairImpact extends Omit<RepairRequest, 'requestKey'> {
   blockers: string[];
   outsideKeys: string[];
+  inheritedKeys: string[];
+  canSubmit: boolean;
+  reason: string;
+}
+
+export interface RepairReceipt {
+  runId: string;
+  sourceRunId: string;
+  created: boolean;
 }
 
 export interface AirflowStatus {
@@ -200,6 +214,11 @@ export interface SparkExecResult {
 
 export interface JobRunItem {
   id: string;
+  sourceRunId?: string;
+  selectedKeys?: string[];
+  effectiveKeys?: string[];
+  inheritedKeys?: string[];
+  excludedKeys?: string[];
   jobId: string;
   jobName: string;
   tenantId: string;
@@ -355,6 +374,9 @@ export const engineeringApi = {
     lhRequest<{ runId?: string; tasks: JobTaskRunResult[] }>('GET', `/ws/api/v1/runs/${enc(id)}/timeline`),
   previewRunRepair: (id: string, selectedKeys: string[]) =>
     lhRequest<RepairImpact>('POST', `/ws/api/v1/runs/${enc(id)}/repair-preview`, { selectedKeys }),
+  submitRunRepair: (id: string, { selectedKeys, effectiveKeys, requestKey, previewSha256 }: RepairRequest) =>
+    lhRequest<RepairReceipt>('POST', `/ws/api/v1/runs/${enc(id)}/repair`,
+      { selectedKeys, effectiveKeys, requestKey, previewSha256 }),
   getRunAirflowLogs: (runId: string) => lhRequest<AirflowLogsResp>('GET', `/ws/api/v1/runs/${enc(runId)}/airflow-logs`),
   airflowStatus: () => lhRequest<AirflowStatus>('GET', '/ws/api/v1/airflow/status'),
   listAirflowDags: async () => (await lhRequest<{ dags?: AirflowDagItem[] }>('GET', '/ws/api/v1/airflow/dags')).dags ?? [],

@@ -1,4 +1,4 @@
-# Airflow 3 企业执行器的质量检查
+# Airflow 3 质量检查与节点修复
 
 [uqp_quality.py](uqp_quality.py) 处理由 Workspace 数据准备流程生成、审批发布后带有 `quality` 的只读节点。父 DAG 用 `TriggerDagRunOperator` 等待企业执行 DAG。检查未通过或回执未确认时，执行 DAG 必须失败，后续 `all_success` 节点才会被阻断。
 
@@ -60,6 +60,40 @@ def run_quality(open_readonly_cursor):
 | 查询异常、统计缺失或结果不可信 | `UNAVAILABLE` | 不带计数，确认回执后失败，可按审批策略重试 |
 
 新回执返回 HTTP 201 和 `{"created":true}`，同内容重发返回 HTTP 200 和 `{"created":false}`。同一运行、节点、规则和尝试的内容冲突时，HTTP 409 `QUALITY_RECEIPT_CONFLICT` 将终止任务。连接超时、HTTP 408、429、5xx 或 409 `QUALITY_RUN_NOT_READY` 等短暂失败在本次请求内最多发送 3 次，等待间隔为 0.25 秒和 1 秒。回执重发复用原始字节，不重新查询。始终未获确认则任务失败。若调度器启动下一次尝试，会用新的尝试序号重新核验并查询。
+
+## 节点修复参考适配器
+
+新审批的显式任务图可冻结 `repairProtocol: "uqp-repair-v1"`。旧审批保留原始 DAG 字节，需要重新发布才能启用节点修复。普通运行不加载修复模块，也不请求修复接口。修复从父 DAG 的真实运行编号 `uqp_run-fix-` 加 12 位小写十六进制识别，要求手动触发且请求摘要匹配已批准版本。
+
+将 [uqp_repair.py](uqp_repair.py) 和 [uqp_quality.py](uqp_quality.py) 放到**运行父 DAG 节点的受信 worker** 的 Python 搜索路径中。适配器只需现场配置，无须在 Git DAG、作业参数或 `dag_run.conf` 中放连接标识或凭据。企业可以用遵守同一约定的本地适配器替换它。配置前先限制对受保护 DAG 和 Connection 的访问。
+
+在模块所在目录计算连接 ID，参数取已发布 DAG 冻结的租户与服务主体客户端 ID。输出仅为连接名称。
+
+```shell
+python -c "from uqp_repair import connection_id; print(connection_id('terminal', 'etl.quality'))"
+```
+
+| Airflow Connection 字段 | 绑定值 |
+| --- | --- |
+| Connection ID | 上述结果，按租户和服务主体区分 |
+| Host | Workspace 的 DNS 名，不带 URL、路径或端口 |
+| Schema | 固定为 `https` |
+| Port | 企业 HTTPS 端口，留空默认 443 |
+| Login | 同一服务主体的客户端 ID，如 `etl.quality` |
+| Password | 与上文 Workspace 摘要对应的专用令牌，通过密钥管理系统注入 |
+| Extra | 仅绑定本租户，如 `{"tenant":"terminal"}` |
+
+父 DAG 的 [TriggerDagRunOperator](https://airflow.apache.org/docs/apache-airflow-providers-standard/stable/_modules/airflow/providers/standard/operators/trigger_dagrun.html) 子类在 `execute` 内完成核验。每个节点单独 POST `/ws/api/v1/internal/etl/repair/decision`，使用与质量接口相同的 HTTPS 身份验证。请求严格包含 `tenant, jobId, approvalId, payloadSha256, servicePrincipalClientId, taskKey, sourceRunId, businessDate`。其中 `taskKey` 来自当前算子绑定的已发布节点，`sourceRunId` 为本次修复的 Airflow 父 DAG 运行编号。日期作业使用已绑定的最终业务日期，其他作业传空字符串。用户传入的执行范围、节点选择和身份不参与决策。
+
+响应只能包含 `action, taskKey, sourceRunId`，后两项必须与请求完全一致。
+
+| 决策 | 父 DAG 节点行为 |
+| --- | --- |
+| `EXECUTE` | 按冻结配置触发企业执行 DAG 并等待结果。质量回执记录在新的 `run-fix-…` 下 |
+| `INHERIT` | 复用服务端确认的成功结果，直接正常返回，不启动执行 DAG |
+| `EXCLUDE` | 当前节点不在修复范围内，直接正常返回，不启动执行 DAG |
+
+后两种决策均保留 `all_success` 依赖语义，因此要从 Workspace 的修复范围判断实际执行了哪些节点。连接缺失、摘要冲突、响应异常或短暂重试后仍无确认时停止触发。禁止在异常处理分支中改为全图重跑。
 
 ## 离线验证
 

@@ -516,23 +516,13 @@ public final class EngineeringService
         }
     }
 
-    Map<String, Object> previewRepair(AuthenticatedUser user, String runId, JsonNode body)
+    List<Map<String, Object>> failedTasks(EngineeringStore.TimelineBinding binding)
     {
-        var binding = store.repairBinding(user, runId);
-        var selected = RepairImpact.validateBody(body);
-        if (!binding.taskKeys().containsAll(selected)) {
-            throw WorkspaceApiException.badRequest("INVALID_REPAIR_SELECTION", "请选择当前发布版本中的失败节点");
-        }
         var releases = approvalService == null ? null : approvalService.gitReleases();
         if (releases == null) {
             throw new WorkspaceApiException(503, "TIMELINE_UNAVAILABLE", "未配置 Airflow 3 节点查询");
         }
-        var tasks = releases.failedRunTimeline(binding.dagId(), binding.dagRunId(), binding.origin(), binding.taskKeys());
-        if (!binding.equals(store.repairBinding(user, runId))) {
-            throw new WorkspaceApiException(409, "JOB_REPAIR_UNAVAILABLE", "运行或发布版本发生变化，请刷新后再检查");
-        }
-        // Dependency impact only. A successful task need not have produced a reusable output.
-        return RepairImpact.preview(binding.dependencies(), tasks, body);
+        return releases.failedRunTimeline(binding.dagId(), binding.dagRunId(), binding.origin(), binding.taskKeys());
     }
 
     Map<String, Object> getRunTimeline(AuthenticatedUser user, String runId)

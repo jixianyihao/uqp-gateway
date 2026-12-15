@@ -249,6 +249,14 @@ public final class QualityObservationStore
             throw WorkspaceApiException.forbidden("QUALITY_RECEIPT_FORBIDDEN", "当前执行身份与发布版本不符或已失效");
         }
         verifyDispatch(r, run, dag);
+        if ("REPAIR".equals(run.get("trigger_type"))) {
+            // Historical receipts remain retryable after termination. Only executed nodes may report.
+            boolean included = h.createQuery("""
+                            SELECT EXISTS (SELECT 1 FROM ws_job_repair
+                                WHERE repair_run_id=:run AND jsonb_exists(effective_keys, :task))
+                            """).bind("run", r.runId).bind("task", r.taskKey).mapTo(Boolean.class).one();
+            if (!included) throw mismatch();
+        }
         JsonNode retries = release.path("maxRetries");
         if (!retries.isIntegralNumber() || !retries.canConvertToInt() || retries.intValue() < 0 || retries.intValue() > 5) {
             throw mismatch();

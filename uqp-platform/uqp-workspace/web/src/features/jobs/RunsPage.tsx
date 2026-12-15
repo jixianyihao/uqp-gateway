@@ -19,13 +19,16 @@ import { jobAccessLost, readRunDetail } from './jobAccess';
 import { ManualJobRun, recordedBusinessDate, type RunnableJob } from './ManualJobRun';
 import { JobRunComparison } from './JobRunComparison';
 import { JobQualityTrend } from './JobQualityTrend';
-import { JobRepairPreview } from './JobRepairPreview';
+import { JobRepairPreview, RepairSource } from './JobRepairPreview';
+import type { RepairPlan } from './jobRepair';
 import { JobRunTimeline, readJobTimeline, type TimelineSnapshot } from './JobRunTimeline';
 
 function showBusinessDate(run: JobRunItem) {
   const date = recordedBusinessDate(run.taskResults);
   return date === null ? '日期异常' : date ?? '—';
 }
+
+const triggerLabel = (cause: string) => cause === 'REPAIR' ? '局部重跑' : cause === 'BACKFILL' ? '区间补数' : cause;
 
 /** SVG 作业运行时长直方图（吸收原 M4 RunHistogram 视觉范式，展示最近 30 次真实运行耗时）。 */
 const RunHistogram: React.FC<{
@@ -93,6 +96,8 @@ function RunBrowser({ tenantId, userAccount, jobFilter }: {
   const [afLogs, setAfLogs] = useState<AirflowLogsResp | null>(null);
   const [afLogsLoading, setAfLogsLoading] = useState(false);
   const [rerunning, setRerunning] = useState(false);
+  // Keep lost receipts across drawer refreshes, scoped to this account and tenant.
+  const [unconfirmed, setUnconfirmed] = useState(new Map<string, RepairPlan>());
   const detailRequest = useRef(0);
   const listRequest = useRef(0);
 
@@ -134,7 +139,7 @@ function RunBrowser({ tenantId, userAccount, jobFilter }: {
     };
   }, [loadAll, tenantId, userAccount]);
 
-  const openRunDetail = async (row: Pick<JobRunItem, 'id' | 'tenantId' | 'jobId'>) => {
+  const openRunDetail = async (row: Pick<JobRunItem, 'id' | 'tenantId' | 'jobId'>, expectedSource?: string) => {
     if (row.tenantId !== tenantId) return;
     closeDetail();
     const ticket = detailRequest.current;
@@ -146,6 +151,9 @@ function RunBrowser({ tenantId, userAccount, jobFilter }: {
     try {
       const logs = await readRunDetail(row.id, current, (fresh) => {
         if (fresh.tenantId !== tenantId || fresh.jobId !== row.jobId) throw new Error('运行所属作业或租户已变化');
+        if (expectedSource && (fresh.triggerType !== 'REPAIR' || fresh.sourceRunId !== expectedSource)) {
+          throw new Error('无法核对局部重跑的原运行，请刷新列表');
+        }
         setSelectedRun(fresh);
         void readJobTimeline(fresh, current).then((snapshot) => {
           if (!snapshot || !current()) return;
@@ -180,7 +188,7 @@ function RunBrowser({ tenantId, userAccount, jobFilter }: {
   }, [runs, statusFilter, search]);
 
   const rerunJob = async (row: JobRunItem, businessDate?: string) => {
-    if (!row.canRun || row.tenantId !== tenantId || rerunning) return;
+    if (!row.canRun || row.tenantId !== tenantId || rerunning || row.triggerType === 'REPAIR' || unconfirmed.has(row.id)) return;
     closeDetail();
     const ticket = detailRequest.current;
     setRerunning(true);
@@ -309,10 +317,11 @@ function RunBrowser({ tenantId, userAccount, jobFilter }: {
                       <RunStatusTag status={r.status} />
                     </td>
                     <td>
-                      <Tag>{r.triggerType === 'BACKFILL' ? '区间补数' : r.triggerType}</Tag>
+                      <Tag>{triggerLabel(r.triggerType)}</Tag>
                     </td>
                     <td>{r.triggeredBy}</td>
-                    <td>{r.taskResults?.some((task) => task.scheduler === 'AIRFLOW3') ? '整单状态' : `${r.taskResults?.length ?? 0} 个任务`}</td>
+                    <td>{r.triggerType === 'REPAIR' ? '局部执行' :
+                      r.taskResults?.some((task) => task.scheduler === 'AIRFLOW3') ? '整单状态' : `${r.taskResults?.length ?? 0} 个任务`}</td>
                     <td className="db-nowrap">{r.status === 'QUEUED' ? '—' : formatDuration(r.durationMs)}</td>
                     <td className="db-nowrap">{formatDateTime(r.startedAt)}</td>
                     <td style={{ textAlign: 'right' }} className="db-nowrap">
@@ -323,10 +332,10 @@ function RunBrowser({ tenantId, userAccount, jobFilter }: {
                         job={byId.get(r.jobId)}
                         run={r}
                         variant="ghost"
-                        disabled={rerunning}
+                        disabled={rerunning || unconfirmed.has(r.id)}
                         onRun={(date) => void rerunJob(r, date)}
                       >
-                        重跑
+                        整单重跑
                       </ManualJobRun>
                     </td>
                   </tr>
@@ -359,9 +368,10 @@ function RunBrowser({ tenantId, userAccount, jobFilter }: {
                 run={selectedRun}
                 variant="primary"
                 loading={rerunning}
+                disabled={unconfirmed.has(selectedRun.id)}
                 onRun={(date) => void rerunJob(selectedRun, date)}
               >
-                重新运行该作业
+                整单重跑
               </ManualJobRun>
             </div>
             <KeyValueList
@@ -369,14 +379,30 @@ function RunBrowser({ tenantId, userAccount, jobFilter }: {
                 { label: '运行 ID', value: selectedRun.id },
                 { label: '所属作业', value: selectedRun.jobName },
                 { label: '业务日期', value: showBusinessDate(selectedRun) },
-                { label: '触发方式', value: `${selectedRun.triggerType}（${selectedRun.triggeredBy}）` },
+                { label: '触发方式', value: `${triggerLabel(selectedRun.triggerType)}（${selectedRun.triggeredBy}）` },
                 { label: selectedRun.status === 'QUEUED' ? '入队时间' : '开始时间', value: formatDateTime(selectedRun.startedAt) },
                 { label: '总耗时', value: selectedRun.status === 'QUEUED' ? '—' : formatDuration(selectedRun.durationMs) },
               ]}
             />
+            <RepairSource run={selectedRun} onOpen={(id) => void openRunDetail({ id, tenantId, jobId: selectedRun.jobId })} />
             <JobRunTimeline run={selectedRun} snapshot={timeline} onRefresh={() => void openRunDetail(selectedRun)} />
             <JobRepairPreview key={JSON.stringify(['repair', tenantId, userAccount, selectedRun.id])}
-              run={selectedRun} snapshot={timeline} onAccessLost={() => {
+              run={selectedRun} snapshot={timeline} unconfirmed={unconfirmed.get(selectedRun.id)}
+              onUnconfirmed={(plan) => setUnconfirmed((previous) => {
+                const next = new Map(previous);
+                if (plan) next.set(selectedRun.id, plan);
+                else next.delete(selectedRun.id);
+                return next;
+              })}
+              onComplete={async ({ runId, sourceRunId, created }) => {
+                toast.success(created ? '已创建局部重跑' : '已核对原局部重跑请求', runId);
+                const loadingList = loadAll();
+                const ticket = detailRequest.current;
+                if (await loadingList && ticket === detailRequest.current) {
+                  void openRunDetail({ id: runId, jobId: selectedRun.jobId, tenantId }, sourceRunId);
+                }
+              }}
+              onAccessLost={() => {
                 void loadAll();
                 toast.warning('作业运行权限已变化，已刷新列表');
               }} />

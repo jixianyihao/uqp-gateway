@@ -6,7 +6,10 @@ import io.uqp.workspace.WorkspaceJson;
 import io.uqp.workspace.domain.engineering.Airflow3Client;
 import io.uqp.workspace.domain.engineering.EngineeringStore;
 import io.uqp.workspace.domain.engineering.JobBusinessDate;
+import io.uqp.workspace.domain.engineering.JobGraph;
+import io.uqp.workspace.domain.engineering.RepairGuard;
 import org.jdbi.v3.core.Jdbi;
+import org.jdbi.v3.core.transaction.TransactionIsolationLevel;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -16,7 +19,7 @@ import java.util.Map;
 
 import static io.uqp.workspace.support.StoreSupport.str;
 
-/** Dispatch accepted business dates using the original Git approval and tenant service identity. */
+/** Backfills and repairs share one claim per job, the original Git approval and tenant service identity. */
 final class GitBackfillDispatcher
 {
     private static final Logger log = LoggerFactory.getLogger(GitBackfillDispatcher.class);
@@ -26,7 +29,7 @@ final class GitBackfillDispatcher
 
     private record Job(String tenant, String id) {}
 
-    private record Run(Job job, String id, String approval, JsonNode task) {}
+    private record Run(Job job, String id, String approval, String trigger, JsonNode task) {}
 
     private record Binding(String project, String principal, String payload) {}
 
@@ -41,7 +44,7 @@ final class GitBackfillDispatcher
         // Rotate even when the first jobs are locked or have many dates left. Job IDs are globally unique.
         List<Job> ready = db.withHandle(h -> h.createQuery("""
                         SELECT r.tenant, r.job_id FROM ws_job_run r
-                        WHERE r.trigger_type='BACKFILL' AND r.status='QUEUED' AND r.git_release_id IS NOT NULL
+                        WHERE r.trigger_type IN ('BACKFILL','REPAIR') AND r.status='QUEUED' AND r.git_release_id IS NOT NULL
                           AND NOT EXISTS (SELECT 1 FROM ws_job_run a WHERE a.tenant=r.tenant
                                           AND a.job_id=r.job_id AND a.status='RUNNING')
                         GROUP BY r.tenant, r.job_id ORDER BY (r.job_id <= :after), r.job_id LIMIT 8
@@ -56,7 +59,7 @@ final class GitBackfillDispatcher
             }
             catch (RuntimeException failure) {
                 // A committed claim remains RUNNING for reconciliation, never eligible for another POST.
-                log.warn("Backfill refresh failed for job {} ({})", job.id(), failure.getClass().getSimpleName());
+                log.warn("Queued Git run refresh failed for job {} ({})", job.id(), failure.getClass().getSimpleName());
             }
         }
     }
@@ -70,7 +73,7 @@ final class GitBackfillDispatcher
             Run run = h.createQuery("""
                             WITH next_run AS (
                                 SELECT id FROM ws_job_run
-                                WHERE tenant=:t AND job_id=:job AND trigger_type='BACKFILL'
+                                WHERE tenant=:t AND job_id=:job AND trigger_type IN ('BACKFILL','REPAIR')
                                   AND status='QUEUED' AND git_release_id IS NOT NULL
                                   AND NOT EXISTS (SELECT 1 FROM ws_job_run WHERE tenant=:t AND job_id=:job AND status='RUNNING')
                                 ORDER BY started_at, CAST(task_results_json AS jsonb)->0->>'businessDate', id
@@ -79,10 +82,10 @@ final class GitBackfillDispatcher
                             UPDATE ws_job_run r SET status='RUNNING', started_at=clock_timestamp(),
                                 task_results_json=CAST(jsonb_set(CAST(r.task_results_json AS jsonb), '{0,status}', '"RUNNING"') AS TEXT)
                             FROM next_run n WHERE r.id=n.id AND r.status='QUEUED'
-                            RETURNING r.id, r.git_release_id, r.task_results_json
+                            RETURNING r.id, r.git_release_id, r.trigger_type, r.task_results_json
                             """).bind("t", job.tenant()).bind("job", job.id())
-                    .map((rs, ctx) -> new Run(job, rs.getString(1), rs.getString(2),
-                            WorkspaceJson.tryParse(rs.getString(3)).path(0)))
+                    .map((rs, ctx) -> new Run(job, rs.getString(1), rs.getString(2), rs.getString(3),
+                            WorkspaceJson.tryParse(rs.getString(4)).path(0)))
                     .findOne().orElse(null);
             if (run != null) EngineeringStore.refreshSummary(h, job.tenant(), job.id(), run.id());
             return run;
@@ -100,6 +103,62 @@ final class GitBackfillDispatcher
                           AND a.kind='ETL_RELEASE' AND a.status='EXECUTED'
                         """).bind("t", job.tenant()).bind("job", job.id()).bind("approval", run.approval()).bind("sha", sha)
                 .map((rs, ctx) -> new Binding(rs.getString(1), rs.getString(2), rs.getString(3))).findOne().orElse(null));
+    }
+
+    // A damaged repair row must never reach Airflow as an ordinary whole-job backfill.
+    static LocalDate queuedDate(String trigger, String runId, JsonNode payload, JsonNode task)
+    {
+        boolean repair = "REPAIR".equals(trigger);
+        JsonNode tasks = payload.path("tasks");
+        if (repair) {
+            if (!runId.matches("run-fix-[0-9a-f]{12}")
+                    || !GitReleaseService.REPAIR_PROTOCOL.equals(payload.path("repairProtocol").textValue())
+                    || !GitReleaseService.REPAIR_PROTOCOL.equals(task.path("repairProtocol").textValue())
+                    || !JobGraph.parse(tasks).explicit() || task.has("from") || task.has("to")) throw invalid();
+            if (JobBusinessDate.offset(tasks) == null) {
+                if (task.has("businessDate")) throw invalid();
+                return null;
+            }
+        }
+        else if (!"BACKFILL".equals(trigger) || runId.startsWith("run-fix") || task.has("repairProtocol") || task.has("sourceRunId")
+                || JobBusinessDate.offset(tasks) == null) throw invalid();
+        // A repair uses the source's final business day. Never apply the release offset twice.
+        LocalDate date = JobBusinessDate.parse(task.path("businessDate").textValue());
+        if (task.has("from") || task.has("to")) {
+            LocalDate first = JobBusinessDate.parse(task.path("from").textValue());
+            LocalDate last = JobBusinessDate.parse(task.path("to").textValue());
+            if (date.isBefore(first) || date.isAfter(last) || last.isAfter(first.plusDays(30))
+                    || task.path("skipped").has(date.toString())) throw invalid();
+        }
+        return date;
+    }
+
+    private static WorkspaceApiException invalid()
+    {
+        return WorkspaceApiException.badRequest("INVALID_QUEUED_RUN", "排队任务与发布版本或业务日期不匹配");
+    }
+
+    private boolean verifiedClaim(Run run)
+    {
+        // Check the exact claimed task and its evidence in one snapshot. Call Airflow after the transaction.
+        return db.inTransaction(TransactionIsolationLevel.REPEATABLE_READ, h -> {
+            boolean repair = "REPAIR".equals(run.trigger());
+            boolean matches = h.createQuery("""
+                            SELECT EXISTS (
+                              SELECT 1 FROM ws_job_run r JOIN ws_job j ON j.id=r.job_id AND j.tenant=r.tenant
+                              WHERE r.id=:id AND r.job_id=:job AND r.tenant=:tenant AND r.status='RUNNING'
+                                AND r.trigger_type=:trigger AND r.git_release_id=:approval
+                                AND j.approved_approval_id=r.git_release_id AND j.approved_payload_sha256=:sha
+                                AND CAST(r.task_results_json AS jsonb)=CAST(:tasks AS jsonb)
+                                AND EXISTS (SELECT 1 FROM ws_job_repair f WHERE f.repair_run_id=r.id)=:repair
+                            )
+                            """).bind("id", run.id()).bind("job", run.job().id()).bind("tenant", run.job().tenant())
+                    .bind("trigger", run.trigger()).bind("approval", run.approval())
+                    .bind("sha", run.task().get("payloadSha256").textValue())
+                    .bind("tasks", WorkspaceJson.write(List.of(run.task()))).bind("repair", repair)
+                    .mapTo(Boolean.class).one();
+            return matches && (!repair || RepairGuard.valid(h, run.id()));
+        });
     }
 
     private String submit(GitReleaseService git, Run run)
@@ -121,20 +180,14 @@ final class GitBackfillDispatcher
                     || !"AIRFLOW3".equals(task.path("scheduler").textValue())
                     || !("uqp_" + run.id()).equals(task.path("airflowRunId").textValue())
                     || !payload.path("dagId").asText().equals(task.path("airflowDagId").textValue())) return "release_changed";
-            date = JobBusinessDate.parse(task.path("businessDate").textValue());
-            if (task.has("from") || task.has("to")) {
-                LocalDate first = JobBusinessDate.parse(task.path("from").textValue());
-                LocalDate last = JobBusinessDate.parse(task.path("to").textValue());
-                if (date.isBefore(first) || date.isAfter(last) || last.isAfter(first.plusDays(30))
-                        || task.path("skipped").has(date.toString())) return "dispatch_rejected";
-            }
-            if (JobBusinessDate.offset(payload.path("tasks")) == null) return "dispatch_rejected";
+            date = queuedDate(run.trigger(), run.id(), payload, task);
             // Verify the configured target and active principal without resolving drafts or personal grants.
             release = git.release(Map.of("tenantId", job.tenant(), "id", job.id(), "projectId", str(binding.project())),
                     run.approval(), sha, payload);
+            if (!verifiedClaim(run)) return "dispatch_rejected";
         }
         catch (RuntimeException failure) {
-            log.warn("Backfill preparation rejected for run {} ({})", run.id(), failure.getClass().getSimpleName());
+            log.warn("Queued Git run preparation rejected for run {} ({})", run.id(), failure.getClass().getSimpleName());
             return "dispatch_rejected";
         }
         try {
@@ -144,7 +197,7 @@ final class GitBackfillDispatcher
             return Airflow3Client.submissionFailureState(failure);
         }
         catch (RuntimeException failure) {
-            log.warn("Backfill submission uncertain for run {} ({})", run.id(), failure.getClass().getSimpleName());
+            log.warn("Queued Git run submission uncertain for run {} ({})", run.id(), failure.getClass().getSimpleName());
             return "unknown";
         }
     }

@@ -59,6 +59,13 @@ public final class GitDagFile
 
         if (!payload.path("tasks").isArray() || payload.path("tasks").isEmpty()) throw invalid("作业缺少已解析的任务");
         JobGraph graph = JobGraph.parse(payload.get("tasks"));
+        boolean repair = payload.has("repairProtocol");
+        if (repair) {
+            if (!graph.explicit() || !GitReleaseService.REPAIR_PROTOCOL.equals(payload.get("repairProtocol").textValue())) {
+                throw invalid("只有显式依赖图可以启用受支持的节点修复协议");
+            }
+            release.put("repairProtocol", GitReleaseService.REPAIR_PROTOCOL);
+        }
         Integer dateOffset = JobBusinessDate.offset(payload.get("tasks"));
         var tasks = release.putArray("tasks");
         for (JsonNode task : payload.get("tasks")) {
@@ -130,7 +137,7 @@ public final class GitDagFile
             String selected = graph.explicit() ? "[node]" : "_RELEASE[\"tasks\"]";
             taskFields = "**_bind_date(context, requested, " + selected + "), ";
         }
-        if (graph.explicit()) return renderGraph(header, dag, taskFields);
+        if (graph.explicit()) return renderGraph(header, dag, taskFields, repair);
         return header + """
 
 
@@ -195,7 +202,48 @@ public final class GitDagFile
 
             """;
 
-    private static String renderGraph(String header, String dag, String taskFields)
+    // No additional imports or network calls during DAG discovery or an ordinary run. The
+    // worker adapter is loaded only on an authenticated repair, after Airflow rendered the node.
+    private static final String REPAIR_OPERATOR = """
+            class UqpRepairTriggerDagRunOperator(TriggerDagRunOperator):
+                def execute(self, context):
+                    source = context["run_id"]
+                    if not source.startswith("uqp_run-fix"):
+                        return super().execute(context)
+
+                    import re
+                    run = context["dag_run"]
+                    if (not re.fullmatch(r"uqp_run-fix-[0-9a-f]{12}", source)
+                            or run.run_id != source or run.dag_id != _RELEASE["dagId"]
+                            or getattr(run.run_type, "value", run.run_type) != "manual"
+                            or (run.conf or {}).get("payloadSha256") != _RELEASE["payloadSha256"]
+                            or context["task"].task_id != self.task_id
+                            or self.trigger_dag_id != _RELEASE["runnerDagId"]
+                            or self.trigger_run_id != _trigger_run_id(context, None)
+                            or self.conf != _approved_conf(context, None)):
+                        raise ValueError("Invalid UQP repair binding")
+
+                    from uqp_repair import repair_decision
+                    decision = repair_decision({
+                        "tenant": _RELEASE["tenant"],
+                        "jobId": _RELEASE["jobId"],
+                        "approvalId": _RELEASE["approvalId"],
+                        "payloadSha256": _RELEASE["payloadSha256"],
+                        "servicePrincipalClientId": _RELEASE["servicePrincipalClientId"],
+                        "taskKey": _NODES[self.task_id]["taskKey"],
+                        "sourceRunId": source,
+                        "businessDate": self.conf.get("businessDate", ""),
+                    })
+                    if decision in ("INHERIT", "EXCLUDE"):
+                        return None
+                    if decision != "EXECUTE":
+                        raise ValueError("Invalid UQP repair decision")
+                    return super().execute(context)
+
+
+            """;
+
+    private static String renderGraph(String header, String dag, String taskFields, boolean repair)
     {
         return header + """
                 _NODES = {"node_" + task["taskKey"]: task for task in _RELEASE.pop("tasks")}
@@ -215,10 +263,10 @@ public final class GitDagFile
                             "sourceRunId": context["run_id"]}
 
 
-                """.formatted(taskFields) + dag + """
+                """.formatted(taskFields) + (repair ? REPAIR_OPERATOR : "") + dag + """
                     operators = {}
                     for task_id in _NODES:
-                        operators[task_id] = TriggerDagRunOperator(
+                        operators[task_id] = %s(
                             task_id=task_id,
                             trigger_dag_id=_RELEASE["runnerDagId"],
                             trigger_run_id=_trigger_run_id,
@@ -234,7 +282,7 @@ public final class GitDagFile
                     for task_id, node in _NODES.items():
                         for parent in node["dependsOn"]:
                             operators[task_id].set_upstream(operators["node_" + parent])
-                """;
+                """.formatted(repair ? "UqpRepairTriggerDagRunOperator" : "TriggerDagRunOperator");
     }
 
     private static String required(JsonNode source, String field)

@@ -104,6 +104,18 @@ class RunnerTests(unittest.TestCase):
             self.assertEqual(json.loads(self.calls[-1][2]), dict(BINDING, **dict(RULE, policy=policy), runId=scheduled,
                              attempt=1, outcome="VIOLATIONS", inputCount="9223372036854775807", invalidCount="7"))
 
+    def test_quality_on_repairs_needs_an_approved_protocol_and_records_only_the_new_run(self):
+        run_id = "run-fix-0123456789ab"
+        ctx = context("uqp_" + run_id)
+        with self.assertRaises(QualityRejected):
+            self.runner.run(ctx)
+        self.connect.assert_not_called()
+        ctx["dag_run"].conf["repairProtocol"] = "uqp-repair-v1"
+        self.send(resolved(runId=run_id))
+        self.assertEqual(self.runner.run(ctx), "PASSED")
+        self.assertEqual(json.loads(self.calls[0][2])["sourceRunId"], "uqp_" + run_id)
+        self.assertEqual(json.loads(self.calls[1][2])["runId"], run_id)
+
     def test_airflow_callable_stops_on_fail_after_the_observation_is_confirmed(self):
         class AirflowFailException(Exception):
             pass

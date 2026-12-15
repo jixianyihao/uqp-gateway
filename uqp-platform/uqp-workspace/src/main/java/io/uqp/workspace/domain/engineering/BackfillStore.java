@@ -164,12 +164,12 @@ public final class BackfillStore
 
     private static Map<String, Map<String, Object>> plan(Handle h, String tenant, String jobId, String approvalId, Request request)
     {
-        // A live run on any revision takes precedence. Only a failure on the current revision can be retried.
+        // A live repair reserves its day, but no partial run determines the result of the whole day.
         var history = h.createQuery("""
                         WITH candidates AS (
                             SELECT id, status, started_at, CAST(task_results_json AS jsonb)->0 AS task
                             FROM ws_job_run WHERE tenant=:t AND job_id=:job
-                              AND (git_release_id=:approval OR status IN ('QUEUED', 'RUNNING'))
+                              AND ((git_release_id=:approval AND trigger_type<>'REPAIR') OR status IN ('QUEUED', 'RUNNING'))
                         )
                         SELECT DISTINCT ON (task->>'businessDate') task->>'businessDate' AS day,
                             status, task->>'airflowState' AS state,

@@ -39,7 +39,7 @@ def _digest(value):
 
 
 def _run_id(tenant, job, source):
-    if _matches(source, r"uqp_run-[a-f0-9]{12}"):
+    if _matches(source, r"uqp_run-(?:fix-)?[a-f0-9]{12}"):
         return source.removeprefix("uqp_")
     _require(_matches(source, r"scheduled__[A-Za-z0-9_.~:+-]{1,239}"))
     key = json.dumps([tenant, job, source], ensure_ascii=False, separators=(",", ":"))
@@ -48,7 +48,9 @@ def _run_id(tenant, job, source):
 
 def _post(endpoint, token, operation, payload):
     # HTTPSConnection makes no redirect or proxy requests. A retry reuses the exact serialized bytes.
-    path = "/ws/api/v1/internal/etl/quality/" + operation
+    path = "/ws/api/v1/internal/etl/" + {
+        "resolve": "quality/resolve", "observations": "quality/observations", "decision": "repair/decision"
+    }[operation]
     data = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
     headers = {"Authorization": "Bearer " + token, "Content-Type": "application/json", "Accept": "application/json"}
     tls = ssl.create_default_context()
@@ -78,7 +80,7 @@ def _post(endpoint, token, operation, payload):
                 continue
             raise QualityRejected("质量服务拒绝请求") from None
         _require(type(result) is dict)
-        if status == 409 and result.get("code") == "QUALITY_RUN_NOT_READY":
+        if status == 409 and result.get("code") in ("QUALITY_RUN_NOT_READY", "REPAIR_RUN_NOT_READY"):
             continue
         if status == 409 and result.get("code") == "QUALITY_RECEIPT_CONFLICT":
             raise QualityRejected("同一尝试已有不同的质量回执，已停止执行")
@@ -198,6 +200,8 @@ class QualityRunner:
         _require(_text(job, 40) and _text(conf.get("approvalId"), 64) and _matches(conf.get("payloadSha256"), r"[0-9a-f]{64}"))
         dag_id = "uqp_" + _digest(self.tenant + "/" + job)[:32]
         expected_run = _run_id(self.tenant, job, source)
+        if expected_run.startswith("run-fix-"):
+            _require(conf.get("repairProtocol") == "uqp-repair-v1")
         runner_id = "uqp_" + _digest(dag_id + ":" + source + ":node_" + key)
         _require(conf.get("dagId") == dag_id and run.run_id == runner_id == conf.get("runId"))
         binding = dict(tenant=self.tenant, jobId=job, approvalId=conf["approvalId"], payloadSha256=conf["payloadSha256"],

@@ -6,6 +6,7 @@ import io.uqp.workspace.WorkspaceJson;
 import io.uqp.workspace.auth.WorkspaceAuth.AuthenticatedUser;
 import io.uqp.workspace.domain.engineering.Airflow3Client;
 import io.uqp.workspace.domain.engineering.EngineeringStore;
+import io.uqp.workspace.domain.engineering.JobGraph;
 import io.uqp.workspace.store.WorkspaceStore;
 import io.uqp.workspace.support.JobAccess;
 import org.jdbi.v3.core.Jdbi;
@@ -27,6 +28,8 @@ import static io.uqp.workspace.support.StoreSupport.str;
 /** Git owns review decisions. Airflow owns schedule execution and retry after the protected ref is merged. */
 public final class GitReleaseService implements AutoCloseable
 {
+    public static final String REPAIR_PROTOCOL = "uqp-repair-v1";
+
     private static final Logger log = LoggerFactory.getLogger(GitReleaseService.class);
     private final PrincipalStore principals;
     private final ApprovalStore approvals;
@@ -109,6 +112,10 @@ public final class GitReleaseService implements AutoCloseable
         }
         Map<String, Object> payload = EtlRelease.snapshot(job, sp, t.dagId(jobId), tasks);
         t.bind(payload, folder);
+        // Opt in only at submission. Reconciliation must render older approvals byte for byte.
+        if (JobGraph.parse(WorkspaceJson.MAPPER.valueToTree(tasks)).explicit()) {
+            payload.put("repairProtocol", REPAIR_PROTOCOL);
+        }
         String digest = ApprovalStore.sha256Hex(ApprovalStore.canonicalJson(payload));
         String id = newId("apr");
         GitDagFile.render(WorkspaceJson.MAPPER.valueToTree(payload), digest, id);
@@ -150,7 +157,7 @@ public final class GitReleaseService implements AutoCloseable
         }
     }
 
-    /** Reconcile existing runs before claiming new dates. Never resubmit an ambiguous run. */
+    /** Reconcile existing runs before claiming a backfill or repair. Never resubmit an ambiguous run. */
     public synchronized void refresh()
     {
         if (git == null) return;

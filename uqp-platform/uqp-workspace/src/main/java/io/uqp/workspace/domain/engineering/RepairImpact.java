@@ -53,16 +53,24 @@ final class RepairImpact
 
         // Walk backwards only from the affected subgraph. A failed sibling of an ancestor is unrelated.
         List<String> order = List.copyOf(dependencies.keySet());
-        Set<String> required = new HashSet<>(effective);
-        for (String key : order.reversed()) {
-            if (required.contains(key)) required.addAll(dependencies.get(key));
-        }
+        List<String> required = inherited(dependencies, List.copyOf(effective));
         List<String> outside = order.stream().filter(key -> !effective.contains(key)).toList();
         return Map.of(
                 "selectedKeys", order.stream().filter(selected::contains).toList(),
                 "effectiveKeys", order.stream().filter(effective::contains).toList(),
                 "blockers", outside.stream().filter(key -> required.contains(key) && !"SUCCEEDED".equals(states.get(key))).toList(),
                 "outsideKeys", outside);
+    }
+
+    static List<String> inherited(Map<String, List<String>> dependencies, List<String> effectiveKeys)
+    {
+        Set<String> required = new HashSet<>(effectiveKeys);
+        List<String> order = List.copyOf(dependencies.keySet());
+        for (String key : order.reversed()) {
+            if (required.contains(key)) required.addAll(dependencies.get(key));
+        }
+        required.removeAll(effectiveKeys);
+        return order.stream().filter(required::contains).toList();
     }
 
     static Set<String> validateBody(JsonNode body)

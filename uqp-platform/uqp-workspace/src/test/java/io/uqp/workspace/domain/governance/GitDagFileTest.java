@@ -296,6 +296,106 @@ class GitDagFileTest
     }
 
     @Test
+    void onlyApprovedGraphRepairsMayBypassTheRunnerAndNeverTrustScopeFromConf()
+            throws Exception
+    {
+        String protocol = "uqp-repair-v1";
+        assertThrows(WorkspaceApiException.class, () -> render(payload().put("repairProtocol", protocol)));
+        assertThrows(WorkspaceApiException.class, () -> render(graphPayload().putNull("repairProtocol")));
+        assertThrows(WorkspaceApiException.class, () -> render(graphPayload().put("repairProtocol", "unknown")));
+        assertFalse(render(graphPayload()).contains("uqp_repair"));
+        ObjectNode plan = graphPayload().put("repairProtocol", protocol);
+        var cases = WorkspaceJson.MAPPER.createArrayNode();
+        cases.addArray().add(render(plan)).add("").add(DIGEST);
+        for (JsonNode node : plan.path("tasks")) {
+            ((ObjectNode) node).put("queryId", "").put("businessDateOffsetDays", -1)
+                    .put("sql", "SELECT DATE '${business_date}'");
+        }
+        cases.addArray().add(render(plan)).add("2026-12-01").add(DIGEST);
+        runPython("""
+                import json, sys
+                from contextlib import nullcontext
+                from types import SimpleNamespace
+
+                class Operator:
+                    def __init__(self, task_id, trigger_dag_id, trigger_run_id, conf, trigger_rule, **kw):
+                        assert trigger_rule == "all_success"
+                        self.task_id, self.trigger_dag_id = task_id, trigger_dag_id
+                        self.key, self.build = trigger_run_id, conf
+                        self.parents = []
+                    def set_upstream(self, parent):
+                        self.parents.append(parent.task_id)
+                    def render(self, ctx):
+                        self.trigger_run_id, self.conf = self.key(ctx, None), self.build(ctx, None)
+                    def execute(self, context):
+                        fired.append(self.task_id)
+                        return "triggered"
+
+                def rejected(op, ctx):
+                    before = fired.copy()
+                    try:
+                        op.execute(ctx)
+                        raise AssertionError("Invalid repair reached the runner")
+                    except (ValueError, RuntimeError):
+                        pass
+                    assert fired == before
+
+                sys.modules["airflow.sdk"] = SimpleNamespace(DAG=lambda **kw: nullcontext(kw))
+                sys.modules["airflow.providers.standard.operators.trigger_dagrun"] = SimpleNamespace(TriggerDagRunOperator=Operator)
+                sys.modules["pendulum"] = SimpleNamespace(datetime=lambda y, m, d, tz: tz)
+                for source, day, digest in json.load(sys.stdin.buffer):
+                    ns, fired, decisions = {}, [], []
+                    sys.modules.pop("uqp_repair", None)
+                    exec(compile(source, "repair.py", "exec"), ns)
+                    ops = ns["operators"]
+                    assert sorted(ops["node_daily"].parents) == ["node_check", "node_clean"]
+                    run = SimpleNamespace(run_id="uqp_run-0123456789ab", dag_id="uqp_sales", run_type="manual",
+                        conf={"tenant": "other", "taskKey": "evil", "action": "EXCLUDE", "effectiveKeys": [],
+                              "businessDate": day or "1999-01-01", "servicePrincipalClientId": "other"})
+                    op = ops["node_clean"]
+                    ctx = {"dag_run": run, "task": op, "run_id": run.run_id}
+                    op.render(ctx)
+                    assert op.execute(ctx) == "triggered" and fired.pop() == "node_clean"
+                    assert "uqp_repair" not in sys.modules
+                    ctx["run_id"] = run.run_id = "uqp_run-fix-0123456789ab"
+                    op.render(ctx)
+                    rejected(op, ctx)
+                    run.conf["payloadSha256"] = "stale"
+                    rejected(op, ctx)
+                    run.conf["payloadSha256"] = digest
+                    run.run_type = "scheduled"
+                    rejected(op, ctx)
+                    run.run_type = "manual"
+                    rejected(op, dict(ctx, run_id="uqp_run-fix-bad"))
+                    rejected(op, dict(ctx, task=ops["node_daily"]))
+                    op.conf["tasks"] = []
+                    rejected(op, ctx)
+
+                    actions = {"clean": "INHERIT", "check": "EXCLUDE", "daily": "EXECUTE"}
+                    def decide(request):
+                        decisions.append(request)
+                        return actions[request["taskKey"]]
+                    adapter = SimpleNamespace(repair_decision=decide)
+                    sys.modules["uqp_repair"] = adapter
+                    for key, action in actions.items():
+                        op = ctx["task"] = ops["node_" + key]
+                        op.render(ctx)
+                        assert op.conf["repairProtocol"] == "uqp-repair-v1"
+                        assert op.execute(ctx) == ("triggered" if action == "EXECUTE" else None)
+                        assert decisions.pop() == dict(tenant="sales", jobId="job1", approvalId="apr1",
+                            payloadSha256=digest, servicePrincipalClientId="sales.batch", taskKey=key,
+                            sourceRunId=run.run_id, businessDate=day)
+                    assert fired == ["node_daily"]
+                    adapter.repair_decision = lambda request: "UNKNOWN"
+                    rejected(op, ctx)
+                    def unavailable(request):
+                        raise RuntimeError("Service unavailable")
+                    adapter.repair_decision = unavailable
+                    rejected(op, ctx)
+                """, cases);
+    }
+
+    @Test
     void bindsOnlyCanonicalBusinessDatesToTheSelectedApprovedTasks()
             throws Exception
     {
