@@ -118,6 +118,19 @@ public final class ApprovalStore
         return getByIdUnchecked(tenant, id);
     }
 
+    // Reflect expiry on read without mutating tickets or waiting for an execution attempt.
+    private static final String EFFECTIVE_STATUS =
+            "CASE WHEN a.status = 'APPROVED' AND a.expires_at <= statement_timestamp() THEN 'EXPIRED' ELSE a.status END";
+    private static final String READ_APPROVAL = """
+            SELECT a.*, %s AS effective_status,
+                   rp.oauth_sub AS requester_oauth_sub, rp.display_name AS requester_display_name,
+                   ap.oauth_sub AS approver_oauth_sub, ap.display_name AS approver_display_name
+            FROM ws_approval a
+            LEFT JOIN ws_principal rp ON rp.id = a.requester_principal_id AND rp.tenant = a.tenant
+            LEFT JOIN ws_principal ap ON ap.id = a.approver_principal_id AND ap.tenant = a.tenant
+            WHERE a.tenant = :t
+            """.formatted(EFFECTIVE_STATUS);
+
     public List<Map<String, Object>> list(AuthenticatedUser user, String scope, String kind, String status)
     {
         boolean admin = RouteSupport.isTenantAdmin(user);
@@ -126,14 +139,7 @@ public final class ApprovalStore
         String st = status == null ? "" : status.trim().toUpperCase(Locale.ROOT);
 
         return jdbi.withHandle(h -> {
-            StringBuilder sql = new StringBuilder("""
-                    SELECT a.*, rp.oauth_sub AS requester_oauth_sub, rp.display_name AS requester_display_name,
-                           ap.oauth_sub AS approver_oauth_sub, ap.display_name AS approver_display_name
-                    FROM ws_approval a
-                    LEFT JOIN ws_principal rp ON rp.id = a.requester_principal_id AND rp.tenant = a.tenant
-                    LEFT JOIN ws_principal ap ON ap.id = a.approver_principal_id AND ap.tenant = a.tenant
-                    WHERE a.tenant = :t
-                    """);
+            StringBuilder sql = new StringBuilder(READ_APPROVAL);
             if (!admin || "mine".equals(sc)) {
                 sql.append(" AND a.requester_account = :acct");
             }
@@ -144,7 +150,7 @@ public final class ApprovalStore
                 sql.append(" AND a.kind = :kind");
             }
             if (!st.isEmpty() && !"pending".equals(sc)) {
-                sql.append(" AND a.status = :status");
+                sql.append(" AND ").append(EFFECTIVE_STATUS).append(" = :status");
             }
             sql.append(" ORDER BY a.created_at DESC, a.id DESC LIMIT 200");
             var q = h.createQuery(sql.toString()).bind("t", user.tenant());
@@ -180,7 +186,7 @@ public final class ApprovalStore
     {
         return jdbi.inTransaction(TransactionIsolationLevel.REPEATABLE_READ, h -> {
             var row = h.createQuery("""
-                            SELECT id, tenant, kind, requester_account, payload_json, payload_sha256, git_job_id, created_at
+                            SELECT id, tenant, kind, status, requester_account, payload_json, payload_sha256, git_job_id, created_at
                             FROM ws_approval WHERE tenant=:tenant AND id=:id
                             """)
                     .bind("tenant", user.tenant()).bind("id", id).mapToMap().findOne()
@@ -220,6 +226,9 @@ public final class ApprovalStore
             String requester = str(existing.get("requester_account"));
             if (approve && enforceSoD && admin.account().equals(requester)) {
                 throw WorkspaceApiException.forbidden("SELF_APPROVAL_DENIED", "生产职责分离（SoD）禁止自申自批，请由其他管理员审批");
+            }
+            if (approve && KIND_ETL_RELEASE.equals(existing.get("kind"))) {
+                EtlReview.requireApprovable(h, admin.tenant(), existing);
             }
             h.createUpdate("""
                             UPDATE ws_approval SET
@@ -267,6 +276,9 @@ public final class ApprovalStore
             }
             if (!"PENDING".equals(curStatus)) {
                 throw new WorkspaceApiException(409, "APPROVAL_NOT_PENDING", "审批单已处理，当前状态：" + curStatus);
+            }
+            if (approve && KIND_ETL_RELEASE.equals(existing.get("kind"))) {
+                EtlReview.requireApprovable(h, tenant, existing);
             }
             h.createUpdate("""
                             UPDATE ws_approval SET
@@ -322,8 +334,7 @@ public final class ApprovalStore
             String expectedPayloadSha256,
             boolean requesterOnly)
     {
-        Instant now = Instant.now();
-        return jdbi.inTransaction(h -> {
+        Map<String, Object> result = jdbi.inTransaction(h -> {
             Map<String, Object> existing = h.createQuery("SELECT * FROM ws_approval WHERE tenant = :t AND id = :id FOR UPDATE")
                     .bind("t", user.tenant()).bind("id", id)
                     .mapToMap().findOne()
@@ -345,15 +356,21 @@ public final class ApprovalStore
             if ("EXECUTED".equals(status)) {
                 throw new WorkspaceApiException(409, "APPROVAL_ALREADY_USED", "该审批票据已执行完毕，不可重复使用");
             }
+            if ("EXPIRED".equals(status)) return null;
             if (!"APPROVED".equals(status)) {
                 throw WorkspaceApiException.forbidden("APPROVAL_NOT_APPROVED", "审批单尚未通过（当前状态：" + status + "）");
             }
-            Instant exp = toInstant(existing.get("expires_at"));
-            if (exp != null && !exp.isAfter(now)) {
-                h.createUpdate("UPDATE ws_approval SET status = 'EXPIRED', updated_at = :now WHERE tenant = :t AND id = :id")
-                        .bind("now", ts(now)).bind("t", user.tenant()).bind("id", id).execute();
-                throw WorkspaceApiException.forbidden("APPROVAL_EXPIRED", "审批票据已过有效期，请重新发起审批");
-            }
+            // Use the database clock after acquiring the row lock. A digest mismatch still rolls back the claim.
+            String next = h.createQuery("""
+                            UPDATE ws_approval
+                            SET status = CASE WHEN expires_at <= statement_timestamp() THEN 'EXPIRED' ELSE 'EXECUTING' END,
+                                updated_at = statement_timestamp()
+                            WHERE tenant = :t AND id = :id AND status = 'APPROVED'
+                            RETURNING status
+                            """)
+                    .bind("t", user.tenant()).bind("id", id).mapTo(String.class).findOne()
+                    .orElseThrow(() -> new WorkspaceApiException(409, "APPROVAL_CONCURRENT_CLAIM", "该审批单正在执行中"));
+            if ("EXPIRED".equals(next)) return null;
             String storedSha = str(existing.get("payload_sha256"));
             String recomputed = sha256Hex(str(existing.get("payload_json")));
             if (!MessageDigest.isEqual(storedSha.getBytes(StandardCharsets.UTF_8), recomputed.getBytes(StandardCharsets.UTF_8))) {
@@ -363,14 +380,6 @@ public final class ApprovalStore
                     storedSha.getBytes(StandardCharsets.UTF_8), expectedPayloadSha256.getBytes(StandardCharsets.UTF_8))) {
                 throw WorkspaceApiException.forbidden("PAYLOAD_MISMATCH", "执行内容与审批通过时的载荷摘要不一致，禁止越权篡改执行");
             }
-            int updated = h.createUpdate("""
-                            UPDATE ws_approval SET status = 'EXECUTING', updated_at = :now
-                            WHERE tenant = :t AND id = :id AND status = 'APPROVED'
-                            """)
-                    .bind("now", ts(now)).bind("t", user.tenant()).bind("id", id).execute();
-            if (updated == 0) {
-                throw new WorkspaceApiException(409, "APPROVAL_CONCURRENT_CLAIM", "该审批单正在执行中");
-            }
             Map<String, Object> claimed = getByIdInHandle(h, user.tenant(), id);
             // The frozen SQL is private to the executor, including for a tenant administrator.
             if (KIND_ETL_RELEASE.equals(kind)) {
@@ -378,6 +387,14 @@ public final class ApprovalStore
             }
             return claimed;
         });
+        // Report expiry only after the transaction commits its terminal state.
+        if (result == null) throw expired();
+        return result;
+    }
+
+    static WorkspaceApiException expired()
+    {
+        return WorkspaceApiException.forbidden("APPROVAL_EXPIRED", "审批票据已过有效期，请重新发起审批");
     }
 
     public Map<String, Object> markOutcome(String tenant, String id, boolean succeeded, Map<String, Object> result)
@@ -423,14 +440,7 @@ public final class ApprovalStore
 
     private static Map<String, Object> getByIdInHandle(org.jdbi.v3.core.Handle h, String tenant, String id)
     {
-        return h.createQuery("""
-                        SELECT a.*, rp.oauth_sub AS requester_oauth_sub, rp.display_name AS requester_display_name,
-                               ap.oauth_sub AS approver_oauth_sub, ap.display_name AS approver_display_name
-                        FROM ws_approval a
-                        LEFT JOIN ws_principal rp ON rp.id = a.requester_principal_id AND rp.tenant = a.tenant
-                        LEFT JOIN ws_principal ap ON ap.id = a.approver_principal_id AND ap.tenant = a.tenant
-                        WHERE a.tenant = :t AND a.id = :id
-                        """)
+        return h.createQuery(READ_APPROVAL + " AND a.id = :id")
                 .bind("t", tenant).bind("id", id)
                 .mapToMap().findOne().map(ApprovalStore::row)
                 .orElseThrow(() -> WorkspaceApiException.notFound("审批单不存在或不属于当前租户"));
@@ -445,7 +455,7 @@ public final class ApprovalStore
         m.put("title", str(r.get("title")));
         m.put("reason", str(r.get("reason")));
         m.put("riskLevel", str(r.get("risk_level")));
-        m.put("status", str(r.get("status")));
+        m.put("status", str(r.get("effective_status")));
         m.put("requesterPrincipalId", r.get("requester_principal_id"));
         m.put("requesterAccount", str(r.get("requester_account")));
         m.put("requesterOauthSub", r.get("requester_oauth_sub"));

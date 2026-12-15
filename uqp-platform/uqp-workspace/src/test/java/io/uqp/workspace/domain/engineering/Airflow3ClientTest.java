@@ -92,7 +92,7 @@ class Airflow3ClientTest
         responses.add(new Response(200, RUN.replace("queued", "success")));
         Airflow3Client.Run run = trigger();
         assertEquals(new Airflow3Client.Run("warehouse.daily", "uqp_123", "queued", "commit-a"), run);
-        assertEquals("success", client.getDagRun(run.dagId(), run.dagRunId()).state());
+        assertEquals("success", client.getDagRun(run.dagId(), run.dagRunId(), "sales-git", run.bundleVersion()).state());
         assertEquals(List.of("GET " + PATH, "POST " + PATH + "/dagRuns", "GET " + PATH + "/dagRuns/uqp_123"), calls);
         assertEquals(WorkspaceJson.tryParse("""
                 {"dag_run_id":"uqp_123","logical_date":null,"bundle_version":"commit-a","conf":{"jobId":"123"}}
@@ -136,7 +136,7 @@ class Airflow3ClientTest
             assertEquals("dispatch_rejected", Airflow3Client.submissionFailureState(error));
         }
         responses.add(new Response(200, RUN.replace("queued", "success")));
-        assertEquals("success", client.getDagRun("warehouse.daily", "uqp_123").state());
+        assertEquals("success", client.getDagRun("warehouse.daily", "uqp_123", "sales-git", "commit-a").state());
         assertTrue(calls.stream().allMatch(call -> call.startsWith("GET ")));
     }
 
@@ -192,8 +192,41 @@ class Airflow3ClientTest
             responses.add(new Response(200, response));
             assertEquals("AIRFLOW_RUN_UNVERIFIED", assertThrows(WorkspaceApiException.class, this::trigger).code());
             assertEquals("AIRFLOW_RUN_UNVERIFIED", assertThrows(WorkspaceApiException.class,
-                    () -> client.getDagRun("warehouse.daily", "uqp_123")).code());
+                    () -> client.getDagRun("warehouse.daily", "uqp_123", "sales-git", "commit-a")).code());
         }
+    }
+
+    @Test
+    void readsOnlyThePinnedBundleAndVersionWithoutResolvingTheCurrentDag()
+    {
+        assertThrows(WorkspaceApiException.class, () -> client.getDagRun("warehouse.daily", "uqp_123", "sales-git", null));
+        assertThrows(WorkspaceApiException.class, () -> client.getDagRun("warehouse.daily", "uqp_123", " ", "commit-a"));
+        assertTrue(calls.isEmpty());
+        for (String body : List.of(
+                RUN.replaceFirst("commit-a", "commit-b"),
+                RUN.replaceFirst("\"commit-a\"", "null"),
+                RUN.replace("\"bundle_version\":\"commit-a\",", ""),
+                RUN.replace("sales-git", "another-git"),
+                RUN.replace("\"dag_versions\":[", "\"bundle_name\":\"another-git\",\"dag_versions\":["),
+                RUN.replace("\"dag_versions\":[", "\"dag_versions\":[{\"dag_id\":\"warehouse.daily\",\"bundle_name\":\"sales-git\",\"bundle_version\":\"commit-b\"},"),
+                RUN.replace("\"dag_versions\":[", "\"dag_versions\":null,\"unused\":["))) {
+            responses.add(new Response(200, body.replace("queued", "success")));
+            assertEquals("AIRFLOW_RUN_VERSION_MISMATCH", assertThrows(WorkspaceApiException.class,
+                    () -> client.getDagRun("warehouse.daily", "uqp_123", "sales-git", "commit-a")).code());
+        }
+        assertTrue(calls.stream().allMatch(("GET " + PATH + "/dagRuns/uqp_123")::equals));
+    }
+
+    @Test
+    void refusesToPostIfTheVersionCouldNotBeRecorded()
+    {
+        responses.add(new Response(200, DAG));
+        assertThrows(IllegalStateException.class, () -> client.triggerDagRun("warehouse.daily", "sales-git", SHA,
+                "uqp_123", Map.of(), version -> {
+                    assertEquals("commit-a", version);
+                    throw new IllegalStateException("not persisted");
+                }));
+        assertEquals(List.of("GET " + PATH), calls);
     }
 
     @Test
@@ -251,11 +284,12 @@ class Airflow3ClientTest
                     new Airflow3Client(url, "service.token", redirecting),
                     new Airflow3Client(url, "service.token", cookies))) {
                 assertFalse(disabled.isEnabled());
-                assertEquals(503, assertThrows(WorkspaceApiException.class, () -> disabled.getDagRun("dag", "run")).status());
+                assertEquals(503, assertThrows(WorkspaceApiException.class,
+                        () -> disabled.getDagRun("dag", "run", "sales-git", "commit-a")).status());
             }
         }
         assertThrows(WorkspaceApiException.class, () -> client.verifyDag("dag", "sales-git", SHA.toUpperCase()));
-        assertThrows(WorkspaceApiException.class, () -> client.getDagRun("../dag", "run"));
+        assertThrows(WorkspaceApiException.class, () -> client.getDagRun("../dag", "run", "sales-git", "commit-a"));
         assertThrows(WorkspaceApiException.class, () -> client.triggerDagRun("dag", "sales-git", SHA, "..", null));
         assertTrue(calls.isEmpty());
     }

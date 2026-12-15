@@ -91,6 +91,7 @@ public final class JobAccess
                 SELECT 1 FROM ws_approval a WHERE a.tenant=j.tenant AND a.kind='ETL_RELEASE'
                   AND ((a.git_job_id=j.id AND a.status IN ('GIT_PENDING','EXECUTED'))
                     OR (a.git_job_id IS NULL AND a.status IN ('PENDING','APPROVED','EXECUTING')
+                        AND (a.status <> 'APPROVED' OR a.expires_at IS NULL OR a.expires_at > statement_timestamp())
                         AND CAST(a.payload_json AS jsonb)->>'jobId'=j.id))
               )) AS schedule_locked
             """;

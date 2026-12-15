@@ -277,10 +277,11 @@ public final class EngineeringService
             task.put("airflowDagId", release.dagId());
             task.put("airflowRunId", "uqp_" + runId);
             try {
-                Airflow3Client.Run remote = approvalService.gitReleases().trigger(release, runId, businessDate);
+                // Keep the durable pin even when the POST response is lost and progress replaces the task JSON.
+                Airflow3Client.Run remote = approvalService.gitReleases().trigger(release, runId, businessDate,
+                        version -> task.put("bundleVersion", version));
                 String state = remote.state();
                 task.put("airflowState", state);
-                task.put("bundleVersion", remote.bundleVersion());
                 stillRunning = state.equals("queued") || state.equals("running");
                 allOk = stillRunning || state.equals("success");
                 if (!allOk) firstErr = "Airflow 3 作业执行失败";
@@ -523,7 +524,8 @@ public final class EngineeringService
         if (releases == null) {
             throw new WorkspaceApiException(503, "TIMELINE_UNAVAILABLE", "未配置 Airflow 3 节点查询");
         }
-        return releases.failedRunTimeline(binding.dagId(), binding.dagRunId(), binding.origin(), binding.taskKeys());
+        return releases.failedRunTimeline(binding.dagId(), binding.dagRunId(), binding.bundle(), binding.bundleVersion(),
+                binding.origin(), binding.taskKeys());
     }
 
     Map<String, Object> getRunTimeline(AuthenticatedUser user, String runId)

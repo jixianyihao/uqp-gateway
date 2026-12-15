@@ -2,6 +2,7 @@ package io.uqp.workspace.domain.hub;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import io.uqp.workspace.WorkspaceApiException;
+import io.uqp.workspace.WorkspaceJson;
 import org.jdbi.v3.core.Jdbi;
 
 import java.time.Instant;
@@ -51,7 +52,20 @@ public final class HubStore
     {
         return jdbi.withHandle(h -> h.createQuery(
                         "SELECT * FROM ws_marketplace_listing WHERE tenant = '*' OR tenant = :t ORDER BY install_count DESC, created_at DESC")
-                .bind("t", tenant).mapToMap().list().stream().map(HubStore::marketplaceRow).toList());
+                .bind("t", tenant).mapToMap().list().stream().map(HubStore::marketplaceRow)
+                .filter(HubStore::supportedListing).toList());
+    }
+
+    // Leave older templates in storage so their installation history and cloned assets remain intact.
+    private static boolean supportedListing(Map<String, Object> listing)
+    {
+        try {
+            MarketplaceTarget.validate(str(listing.get("engine")), (JsonNode) listing.get("payload"));
+            return true;
+        }
+        catch (WorkspaceApiException unsupported) {
+            return false;
+        }
     }
 
     public Map<String, Object> getMarketplaceListing(String tenant, String id)
@@ -65,6 +79,7 @@ public final class HubStore
     public Map<String, Object> publishMarketplaceListing(String tenant, String owner, JsonNode body)
     {
         String title = requireName(body.path("title").asText(""), "商品标题");
+        String engine = MarketplaceTarget.validate(MarketplaceTarget.field(body, "engine"), body.path("payload"));
         String id = newId("mkt");
         Instant now = Instant.now();
         jdbi.useHandle(h -> h.createUpdate("""
@@ -76,7 +91,7 @@ public final class HubStore
                 .bind("cat", nonBlank(body.path("category").asText(""), "数据产品"))
                 .bind("prov", nonBlank(body.path("provider").asText(""), owner))
                 .bind("kind", nonBlank(body.path("assetKind").asText(""), "QUERY_PACK").toUpperCase())
-                .bind("eng", nonBlank(body.path("engine").asText(""), "TRINO").toUpperCase())
+                .bind("eng", engine)
                 .bind("pay", toJsonObject(body.get("payload")))
                 .bind("tags", toJsonArray(body.get("tags"))).bind("now", ts(now)).execute());
         return getMarketplaceListing(tenant, id);
@@ -146,7 +161,7 @@ public final class HubStore
         m.put("provider", r.get("provider"));
         m.put("assetKind", r.get("asset_kind"));
         m.put("engine", r.get("engine"));
-        m.put("payload", parseJsonOr(r.get("payload_json"), Map.of()));
+        m.put("payload", parseJsonOr(r.get("payload_json"), WorkspaceJson.MAPPER.createObjectNode()));
         m.put("installCount", r.get("install_count"));
         m.put("tags", parseJsonOr(r.get("tags_json"), List.of()));
         m.put("createdAt", toInstant(r.get("created_at")));

@@ -1,6 +1,7 @@
 package io.uqp.workspace;
 
 import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
 import io.javalin.Javalin;
@@ -18,8 +19,11 @@ import io.uqp.workspace.gateway.TrinoStatementBridge;
 import io.uqp.workspace.domain.hub.HubRoutes;
 import io.uqp.workspace.domain.hub.HubService;
 import io.uqp.workspace.domain.hub.HubStore;
+import io.uqp.workspace.domain.ml.MlRoutes;
+import io.uqp.workspace.domain.ml.MlService;
 import io.uqp.workspace.domain.ml.MlStore;
 import io.uqp.workspace.store.WorkspaceStore;
+import io.uqp.workspace.support.OutboundUrlGuard;
 import io.uqp.workspace.support.ResourceAclService;
 import org.flywaydb.core.Flyway;
 import org.jdbi.v3.core.Jdbi;
@@ -199,9 +203,11 @@ class JobAccessTest
         spark = new SparkEtlClient(WorkspaceConfig.SparkConnectConfig.DISABLED, url + "/authz", redis, http);
         var service = new EngineeringService(store, workspace, auth, bridge, airflow, spark, null);
         var hubStore = new HubStore(db);
-        var hub = new HubService(hubStore, workspace, new AnalyticsStore(db), store, new AiStore(db), new MlStore(db), auth, null, console);
+        var ml = new MlStore(db);
+        var hub = new HubService(hubStore, workspace, new AnalyticsStore(db), store, new AiStore(db), ml, auth, bridge, console);
         app = WorkspaceApp.createServer(auth, workspace, null, console, null, db, null, "", "",
-                List.of(new EngineeringRoutes(auth, store, service)::register, new HubRoutes(auth, hubStore, hub)::register),
+                List.of(new EngineeringRoutes(auth, store, service)::register, new HubRoutes(auth, hubStore, hub)::register,
+                        new MlRoutes(auth, ml, new MlService(ml, auth, bridge, http))::register),
                 null, null, access, null, null, null).start("127.0.0.1", 0);
 
         String id = createJobAndRun("run-visible", 1);
@@ -224,6 +230,187 @@ class JobAccessTest
         finally {
             if (db != null) db.useHandle(h -> h.execute("DROP SCHEMA " + schema + " CASCADE"));
         }
+    }
+
+    @Test
+    void recentsAreRecordedOncePerAccountAndTenant() throws Exception
+    {
+        String entry = """
+                {"kind":"table","refId":"lake.daily.orders","name":"%s","path":"lake.daily",
+                 "tenantId":"hr","account":"bob"}
+                """;
+        request("alice", "POST", "/recents", entry.formatted("orders"), 204);
+        request("alice", "POST", "/recents", entry.formatted("latest orders"), 204);
+        var items = get("alice", "/recents").path("recents");
+        assertEquals(1, items.size());
+        assertEquals("sales", items.get(0).path("tenantId").asText());
+        assertEquals("table", items.get(0).path("kind").asText());
+        assertEquals("lake.daily.orders", items.get(0).path("refId").asText());
+        assertEquals("latest orders", items.get(0).path("name").asText());
+        assertEquals("lake.daily", items.get(0).path("path").asText());
+        assertEquals(WorkspaceJson.MAPPER.createArrayNode(), get("bob", "/recents").path("recents"));
+        assertEquals(WorkspaceJson.MAPPER.createArrayNode(), get("other", "/recents").path("recents"));
+    }
+
+    @Test
+    void domainsAreSharedOnlyWithinTheCreatingTenant() throws Exception
+    {
+        String domain = """
+                {"name":"Retail","description":"Order reporting","tenantId":"hr","owner":"bob"}
+                """;
+        var created = request("alice", "POST", "/domains", domain, 201);
+        assertTrue(created.path("id").asText().startsWith("dom-"));
+        assertEquals("sales", created.path("tenantId").asText());
+        assertEquals("alice", created.path("owner").asText());
+        assertEquals("Retail", created.path("name").asText());
+        assertEquals("Order reporting", created.path("description").asText());
+        assertEquals(created, get("bob", "/domains").at("/domains/0"));
+        assertEquals(WorkspaceJson.MAPPER.createArrayNode(), get("other", "/domains").path("domains"));
+    }
+
+    @Test
+    void marketplaceRetiresUnsupportedTemplatesWithoutRemovingPastInstalls() throws Exception
+    {
+        String listings = "/marketplace/listings";
+        var store = new HubStore(db);
+        var workspace = new WorkspaceStore(db);
+        String oldId = (String) workspace.createQuery("sales", "alice", "旧巡检", "", "SHOW TABLES",
+                null, "48", "c48", "uqp_biz", "MYSQL", List.of()).get("id");
+        store.recordMarketplaceInstall("sales", "alice", "mkt-mysql-biz-health", oldId, "QUERY_PACK");
+        String visible = get("alice", listings).path("listings").toString();
+        assertTrue(visible.contains("mkt-trino-tpch-overview"));
+        for (String id : List.of("mkt-spark-notebook", "mkt-mysql-biz-health")) {
+            assertFalse(visible.contains(id));
+            assertEquals("UNSUPPORTED_ENGINE", request("alice", "POST", listings + "/" + id + "/install", "{}", 400)
+                    .path("code").asText());
+        }
+        for (var fields : List.of(
+                Map.of("engine", "MYSQL"),
+                Map.of("payload", Map.of("engine", "SPARK")),
+                Map.of("payload", Map.of("defaultEngine", "SPARK")),
+                Map.of("payload", Map.of("cells", List.of(Map.of("engine", "SPARK")))),
+                Map.of("payload", Map.of("widgets", List.of(Map.of("engine", "DORIS")))))) {
+            ObjectNode body = WorkspaceJson.MAPPER.valueToTree(fields);
+            body.put("title", "不支持的引擎");
+            assertEquals("UNSUPPORTED_ENGINE", request("alice", "POST", listings, body.toString(), 400).path("code").asText());
+        }
+        assertEquals(oldId, get("alice", "/marketplace/installs").at("/installs/0/installedAssetId").asText());
+        assertEquals("MYSQL", workspace.getQuery("sales", "alice", false, oldId).get("engine"));
+        assertEquals(1, store.getMarketplaceListing("sales", "mkt-mysql-biz-health").get("installCount"));
+    }
+
+    @Test
+    @EnabledIfEnvironmentVariable(named = "UQP_WORKSPACE_TEST_REDIS_URI", matches = "redis.+")
+    void marketplaceBindsExplicitCatalogsAndRetainsUntargetedQueryPacks() throws Exception
+    {
+        signedRunner = auth.encodeCookie(auth.loginWithSsoToken("fixture-runner").cookie());
+        upstream.createContext("/uqp/v1/catalogs", ex -> reply(ex, 200, """
+                [{"cid":"1","engine":"SPARK","catalog":"mysql"},
+                 {"cid":"10","engine":"TRINO","catalog":"datalake"},
+                 {"cid":"17","engine":"TRINO","catalog":"mysql"},
+                 {"cid":"18","engine":"TRINO","catalog":"tpch"}]
+                """));
+        var mysql = installTemplate("QUERY_PACK", Map.of("catalog", "mysql", "sql", "SHOW TABLES"), 201);
+        assertEquals("TRINO", mysql.at("/asset/engine").asText());
+        assertEquals("17", mysql.at("/asset/cid").asText());
+        assertEquals("mysql", mysql.at("/asset/catalog").asText());
+        var legacy = installTemplate("QUERY_PACK", Map.of("sql", "SELECT 1"), 201);
+        assertEquals("10", legacy.at("/asset/cid").asText());
+        var notebook = installTemplate("NOTEBOOK_TEMPLATE", Map.of("defaultCatalog", "mysql",
+                "cells", List.of(Map.of("content", "SHOW TABLES"), Map.of("catalog", "tpch", "content", "SELECT 1"))), 201);
+        assertEquals("17", notebook.at("/asset/defaultCid").asText());
+        assertEquals("17", notebook.at("/asset/cells/0/cid").asText());
+        assertEquals("18", notebook.at("/asset/cells/1/cid").asText());
+        var dash = request("runner", "POST", "/marketplace/listings/mkt-trino-bi-board/install", "{}", 201);
+        assertEquals("18", dash.at("/asset/widgets/0/cid").asText());
+        assertEquals("tpch", dash.at("/asset/widgets/0/catalog").asText());
+        var builtin = request("runner", "POST", "/marketplace/listings/mkt-trino-tpch-overview/install", "{}", 201);
+        assertEquals("18", builtin.at("/asset/cid").asText());
+    }
+
+    @Test
+    @EnabledIfEnvironmentVariable(named = "UQP_WORKSPACE_TEST_REDIS_URI", matches = "redis.+")
+    void marketplaceRejectsUnresolvedTargetsBeforeCloningOrCountingInstalls() throws Exception
+    {
+        signedRunner = auth.encodeCookie(auth.loginWithSsoToken("fixture-runner").cookie());
+        upstream.createContext("/uqp/v1/catalogs", ex -> reply(ex, 200, """
+                [{"cid":"10","engine":"TRINO","catalog":"tpch"},{"cid":"10","engine":"TRINO","catalog":"datalake"},
+                 {"cid":"17","engine":"TRINO","catalog":"mysql"}]
+                """));
+        assertEquals("INVALID_QUERY_TARGET", installTemplate("QUERY_PACK", Map.of("cid", "10", "catalog", "mysql"), 400)
+                .path("code").asText());
+        assertEquals("INVALID_QUERY_TARGET", installTemplate("NOTEBOOK_TEMPLATE",
+                Map.of("catalog", "tpch", "defaultCatalog", "mysql"), 400).path("code").asText());
+        assertEquals("AMBIGUOUS_QUERY_TARGET", installTemplate("QUERY_PACK", Map.of("cid", "10"), 400).path("code").asText());
+        assertEquals("INVALID_QUERY_TARGET", installTemplate("DASHBOARD_TEMPLATE", Map.of("widgets",
+                List.of(Map.of("catalog", "mysql"), Map.of("catalog", "missing"))), 400).path("code").asText());
+        assertTrue(get("runner", "/marketplace/installs").path("installs").isEmpty());
+        assertEquals(0, db.withHandle(h -> h.createQuery("""
+                SELECT (SELECT COUNT(*) FROM ws_query WHERE owner='runner') +
+                       (SELECT COUNT(*) FROM ws_dashboard WHERE owner='runner') +
+                       (SELECT SUM(install_count) FROM ws_marketplace_listing WHERE tenant='sales')
+                """).mapTo(Integer.class).one()).intValue());
+    }
+
+    @Test
+    @EnabledIfEnvironmentVariable(named = "UQP_WORKSPACE_TEST_REDIS_URI", matches = "redis.+")
+    void marketplaceDoesNotGuessAfterCatalogLookupFailure() throws Exception
+    {
+        signedRunner = auth.encodeCookie(auth.loginWithSsoToken("fixture-runner").cookie());
+        upstream.createContext("/uqp/v1/catalogs", ex -> reply(ex, 503, "{}"));
+        request("runner", "POST", "/marketplace/listings/mkt-trino-tpch-overview/install", "{}", 503);
+        assertTrue(get("runner", "/marketplace/installs").path("installs").isEmpty());
+        assertEquals(0, new HubStore(db).getMarketplaceListing("sales", "mkt-trino-tpch-overview").get("installCount"));
+    }
+
+    private JsonNode installTemplate(String kind, Object payload, int expected) throws Exception
+    {
+        String path = "/marketplace/listings";
+        var listing = request("runner", "POST", path,
+                WorkspaceJson.write(Map.of("title", "测试模板", "assetKind", kind, "payload", payload)), 201);
+        return request("runner", "POST", path + "/" + listing.path("id").asText() + "/install", "{}", expected);
+    }
+
+    @Test
+    void modelRegistryPersistsOnlyTheSelectedVersionStageAndDeletesItsVersions() throws Exception
+    {
+        var created = request("alice", "POST", "/models", """
+                {"name":"fixture-forecast","framework":"ONNX","artifactUri":"memory://fixture/v1"}
+                """, 201);
+        String id = created.path("id").asText();
+        assertFalse(id.isBlank());
+        String model = "/models/" + id;
+        assertEquals("alice", created.path("owner").asText());
+        assertEquals(1, created.path("latestVersion").asInt());
+        assertEquals("DEVELOPMENT", created.at("/versions/0/stage").asText());
+        assertEquals("memory://fixture/v1", get("alice", model).at("/versions/0/artifactUri").asText());
+        request("other", "GET", model, null, 404);
+
+        var updated = request("alice", "PUT", model, """
+                {"description":"Test forecast","aliases":["candidate"]}
+                """, 200);
+        assertEquals("candidate", updated.at("/aliases/0").asText());
+        var added = request("alice", "POST", model + "/versions", """
+                {"artifactUri":"memory://fixture/v2","metrics":{"samples":42}}
+                """, 201);
+        assertEquals(2, added.path("latestVersion").asInt());
+        assertEquals(2, added.path("versions").size());
+        assertEquals(2, added.at("/versions/0/versionNum").asInt());
+        assertEquals(42, added.at("/versions/0/metrics/samples").asInt());
+        String stage = model + "/versions/" + added.at("/versions/0/id").asText() + "/stage";
+        String promote = WorkspaceJson.write(Map.of("stage", "STAGING"));
+        request("bob", "PUT", stage, promote, 403);
+        assertEquals("STAGING", request("alice", "PUT", stage, promote, 200).at("/versions/0/stage").asText());
+        var stored = get("alice", model);
+        assertEquals("Test forecast", stored.path("description").asText());
+        assertEquals("memory://fixture/v2", stored.at("/versions/0/artifactUri").asText());
+        assertEquals("STAGING", stored.at("/versions/0/stage").asText());
+        assertEquals(created.at("/versions/0"), stored.at("/versions/1"));
+
+        request("alice", "DELETE", model, null, 204);
+        request("alice", "GET", model, null, 404);
+        assertEquals(0, db.withHandle(h -> h.createQuery("SELECT count(*) FROM ws_model_version WHERE model_id = :id")
+                .bind("id", id).mapTo(Integer.class).one()).intValue());
     }
 
     @Test
@@ -351,6 +538,77 @@ class JobAccessTest
         request("alice", "PUT", acl, grants, 200);
         request("alice", "PUT", acl, current, 409);
         assertActions(get("bob", job), false, true);
+    }
+
+    @Test
+    void servingEndpointInvokesOnlyTheLocalFixtureAndKeepsLogPreviewsPrivate() throws Exception
+    {
+        String endpoints = "/serving/endpoints";
+        String target = "http://127.0.0.1:" + upstream.getAddress().getPort() + "/fixture/predict";
+        String credential = "Bearer serving-fixture-secret-token";
+        String prediction = WorkspaceJson.write(Map.of("score", 87));
+        var calls = new CopyOnWriteArrayList<JsonNode>();
+        upstream.createContext("/fixture/predict", exchange -> {
+            calls.add(WorkspaceJson.tryParse(new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8)));
+            boolean valid = "POST".equals(exchange.getRequestMethod())
+                    && credential.equals(exchange.getRequestHeaders().getFirst("Authorization"));
+            reply(exchange, valid ? 200 : 401, valid ? prediction : "{}");
+        });
+        String definition = WorkspaceJson.write(Map.of("name", "fixture-predict", "targetUrl", target, "authHeader", credential));
+        assertEquals("SSRF_BLOCKED", request("alice", "POST", endpoints, definition, 400).path("code").asText());
+        OutboundUrlGuard.configureAllowlist(Set.of("127.0.0.1"));
+        try {
+            JsonNode created = request("alice", "POST", endpoints, definition, 201);
+            String id = created.get("id").asText();
+            String path = endpoints + "/" + id;
+            assertEquals("alice", created.path("owner").asText());
+            assertEquals("sales", created.path("tenantId").asText());
+            assertEquals("READY", created.path("status").asText());
+            assertEquals(0, created.get("requestCount").asInt());
+            assertTrue(created.path("hasAuthHeader").asBoolean());
+            assertFalse(created.has("authHeader"));
+            assertTrue(get("alice", path + "/logs").get("logs").isEmpty());
+            request("alice", "PUT", "/acl/serving_endpoint/" + id, """
+                    {"entries":[{"granteeId":"bob","permission":"VIEWER"}]}
+                    """, 200);
+            request("other", "GET", path + "/logs", null, 404);
+            request("writer", "POST", path + "/invoke", "{}", 403);
+            assertTrue(calls.isEmpty());
+
+            JsonNode payload = WorkspaceJson.MAPPER.createObjectNode().put("feature", 42);
+            JsonNode invoked = request("bob", "POST", path + "/invoke", WorkspaceJson.write(Map.of("payload", payload)), 200);
+            assertEquals(List.of(payload), calls);
+            assertEquals(200, invoked.path("statusCode").asInt());
+            assertEquals(prediction, invoked.path("responseBody").asText());
+            assertEquals(id, invoked.at("/endpoint/id").asText());
+            assertEquals(1, invoked.at("/endpoint/requestCount").asInt());
+            assertEquals("READY", invoked.at("/endpoint/status").asText());
+            assertTrue(invoked.path("endpoint").hasNonNull("lastInvokedAt"));
+            JsonNode logs = get("bob", path + "/logs?limit=1").get("logs");
+            assertEquals(1, logs.size());
+            JsonNode entry = logs.get(0);
+            assertEquals(id, entry.path("endpointId").asText());
+            assertEquals("bob", entry.path("account").asText());
+            assertEquals(200, entry.path("statusCode").asInt());
+            assertEquals(invoked.get("latencyMs"), entry.get("latencyMs"));
+            assertEquals(payload, WorkspaceJson.tryParse(entry.path("requestPreview").asText()));
+            assertEquals(prediction, entry.path("responsePreview").asText());
+            JsonNode ownerView = get("alice", path + "/logs").at("/logs/0");
+            assertEquals(entry.get("id"), ownerView.get("id"));
+            assertEquals("[redacted]", ownerView.path("requestPreview").asText());
+            assertEquals("[redacted]", ownerView.path("responsePreview").asText());
+
+            request("bob", "DELETE", path, null, 403);
+            request("alice", "DELETE", path, null, 204);
+            assertTrue(get("alice", endpoints).get("endpoints").isEmpty());
+            request("alice", "GET", path + "/logs", null, 404);
+            int remaining = db.withHandle(h -> h.createQuery("SELECT count(*) FROM ws_serving_invoke_log WHERE endpoint_id = :id")
+                    .bind("id", id).mapTo(Integer.class).one());
+            assertEquals(0, remaining);
+        }
+        finally {
+            OutboundUrlGuard.configureAllowlist(Set.of());
+        }
     }
 
     @Test

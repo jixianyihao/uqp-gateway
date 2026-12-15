@@ -294,6 +294,101 @@ class CliSavedQueriesTest
     }
 
     @Test
+    void malformedFirstPageFailsExecutionAndPreviewWithoutExposingGatewayBody()
+    {
+        bridge = replica(null, "local");
+        var page = new AtomicReference<String>();
+        upstream.removeContext("/v1/statement");
+        upstream.createContext("/v1/statement", ex -> reply(ex, 200, page.get()));
+        for (String invalid : List.of("", "bad-json-private-value", "null", "[]", "{}", "{\"id\":42}",
+                "{\"id\":\"q\"} {}", "{\"id\":\"q\",\"id\":\"r\"}", "{\"id\":\"q\",\"nextUri\":{}}",
+                "{\"id\":\"q\",\"data\":{}}", "{\"id\":\"q\",\"data\":[1]}", "{\"id\":\"q\",\"columns\":{}}",
+                "{\"id\":\"q\",\"columns\":[null]}")) {
+            page.set(invalid);
+            var failed = executePage("SELECT 1", true);
+            assertEquals("FAILED", failed.status, invalid);
+            assertEquals("INVALID_TRINO_PAGE", failed.error.code());
+            assertEquals(502, failed.error.httpStatus());
+            assertFalse(failed.error.message().contains("private-value"));
+            var preview = assertThrows(WorkspaceApiException.class, this::previewPage);
+            assertEquals(502, preview.status());
+            assertEquals("INVALID_TRINO_PAGE", preview.code());
+            assertFalse(preview.getMessage().contains("private-value"));
+        }
+    }
+
+    @Test
+    void invalidContinuationDiscardsPartialResultsAndRetryFetchesFreshPages()
+    {
+        bridge = replica(null, "local");
+        String next = "http://127.0.0.1:" + upstream.getAddress().getPort() + "/next";
+        String sql = "SELECT total FROM daily.orders WHERE request_id = '" + UUID.randomUUID() + "'";
+        var second = new AtomicReference<String>();
+        var cancels = new AtomicInteger();
+        upstream.removeContext("/v1/statement");
+        upstream.createContext("/v1/statement", ex -> {
+            executions.incrementAndGet();
+            reply(ex, 200, """
+                    {"id":"q","columns":[{"name":"total","type":"bigint"}],"data":[[12]],"nextUri":"%s"}
+                    """.formatted(next));
+        });
+        upstream.createContext("/next", ex -> {
+            if ("DELETE".equals(ex.getRequestMethod())) {
+                cancels.incrementAndGet();
+            }
+            reply(ex, 200, second.get());
+        });
+        var invalidPages = List.of("", "{\"id\":\"q\",\"data\":[[", "{\"id\":\"other\"}", "{\"id\":\"q\",\"data\":[[1,2]]}");
+        for (String invalid : invalidPages) {
+            second.set(invalid);
+            var failed = executePage(sql, false);
+            assertEquals("FAILED", failed.status, invalid);
+            assertEquals("INVALID_TRINO_PAGE", failed.error.code());
+            assertEquals(0, failed.totalRows);
+            assertTrue(failed.previewRows.isEmpty());
+            assertFalse(failed.spillAvailable || failed.cacheHit);
+            assertEquals("INVALID_TRINO_PAGE", assertThrows(WorkspaceApiException.class, this::previewPage).code());
+        }
+        assertEquals(2 * invalidPages.size(), cancels.get());
+        second.set("{\"id\":\"q\",\"data\":[[13]],\"nextUri\":null}");
+        var retried = executePage(sql, false);
+        assertEquals("SUCCEEDED", retried.status);
+        assertFalse(retried.cacheHit);
+        assertEquals(List.of(List.of(12L), List.of(13L)), retried.previewRows);
+        assertEquals(2 * invalidPages.size() + 1, executions.get());
+    }
+
+    @Test
+    void validPagesWithoutRowsCanContinueAndFinish()
+    {
+        bridge = replica(null, "local");
+        String next = "http://127.0.0.1:" + upstream.getAddress().getPort() + "/next";
+        upstream.removeContext("/v1/statement");
+        upstream.createContext("/v1/statement", ex -> reply(ex, 200, """
+                {"id":"q","nextUri":"%s","stats":{"state":"QUEUED"}}
+                """.formatted(next)));
+        upstream.createContext("/next", ex -> reply(ex, 200, """
+                {"id":"q","columns":[{"name":"total","type":"bigint"}],"data":null,"stats":{"state":"FINISHED"}}
+                """));
+        var empty = executePage("SELECT 1 WHERE false", true);
+        assertEquals("SUCCEEDED", empty.status);
+        assertEquals(0, empty.totalRows);
+        assertEquals(1, empty.columns.size());
+        assertEquals(0, previewPage().get("rowCount"));
+    }
+
+    private TrinoStatementBridge.ExecutionSession executePage(String sql, boolean bypassCache)
+    {
+        return bridge.executeSync("tenant-a", "alice", expectedToken, "127.0.0.1", "",
+                null, "summary", "10", "TRINO", "sales", "daily", sql, true, 50, 5_000L, bypassCache);
+    }
+
+    private Map<String, Object> previewPage()
+    {
+        return bridge.previewTable(expectedToken, "127.0.0.1", "", "10", "TRINO", "sales", "daily", "orders", 50);
+    }
+
+    @Test
     void authorizationMustMatchCallerAndHaveAnExplicitValidDecision()
     {
         bridge = replica(null, "local");

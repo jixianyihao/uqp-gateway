@@ -21,6 +21,7 @@ import java.util.Map;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Consumer;
 
 import static io.uqp.workspace.support.StoreSupport.newId;
 import static io.uqp.workspace.support.StoreSupport.str;
@@ -299,10 +300,10 @@ public final class GitReleaseService implements AutoCloseable
         return schedules.register(this, tenant, jobId, approvalId, sha, sourceRunId, clientId, true);
     }
 
-    public List<Map<String, Object>> failedRunTimeline(String dagId, String dagRunId, java.time.Instant origin,
+    public List<Map<String, Object>> failedRunTimeline(String dagId, String dagRunId, String bundle, String version, java.time.Instant origin,
             java.util.Set<String> taskKeys)
     {
-        if (!"failed".equals(airflow.getDagRun(dagId, dagRunId).state())) {
+        if (!"failed".equals(airflow.getDagRun(dagId, dagRunId, bundle, version).state())) {
             throw new WorkspaceApiException(409, "JOB_REPAIR_UNAVAILABLE", "远端运行已不处于失败状态，请核对调度器");
         }
         return taskTimeline(dagId, dagRunId, origin, taskKeys);
@@ -321,16 +322,24 @@ public final class GitReleaseService implements AutoCloseable
 
     public Airflow3Client.Run trigger(EtlRelease release, String runId, LocalDate businessDate)
     {
+        return trigger(release, runId, businessDate, ignored -> {});
+    }
+
+    public Airflow3Client.Run trigger(EtlRelease release, String runId, LocalDate businessDate, Consumer<String> onPinned)
+    {
         String externalId = "uqp_" + runId;
         Map<String, Object> conf = new LinkedHashMap<>();
         conf.put("approvalId", release.approvalId());
         conf.put("payloadSha256", release.payloadSha256());
         conf.put("runId", runId);
         if (businessDate != null) conf.put("businessDate", businessDate.toString());
-        var accepted = airflow.triggerDagRun(release.dagId(), release.bundle(), release.payloadSha256(), externalId, conf);
+        var accepted = airflow.triggerDagRun(release.dagId(), release.bundle(), release.payloadSha256(), externalId, conf, version -> {
+            ledger.pinRun(release, runId, version);
+            onPinned.accept(version);
+        });
         if (!List.of("queued", "running").contains(accepted.state())) return accepted;
         try {
-            return airflow.getDagRun(release.dagId(), externalId);
+            return airflow.getDagRun(release.dagId(), externalId, release.bundle(), accepted.bundleVersion());
         }
         catch (WorkspaceApiException unavailable) {
             // A confirmed submission remains in progress while the status endpoint is unavailable.

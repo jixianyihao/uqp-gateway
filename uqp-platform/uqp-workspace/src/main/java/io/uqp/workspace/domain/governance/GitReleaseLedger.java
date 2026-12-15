@@ -101,15 +101,41 @@ final class GitReleaseLedger
                         """).mapToMap().list());
     }
 
+    /** Save the version verified for this submission. The bundle may advance without changing the approved DAG. */
+    void pinRun(EtlRelease release, String runId, String version)
+    {
+        var receipt = Map.of("scheduler", "AIRFLOW3", "approvalId", release.approvalId(),
+                "payloadSha256", release.payloadSha256(), "airflowDagId", release.dagId(),
+                "airflowRunId", "uqp_" + runId, "status", "RUNNING", "airflowState", "unknown", "bundleVersion", version);
+        // Manual runs may start with an empty task list. Preserve business dates and repair lineage.
+        int updated = db.withHandle(h -> h.createUpdate("""
+                        UPDATE ws_job_run r
+                        SET task_results_json=CAST(jsonb_build_array(
+                            jsonb_build_object('taskName', r.job_name) ||
+                            COALESCE(CAST(r.task_results_json AS jsonb)->0, CAST('{}' AS jsonb)) ||
+                            CAST(:receipt AS jsonb)) AS text)
+                        FROM ws_approval a
+                        WHERE r.id=:run AND r.status='RUNNING' AND r.git_release_id=:approval
+                          AND a.tenant=r.tenant AND a.git_job_id=r.job_id AND a.id=r.git_release_id
+                          AND a.kind='ETL_RELEASE' AND a.status='EXECUTED' AND a.payload_sha256=:sha
+                          AND jsonb_array_length(CAST(r.task_results_json AS jsonb)) <= 1
+                          AND CAST(r.task_results_json AS jsonb)->0->'bundleVersion' IS NULL
+                        """).bind("run", runId).bind("approval", release.approvalId()).bind("sha", release.payloadSha256())
+                .bind("receipt", WorkspaceJson.write(receipt)).execute());
+        if (updated != 1) {
+            throw new WorkspaceApiException(409, "AIRFLOW_RUN_CONFLICT", "无法锁定本次运行的 Airflow 版本，请核对已有运行");
+        }
+    }
+
     void refreshRuns(Airflow3Client airflow, EngineeringStore jobs)
     {
-        record ActiveRun(String tenant, String job, String id, String release, String payload, String sha, String scheduled) {}
+        record ActiveRun(String tenant, String job, String id, String release, String payload, String sha, String tasks, boolean scheduled) {}
 
         // The single refresh worker advances past slow or unreachable runs, then wraps at the end.
         int batchSize = 40;
         List<ActiveRun> runs = db.withHandle(h -> h.createQuery("""
                         SELECT r.tenant,r.job_id,r.id,r.git_release_id,a.payload_json,a.payload_sha256,
-                               CASE WHEN r.trigger_type='SCHEDULED' THEN r.task_results_json END
+                               r.task_results_json, r.trigger_type='SCHEDULED'
                         FROM ws_job_run r
                         JOIN ws_job j ON j.tenant=r.tenant AND j.id=r.job_id
                         JOIN ws_approval a ON a.tenant=r.tenant AND a.id=r.git_release_id AND a.git_job_id=r.job_id
@@ -120,7 +146,7 @@ final class GitReleaseLedger
                         ORDER BY r.id LIMIT :limit
                         """).bind("after", afterRunId).bind("limit", batchSize)
                 .map((rs, ctx) -> new ActiveRun(rs.getString(1), rs.getString(2), rs.getString(3),
-                        rs.getString(4), rs.getString(5), rs.getString(6), rs.getString(7))).list());
+                        rs.getString(4), rs.getString(5), rs.getString(6), rs.getString(7), rs.getBoolean(8))).list());
         afterRunId = runs.size() == batchSize ? runs.getLast().id() : "";
         for (ActiveRun run : runs) {
             if (Thread.currentThread().isInterrupted()) return;
@@ -134,25 +160,27 @@ final class GitReleaseLedger
                 }
                 // The job may already have a newer release. Only read the originally submitted run.
                 String dagId = snapshot.path("dagId").textValue();
+                JsonNode tasks = WorkspaceJson.tryParse(run.tasks());
+                if (tasks == null || !tasks.isArray() || tasks.size() != 1) continue;
+                JsonNode task = tasks.get(0);
+                String source = task.path("airflowRunId").textValue();
+                String bundle = snapshot.path("bundle").textValue();
+                String version = task.path("bundleVersion").textValue();
+                if (!EtlRelease.gitDagId(run.tenant(), run.job()).equals(dagId)
+                        || !dagId.equals(task.path("airflowDagId").textValue())
+                        || !run.release().equals(task.path("approvalId").textValue())
+                        || !run.sha().equals(task.path("payloadSha256").textValue())
+                        || !"AIRFLOW3".equals(task.path("scheduler").textValue())) continue;
                 String state;
                 // Legacy manual submissions could label themselves SCHEDULED. Only the new identity
                 // format is registered externally. Never take an arbitrary run ID from a summary.
-                if (run.scheduled() != null && run.id().length() == 40) {
-                    JsonNode tasks = WorkspaceJson.tryParse(run.scheduled());
-                    if (tasks == null || !tasks.isArray() || tasks.size() != 1) continue;
-                    JsonNode task = tasks.get(0);
-                    String source = task.path("airflowRunId").textValue();
-                    if (!ScheduledRunRegistry.matches(run.tenant(), run.job(), run.id(), source)
-                            || !EtlRelease.gitDagId(run.tenant(), run.job()).equals(dagId)
-                            || !dagId.equals(task.path("airflowDagId").textValue())
-                            || !run.release().equals(task.path("approvalId").textValue())
-                            || !run.sha().equals(task.path("payloadSha256").textValue())
-                            || !"AIRFLOW3".equals(task.path("scheduler").textValue())) continue;
-                    state = airflow.getScheduledRun(dagId, snapshot.path("bundle").textValue(),
-                            task.path("bundleVersion").textValue(), source).state();
+                if (run.scheduled() && run.id().length() == 40) {
+                    if (!ScheduledRunRegistry.matches(run.tenant(), run.job(), run.id(), source)) continue;
+                    state = airflow.getScheduledRun(dagId, bundle, version, source).state();
                 }
                 else {
-                    state = airflow.getDagRun(dagId, "uqp_" + run.id()).state();
+                    if (!("uqp_" + run.id()).equals(source)) continue;
+                    state = airflow.getDagRun(dagId, source, bundle, version).state();
                 }
                 if (!state.equals("success") && !state.equals("failed")) continue;
                 jobs.finishGitJobRun(run.tenant(), run.job(), run.id(), run.release(), state);

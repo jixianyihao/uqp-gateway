@@ -277,6 +277,45 @@ class GovernanceAndApprovalsTest
     }
 
     @Test
+    void tenantAdminRegistersSuspendsAndReactivatesServicePrincipal()
+            throws Exception
+    {
+        String clientId = "sa-sales-orders";
+        var registration = Map.of("oauthClientId", clientId, "account", "orders-etl", "displayName", "订单处理");
+        assertEquals(403, post("/ws/api/v1/principals/service", aliceCookie, registration).statusCode());
+        var created = post("/ws/api/v1/principals/service", leadCookie, registration);
+        assertEquals(201, created.statusCode(), created.body());
+        JsonNode principal = WorkspaceJson.tryParse(created.body());
+        String id = principal.path("id").asText();
+        assertFalse(id.isBlank());
+        assertEquals("sales", principal.path("tenantId").asText());
+        assertEquals("SERVICE_PRINCIPAL", principal.path("kind").asText());
+        assertEquals(clientId, principal.path("oauthClientId").asText());
+        assertEquals("orders-etl", principal.path("account").asText());
+        assertEquals("lead", principal.path("ownerAccount").asText());
+        assertEquals("ACTIVE", principal.path("status").asText());
+
+        String path = "/ws/api/v1/principals/" + id + "/status";
+        assertEquals(403, put(path, aliceCookie, Map.of("status", "SUSPENDED")).statusCode());
+        for (String status : List.of("SUSPENDED", "ACTIVE")) {
+            var changed = put(path, leadCookie, Map.of("status", status));
+            assertEquals(200, changed.statusCode(), changed.body());
+            JsonNode updated = WorkspaceJson.tryParse(changed.body());
+            assertEquals(id, updated.path("id").asText());
+            assertEquals(status, updated.path("status").asText());
+            var list = get("/ws/api/v1/principals?kind=SERVICE_PRINCIPAL", leadCookie);
+            assertEquals(200, list.statusCode(), list.body());
+            JsonNode persisted = WorkspaceJson.tryParse(list.body()).path("principals").valueStream()
+                    .filter(row -> id.equals(row.path("id").asText())).findFirst().orElseThrow();
+            assertEquals(status, persisted.path("status").asText());
+            assertEquals(clientId, persisted.path("oauthClientId").asText());
+        }
+        var other = get("/ws/api/v1/principals?kind=SERVICE_PRINCIPAL", otherTenantCookie);
+        assertEquals(200, other.statusCode(), other.body());
+        assertFalse(WorkspaceJson.tryParse(other.body()).path("principals").findValuesAsText("id").contains(id));
+    }
+
+    @Test
     void principalsSyncFromEnterpriseAndSupportServicePrincipalHandover()
             throws Exception
     {
@@ -467,6 +506,66 @@ class GovernanceAndApprovalsTest
     }
 
     @Test
+    void approvedIngestionPipelineDispatchesOnceToAirflowWithTheBoundServicePrincipal() throws Exception
+    {
+        String pipelines = "/ws/api/v1/ingestion/pipelines";
+        var created = post(pipelines, aliceCookie, Map.of(
+                "name", "订单接入", "connectorType", "TRINO_SYNC", "targetCid", "10", "targetEngine", "TRINO",
+                "targetCatalog", "lake", "targetSchema", "sales", "targetTable", "orders_daily"));
+        assertEquals(201, created.statusCode(), created.body());
+        String id = WorkspaceJson.tryParse(created.body()).get("id").asText();
+        String trigger = pipelines + "/" + id + "/trigger";
+        var principals = get("/ws/api/v1/principals?kind=SERVICE_PRINCIPAL", leadCookie);
+        String sp = WorkspaceJson.tryParse(principals.body()).at("/principals/0/id").asText();
+        var submitted = post("/ws/api/v1/approvals", aliceCookie, Map.of(
+                "kind", "DATA_INGESTION", "reason", "上线订单接入",
+                "payload", Map.of("mode", "PIPELINE", "pipelineId", id, "servicePrincipalId", sp)));
+        assertEquals(201, submitted.statusCode(), submitted.body());
+        var approval = WorkspaceJson.tryParse(submitted.body());
+        String approvalId = approval.get("id").asText();
+        String ticket = "/ws/api/v1/approvals/" + approvalId;
+        assertEquals(200, post(ticket + "/approve", leadCookie, Map.of("comment", "允许上线")).statusCode());
+        var blocked = post(trigger, aliceCookie, Map.of());
+        assertEquals(403, blocked.statusCode(), blocked.body());
+        assertEquals("INGESTION_APPROVAL_REQUIRED", WorkspaceJson.tryParse(blocked.body()).path("code").asText());
+
+        var activated = post(ticket + "/execute", aliceCookie, Map.of());
+        assertEquals(200, activated.statusCode(), activated.body());
+        assertEquals("EXECUTED", WorkspaceJson.tryParse(activated.body()).path("status").asText());
+        assertEquals(403, post(trigger, loginCookie("viewer"), Map.of()).statusCode());
+        assertEquals(404, post(trigger, otherTenantCookie, Map.of()).statusCode());
+        assertTrue(airflowConfs.isEmpty());
+
+        var triggered = post(trigger, aliceCookie, Map.of());
+        assertEquals(200, triggered.statusCode(), triggered.body());
+        JsonNode run = WorkspaceJson.tryParse(triggered.body());
+        assertEquals(id, run.path("id").asText());
+        assertEquals("RUNNING", run.path("status").asText());
+        assertEquals(approvalId, run.path("approvedApprovalId").asText());
+        assertEquals(approval.get("payloadSha256"), run.get("approvedPayloadSha256"));
+        assertEquals(1, airflowConfs.size());
+        assertEquals(WorkspaceJson.MAPPER.valueToTree(Map.of(
+                "pipelineId", id, "pipelineName", "订单接入", "tenant", "sales", "connectorType", "TRINO_SYNC",
+                "servicePrincipalId", sp, "servicePrincipalClientId", "sa-sales-etl",
+                "targetTable", "orders_daily", "tasks", List.of())), airflowConfs.getFirst());
+        assertTrue(executedSqls.isEmpty());
+        var persisted = WorkspaceJson.tryParse(get(pipelines, aliceCookie).body()).at("/pipelines/0");
+        assertEquals(id, persisted.path("id").asText());
+        assertEquals("RUNNING", persisted.path("status").asText());
+        assertTrue(persisted.hasNonNull("lastRunAt"));
+        var events = WorkspaceJson.tryParse(get("/ws/api/v1/audit?limit=20", leadCookie).body()).path("logs")
+                .valueStream().filter(event -> "INGESTION_TRIGGER".equals(event.path("action").asText())).toList();
+        assertEquals(1, events.size());
+        var event = events.getFirst();
+        assertEquals(id, event.path("resourceId").asText());
+        assertEquals(approvalId, event.path("approvalId").asText());
+        assertEquals(sp, event.at("/detail/servicePrincipalId").asText());
+        assertEquals("shared", event.at("/detail/airflowDagId").asText());
+        String runId = event.at("/detail/airflowRunId").asText();
+        assertTrue(runId.startsWith("uqp_ing_") && run.path("lastMessage").asText().contains(runId));
+    }
+
+    @Test
     void overwriteValidatesAllBatchesBeforeAnySqlEvenForLegacyApprovals()
             throws Exception
     {
@@ -499,6 +598,84 @@ class GovernanceAndApprovalsTest
         assertEquals(400, execution.statusCode(), execution.body());
         assertEquals("INVALID_VALUE", WorkspaceJson.tryParse(execution.body()).path("code").asText());
         assertTrue(executedSqls.isEmpty(), "No TRUNCATE or INSERT is allowed before all rows pass");
+    }
+
+    @Test
+    void overwriteChecksActualTrinoTargetTypesBeforeTruncating()
+            throws Exception
+    {
+        mockUpstream.removeContext("/v1/statement");
+        mockUpstream.createContext("/v1/statement", ex -> {
+            String sql = new String(ex.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
+            executedSqls.add(sql);
+            if (sql.startsWith("EXPLAIN (TYPE VALIDATE) ") && sql.contains("('")) {
+                reply(ex, 200, """
+                        {"id":"q-mismatch","error":{"errorName":"TYPE_MISMATCH","errorType":"USER_ERROR",
+                        "message":"Insert query has mismatched column types: Table: [bigint], Query: [varchar]"}}
+                        """);
+                return;
+            }
+            reply(ex, 200, WorkspaceJson.write(Map.of("id", "q-" + executedSqls.size(),
+                    "columns", List.of(Map.of("name", "Valid", "type", "boolean")),
+                    "data", List.of(List.of(true)), "stats", Map.of("state", "FINISHED"))));
+        });
+
+        // The UI infers VARCHAR across the entire upload when the final row is text.
+        // A nullable BIGINT target accepts a batch of NULLs but rejects the next batch.
+        var rows = new java.util.ArrayList<>(java.util.Collections.nCopies(200, List.of("")));
+        rows.add(List.of("invalid"));
+        HttpResponse<String> mismatch = executeOverwrite("VARCHAR", rows);
+        assertEquals(422, mismatch.statusCode(), mismatch.body());
+        assertEquals("INGESTION_EXECUTION_FAILED", WorkspaceJson.tryParse(mismatch.body()).path("code").asText());
+        String prefix = "EXPLAIN (TYPE VALIDATE) ";
+        assertEquals(2, executedSqls.size());
+        assertTrue(executedSqls.stream().allMatch(s -> s.startsWith(prefix + "INSERT INTO lake.sales.dim_channel")));
+        assertTrue(executedSqls.getLast().contains("('invalid')"));
+
+        executedSqls.clear();
+        HttpResponse<String> ok = executeOverwrite("BIGINT", java.util.Collections.nCopies(201, List.of("42")));
+        assertEquals(200, ok.statusCode(), ok.body());
+        assertEquals(201, WorkspaceJson.tryParse(ok.body()).at("/result/writtenRows").asInt());
+        assertEquals(5, executedSqls.size());
+        assertEquals(prefix + executedSqls.get(3), executedSqls.get(0));
+        assertEquals(prefix + executedSqls.get(4), executedSqls.get(1));
+        assertEquals("TRUNCATE TABLE lake.sales.dim_channel", executedSqls.get(2));
+    }
+
+    @Test
+    void overwriteRequiresExplicitTrinoValidationAndBoundsSparkSql()
+            throws Exception
+    {
+        // The default stub responds with FINISHED and a number, not a validation boolean.
+        HttpResponse<String> unconfirmed = executeOverwrite("BIGINT", List.of(List.of("42")));
+        assertEquals(422, unconfirmed.statusCode(), unconfirmed.body());
+        assertEquals("INGESTION_VALIDATION_FAILED", WorkspaceJson.tryParse(unconfirmed.body()).path("code").asText());
+        assertEquals(1, executedSqls.size());
+        assertTrue(executedSqls.getFirst().startsWith("EXPLAIN (TYPE VALIDATE) INSERT INTO "));
+
+        executedSqls.clear();
+        // Each 200-row batch would fit separately. Spark must overwrite in one statement.
+        var large = post("/ws/api/v1/approvals", aliceCookie, Map.of("kind", "DATA_INGESTION", "reason", "覆盖导入",
+                "payload", Map.of("mode", "FILE_UPLOAD", "targetEngine", "SPARK", "targetCatalog", "spark_catalog",
+                        "targetSchema", "sales", "targetTable", "dim_channel", "writeMode", "OVERWRITE",
+                        "columns", List.of(Map.of("name", "label", "type", "VARCHAR")),
+                        "rows", java.util.Collections.nCopies(400, List.of("x".repeat(1400))))));
+        assertEquals(400, large.statusCode(), large.body());
+        assertEquals("SQL_TOO_LONG", WorkspaceJson.tryParse(large.body()).path("code").asText());
+        assertTrue(executedSqls.isEmpty());
+    }
+
+    private HttpResponse<String> executeOverwrite(String type, List<List<String>> rows)
+            throws Exception
+    {
+        var submitted = post("/ws/api/v1/approvals", aliceCookie, Map.of("kind", "DATA_INGESTION", "reason", "覆盖导入",
+                "payload", Map.of("mode", "FILE_UPLOAD", "targetEngine", "TRINO", "targetCid", "10",
+                        "targetCatalog", "lake", "targetSchema", "sales", "targetTable", "dim_channel", "writeMode", "OVERWRITE",
+                        "columns", List.of(Map.of("name", "id", "type", type)), "rows", rows)));
+        assertEquals(201, submitted.statusCode(), submitted.body());
+        String path = "/ws/api/v1/approvals/" + WorkspaceJson.tryParse(submitted.body()).path("id").asText();
+        assertEquals(200, post(path + "/approve", leadCookie, Map.of("comment", "ok")).statusCode());
+        return post(path + "/execute", aliceCookie, Map.of());
     }
 
     @Test
@@ -555,10 +732,25 @@ class GovernanceAndApprovalsTest
         assertEquals(403, dlBlocked.statusCode());
         assertEquals("EXPORT_APPROVAL_REQUIRED", WorkspaceJson.tryParse(dlBlocked.body()).path("code").asText());
 
-        HttpResponse<String> expSub = post("/ws/api/v1/approvals", aliceCookie, Map.of(
+        var exportRequest = Map.of(
                 "kind", "DATA_EXPORT",
                 "reason", "季度复盘导出",
-                "payload", Map.of("statementId", stmtId, "format", "csv")));
+                "payload", Map.of("statementId", stmtId, "format", "csv"));
+        var expired = post("/ws/api/v1/approvals", aliceCookie, exportRequest);
+        assertEquals(201, expired.statusCode(), expired.body());
+        String expiredId = WorkspaceJson.tryParse(expired.body()).get("id").asText();
+        String ticket = "/ws/api/v1/approvals/" + expiredId;
+        assertEquals(200, post(ticket + "/approve", leadCookie, Map.of()).statusCode());
+        jdbi.useHandle(h -> h.execute("UPDATE ws_approval SET expires_at = statement_timestamp() WHERE id = ?", expiredId));
+        var preview = post(ticket + "/execute", aliceCookie, Map.of());
+        assertEquals(403, preview.statusCode(), preview.body());
+        assertEquals("APPROVAL_EXPIRED", WorkspaceJson.tryParse(preview.body()).path("code").asText());
+        assertFalse(preview.body().contains("downloadUrl"));
+        var denied = get("/ws/api/v1/statements/" + stmtId + "/download?format=csv&approvalId=" + expiredId, aliceCookie);
+        assertEquals(403, denied.statusCode(), denied.body());
+        assertEquals("APPROVAL_EXPIRED", WorkspaceJson.tryParse(denied.body()).path("code").asText());
+
+        HttpResponse<String> expSub = post("/ws/api/v1/approvals", aliceCookie, exportRequest);
         assertEquals(201, expSub.statusCode());
         String expAprId = WorkspaceJson.tryParse(expSub.body()).path("id").asText();
         assertEquals(200, post("/ws/api/v1/approvals/" + expAprId + "/approve", leadCookie, Map.of("comment", "允许导出")).statusCode());
@@ -1025,6 +1217,53 @@ class GovernanceAndApprovalsTest
     }
 
     @Test
+    void expiredReleaseUnlocksScheduleBeforeClaimAndCommitsExpiryBeforeReturningForbidden() throws Exception
+    {
+        var query = WorkspaceJson.tryParse(post("/ws/api/v1/queries", aliceCookie, Map.of(
+                "name", "日报", "sql", "SELECT id FROM lake.sales.orders", "engine", "TRINO",
+                "cid", "10", "catalog", "lake", "schema", "sales")).body());
+        String schedules = "/ws/api/v1/queries/" + query.get("id").asText() + "/schedules";
+        var created = post(schedules, aliceCookie, Map.of("name", "日报", "scheduleCron", "0 0 * * *",
+                "timezone", "Asia/Shanghai", "enabled", true, "expectedQueryUpdatedAt", query.get("updatedAt").asText()));
+        assertEquals(201, created.statusCode(), created.body());
+        var job = WorkspaceJson.tryParse(created.body());
+        String jobId = job.get("id").asText();
+        String id = submitLocalReview(jobId).get("id").asText();
+        String approvals = "/ws/api/v1/approvals";
+        String ticket = approvals + "/" + id;
+        assertEquals(200, post(ticket + "/approve", leadCookie, Map.of()).statusCode());
+        assertTrue(WorkspaceJson.tryParse(get(schedules, aliceCookie).body()).at("/jobs/0/scheduleLocked").asBoolean());
+        jdbi.useHandle(h -> h.execute("UPDATE ws_approval SET expires_at = statement_timestamp() WHERE id = ?", id));
+
+        assertEquals("EXPIRED", WorkspaceJson.tryParse(get(ticket, aliceCookie).body()).path("status").asText());
+        var expired = get(approvals + "?scope=mine&status=EXPIRED", aliceCookie);
+        assertEquals(id, WorkspaceJson.tryParse(expired.body()).at("/approvals/0/id").asText());
+        assertEquals("EXPIRED", WorkspaceJson.tryParse(expired.body()).at("/approvals/0/status").asText());
+        assertTrue(WorkspaceJson.tryParse(get(approvals + "?scope=mine&status=APPROVED", aliceCookie).body())
+                .get("approvals").isEmpty());
+        assertFalse(WorkspaceJson.tryParse(get(schedules, aliceCookie).body()).at("/jobs/0/scheduleLocked").asBoolean(true));
+        var changed = put(schedules + "/" + jobId, aliceCookie, Map.of("name", "日报", "scheduleCron", "0 1 * * *",
+                "timezone", "Asia/Shanghai", "enabled", true, "expectedUpdatedAt", job.get("updatedAt").asText()));
+        assertEquals(200, changed.statusCode(), changed.body());
+        assertEquals(404, post(ticket + "/execute", otherTenantCookie, Map.of()).statusCode());
+        assertEquals(403, post(ticket + "/execute", loginCookie("runner"), Map.of()).statusCode());
+        assertEquals("APPROVED", jdbi.withHandle(h -> h.createQuery("SELECT status FROM ws_approval WHERE id=:id")
+                .bind("id", id).mapTo(String.class).one()));
+
+        for (int attempt = 0; attempt < 2; attempt++) {
+            var rejected = post(ticket + "/execute", aliceCookie, Map.of());
+            assertEquals(403, rejected.statusCode(), rejected.body());
+            assertEquals("APPROVAL_EXPIRED", WorkspaceJson.tryParse(rejected.body()).path("code").asText());
+            assertEquals("EXPIRED", jdbi.withHandle(h -> h.createQuery(
+                    "SELECT status FROM ws_approval WHERE id=:id AND executed_at IS NULL AND result_json IS NULL")
+                    .bind("id", id).mapTo(String.class).one()));
+        }
+        assertFalse(WorkspaceJson.tryParse(get("/ws/api/v1/jobs/" + jobId, aliceCookie).body()).hasNonNull("approvedApprovalId"));
+        assertTrue(airflowConfs.isEmpty());
+        assertTrue(executedSqls.isEmpty());
+    }
+
+    @Test
     void approvedAirflowReleaseKeepsCheckedQuerySnapshotWhenPersonalTableAccessIsRevoked()
             throws Exception
     {
@@ -1314,6 +1553,89 @@ class GovernanceAndApprovalsTest
         assertTrue(executedSqls.isEmpty());
     }
 
+    private HttpResponse<String> etlOaDecision(String id, String decision)
+            throws Exception
+    {
+        String body = WorkspaceJson.write(Map.of("approvalId", id, "externalOaId", "oa-" + id,
+                "approverAccount", "lead", "decision", decision));
+        return postRaw("/ws/api/v1/approvals/oa-callback", body, "sha256=" + hmac(OA_SECRET, body));
+    }
+
+    private void assertEtlApprovalBlocked(String id, String code)
+            throws Exception
+    {
+        String path = "/ws/api/v1/approvals/" + id;
+        for (var response : List.of(post(path + "/approve", leadCookie, Map.of()), etlOaDecision(id, "APPROVE"))) {
+            assertEquals(409, response.statusCode(), response.body());
+            assertEquals(code, WorkspaceJson.tryParse(response.body()).path("code").asText());
+            assertFalse(response.body().contains("metric"));
+        }
+        var pending = WorkspaceJson.tryParse(get(path, aliceCookie).body());
+        assertEquals("PENDING", pending.path("status").asText());
+        for (String key : List.of("approverAccount", "externalOaId", "decidedAt", "expiresAt")) {
+            assertFalse(pending.hasNonNull(key), key);
+        }
+        assertTrue(executedSqls.isEmpty());
+        assertTrue(airflowConfs.isEmpty());
+    }
+
+    @Test
+    void deletedJobBlocksReviewAndBothApprovalsButStillAllowsRejection() throws Exception
+    {
+        String job = createGitJob("SELECT private_metric FROM lake.sales.events");
+        String id = submitLocalReview(job).get("id").asText();
+        String path = "/ws/api/v1/approvals/" + id;
+        assertEquals(200, get(path + "/etl-review", aliceCookie).statusCode());
+        var deletion = HttpRequest.newBuilder(URI.create(baseUrl + "/ws/api/v1/jobs/" + job))
+                .header("Cookie", aliceCookie).DELETE().build();
+        assertEquals(204, http.send(deletion, HttpResponse.BodyHandlers.discarding()).statusCode());
+        reviewResponse(get(path + "/etl-review", otherTenantCookie), 404, job, "private_metric");
+        var stale = reviewResponse(get(path + "/etl-review", leadCookie), 409, job, "private_metric");
+        assertEquals("JOB_UNAVAILABLE", stale.path("code").asText());
+        assertEtlApprovalBlocked(id, "JOB_UNAVAILABLE");
+        var rejected = post(path + "/reject", leadCookie, Map.of("comment", "作业已删除"));
+        assertEquals(200, rejected.statusCode(), rejected.body());
+        assertEquals("REJECTED", WorkspaceJson.tryParse(rejected.body()).path("status").asText());
+    }
+
+    @Test
+    void brokenEtlSnapshotWithMatchingDigestCanOnlyBeClosed() throws Exception
+    {
+        String id = submitLocalReview(createGitJob("SELECT private_metric FROM lake.sales.events")).get("id").asText();
+        jdbi.useHandle(h -> {
+            String raw = h.createQuery("SELECT payload_json FROM ws_approval WHERE id=:id")
+                    .bind("id", id).mapTo(String.class).one();
+            var payload = (ObjectNode) WorkspaceJson.tryParse(raw);
+            payload.remove("servicePrincipalClientId");
+            String broken = ApprovalStore.canonicalJson(payload);
+            assertEquals(1, h.execute("UPDATE ws_approval SET payload_json=?, payload_sha256=? WHERE id=?",
+                    broken, ApprovalStore.sha256Hex(broken), id));
+        });
+        assertEtlApprovalBlocked(id, "PAYLOAD_MISMATCH");
+        var withdrawn = post("/ws/api/v1/approvals/" + id + "/withdraw", aliceCookie, Map.of());
+        assertEquals(200, withdrawn.statusCode(), withdrawn.body());
+        assertEquals("WITHDRAWN", WorkspaceJson.tryParse(withdrawn.body()).path("status").asText());
+    }
+
+    @Test
+    void etlDecisionsDoNotRequireOrGrantAccessToJobSql() throws Exception
+    {
+        for (boolean oa : List.of(false, true)) {
+            String id = submitLocalReview(createGitJob("SELECT private_metric FROM lake.sales.events")).get("id").asText();
+            String path = "/ws/api/v1/approvals/" + id;
+            tableChecks.clear();
+            reviewResponse(get(path + "/etl-review", leadCookie), 404, "private_metric");
+            var approved = oa ? etlOaDecision(id, "APPROVE") : post(path + "/approve", leadCookie, Map.of());
+            assertEquals(200, approved.statusCode(), approved.body());
+            assertEquals("APPROVED", WorkspaceJson.tryParse(approved.body()).path("status").asText());
+            assertFalse(approved.body().contains("private_metric"));
+            if (oa) assertEquals(200, etlOaDecision(id, "APPROVE").statusCode());
+            reviewResponse(get(path + "/etl-review", leadCookie), 404, "private_metric");
+            assertTrue(tableChecks.isEmpty());
+            assertTrue(airflowConfs.isEmpty());
+        }
+    }
+
     @Test
     void etlReviewRejectsTamperedPayloadAndOtherApprovalKinds()
             throws Exception
@@ -1328,6 +1650,10 @@ class GovernanceAndApprovalsTest
                 """, id)));
         var corrupted = reviewResponse(get(path, aliceCookie), 409, "sensitive_metric", "tampered_metric");
         assertEquals("PAYLOAD_MISMATCH", corrupted.path("code").asText());
+        assertEtlApprovalBlocked(id, "PAYLOAD_MISMATCH");
+        var rejected = etlOaDecision(id, "REJECT");
+        assertEquals(200, rejected.statusCode(), rejected.body());
+        assertEquals("REJECTED", WorkspaceJson.tryParse(rejected.body()).path("status").asText());
 
         var ddl = post("/ws/api/v1/approvals", aliceCookie, Map.of("kind", "TABLE_DDL", "reason", "调整字段",
                 "payload", Map.of("engine", "TRINO", "cid", "10", "catalog", "lake", "schema", "sales",
@@ -1776,6 +2102,13 @@ class GovernanceAndApprovalsTest
 
         assertEquals(200, put(acl, aliceCookie, Map.of("entries", List.of(
                 Map.of("granteeId", "runner", "permission", "EDITOR", "actions", List.of("RUN"))))).statusCode());
+        // A failed state from a different version must not authorize reading its nodes for a repair.
+        upstream.polledVersion = GitReleaseUpstream.HEAD;
+        var mismatch = post(path, runner, selection);
+        assertEquals(502, mismatch.statusCode(), mismatch.body());
+        assertEquals("AIRFLOW_RUN_VERSION_MISMATCH", WorkspaceJson.tryParse(mismatch.body()).path("code").asText());
+        assertTrue(upstream.taskReads.isEmpty());
+        upstream.polledVersion = null;
         var partial = post(path, runner, selection);
         var blocked = repairPreview(partial, false);
         assertTrue(upstream.polled);
@@ -1943,6 +2276,11 @@ class GovernanceAndApprovalsTest
         // Only the new run completes. The original branch failure and its history must survive.
         upstream.pending = false;
         jdbi.useHandle(h -> h.execute("UPDATE ws_job_run SET started_at=NOW()-INTERVAL '1 minute' WHERE id=?", id));
+        upstream.polledVersion = GitReleaseUpstream.HEAD;
+        gitReleases.refresh();
+        assertEquals("RUNNING", WorkspaceJson.tryParse(get(path, aliceCookie).body()).path("status").asText());
+        assertEquals(2, upstream.triggers.size());
+        upstream.polledVersion = null;
         gitReleases.refresh();
         var done = WorkspaceJson.tryParse(get(path, aliceCookie).body());
         assertEquals("SUCCEEDED", done.path("status").asText(), done::toString);
@@ -2185,6 +2523,41 @@ class GovernanceAndApprovalsTest
     }
 
     @Test
+    void gitRunUsesTheVersionAtDispatchForImmediateAndLaterReads() throws Exception
+    {
+        var upstream = new GitReleaseUpstream();
+        var release = publishDateJob(upstream, ZoneId.of("Asia/Shanghai"));
+        // Another file changed after approval, but this DAG still has the approved payload digest.
+        upstream.loadedVersion = "4".repeat(40);
+        upstream.polledVersion = GitReleaseUpstream.MERGE;
+        String day = "2024-02-29";
+        var response = post(release.path() + "/run", aliceCookie, Map.of("businessDate", day));
+        assertEquals(200, response.statusCode(), response.body());
+        var run = WorkspaceJson.tryParse(response.body());
+        String id = run.path("id").asText();
+        assertTrue(upstream.polled);
+        assertEquals("RUNNING", run.path("status").asText(), response.body());
+        assertEquals("queued", run.at("/taskResults/0/airflowState").asText());
+        assertEquals(upstream.loadedVersion, upstream.triggers.getFirst().path("bundle_version").asText());
+        String pinned = jdbi.withHandle(h -> h.createQuery("""
+                SELECT CAST(task_results_json AS jsonb)->0->>'bundleVersion' FROM ws_job_run WHERE id=:id
+                """).bind("id", id).mapTo(String.class).one());
+        assertEquals(upstream.loadedVersion, pinned);
+        upstream.loaded = false;
+        upstream.failedDate = day;
+        jdbi.useHandle(h -> h.execute("UPDATE ws_job_run SET started_at=NOW()-INTERVAL '1 minute' WHERE id=?", id));
+        int reads = upstream.dagReads;
+        gitReleases.refresh();
+        String path = "/ws/api/v1/runs/" + id;
+        assertEquals("RUNNING", WorkspaceJson.tryParse(get(path, aliceCookie).body()).path("status").asText());
+        upstream.polledVersion = pinned;
+        gitReleases.refresh();
+        assertEquals("FAILED", WorkspaceJson.tryParse(get(path, aliceCookie).body()).path("status").asText());
+        assertEquals(reads, upstream.dagReads);
+        assertEquals(1, upstream.triggers.size());
+    }
+
+    @Test
     void manualAirflowConflictBlocksBackfillUntilTheOriginalRunIsReconciled() throws Exception
     {
         var upstream = new GitReleaseUpstream();
@@ -2247,6 +2620,11 @@ class GovernanceAndApprovalsTest
 
         upstream.pending = false;
         upstream.failedDate = "2024-02-29";
+        upstream.polledVersion = GitReleaseUpstream.HEAD;
+        gitReleases.refresh();
+        assertEquals(1, upstream.triggers.size(), "A mismatched success must not release the next day");
+        assertBackfillDays(backfillResponse(get(path, aliceCookie)).at("/batches/0"), "RUNNING", "QUEUED");
+        upstream.polledVersion = null;
         gitReleases.refresh();
         assertEquals(2, upstream.triggers.size());
         assertEquals("uqp_" + secondId, upstream.triggers.getLast().path("dag_run_id").asText());
@@ -2468,6 +2846,8 @@ class GovernanceAndApprovalsTest
         private volatile boolean loseResponse;
         private volatile boolean runConflict;
         private volatile boolean pending;
+        private volatile String loadedVersion = MERGE;
+        private volatile String polledVersion;
         private volatile String failedDate;
         private volatile String failedRunId;
         private volatile String approver;
@@ -2516,7 +2896,7 @@ class GovernanceAndApprovalsTest
                     return;
                 }
                 reply(ex, 200, WorkspaceJson.write(Map.of(
-                        "dag_id", dagId, "bundle_name", "sales-bundle", "bundle_version", MERGE,
+                        "dag_id", dagId, "bundle_name", "sales-bundle", "bundle_version", loadedVersion,
                         "is_paused", false, "is_stale", false, "has_import_errors", false,
                         "tags", List.of(Map.of("name", "uqp-sha256:" + digest, "dag_id", dagId)))));
                 return;
@@ -2562,9 +2942,11 @@ class GovernanceAndApprovalsTest
                     && (failedRunId == null || failedRunId.equals(triggers.getLast().path("dag_run_id").asText()))) {
                 state = "failed";
             }
+            String version = "GET".equals(method) && polledVersion != null
+                    ? polledVersion : triggers.getLast().path("bundle_version").asText();
             reply(ex, 200, WorkspaceJson.write(Map.of(
                     "dag_id", dagId, "dag_run_id", triggers.getLast().path("dag_run_id").asText(),
-                    "bundle_version", MERGE, "state", state)));
+                    "bundle_version", version, "state", state)));
         }
 
         private JsonNode instance(String dagId, String runId, String taskId, int offsetSeconds, int attempt)

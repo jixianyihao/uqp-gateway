@@ -62,6 +62,8 @@ public final class ApprovalService
     private static final Set<String> ALLOWED_WRITE_MODES = Set.of("CREATE", "APPEND", "OVERWRITE");
     private static final int MAX_FILE_INGEST_ROWS = 5_000;
     private static final int FILE_INGEST_BATCH_SIZE = 200;
+    private static final int MAX_INGEST_SQL_CHARS = 512 * 1024;
+    private static final String VALIDATE_INSERT = "EXPLAIN (TYPE VALIDATE) ";
 
     private static final Pattern DDL_TARGET = Pattern.compile(
             "(?is)^(?:CREATE\\s+(?:OR\\s+REPLACE\\s+)?(?:TABLE|VIEW)\\s+(?:IF\\s+NOT\\s+EXISTS\\s+)?|"
@@ -408,6 +410,10 @@ public final class ApprovalService
                     List<Map<String, String>> columns = validateIngestionColumns(payloadNode.get("columns"));
                     List<List<String>> rows = validateIngestionRows(payloadNode.get("rows"), columns);
                     String fqn = SqlSafetyGuard.buildQualifiedTable(engine, catalog, schema, table);
+                    if ("OVERWRITE".equals(writeMode)) {
+                        // Reject oversized uploads before asking an approver to review them.
+                        ingestionInserts(engine, catalog, fqn, writeMode, columns, rows);
+                    }
                     // Preflight WRITE authorization on the target table before creating approval
                     String probeDdl = buildCreateTableSql(fqn, columns);
                     preflightTableWrite(user, clientIp, engine, cid, catalog, schema, probeDdl, "ingest-req");
@@ -559,6 +565,7 @@ public final class ApprovalService
         Map<String, Object> preview = approvalStore.get(user, id);
         String kind = str(preview.get("kind"));
         if (ApprovalStore.KIND_DATA_EXPORT.equals(kind)) {
+            if ("EXPIRED".equals(preview.get("status"))) throw ApprovalStore.expired();
             JsonNode payload = WorkspaceJson.MAPPER.valueToTree(preview.get("payload"));
             String stmtId = payload.path("statementId").asText("");
             String fmt = payload.path("format").asText("csv");
@@ -726,20 +733,44 @@ public final class ApprovalService
         List<Map<String, String>> columns = validateIngestionColumns(payload.get("columns"));
         List<List<String>> rows = validateIngestionRows(payload.get("rows"), columns);
         String fqn = SqlSafetyGuard.buildQualifiedTable(engine, catalog, schema, table);
+        List<String> inserts = ingestionInserts(engine, catalog, fqn, writeMode, columns, rows);
 
         if ("CREATE".equals(writeMode)) {
             runIngestionSql(user, clientIp, engine, cid, catalog, schema, buildCreateTableSql(fqn, columns));
         }
-        else if ("OVERWRITE".equals(writeMode)) {
+        else if ("OVERWRITE".equals(writeMode) && "TRINO".equals(engine)) {
+            // File types can differ from the actual table. Validate the exact statements
+            // before truncation. This cannot make separate Trino commits atomic.
+            for (String insert : inserts) {
+                runIngestionSql(user, clientIp, engine, cid, catalog, schema, VALIDATE_INSERT + insert);
+            }
             runIngestionSql(user, clientIp, engine, cid, catalog, schema, "TRUNCATE TABLE " + fqn);
         }
+        for (String insert : inserts) {
+            runIngestionSql(user, clientIp, engine, cid, catalog, schema, insert);
+        }
+        return Map.of("mode", "FILE_UPLOAD", "engine", engine, "targetTable", fqn,
+                "writeMode", writeMode, "writtenRows", (long) rows.size(), "batches", inserts.size());
+    }
 
-        int batches = 0;
-        long written = 0;
+    private static List<String> ingestionInserts(String engine, String catalog, String fqn, String writeMode,
+            List<Map<String, String>> columns, List<List<String>> rows)
+    {
+        boolean overwrite = "OVERWRITE".equals(writeMode);
+        boolean sparkOverwrite = overwrite && "SPARK".equals(engine);
+        // Legacy Spark uploads resolve two-part names in spark_catalog. Never
+        // overwrite that fallback table for an approval naming another catalog.
+        if (sparkOverwrite && !catalog.isBlank() && !"spark_catalog".equalsIgnoreCase(catalog)) {
+            throw WorkspaceApiException.badRequest("INVALID_INGESTION_TARGET", "Spark 覆盖写入仅支持默认目录 spark_catalog");
+        }
+        // Each Spark overwrite replaces the table, so it must fit one statement.
+        int batchSize = sparkOverwrite ? rows.size() : FILE_INGEST_BATCH_SIZE;
+        int limit = MAX_INGEST_SQL_CHARS - (overwrite && !sparkOverwrite ? VALIDATE_INSERT.length() : 0);
+        List<String> inserts = new ArrayList<>();
         String colList = String.join(", ", columns.stream().map(c -> c.get("name")).toList());
-        for (int start = 0; start < rows.size(); start += FILE_INGEST_BATCH_SIZE) {
-            List<List<String>> slice = rows.subList(start, Math.min(start + FILE_INGEST_BATCH_SIZE, rows.size()));
-            StringBuilder insert = new StringBuilder("INSERT INTO ").append(fqn)
+        for (int start = 0; start < rows.size(); start += batchSize) {
+            List<List<String>> slice = rows.subList(start, Math.min(start + batchSize, rows.size()));
+            StringBuilder insert = new StringBuilder(sparkOverwrite ? "INSERT OVERWRITE TABLE " : "INSERT INTO ").append(fqn)
                     .append(" (").append(colList).append(") VALUES ");
             for (int r = 0; r < slice.size(); r++) {
                 if (r > 0) insert.append(", ");
@@ -750,19 +781,13 @@ public final class ApprovalService
                     insert.append(formatTypedSqlLiteral(rowVals.get(c), columns.get(c).get("type")));
                 }
                 insert.append(')');
+                if (insert.length() > limit) {
+                    throw WorkspaceApiException.badRequest("SQL_TOO_LONG", "文件写入语句超过 524288 个字符，请使用批量入湖管道");
+                }
             }
-            runIngestionSql(user, clientIp, engine, cid, catalog, schema, insert.toString());
-            batches++;
-            written += slice.size();
+            inserts.add(insert.toString());
         }
-        Map<String, Object> out = new LinkedHashMap<>();
-        out.put("mode", "FILE_UPLOAD");
-        out.put("engine", engine);
-        out.put("targetTable", fqn);
-        out.put("writeMode", writeMode);
-        out.put("writtenRows", written);
-        out.put("batches", batches);
-        return out;
+        return inserts;
     }
 
     private Map<String, Object> executeApprovedEtlRelease(AuthenticatedUser user, String approvalId, String sha256, JsonNode payload)
@@ -802,10 +827,13 @@ public final class ApprovalService
         String ssoToken = auth.requireUserSsoToken(user);
         ExecutionSession exec = bridge.executeSync(
                 user.tenant(), user.account(), ssoToken, clientIp, user.identity().dedicatedEndpoint(),
-                null, "受审文件入湖", cid, "TRINO", catalog, schema, sql, false, 100, 120_000L);
+                null, "受审文件入湖", cid, "TRINO", catalog, schema, sql, false, 100, 120_000L, true);
         if (!"SUCCEEDED".equals(exec.status)) {
             String err = exec.error != null ? exec.error.message() : "文件入湖 SQL 执行失败";
             throw new WorkspaceApiException(422, "INGESTION_EXECUTION_FAILED", err);
+        }
+        if (sql.startsWith(VALIDATE_INSERT) && (exec.totalRows != 1 || !exec.previewRows.equals(List.of(List.of(true))))) {
+            throw new WorkspaceApiException(422, "INGESTION_VALIDATION_FAILED", "Trino 未确认写入语句有效，已中止覆盖");
         }
     }
 

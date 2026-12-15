@@ -6,11 +6,15 @@ import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
 import io.javalin.Javalin;
 import io.uqp.workspace.auth.WorkspaceAuth;
+import io.uqp.workspace.domain.ai.AiGatewayService;
+import io.uqp.workspace.domain.ai.AiRoutes;
+import io.uqp.workspace.domain.ai.AiStore;
 import io.uqp.workspace.domain.analytics.AnalyticsRoutes;
 import io.uqp.workspace.domain.analytics.AnalyticsService;
 import io.uqp.workspace.domain.analytics.AnalyticsStore;
 import io.uqp.workspace.gateway.TrinoStatementBridge;
 import io.uqp.workspace.store.WorkspaceStore;
+import io.uqp.workspace.support.OutboundUrlGuard;
 import io.uqp.workspace.support.ResourceAclService;
 import org.apache.commons.pool2.impl.GenericObjectPoolConfig;
 import org.flywaydb.core.Flyway;
@@ -122,8 +126,10 @@ class AnalyticsResultAccessTest
         var store = new AnalyticsStore(db);
         var service = new AnalyticsService(store, workspace, auth, bridge, null, http);
         var routes = new AnalyticsRoutes(auth, store, service, null, acl, null);
+        var aiStore = new AiStore(db);
+        var aiRoutes = new AiRoutes(auth, aiStore, new AiGatewayService(aiStore, auth, bridge, http, store::listAlerts));
         app = WorkspaceApp.createServer(auth, workspace, bridge, console, null, db, null, "", "",
-                List.of(routes::register), null, null, acl, null, null, null).start("127.0.0.1", 0);
+                List.of(routes::register, aiRoutes::register), null, null, acl, null, null, null).start("127.0.0.1", 0);
     }
 
     private void gatewayStatement(HttpExchange ex) throws IOException
@@ -947,6 +953,57 @@ class AnalyticsResultAccessTest
                 """);
         assertRate(answer, 1, "2026-12-13", "2026-12-13", List.of("model"));
         assertEquals("SCHEMA_ENGINE", answer.path("engineMode").asText());
+    }
+
+    @Test
+    void aiEndpointLifecycleProbesOnlyTheLocalModelFixture() throws Exception
+    {
+        var calls = new CopyOnWriteArrayList<String>();
+        upstream.createContext("/fixture/v1/models", ex -> {
+            calls.add(ex.getRequestMethod() + " " + ex.getRequestURI().getPath());
+            boolean authorized = "Bearer test-owner-only".equals(ex.getRequestHeaders().getFirst("Authorization"));
+            reply(ex, authorized ? 200 : 401, Map.of("data", List.of(Map.of("id", "model-b"))));
+        });
+        String endpoints = "/ai/endpoints";
+        String body = WorkspaceJson.write(Map.of("name", "Fixture", "modelName", "model-a",
+                "baseUrl", "http://127.0.0.1:" + upstream.getAddress().getPort() + "/fixture/v1/",
+                "apiKey", "test-owner-only"));
+        assertEquals("SSRF_BLOCKED", request("alice", "POST", endpoints, body, 400).path("code").asText());
+        OutboundUrlGuard.configureAllowlist(Set.of("127.0.0.1"));
+        try {
+            var created = request("alice", "POST", endpoints, body, 201);
+            assertEquals("alice", created.path("owner").asText());
+            assertTrue(created.path("hasApiKey").asBoolean());
+            assertEquals("test...only", created.path("apiKeyHint").asText());
+            assertFalse(created.toString().contains("test-owner-only"));
+            String path = endpoints + "/" + created.get("id").asText();
+            String update = WorkspaceJson.write(Map.of("modelName", "model-b", "rateLimitRpm", 42));
+            request("viewer", "PUT", path, update, 403);
+            request("other", "POST", path + "/probe", "{}", 404);
+            assertTrue(calls.isEmpty());
+
+            var updated = request("alice", "PUT", path, update, 200);
+            assertEquals("model-b", updated.path("modelName").asText());
+            assertEquals(42, updated.path("rateLimitRpm").asInt());
+            assertFalse(updated.toString().contains("test-owner-only"));
+            var probe = request("alice", "POST", path + "/probe", "{}", 200);
+            assertEquals("HEALTHY", probe.path("status").asText());
+            assertEquals(200, probe.path("httpStatus").asInt());
+            var listed = request("alice", "GET", endpoints, null, 200).at("/endpoints/0");
+            assertEquals(created.get("id"), listed.get("id"));
+            assertEquals("HEALTHY", listed.path("lastProbeStatus").asText());
+            assertTrue(listed.hasNonNull("lastProbeAt"));
+            assertFalse(listed.toString().contains("test-owner-only"));
+
+            request("viewer", "DELETE", path, null, 403);
+            request("alice", "DELETE", path, null, 204);
+            assertTrue(request("alice", "GET", endpoints, null, 200).path("endpoints").isEmpty());
+            request("alice", "POST", path + "/probe", "{}", 404);
+            assertEquals(List.of("GET /fixture/v1/models"), calls);
+        }
+        finally {
+            OutboundUrlGuard.configureAllowlist(Set.of());
+        }
     }
 
     @Test

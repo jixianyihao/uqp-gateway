@@ -1,7 +1,6 @@
 package io.uqp.workspace.domain.hub;
 
 import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import io.uqp.workspace.ConsoleInternalClient;
 import io.uqp.workspace.WorkspaceJson;
@@ -13,8 +12,6 @@ import io.uqp.workspace.domain.engineering.EngineeringStore;
 import io.uqp.workspace.domain.ml.MlStore;
 import io.uqp.workspace.gateway.TrinoStatementBridge;
 import io.uqp.workspace.store.WorkspaceStore;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
 
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
@@ -31,8 +28,6 @@ import static io.uqp.workspace.support.StoreSupport.str;
  */
 public final class HubService
 {
-    private static final Logger log = LoggerFactory.getLogger(HubService.class);
-
     private final HubStore hubStore;
     private final WorkspaceStore workspaceStore;
     private final AnalyticsStore analyticsStore;
@@ -69,29 +64,11 @@ public final class HubService
     {
         Map<String, Object> listing = hubStore.getMarketplaceListing(user.tenant(), listingId);
         String kind = str(listing.get("assetKind")).toUpperCase(Locale.ROOT);
-        String wantedEngine = nonBlank(str(listing.get("engine")), "TRINO").toUpperCase(Locale.ROOT);
-        JsonNode payload = WorkspaceJson.MAPPER.valueToTree(listing.get("payload"));
-
-        String cid = "";
-        String engine = wantedEngine;
-        String catalog = "";
-        try {
-            String ssoToken = auth.requireUserSsoToken(user);
-            List<Map<String, Object>> catalogs = bridge.listCatalogs(
-                    user.tenant(), user.account(), ssoToken, clientIp, user.identity().dedicatedEndpoint());
-            Map<String, Object> matched = catalogs.stream()
-                    .filter(c -> wantedEngine.equalsIgnoreCase(str(c.get("engine"))))
-                    .findFirst()
-                    .orElse(catalogs.isEmpty() ? null : catalogs.getFirst());
-            if (matched != null) {
-                cid = str(matched.get("cid"));
-                engine = nonBlank(str(matched.get("engine")), wantedEngine);
-                catalog = str(matched.get("catalog"));
-            }
-        }
-        catch (RuntimeException e) {
-            log.debug("Marketplace install auto-catalog lookup skipped: {}", e.getMessage());
-        }
+        JsonNode payload = (JsonNode) listing.get("payload");
+        String engine = MarketplaceTarget.validate(str(listing.get("engine")), payload);
+        var directory = MarketplaceTarget.directory(bridge.listCatalogs(
+                user.tenant(), user.account(), auth.requireUserSsoToken(user), clientIp, user.identity().dedicatedEndpoint()));
+        MarketplaceTarget target = MarketplaceTarget.resolve(directory, payload, null);
 
         String installedId;
         Object installedAsset;
@@ -103,17 +80,7 @@ public final class HubService
                 dashBody.put("domain", str(listing.get("category")));
                 dashBody.put("certified", true);
                 dashBody.put("published", true);
-                ArrayNode widgetsOut = dashBody.putArray("widgets");
-                JsonNode rawWidgets = payload.get("widgets");
-                if (rawWidgets != null && rawWidgets.isArray()) {
-                    for (JsonNode w : rawWidgets) {
-                        ObjectNode wc = w.deepCopy();
-                        if (wc.path("cid").asText("").isEmpty()) wc.put("cid", cid);
-                        if (wc.path("engine").asText("").isEmpty()) wc.put("engine", engine);
-                        if (wc.path("catalog").asText("").isEmpty()) wc.put("catalog", catalog);
-                        widgetsOut.add(wc);
-                    }
-                }
+                target.bindParts(directory, payload.path("widgets"), dashBody.putArray("widgets"));
                 Map<String, Object> created = analyticsStore.createDashboard(user.tenant(), user.account(), dashBody);
                 installedId = str(created.get("id"));
                 installedAsset = created;
@@ -122,21 +89,11 @@ public final class HubService
                 ObjectNode nbBody = WorkspaceJson.MAPPER.createObjectNode();
                 nbBody.put("name", nonBlank(payload.path("notebookName").asText(""), str(listing.get("title"))));
                 nbBody.put("description", str(listing.get("summary")));
-                nbBody.put("defaultCid", cid);
+                nbBody.put("defaultCid", target.cid());
                 nbBody.put("defaultEngine", engine);
-                nbBody.put("defaultCatalog", catalog);
+                nbBody.put("defaultCatalog", target.catalog());
                 nbBody.put("defaultSchema", payload.path("defaultSchema").asText("tiny"));
-                ArrayNode cellsOut = nbBody.putArray("cells");
-                JsonNode rawCells = payload.get("cells");
-                if (rawCells != null && rawCells.isArray()) {
-                    for (JsonNode c : rawCells) {
-                        ObjectNode cc = c.deepCopy();
-                        if (cc.path("cid").asText("").isEmpty()) cc.put("cid", cid);
-                        if (cc.path("engine").asText("").isEmpty()) cc.put("engine", engine);
-                        if (cc.path("catalog").asText("").isEmpty()) cc.put("catalog", catalog);
-                        cellsOut.add(cc);
-                    }
-                }
+                target.bindParts(directory, payload.path("cells"), nbBody.putArray("cells"));
                 Map<String, Object> created = analyticsStore.createNotebook(user.tenant(), user.account(), nbBody);
                 installedId = str(created.get("id"));
                 installedAsset = created;
@@ -147,7 +104,7 @@ public final class HubService
                 String sch = payload.path("schema").asText("");
                 Map<String, Object> created = workspaceStore.createQuery(
                         user.tenant(), user.account(), qName, str(listing.get("summary")), sql,
-                        null, cid, catalog, sch, engine, List.of("集市安装", str(listing.get("category"))));
+                        null, target.cid(), target.catalog(), sch, engine, List.of("集市安装", str(listing.get("category"))));
                 installedId = str(created.get("id"));
                 installedAsset = created;
             }

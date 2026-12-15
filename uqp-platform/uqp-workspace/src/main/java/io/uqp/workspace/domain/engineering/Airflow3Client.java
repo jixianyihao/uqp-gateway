@@ -17,6 +17,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.Consumer;
 
 /** Airflow 3.4.1 public API v2. Only the configured service identity may access the scheduler. */
 public final class Airflow3Client
@@ -110,6 +111,12 @@ public final class Airflow3Client
 
     public Run triggerDagRun(String dagId, String bundleName, String sha256, String dagRunId, Map<String, Object> conf)
     {
+        return triggerDagRun(dagId, bundleName, sha256, dagRunId, conf, ignored -> {});
+    }
+
+    public Run triggerDagRun(String dagId, String bundleName, String sha256, String dagRunId, Map<String, Object> conf,
+            Consumer<String> beforePost)
+    {
         validateRunId(dagRunId);
         Dag dag = verifyDag(dagId, bundleName, sha256, true);
         Map<String, Object> body = new LinkedHashMap<>();
@@ -118,6 +125,8 @@ public final class Airflow3Client
         // Bind the version that carried the approved tag. Never retry against the latest bundle.
         body.put("bundle_version", dag.bundleVersion());
         body.put("conf", conf == null ? Map.of() : conf);
+        // The durable pin must survive a lost response, including a process restart during POST.
+        beforePost.accept(dag.bundleVersion());
         HttpResponse<String> response;
         try {
             response = send(dagId + "/dagRuns", WorkspaceJson.write(body));
@@ -171,11 +180,14 @@ public final class Airflow3Client
         return new WorkspaceApiException(502, "AIRFLOW_SUBMISSION_UNKNOWN", "调度提交结果待确认，将按原运行 ID 查询，请勿再次提交");
     }
 
-    public Run getDagRun(String dagId, String dagRunId)
+    public Run getDagRun(String dagId, String dagRunId, String bundleName, String version)
     {
         validateDagId(dagId);
         validateRunId(dagRunId);
-        return parseRun(send(dagId + "/dagRuns/" + dagRunId, null), dagId, dagRunId, null);
+        if (bundleName == null || bundleName.isBlank() || version == null || version.isBlank()) {
+            throw new WorkspaceApiException(409, "AIRFLOW_VERSION_UNVERIFIED", "无法核实运行时锁定的 Airflow bundle 版本");
+        }
+        return parseRun(send(dagId + "/dagRuns/" + dagRunId, null), dagId, dagRunId, new Dag(dagId, bundleName, version, false));
     }
 
     /** Airflow, not a caller-supplied run ID prefix, must attest the timetable and the deployed bundle. */
@@ -198,9 +210,6 @@ public final class Airflow3Client
                 || !(conf.isNull() || (conf.isObject() && conf.isEmpty()))
                 || !versions.isArray() || versions.isEmpty() || started == null || intervalEnd == null) {
             throw scheduledUnverified();
-        }
-        for (JsonNode item : versions) {
-            if (!version.equals(item.path("bundle_version").textValue())) throw scheduledUnverified();
         }
         return new ScheduledRun(run.state(), started, intervalEnd, timestamp(body.path("end_date")));
     }
@@ -350,14 +359,17 @@ public final class Airflow3Client
         }
         String version = bundleVersion(run);
         // Verify the server actually honored the requested pin. A mismatch never authorizes another POST.
-        if (expected != null) {
-            if (!expected.bundleVersion().equals(version)) {
-                throw new WorkspaceApiException(502, "AIRFLOW_RUN_VERSION_MISMATCH", "Airflow 返回的运行版本与提交前不符，请核查运行，避免重复提交");
-            }
-            for (JsonNode entry : run.path("dag_versions")) {
-                if (!dagId.equals(entry.path("dag_id").textValue()) || !expected.bundleName().equals(entry.path("bundle_name").textValue())) {
-                    throw new WorkspaceApiException(502, "AIRFLOW_RUN_VERSION_MISMATCH", "Airflow 返回的运行所属 DAG 或 bundle 不符，请核查运行，避免重复提交");
-                }
+        JsonNode versions = run.path("dag_versions");
+        if (!expected.bundleVersion().equals(version)
+                || (run.has("bundle_name") && !expected.bundleName().equals(run.path("bundle_name").textValue()))
+                || (!versions.isMissingNode() && !versions.isArray())) {
+            throw new WorkspaceApiException(502, "AIRFLOW_RUN_VERSION_MISMATCH", "Airflow 返回的运行版本与提交前不符，请核查运行，避免重复提交");
+        }
+        for (JsonNode entry : versions) {
+            if (!dagId.equals(entry.path("dag_id").textValue())
+                    || !expected.bundleName().equals(entry.path("bundle_name").textValue())
+                    || !expected.bundleVersion().equals(entry.path("bundle_version").textValue())) {
+                throw new WorkspaceApiException(502, "AIRFLOW_RUN_VERSION_MISMATCH", "Airflow 返回的运行所属 DAG 或 bundle 不符，请核查运行，避免重复提交");
             }
         }
         return new Run(dagId, dagRunId, run.path("state").textValue(), version);

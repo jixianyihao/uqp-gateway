@@ -141,6 +141,47 @@ class HostedRunSyncTest
 
     @Test
     @EnabledIfEnvironmentVariable(named = "UQP_WORKSPACE_TEST_PG_URL", matches = "jdbc:postgresql:.+")
+    void fullEditorSaveKeepsHostedApprovalUntilTheDefinitionChanges()
+    {
+        String schema = "hosted_save_" + UUID.randomUUID().toString().replace("-", "");
+        var data = dataSource();
+        var db = Jdbi.create(data);
+        db.useHandle(h -> h.execute("CREATE SCHEMA " + schema));
+        try {
+            data.setCurrentSchema(schema);
+            Flyway.configure().dataSource(data).schemas(schema).load().migrate();
+            seed(db, 300);
+            var store = new EngineeringStore(db);
+            var user = owner("ops");
+            var releases = EngineeringStore.hostedReleases(db, "ops", "report", "shared");
+            assertEquals(1, releases.size());
+            ObjectNode body = WorkspaceJson.MAPPER.valueToTree(store.requirePublishableJob(user, "job"));
+            body.put("expectedUpdatedAt", body.get("updatedAt").asText());
+            var unchanged = store.updateJob(user, "job", body);
+            assertEquals("approved", unchanged.get("approvedApprovalId"));
+            assertEquals(releases.getFirst().payloadSha256(), unchanged.get("approvedPayloadSha256"));
+
+            // Reserializing the same task with a different object key order must keep the signed draft intact.
+            body.put("expectedUpdatedAt", unchanged.get("updatedAt").toString()).put("description", "新说明");
+            body.putArray("tasks").addObject().put("businessDateOffsetDays", -1).put("sql", "SELECT DATE '${business_date}'");
+            var edited = store.updateJob(user, "job", body);
+            assertEquals("新说明", edited.get("description"));
+            assertEquals(releases, EngineeringStore.hostedReleases(db, "ops", "report", "shared"));
+
+            body.put("expectedUpdatedAt", edited.get("updatedAt").toString());
+            ((ObjectNode) body.at("/tasks/0")).put("sql", "SELECT DATE '${business_date}', 1");
+            var changed = store.updateJob(user, "job", body);
+            assertNull(changed.get("approvedApprovalId"));
+            assertNull(changed.get("approvedPayloadSha256"));
+            assertTrue(EngineeringStore.hostedReleases(db, "ops", "report", "shared").isEmpty());
+        }
+        finally {
+            db.useHandle(h -> h.execute("DROP SCHEMA IF EXISTS " + schema + " CASCADE"));
+        }
+    }
+
+    @Test
+    @EnabledIfEnvironmentVariable(named = "UQP_WORKSPACE_TEST_PG_URL", matches = "jdbc:postgresql:.+")
     void timeoutsAndUnavailableReadsOnlyReconcileTheOriginalManualRun() throws Exception
     {
         String schema = "hosted_manual_" + UUID.randomUUID().toString().replace("-", "");

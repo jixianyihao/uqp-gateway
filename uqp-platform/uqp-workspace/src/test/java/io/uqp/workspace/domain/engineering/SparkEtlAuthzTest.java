@@ -1,29 +1,37 @@
 package io.uqp.workspace.domain.engineering;
 
 import com.sun.net.httpserver.HttpServer;
+import io.grpc.Server;
 import io.grpc.inprocess.InProcessChannelBuilder;
 import io.grpc.inprocess.InProcessServerBuilder;
 import io.grpc.stub.StreamObserver;
 import io.uqp.authorization.TableAuthorizer.Access;
 import io.uqp.workspace.ConsoleInternalClient.IdentitySnapshot;
 import io.uqp.workspace.WorkspaceApiException;
+import io.uqp.workspace.WorkspaceApp;
 import io.uqp.workspace.WorkspaceConfig.SparkConnectConfig;
 import io.uqp.workspace.auth.WorkspaceAuth.AuthenticatedUser;
+import org.apache.commons.pool2.impl.GenericObjectPoolConfig;
 import org.apache.spark.connect.proto.ExecutePlanRequest;
 import org.apache.spark.connect.proto.ExecutePlanResponse;
 import org.apache.spark.connect.proto.SparkConnectServiceGrpc.SparkConnectServiceImplBase;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
 
+import java.io.IOException;
 import java.net.InetSocketAddress;
 import java.net.http.HttpClient;
 import java.nio.charset.StandardCharsets;
+import java.time.Instant;
 import java.util.List;
 import java.util.Map;
+import java.util.UUID;
 import java.util.concurrent.CopyOnWriteArrayList;
 
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class SparkEtlAuthzTest
 {
@@ -42,6 +50,7 @@ class SparkEtlAuthzTest
         String query = "SELECT * FROM default.spark_sales JOIN dim.region r ON 1=1";
         assertEquals(expected, analyze("INSERT INTO dwd.orders_daily " + query));
         assertEquals(expected, analyze("INSERT OVERWRITE TABLE `dwd`.`orders_daily` " + query));
+        assertEquals(List.of(TARGET), analyze("INSERT OVERWRITE TABLE dwd.orders_daily (id, label) VALUES (1, 'a'), (2, 'b')"));
         assertEquals(expected, analyze("CREATE TABLE dwd.orders_daily USING iceberg AS " + query));
         assertEquals(List.of(TARGET, new Access("spark", "dwd", "orders_daily", false)),
                 analyze("INSERT INTO dwd.orders_daily SELECT * FROM dwd.orders_daily"));
@@ -191,14 +200,46 @@ class SparkEtlAuthzTest
         }
     }
 
-    private static void verifySparkDispatch(String authzUrl)
-            throws Exception
+    @Test
+    @EnabledIfEnvironmentVariable(named = "UQP_WORKSPACE_TEST_REDIS_URI", matches = "redis.+")
+    void shortQueryCannotExpireAnotherSparkSlotEarly()
+            throws IOException
     {
-        var admin = new AuthenticatedUser(null, new IdentitySnapshot("alice", List.of(), "t1", "t1", "",
-                1, 1, "", false, "", true, List.of("t1"), List.of(), null, 60, ""));
-        var plans = new CopyOnWriteArrayList<ExecutePlanRequest>();
+        String tenant = "spark-test-" + UUID.randomUUID();
+        String key = "ws:spark:slots:z:" + tenant;
+        var user = new AuthenticatedUser(null, new IdentitySnapshot("alice", List.of(), tenant, tenant, "",
+                1, 2, "", false, "", false, List.of(), List.of(), null, 60, ""));
         String name = InProcessServerBuilder.generateName();
-        var server = InProcessServerBuilder.forName(name).directExecutor().addService(new SparkConnectServiceImplBase()
+        var server = startSparkServer(name, new CopyOnWriteArrayList<>());
+        try (var redis = WorkspaceApp.openRedis(System.getenv("UQP_WORKSPACE_TEST_REDIS_URI"), new GenericObjectPoolConfig<>(), 2000);
+                var client = new SparkEtlClient(InProcessChannelBuilder.forName(name).directExecutor().build(),
+                        SparkConnectConfig.DISABLED, "", redis, HttpClient.newHttpClient())) {
+            try {
+                long now = Instant.now().getEpochSecond();
+                redis.zadd(key, now + 70, "other");
+                redis.expire(key, 130);
+                client.executeSql(user, "SELECT 1", "default", true, 10, 3600);
+                assertTrue(redis.ttl(key) > 3600, "A longer query must extend the shared key lifetime");
+
+                redis.zadd(key, now + 3660, "other");
+                client.executeSql(user, "SELECT 1", "default", true, 10, 10);
+                assertEquals(1L, redis.zcard(key));
+                assertEquals((double) (now + 3660), redis.zscore(key, "other"));
+                assertTrue(redis.ttl(key) > 3600, "A short query must preserve the active long query's slot");
+            }
+            finally {
+                redis.del(key);
+            }
+        }
+        finally {
+            server.shutdownNow();
+        }
+    }
+
+    private static Server startSparkServer(String name, List<ExecutePlanRequest> plans)
+            throws IOException
+    {
+        return InProcessServerBuilder.forName(name).directExecutor().addService(new SparkConnectServiceImplBase()
         {
             @Override
             public void executePlan(ExecutePlanRequest request, StreamObserver<ExecutePlanResponse> observer)
@@ -207,6 +248,16 @@ class SparkEtlAuthzTest
                 observer.onCompleted();
             }
         }).build().start();
+    }
+
+    private static void verifySparkDispatch(String authzUrl)
+            throws Exception
+    {
+        var admin = new AuthenticatedUser(null, new IdentitySnapshot("alice", List.of(), "t1", "t1", "",
+                1, 1, "", false, "", true, List.of("t1"), List.of(), null, 60, ""));
+        var plans = new CopyOnWriteArrayList<ExecutePlanRequest>();
+        String name = InProcessServerBuilder.generateName();
+        var server = startSparkServer(name, plans);
         try (var client = new SparkEtlClient(InProcessChannelBuilder.forName(name).directExecutor().build(),
                 SparkConnectConfig.DISABLED, authzUrl, null, HttpClient.newHttpClient())) {
             assertEquals("TABLE_DENIED", assertThrows(WorkspaceApiException.class, () -> client.executeSql(admin,

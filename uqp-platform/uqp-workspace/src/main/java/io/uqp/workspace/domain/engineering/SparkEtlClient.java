@@ -99,7 +99,10 @@ public final class SparkEtlClient
               return current
             end
             redis.call('ZADD', key, expiresAt, execId)
-            redis.call('EXPIRE', key, keyTtl)
+            -- All active queries for this tenant share the key. A shorter deadline must not evict longer leases.
+            if redis.call('TTL', key) < keyTtl then
+              redis.call('EXPIRE', key, keyTtl)
+            end
             return -1
             """;
 

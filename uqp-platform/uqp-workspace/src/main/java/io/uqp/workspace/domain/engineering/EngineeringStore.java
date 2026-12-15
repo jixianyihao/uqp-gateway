@@ -266,8 +266,23 @@ public final class EngineeringStore
                                 AND id=:id AND status='EXECUTED')
                             """).bind("t", tenant).bind("j", id).bind("id", existing.get("approved_approval_id"))
                     .mapTo(Boolean.class).one();
-            boolean invalidateApproval = !publishedGit && (body.has("tasks") || body.has("scheduleCron")
-                    || body.has("timezone") || body.has("maxRetries") || body.has("timeoutSec") || body.has("servicePrincipalId"));
+            // The editor sends the entire definition even when only the description changed.
+            String cron = body.has("scheduleCron") ? jobCron(body) : null;
+            String timezone = body.has("timezone") ? body.path("timezone").asText("Asia/Shanghai") : null;
+            Integer retries = body.has("maxRetries") ? clamp(body.path("maxRetries").asInt(0), 0, 5) : null;
+            Integer timeout = body.has("timeoutSec") ? clamp(body.path("timeoutSec").asInt(300), 10, 3600) : null;
+            String principal = publishedGit ? null : blankToNull(body.path("servicePrincipalId").asText(""));
+            String tasks = body.has("tasks") ? jobTasks(body.get("tasks")) : null;
+            // Keep the original JSON key order used by historical definition hashes.
+            if (tasks != null && body.get("tasks").equals(parseJsonOr(existing.get("tasks_json"), null))) {
+                tasks = null;
+            }
+            boolean invalidateApproval = !publishedGit && (tasks != null
+                    || (cron != null && !cron.equals(existing.get("schedule_cron")))
+                    || (timezone != null && !timezone.equals(existing.get("timezone")))
+                    || (retries != null && !retries.equals(existing.get("max_retries")))
+                    || (timeout != null && !timeout.equals(existing.get("timeout_sec")))
+                    || (principal != null && !principal.equals(existing.get("service_principal_id"))));
             h.createUpdate("""
                             UPDATE ws_job SET
                               name = COALESCE(:name, name),
@@ -288,15 +303,15 @@ public final class EngineeringStore
                             """)
                     .bind("name", body.has("name") ? requireName(body.path("name").asText(""), "作业名称") : null)
                     .bind("desc", body.has("description") ? body.path("description").asText("") : null)
-                    .bind("cron", body.has("scheduleCron") ? jobCron(body) : null)
-                    .bind("tz", body.has("timezone") ? body.path("timezone").asText("Asia/Shanghai") : null)
+                    .bind("cron", cron)
+                    .bind("tz", timezone)
                     .bind("en", body.has("enabled") ? body.path("enabled").asBoolean() : null)
                     .bind("fav", body.has("favorite") ? body.path("favorite").asBoolean() : null)
-                    .bind("ret", body.has("maxRetries") ? clamp(body.path("maxRetries").asInt(0), 0, 5) : null)
-                    .bind("to", body.has("timeoutSec") ? clamp(body.path("timeoutSec").asInt(300), 10, 3600) : null)
+                    .bind("ret", retries)
+                    .bind("to", timeout)
                     .bind("tags", body.has("tags") ? toJsonArray(body.get("tags")) : null)
-                    .bind("tasks", body.has("tasks") ? jobTasks(body.get("tasks")) : null)
-                    .bind("spId", !publishedGit && body.has("servicePrincipalId") ? blankToNull(body.path("servicePrincipalId").asText("")) : null)
+                    .bind("tasks", tasks)
+                    .bind("spId", principal)
                     .bind("inv", invalidateApproval)
                     .bind("id", id).bind("t", tenant).execute();
             return jobRow(JobAccess.requireJob(h, user, id, Action.EDIT));
@@ -473,7 +488,7 @@ public final class EngineeringStore
 
     record TimelineBinding(String dagId, String dagRunId, Instant origin, Set<String> taskKeys,
             Map<String, List<String>> dependencies, String jobId, String approvalId, String payloadSha256,
-            String clientId, String businessDate, boolean repairEnabled) {}
+            String clientId, String businessDate, boolean repairEnabled, String bundle, String bundleVersion) {}
 
     /** Null means no verified per-task timeline. Inaccessible runs still raise the normal 404. */
     TimelineBinding timelineBinding(AuthenticatedUser user, String runId)
@@ -544,7 +559,11 @@ public final class EngineeringStore
                 || !snapshot.path("repositoryId").isTextual() || snapshot.path("repositoryId").textValue().isBlank()
                 || !dag.equals(snapshot.path("dagId").textValue())
                 || !dag.equals(task.path("airflowDagId").textValue())) return null;
-        if (repair && !currentRelease(h, user.tenant(), job, approval, sha, snapshot)) return null;
+        String bundle = snapshot.path("bundle").asText("");
+        String version = task.path("bundleVersion").asText("");
+        if (repair && (!snapshot.path("bundle").isTextual() || bundle.isBlank()
+                || !task.path("bundleVersion").isTextual() || version.isBlank()
+                || !currentRelease(h, user.tenant(), job, approval, sha, snapshot))) return null;
         try {
             JobGraph graph = JobGraph.parse(snapshot.get("tasks"));
             if (!graph.explicit()) return null;
@@ -574,7 +593,7 @@ public final class EngineeringStore
             }
             return new TimelineBinding(dag, dagRun, origin, Collections.unmodifiableSet(keys),
                     Collections.unmodifiableMap(dependencies), job, approval, sha,
-                    snapshot.path("servicePrincipalClientId").asText(""), date == null ? "" : date.toString(), enabled);
+                    snapshot.path("servicePrincipalClientId").asText(""), date == null ? "" : date.toString(), enabled, bundle, version);
         }
         catch (WorkspaceApiException malformed) {
             return null;

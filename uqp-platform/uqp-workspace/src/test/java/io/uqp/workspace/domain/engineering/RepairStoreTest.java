@@ -105,6 +105,7 @@ class RepairStoreTest
                  {"taskKey":"other","dependsOn":[],"businessDateOffsetDays":-1,"sql":"SELECT 3"}]
                 """));
         task.put("scheduler", "AIRFLOW3").put("airflowRunId", "uqp_" + SOURCE).put("airflowDagId", DAG)
+                .put("bundleVersion", "commit-a")
                 .put("approvalId", "approval").put("airflowState", "failed").put("status", "FAILED").put("businessDate", DAY);
         bindRelease();
     }
@@ -240,6 +241,23 @@ class RepairStoreTest
         assertEquals("FAILED", jobs.getJobRun(runner, id).get("status"));
         assertEquals("job", jobs.timelineBinding(runner, id).jobId());
         rejected("JOB_REPAIR_UNAVAILABLE", () -> jobs.repairBinding(runner, id));
+    }
+
+    @Test
+    void repairRequiresTheOriginalVersionAndRechecksItBeforeEnqueue()
+    {
+        var binding = jobs.repairBinding(runner, SOURCE);
+        assertEquals("bundle", binding.bundle());
+        assertEquals("commit-a", binding.bundleVersion());
+        task.remove("bundleVersion");
+        bindRelease();
+        assertEquals("job", jobs.timelineBinding(runner, SOURCE).jobId());
+        rejected("JOB_REPAIR_UNAVAILABLE", () -> jobs.repairBinding(runner, SOURCE));
+        task.put("bundleVersion", "commit-b");
+        bindRelease();
+        rejected("JOB_REPAIR_UNAVAILABLE", () -> enqueue(binding, request));
+        assertTrue(db.withHandle(h -> h.createQuery("SELECT id FROM ws_job_run WHERE trigger_type='REPAIR'")
+                .mapTo(String.class).list()).isEmpty());
     }
 
     @Test

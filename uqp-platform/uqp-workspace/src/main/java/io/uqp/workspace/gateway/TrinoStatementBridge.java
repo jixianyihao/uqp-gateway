@@ -1,6 +1,9 @@
 package io.uqp.workspace.gateway;
 
+import com.fasterxml.jackson.core.JsonProcessingException;
+import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectReader;
 import com.github.benmanes.caffeine.cache.Cache;
 import com.github.benmanes.caffeine.cache.Caffeine;
 import io.uqp.workspace.WorkspaceApiException;
@@ -69,6 +72,10 @@ public final class TrinoStatementBridge
     private static final String EXEC_CANCEL_FLAG_PREFIX = "ws:exec:cancelled:";
     private static final String EXEC_CANCEL_CHANNEL = "ws:exec:cancel";
     private static final String RESULT_CACHE_PREFIX = "ws:rcache:";
+    private static final ObjectReader STATEMENT_PAGE = WorkspaceJson.MAPPER.readerFor(JsonNode.class)
+            .with(DeserializationFeature.FAIL_ON_READING_DUP_TREE_KEY)
+            .with(DeserializationFeature.FAIL_ON_TRAILING_TOKENS);
+    private static final String INVALID_TRINO_PAGE = "INVALID_TRINO_PAGE";
 
     public record ColumnInfo(String name, String type) {}
 
@@ -878,6 +885,51 @@ public final class TrinoStatementBridge
 
     private record ProbeResult(List<ColumnInfo> columns, List<List<Object>> rows) {}
 
+    // Queued, empty and update responses can all omit data. Only a valid page can end pagination.
+    private static JsonNode statementPage(String body, String expectedId, int columnCount)
+    {
+        if (body == null || body.isBlank()) {
+            throw invalidTrinoPage();
+        }
+        JsonNode page;
+        try {
+            page = STATEMENT_PAGE.readValue(body);
+        }
+        catch (JsonProcessingException malformed) {
+            // Jackson diagnostics can contain query results. Never propagate the body.
+            throw invalidTrinoPage();
+        }
+        if (page == null || !page.isObject() || !page.path("id").isTextual() || page.get("id").textValue().isBlank() ||
+                (expectedId != null && !expectedId.equals(page.get("id").textValue())) ||
+                (page.hasNonNull("nextUri") && (!page.get("nextUri").isTextual() || page.get("nextUri").textValue().isBlank())) ||
+                (page.hasNonNull("columns") && !page.get("columns").isArray()) ||
+                (page.hasNonNull("data") && !page.get("data").isArray())) {
+            throw invalidTrinoPage();
+        }
+        if (page.hasNonNull("columns")) {
+            if (columnCount > 0 && page.get("columns").size() != columnCount) {
+                throw invalidTrinoPage();
+            }
+            for (JsonNode column : page.get("columns")) {
+                if (!column.path("name").isTextual() || !column.path("type").isTextual()) {
+                    throw invalidTrinoPage();
+                }
+            }
+            columnCount = page.get("columns").size();
+        }
+        for (JsonNode row : page.path("data")) {
+            if (!row.isArray() || row.size() != columnCount) {
+                throw invalidTrinoPage();
+            }
+        }
+        return page;
+    }
+
+    private static WorkspaceApiException invalidTrinoPage()
+    {
+        return new WorkspaceApiException(502, INVALID_TRINO_PAGE, "分析网关返回的 Trino 结果页无效，无法确认查询结果完整。");
+    }
+
     private List<List<Object>> runMetadataProbe(
             String bearerToken,
             String clientIp,
@@ -911,8 +963,9 @@ public final class TrinoStatementBridge
         List<List<Object>> rows = new ArrayList<>();
         String nextUri = null;
         try {
-            JsonNode page = WorkspaceJson.tryParse(resp.body());
-            while (page != null) {
+            JsonNode page = statementPage(resp.body(), null, 0);
+            String queryId = page.get("id").textValue();
+            while (true) {
                 if (page.hasNonNull("error")) {
                     throw translateTrinoPageError(page.get("error"));
                 }
@@ -938,7 +991,7 @@ public final class TrinoStatementBridge
                 if (nextResp.statusCode() != 200) {
                     throw translateGatewayHttpError(nextResp);
                 }
-                page = WorkspaceJson.tryParse(nextResp.body());
+                page = statementPage(nextResp.body(), queryId, cols.size());
             }
             return new ProbeResult(cols, rows);
         }
@@ -963,13 +1016,11 @@ public final class TrinoStatementBridge
                 failSession(session, extractHttpError(first));
                 return;
             }
-            JsonNode page = WorkspaceJson.tryParse(first.body());
-            while (page != null) {
+            JsonNode page = statementPage(first.body(), null, 0);
+            session.gatewayQueryId = page.get("id").textValue();
+            while (true) {
                 nextUri = page.hasNonNull("nextUri") ? page.get("nextUri").asText() : null;
                 session.activeNextUri = nextUri;
-                if (page.hasNonNull("id") && session.gatewayQueryId == null) {
-                    session.gatewayQueryId = page.get("id").asText();
-                }
                 if (isCancelledOrRemoteCancelled(session)) {
                     sendCancelDelete(nextUri, session.bearerToken, session.clientIp);
                     return;
@@ -1028,7 +1079,7 @@ public final class TrinoStatementBridge
                     failSession(session, extractHttpError(nextResp));
                     return;
                 }
-                page = WorkspaceJson.tryParse(nextResp.body());
+                page = statementPage(nextResp.body(), session.gatewayQueryId, session.columns.size());
             }
             byte[] spillBytes = spillBuffer.toByteArray();
             if (session.totalRows > 0 && spillBytes.length > 0) {
@@ -1054,6 +1105,11 @@ public final class TrinoStatementBridge
                 sendCancelDelete(nextUri, session.bearerToken, session.clientIp);
             }
             if (!session.cancelled.get()) {
+                if (e instanceof WorkspaceApiException invalid && INVALID_TRINO_PAGE.equals(invalid.code())) {
+                    failSession(session, new ExecutionError(invalid.code(), invalid.getMessage(),
+                            0, 0, null, null, null, List.of(), invalid.status()));
+                    return;
+                }
                 log.warn("Execution {} failed: {}", session.id, e.toString());
                 failSession(session, new ExecutionError(
                         "GATEWAY_IO_ERROR",
@@ -1091,10 +1147,16 @@ public final class TrinoStatementBridge
             if (session.cancelled.get() || "CANCELLED".equals(session.status)) {
                 return;
             }
-            session.status = "FAILED";
+            if (INVALID_TRINO_PAGE.equals(err.code())) {
+                session.previewRows.clear();
+                session.columns = List.of();
+                session.totalRows = 0;
+                session.truncated = false;
+            }
             session.finishedAt = Instant.now();
             session.error = err;
             session.activeNextUri = null;
+            session.status = "FAILED";
         }
         syncSessionToRedis(session);
         persistFinish(session);
