@@ -66,7 +66,7 @@ function checkDuration(
   return null;
 }
 
-/* ---------------- Spark Engine 表格与弹窗 ---------------- */
+/* ---------------- Spark 引擎 表格与弹窗 ---------------- */
 
 const PoolLimitText: React.FC<{ value: unknown }> = ({ value }) =>
   Number(value) > 0 ? <>{`${fmtNum(value)} 个`}</> : <span className="muted">不限</span>;
@@ -75,14 +75,14 @@ const PoolsTable: React.FC<{ list: any[]; reload: () => void }> = ({ list, reloa
   const open = (p: any) => openPoolDialog(p, reload);
   return (
     <DataTable
-      caption="Spark Engine"
+      caption="Spark 引擎"
       rows={list}
       rowKey={(p) => String(p.name)}
-      empty={<EmptyContent message="尚未登记 Spark Engine。" />}
+      empty={<EmptyContent message="尚未登记 Spark 引擎。" />}
       columns={[
         {
-          label: 'Spark Engine',
-          render: (p) => <NameCell name={p.name} onOpen={() => open(p)} ariaLabel={`编辑 Spark Engine ${p.name}`} />,
+          label: 'Spark 引擎',
+          render: (p) => <NameCell name={p.name} onOpen={() => open(p)} ariaLabel={`编辑 Spark 引擎 ${p.name}`} />,
         },
         {
           label: '登记并发上限',
@@ -93,12 +93,12 @@ const PoolsTable: React.FC<{ list: any[]; reload: () => void }> = ({ list, reloa
       ]}
       actions={(p) => (
         <RowActions>
-          <Btn kind="text" ariaLabel={`编辑 Spark Engine ${p.name}`} onClick={() => open(p)}>
+          <Btn kind="text" ariaLabel={`编辑 Spark 引擎 ${p.name}`} onClick={() => open(p)}>
             编辑
           </Btn>
           <MoreMenu
             items={[{ label: '删除', danger: true, onClick: () => void removePool(p, reload) }]}
-            ariaLabel={`Spark Engine ${p.name} 的更多操作`}
+            ariaLabel={`Spark 引擎 ${p.name} 的更多操作`}
           />
         </RowActions>
       )}
@@ -206,14 +206,14 @@ const PoolDialogForm: React.FC<{ sheet: SheetContext; pool: any | null; reload: 
 
 export function openPoolDialog(pool: any | null, reload: () => void): void {
   openModal({
-    title: pool ? `编辑 Spark Engine ${pool.name}` : '新建 Spark Engine',
+    title: pool ? `编辑 Spark 引擎 ${pool.name}` : '新建 Spark 引擎',
     render: (sheet) => <PoolDialogForm sheet={sheet} pool={pool} reload={reload} />,
   });
 }
 
 async function removePool(p: any, reload: () => void): Promise<void> {
   const ok = await confirmAction({
-    title: `删除 Spark Engine ${p.name}？`,
+    title: `删除 Spark 引擎 ${p.name}？`,
     message: '删除后不能恢复。',
     confirmText: '删除',
   });
@@ -223,7 +223,7 @@ async function removePool(p: any, reload: () => void): Promise<void> {
     toast('已删除 Spark 资源池登记');
     reload();
   } catch (e) {
-    reportError(e, { IN_USE: '该 Spark Engine 仍被引用，请先解除关联后再删除。' });
+    reportError(e, { IN_USE: '该 Spark 引擎 仍被引用，请先解除关联后再删除。' });
   }
 }
 
@@ -350,7 +350,7 @@ const CeilingDialogForm: React.FC<{ sheet: SheetContext; ceiling: any; reload: (
         const next: Record<string, string | null> = {};
         const tErr = checkDuration(trinoDur, { min: 1, required: true });
         if (tErr) next.trinoMaxRunTimeSec = tErr;
-        const sErr = checkDuration(sparkDur, { min: 1, required: true });
+        const sErr = checkDuration(sparkDur, { min: 1, required: false });
         if (sErr) next.sparkMaxRunTimeSec = sErr;
         setErrors(next);
         return { fieldErrors: next };
@@ -363,7 +363,7 @@ const CeilingDialogForm: React.FC<{ sheet: SheetContext; ceiling: any; reload: (
       onSubmit={async () => {
         await api.put('/api/v1/query-ceiling', {
           trinoMaxRunTimeSec: readDurationSeconds(trinoDur),
-          sparkMaxRunTimeSec: readDurationSeconds(sparkDur),
+          sparkMaxRunTimeSec: readDurationSeconds(sparkDur) ?? ceiling.sparkMaxRunTimeSec,
         });
         reload();
       }}
@@ -388,9 +388,8 @@ const CeilingDialogForm: React.FC<{ sheet: SheetContext; ceiling: any; reload: (
       </Field>
       <Field
         name="sparkMaxRunTimeSec"
-        label="Spark 登记时限（实际时限由执行端控制）"
+        label="Spark 登记时限（可选，实际时限由执行端控制）"
         htmlFor={sparkId}
-        required
         error={errors.sparkMaxRunTimeSec}
       >
         <DurationInput
@@ -694,7 +693,7 @@ export function SparkPoolsPanel(props: { onChanged?: () => void }): React.ReactE
   return (
     <div className="pool-overview-stack">
       <Card
-        title="Spark Engine 与连通探测"
+        title="Spark 引擎 与连通探测"
         flush
         actions={
           <>
@@ -702,16 +701,16 @@ export function SparkPoolsPanel(props: { onChanged?: () => void }): React.ReactE
               连通探测
             </Btn>
             <Btn kind="primary" onClick={() => openPoolDialog(null, () => void reload(true))}>
-              新建 Spark Engine
+              新建 Spark 引擎
             </Btn>
           </>
         }
       >
         <p className="tab-intro">资源池登记和地址探测不会切换 Workspace 的 Spark Connect 连接。{SPARK_CONNECT_LIMIT}</p>
         {err ? (
-          <ErrorBlock err={err} retry={() => void reload(false)} what="Spark Engine" />
+          <ErrorBlock err={err} retry={() => void reload(false)} what="Spark 引擎" />
         ) : pools === null ? (
-          <LoadingBlock text="正在读取 Spark Engine…" />
+          <LoadingBlock text="正在读取 Spark 引擎…" />
         ) : (
           <PoolsTable list={pools} reload={() => void reload(true)} />
         )}

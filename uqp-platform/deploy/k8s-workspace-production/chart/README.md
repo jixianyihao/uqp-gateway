@@ -31,7 +31,7 @@ gitRelease:
 
 ## 企业执行器接口
 
-1. 同步器使用 HTTPS 调用 `POST /ws/api/v1/internal/etl/hosted/releases`，以 `Authorization: Bearer <令牌>` 认证。JSON 请求体仅包含 `tenant` 和 `servicePrincipalClientId`。返回的 `releases` 数组含当前已审批的任务快照和调度参数，涉及真实 SQL，须限制读权限并禁止将响应写入日志。
+1. 同步器使用 HTTPS 调用 `POST /ws/api/v1/internal/etl/hosted/releases`，以 `Authorization: Bearer <令牌>` 认证。注意本 Chart 默认 `tls.enabled=false`（集群内 Pod 监听 HTTP `8080`、由对外 Ingress 终结 TLS），因此同步器应指向 Workspace 的 HTTPS Ingress 地址；若同步器需在集群内直连 Service，请开启 `tls.enabled=true`（自动切换 Service/Ingress 端口为 `8443`）。JSON 请求体仅包含 `tenant` 和 `servicePrincipalClientId`。返回的 `releases` 数组含当前已审批的任务快照和调度参数，涉及真实 SQL，须限制读权限并禁止将响应写入日志。
 2. 执行器按租户、作业、审批 ID 和载荷摘要绑定版本。手工触发使用 `defaultDagId`，核对运行 ID、服务主体和审批信息，从已校验快照读取任务。缺少匹配版本、快照过期或主体失效时停止执行。发布后使用租户服务主体，无需重新校验开发者个人表权限。
 3. 仅对 `enabled=true` 且 `scheduleCron` 非空的发布生成周期 DAG，按发布时区、任务依赖、重试及超时运行。DAG ID 为 `uqp_` 加 `tenant/jobId/approvalId/payloadSha256` 字符串的 SHA-256 小写十六进制前 32 位。版本失效或计划停用后停止旧 DAG 的后续执行。
 4. Airflow 自己触发周期运行，Workspace 只通过 Airflow API 核对运行记录。验收时检查运行类型为 `scheduled`、触发者为 `timetable`、运行 ID 以 `scheduled__` 开头且 `conf` 为空，再核对 Workspace 中的时间、状态和授权日志。不要通过人工运行入口伪造周期记录。

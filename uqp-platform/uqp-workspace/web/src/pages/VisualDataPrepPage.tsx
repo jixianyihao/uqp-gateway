@@ -51,7 +51,7 @@ function CreatePrepModal({ onClose, onCreated }: {
   const [creating, setCreating] = useState(false);
   const source = sources.find((ds) => sourceKey(ds) === form.sourceKey);
   const body = prepFlowBody(form, sources);
-  const path = [source?.catalog, form.schema.trim() || 'ods', form.table.trim() || 'device_activation'].filter(Boolean).join('.');
+  const path = [source?.catalog, form.schema.trim() || 'sales', form.table.trim() || 'orders'].filter(Boolean).join('.');
   const create = async () => {
     if (!body || creating) return;
     setCreating(true);
@@ -81,7 +81,7 @@ function CreatePrepModal({ onClose, onCreated }: {
     >
       <div className="db-form-stack">
         <Field label="流程名称" required>
-          <Input aria-label="流程名称" disabled={creating} value={form.name} placeholder="终端每日激活量"
+          <Input aria-label="流程名称" disabled={creating} value={form.name} placeholder="每日订单清洗流程"
             onChange={(e) => setForm({ ...form, name: e.target.value })} />
         </Field>
         <Field label="描述">
@@ -106,7 +106,7 @@ function CreatePrepModal({ onClose, onCreated }: {
               onChange={(e) => setForm({ ...form, schema: e.target.value })} />
           </Field>
           <Field label="源表名" required error={form.table.includes('.') && '请单独填写表名'}>
-            <Input aria-label="源表名" disabled={creating || !source} value={form.table} placeholder="device_activation"
+            <Input aria-label="源表名" disabled={creating || !source} value={form.table} placeholder="orders"
               onChange={(e) => setForm({ ...form, table: e.target.value })} />
           </Field>
         </div>

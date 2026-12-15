@@ -230,7 +230,7 @@ export const PrepWorkbench: React.FC<PrepWorkbenchProps> = ({ initialFlow, onBac
                         aria-label="源 Schema"
                         disabled={!editable || !connected}
                         value={editing.sourceSchema}
-                        placeholder="terminal_ops"
+                        placeholder="sales"
                         onChange={(e) => update({ sourceSchema: e.target.value, sourceTable: '' })}
                       />
                     )}
@@ -254,7 +254,7 @@ export const PrepWorkbench: React.FC<PrepWorkbenchProps> = ({ initialFlow, onBac
                         aria-label="源表"
                         disabled={!editable || !connected || !editing.sourceSchema}
                         value={editing.sourceTable}
-                        placeholder="fold_fingerprint"
+                        placeholder="orders"
                         onChange={(e) => update({ sourceTable: e.target.value })}
                       />
                     )}

@@ -1,5 +1,5 @@
 // 资源组：列表、Google Cloud Console 风格分引擎编辑面板、只读生效上限视图与内联租户筛选。
-// 每个资源组属于一个租户；Trino 路由组和 Spark Engine 只能选这个租户允许清单里的。
+// 每个资源组属于一个租户；Trino 路由组和 Spark 引擎 只能选这个租户允许清单里的。
 
 import React, { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
 import { ApiError, api, reportError } from '../api/client';
@@ -117,7 +117,7 @@ function checkBytes(
   return null;
 }
 
-/** Trino 路由组和 Spark Engine 的选项：只能选租户允许清单里的。 */
+/** Trino 路由组和 Spark 引擎 的选项：只能选租户允许清单里的。 */
 function targetOptions(tenant: any, kind: 'trino' | 'spark'): SelectOption[] {
   const list: string[] = (tenant && (kind === 'trino' ? tenant.trinoGroups : tenant.sparkPools)) || [];
   return list.map((x) => ({ value: x, label: x }));
@@ -204,7 +204,7 @@ function routeCell(g: any): React.ReactNode {
         </div>
       )}
       {g.sparkPool ? (
-        <div className="nowrap">{`Spark Engine ${g.sparkPool}`}</div>
+        <div className="nowrap">{`Spark 引擎 ${g.sparkPool}`}</div>
       ) : (
         <div className="muted">未指定 Spark 计算池</div>
       )}
@@ -237,12 +237,12 @@ export const LimitsView: React.FC<{ rg: any }> = ({ rg }) => {
   const hasSpark = Boolean(rg.sparkPool);
   const rows = [
     {
-      name: 'Trino Engine 并发',
+      name: 'Trino 引擎 并发',
       group: fmtConcLimit(rg.trinoMaxConcurrency ?? rg.maxConcurrency),
       account: fmtConcLimit(rg.trinoMaxConcurrencyPerAccount ?? rg.maxConcurrencyPerAccount),
     },
     {
-      name: 'Spark Engine 登记并发',
+      name: 'Spark 引擎 登记并发',
       group: hasSpark ? fmtConcLimit(rg.sparkMaxConcurrency ?? rg.maxConcurrency) : '未指定',
       account: hasSpark ? fmtConcLimit(rg.sparkMaxConcurrencyPerAccount ?? rg.maxConcurrencyPerAccount) : '未指定',
     },
@@ -281,7 +281,7 @@ export const LimitsView: React.FC<{ rg: any }> = ({ rg }) => {
             ],
             ['Spark 登记时限', isNil(rg.sparkMaxRunTimeSec) ? '未单独登记' : fmtSec(rg.sparkMaxRunTimeSec)],
             ['Trino 路由组', rg.trinoGroup || <Status kind="error">未选，Trino 查询会被拒绝</Status>],
-            ['Spark Engine', rg.sparkPool || '未指定计算池'],
+            ['Spark 引擎', rg.sparkPool || '未指定计算池'],
           ]}
         />
       </div>
@@ -646,11 +646,11 @@ const ResourceGroupForm: React.FC<{
               <div className="gcp-quota-pills">
                 <span className="gcp-quota-pill">
                   <span className="conc-dot is-trino" aria-hidden="true" />
-                  {`Trino Engine 上限 ${fmtQuota(activeTenant.trinoQuota)}`}
+                  {`Trino 引擎 上限 ${fmtQuota(activeTenant.trinoQuota)}`}
                 </span>
                 <span className="gcp-quota-pill">
                   <span className="conc-dot is-spark" aria-hidden="true" />
-                  {`Spark Engine 上限 ${fmtQuota(activeTenant.sparkQuota)}`}
+                  {`Spark 引擎 上限 ${fmtQuota(activeTenant.sparkQuota)}`}
                 </span>
               </div>
             </div>
@@ -729,11 +729,11 @@ const ResourceGroupForm: React.FC<{
           </section>
         ) : null}
 
-        {/* Card 1: Trino Engine */}
-        <section className="gcp-engine-card is-trino" aria-label="Trino Engine 配置">
+        {/* Card 1: Trino 引擎 */}
+        <section className="gcp-engine-card is-trino" aria-label="Trino 引擎 配置">
           <div className="gcp-engine-head">
             <div className="gcp-engine-title-wrap">
-              <h3 className="gcp-engine-title">Trino Engine</h3>
+              <h3 className="gcp-engine-title">Trino 引擎</h3>
               <span className="gcp-engine-tag is-trino">交互分析</span>
             </div>
             <span className="gcp-engine-summary">
@@ -961,14 +961,14 @@ const ResourceGroupForm: React.FC<{
           </div>
         </section>
 
-        {/* Card 2: Spark Engine */}
+        {/* Card 2: Spark 引擎 */}
         <section
           className={sparkPool ? 'gcp-engine-card is-spark' : 'gcp-engine-card is-muted'}
-          aria-label="Spark Engine 配置"
+          aria-label="Spark 引擎 配置"
         >
           <div className="gcp-engine-head">
             <div className="gcp-engine-title-wrap">
-              <h3 className="gcp-engine-title">Spark Engine</h3>
+              <h3 className="gcp-engine-title">Spark 引擎</h3>
               <span className={sparkPool ? 'gcp-engine-tag is-spark' : 'gcp-engine-tag is-muted'}>批处理</span>
             </div>
             <span className="gcp-engine-summary">
@@ -983,7 +983,7 @@ const ResourceGroupForm: React.FC<{
                 name="sparkPool"
                 label="Spark 计算池"
                 htmlFor={sparkPoolId}
-                hint="仅可选择本租户允许的 Spark Engine"
+                hint="仅可选择本租户允许的 Spark 引擎"
                 error={errors.sparkPool}
               >
                 <select

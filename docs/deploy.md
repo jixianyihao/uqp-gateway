@@ -10,7 +10,7 @@
 
 | 维度 | 分析核心 [uqp](../uqp-platform/deploy/k8s-production/chart) | 工作台 [uqp-workspace](../uqp-platform/deploy/k8s-workspace-production/chart) |
 | --- | --- | --- |
-| 工作负载（默认 2 副本） | `uqp-gateway`（HTTPS `8443` / 指标 `9404` / `/uqp/readyz`）<br>`uqp-console`（HTTPS `8443` / `/readyz`）<br>`uqp-usage-meter`（HTTP `8081` / `/readyz`） | `uqp-workspace`（HTTPS `8443` / `/readyz`） |
+| 工作负载（默认 2 副本） | `uqp-gateway`（HTTPS `8443` / 指标 `9404` / `/uqp/readyz`）<br>`uqp-console`（HTTPS `8443` 或内网 HTTP `8080` / `/readyz`）<br>`uqp-usage-meter`（HTTP `8081` / `/readyz`） | `uqp-workspace`（默认内网 HTTP `8080` 配合 Ingress 终结 TLS；开启 `tls.enabled=true` 时为 HTTPS `8443`；`/readyz`） |
 | 命名空间示例 | `uqp-core` / `uqp-prod` | `uqp-workspace` |
 | PostgreSQL 隔离 | **`uqp_gateway`**（账号 `uqp_app`/`uqp_admin`）+ **`trino_rg`**（`uqp_console_rg`） | **`uqp_workspace`**（独立账号 `uqp_workspace_app`，支持独立 PG 实例） |
 | 缓存与凭据边界 | `uqp-redis-secret`、签名私钥与主密钥 | 独立 `uqp-workspace-redis-secret` 与工作台专用 Secret（Chart 拒绝核心 Secret 名称） |
@@ -45,8 +45,8 @@ UQP Service 默认使用 `ClusterIP`，仅向受控来源命名空间打标（�
 | --- | --- | --- |
 | `uqp.io/analytic-client=true` | `uqp-gateway:8443` | 入口 Ingress、BI/Agent、Workspace 命名空间 |
 | `uqp.io/console-client=true` | `uqp-console:8443` | 管理入口 / 跳板机、Workspace 命名空间 |
-| `uqp.io/monitoring-client=true` | 网关 `9404`、Console `8443`、Meter `8081`、Workspace `8443` | Prometheus 命名空间 |
-| `uqp.io/workspace-client=true` | `uqp-workspace:8443` | Workspace 对外入口命名空间 |
+| `uqp.io/monitoring-client=true` | 网关 `9404`、Console `8443`/`8080`、Meter `8081`、Workspace `8080`（开启 Pod TLS 时 `8443`） | Prometheus 命名空间 |
+| `uqp.io/workspace-client=true` | `uqp-workspace:8080`（开启 Pod TLS 时 `8443`） | Workspace 对外入口命名空间 |
 
 ---
 
@@ -245,8 +245,8 @@ helm upgrade --install uqp-workspace ./chart --kube-context "$CTX" -n uqp-worksp
 ```
 
 - **接入 Spark Connect**：在 `values.workspace.yaml` 配置 `sparkConnect.url`、`sparkConnect.tokenSecretName`（键 `token`）、`authz.url` 与 `sparkConnect.catalogPermissions`（与网关 `permissionName` 完全一致），并双验有权/无权表。
-- **接入企业 Airflow 3.4.1**。按 [Workspace Helm 部署说明](../uqp-platform/deploy/k8s-workspace-production/chart/README.md) 配置受控 HTTPS 地址、API 身份与执行器。仅配置 API 地址不会产生周期 DAG。共享托管与企业 Git 选择其一。任务使用租户服务主体，禁止透传个人令牌和会话。参见[本地托管与验收](architecture/airflow-hosting.md)。
-- **平台内置审批**　Workspace 启动时自动执行已有的 `V5__principals_and_approvals.sql` 迁移。默认使用[平台内置审批](contracts/README.md#built-in-approvals)，无需部署独立审批服务。验收时由申请人提交，再由另一名有审批权的管理员从「待处理申请」批准，最后由申请人在「我的申请」执行并核对审计记录。
+- **接入企业 Airflow 3.4.1**：按 [Workspace Helm 部署说明](../uqp-platform/deploy/k8s-workspace-production/chart/README.md) 配置受控 HTTPS 地址、API 身份与执行器。仅配置 API 地址不会产生周期 DAG，共享托管（`airflow.hostedDags=true`）与企业 Git（`gitRelease.enabled=true`）二选一；任务使用租户服务主体，禁止透传个人令牌和会话。注意托管同步器强制通过 HTTPS 回调 `/ws/api/v1/internal/etl/hosted/releases`，若 Workspace 使用默认内网 HTTP `8080`，同步器应经由对外 HTTPS Ingress 访问（或显式开启 `tls.enabled: true` 切为 Pod HTTPS `8443`）。
+- **平台内置审批与可选 OA 回调**：Workspace 启动时自动执行 `V5__principals_and_approvals.sql`、`V6__git_etl_releases.sql`、`V7__quality_observations.sql` 与 `V8__job_repair.sql` 迁移（对应表 `ws_principal`、`ws_approval`、`ws_quality_observation`、`ws_job_repair`）。默认使用[平台内置审批](contracts/README.md#built-in-approvals)，无需部署独立审批服务；若现场需对接企业 OA，可在 `governance.oaWebhookUrl` / `oaWebhookSecretName` 配置（Secret 键 `webhook-secret`），由 OA 携带 `X-Uqp-Signature: sha256=<hex>` 回调 `POST /ws/api/v1/approvals/oa-callback`。
 
 <a id="git-airflow3"></a>
 

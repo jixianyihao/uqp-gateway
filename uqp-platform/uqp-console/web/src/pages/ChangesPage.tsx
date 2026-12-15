@@ -118,7 +118,7 @@ const FIELD_LABEL: Record<string, string> = {
   trinoMaxMemoryBytes: 'Trino 最多用内存',
   sparkMaxRunTimeSec: 'Spark 最长运行',
   trinoGroup: 'Trino 路由组',
-  sparkPool: 'Spark Engine',
+  sparkPool: 'Spark 引擎',
   priority: '优先级',
   resourceGroup: '资源组',
   rg: '资源组',
@@ -138,7 +138,7 @@ const FIELD_LABEL: Record<string, string> = {
   trinoQuota: 'Trino 配额',
   sparkQuota: 'Spark 配额',
   trinoGroups: 'Trino 路由组',
-  sparkPools: 'Spark Engine',
+  sparkPools: 'Spark 引擎',
   admins: '管理员',
   vipTier: 'VIP 等级',
   isolation: '隔离策略',
@@ -188,7 +188,7 @@ const FIELD_LABEL: Record<string, string> = {
   catalogs: 'catalog',
   adapterGroupAnalytic: '历史分析入口代理',
   adapterGroupServing: '历史在线入口代理',
-  trinoClusterServing: '在线入口 Trino Engine',
+  trinoClusterServing: '在线入口 Trino 引擎',
   secrets: '连接凭据',
   analyticSecret: '分析连接凭据',
   servingSecret: '在线服务连接凭据',
@@ -201,7 +201,7 @@ const FIELD_LABEL: Record<string, string> = {
   externalUrl: '外部访问地址',
   routingGroup: 'Trino 路由组',
   memoryMb: '可用内存',
-  cluster: 'Trino Engine',
+  cluster: 'Trino 引擎',
   environment: '环境标识',
   dimension: '隔离维度',
   targetMode: '目标隔离模式',
@@ -269,7 +269,7 @@ const TIME_KEYS = new Set([
 const MEMBER_LABEL: Record<string, string> = { DEPT: '部门', PERSON: '个人' };
 const SCOPE_LABEL: Record<string, string> = { '1d': '今天', '7d': '近 7 天' };
 const PART_LABEL: Record<string, string> = {
-  global: '整个 Trino Engine',
+  global: '整个 Trino 引擎',
   analytic: '分析',
   serving: '在线服务',
   other: '其他',
@@ -279,7 +279,7 @@ const ENTRY_PREFIX: Record<string, string> = { analytic: '分析入口', serving
 const isObj = (x: unknown): x is Record<string, unknown> =>
   x !== null && typeof x === 'object' && !Array.isArray(x);
 
-/** 保护上限各层配置：“整个 Trino Engine 并发 16 · 排队 100 · 内存 560 MB；分析 …” */
+/** 保护上限各层配置：“整个 Trino 引擎 并发 16 · 排队 100 · 内存 560 MB；分析 …” */
 function partsText(v: Record<string, unknown>): string {
   return Object.entries(v)
     .map(([part, n]) => {

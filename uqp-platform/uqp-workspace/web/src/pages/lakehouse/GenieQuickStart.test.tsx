@@ -6,10 +6,10 @@ import { GenieConversation } from './GenieConversation';
 import { GenieQuickStart } from './GenieQuickStart';
 
 const space: GenieSpaceItem = {
-  id: 'ops', tenantId: 'one', name: '终端维测', description: '', owner: 'owner', domain: '',
+  id: 'sales-space', tenantId: 'one', name: '销售订单分析', description: '', owner: 'owner', domain: '销售',
   canEdit: false, canDelete: false, certified: true, deprecated: false, favorite: false, tags: [],
-  cid: 'lake', engine: 'TRINO', catalog: 'datalake', schema: 'terminal_ops',
-  tables: ['datalake.terminal_ops.app_weekly'], sampleQuestions: ['昨天的记录数', '昨天的记录数'],
+  cid: 'lake', engine: 'TRINO', catalog: 'lakehouse', schema: 'sales',
+  tables: ['lakehouse.sales.orders'], sampleQuestions: ['昨天的记录数', '昨天的记录数'],
   instructions: '', createdAt: '', updatedAt: '',
 };
 
@@ -27,25 +27,19 @@ function render(item: GenieSpaceItem, account = 'analyst') {
 describe('问数首页', () => {
   afterEach(() => { vi.restoreAllMocks(); });
 
-  it('仅有专家查看权限时能直接提问，首屏仅显示绑定指标，不触发查询', () => {
+  it('仅有问数空间查看权限时能直接提问，且预设问题去重不自动触发查询', () => {
     const ask = vi.spyOn(lakehouseApi, 'askGenie');
     const html = render(space);
-    expect(html).toContain('aria-label="选择专家"');
-    expect(html).toContain('专家常用问题');
+    expect(html).toContain('aria-label="选择问数空间"');
+    expect(html).toContain('问数空间常用问题');
     expect(html).toContain('直接提问');
-    expect(html).toContain('快捷指标时间范围');
-    expect(html).toContain('上周 Top 5 应用有哪些？');
-    expect(html).toContain('上周 APR 稳定性如何？按版本统计');
-    expect(html).not.toContain('指纹解锁率');
     expect(html.match(/>昨天的记录数<\/button>/g)).toHaveLength(1);
     expect(ask).not.toHaveBeenCalled();
   });
 
-  it('其他业务表使用实际表名提供通用提问，不显示维测指标和周期', () => {
-    const html = render({ ...space, tables: ['datalake.ops.daily_log'], sampleQuestions: [] });
-    expect(html).toContain('统计 datalake.ops.daily_log 表总行数');
-    expect(html).not.toContain('快捷指标时间范围');
-    expect(html).not.toContain('APR');
+  it('未配预设问题时按实际绑定表提供通用总行数提问', () => {
+    const html = render({ ...space, tables: ['lakehouse.sales.daily_revenue'], sampleQuestions: [] });
+    expect(html).toContain('统计 lakehouse.sales.daily_revenue 表总行数');
   });
 
   it('跨租户或缺少个人身份时不渲染入口和预设问题', () => {

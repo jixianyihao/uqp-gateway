@@ -2,11 +2,11 @@
 
 UQP 面向企业内部团队提供**自助分析、数据开发与统一治理**：业务人员与分析师通过智能体（`bd-cli`）或 Workspace 复用查询与图表，数据工程师沿用同源权限开发 ETL 作业，平台与租户管理员通过 Console 管理租户、数据源与计算配额。
 
-[产品实录与交互周报](docs/product-demo/) · [平台设计](docs/design.md) · [使用指南](docs/user-guide.md) · [生产部署](docs/deploy.md) · [研发联调](docs/development.md)
+[平台设计](docs/design.md) · [企业接入契约](docs/contracts/README.md) · [使用指南](docs/user-guide.md) · [生产部署](docs/deploy.md) · [研发联调](docs/development.md)
 
 ## 从一次问数到团队复用
 
-> 上周哪些折叠屏机型和系统版本的指纹解锁成功率低于 98%？把这条查询保存到我的工作台。
+> 最近 7 天，各区域和渠道的订单量与客单价是多少？把这条查询保存到我的工作台。
 
 1. **问数并保存**：接入 `bd-cli` 的智能体以提问者本人账号执行只读 Trino SQL，并将验证后的查询定义保存至本人工作台。
 2. **查看与分享**：同事在 Workspace 打开分享链接仅共享定义，不共享结果；点击 **只读运行** 时始终按本人身份校验企业表权限与本人租户配额。
@@ -18,7 +18,7 @@ UQP 面向企业内部团队提供**自助分析、数据开发与统一治理**
 | --- | --- |
 | **交互式 SQL 分析** | `uqp-gateway` 将 Trino SQL 路由至 Trino 集群，按租户与资源组控制并发和 1d/7d 用量（外部数据库统一挂载为 Trino Catalog）。 |
 | **交互式数据开发** | Workspace 直连 Spark Connect 与 JupyterLab，与分析网关共用同一字节码 [TableAuthorizer](uqp-platform/uqp-authorization/src/main/java/io/uqp/authorization/TableAuthorizer.java) 校验表级读写权限。 |
-| **批量作业调度** | [Airflow 3.4.1 托管 DAG 与调度](docs/architecture/airflow-hosting.md)。Workspace 提审、查看运行和受控日志。发布后由租户服务主体执行，企业可对接已有 Kubernetes 原生 Spark。 |
+| **批量作业调度** | [Airflow 3.4.1 托管与企业 Git 发布](uqp-platform/deploy/k8s-workspace-production/chart/README.md)。Workspace 提审、查看运行和受控日志。发布后由租户服务主体执行，企业可对接已有 Kubernetes 原生 Spark。 |
 
 生产通过**分析核心**（[Chart #1](uqp-platform/deploy/k8s-production/chart)）与 **Workspace 工作台**（[Chart #2](uqp-platform/deploy/k8s-workspace-production/chart)）两套独立 Helm Chart 与独立数据库隔离发布；新增业务线在现有部署中配置租户、成员与配额即可。
 

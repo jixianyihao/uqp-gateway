@@ -168,7 +168,7 @@ governance:
 service:
   type: ClusterIP
   # Defaults to 8080 when tls.enabled=false (Ingress TLS offloading) or 8443 when tls.enabled=true.
-  port: 8080
+  port: null
 
 ingress:
   enabled: false
@@ -180,7 +180,7 @@ ingress:
 networkPolicy:
   enabled: true
   egressEnabled: true
-  # Namespace labels allowed to reach uqp-workspace:8443 (e.g. Ingress Controller / API Gateway namespaces).
+  # Namespace labels allowed to reach uqp-workspace (8080 HTTP by default, or 8443 when tls.enabled=true).
   clientNamespaceLabels:
     - uqp.io/workspace-client: "true"
   monitoringNamespaceLabel:

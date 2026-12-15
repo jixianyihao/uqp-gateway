@@ -22,18 +22,10 @@ export type BenchmarkResult = {
 };
 
 type Metric = NonNullable<GenieContext['metric']>;
-const metrics: Record<Metric, { column: string; formula: string; dimensions: string[] }> = {
-  count: { column: 'total_rows', formula: 'COUNT(*)', dimensions: ['dt', 'model', 'os_build', 'app'] },
-  fingerprint_rate: {
-    column: 'pct', formula: 'SUM(successes) * 100.0 / NULLIF(SUM(attempts), 0)',
-    dimensions: ['dt', 'model', 'os_build'],
-  },
-  activations: { column: 'activated', formula: 'COUNT(DISTINCT device_key)', dimensions: ['dt', 'model'] },
-  top_apps: { column: 'active', formula: 'COUNT(DISTINCT device_key)', dimensions: ['app'] },
-  apr: {
-    column: 'affected_pct', dimensions: ['os_build', 'app'],
-    formula: 'ROUND(100e0 * COUNT(DISTINCT IF(crashes + anrs > 0, device_key)) / NULLIF(COUNT(DISTINCT device_key), 0), 2)',
-  },
+const IDENT = /^[a-z_][a-z0-9_]{0,127}$/;
+const MAX_GROUPS = 4;
+const metrics: Record<Metric, { column: string; formula: string }> = {
+  count: { column: 'total_rows', formula: 'COUNT(*)' },
 };
 
 function requireValid(valid: unknown): asserts valid {
@@ -57,17 +49,16 @@ function validDay(day: unknown): day is string {
 function orderedContext(input: GenieContext): GenieContext {
   requireValid(input && typeof input === 'object' && !Array.isArray(input));
   const keys = Object.keys(input).sort();
-  requireValid(keys.every(key => ['brand', 'from', 'groupBy', 'metric', 'table', 'to'].includes(key)));
-  const { table, metric, brand, from, to, groupBy = [] } = input;
+  requireValid(keys.every(key => ['dateColumn', 'from', 'groupBy', 'metric', 'table', 'to'].includes(key)));
+  const { table, metric, dateColumn, from, to, groupBy = [] } = input;
   if (table !== undefined) {
     requireValid(typeof table === 'string' && /^[a-z_][a-z0-9_]{0,127}(?:\.[a-z_][a-z0-9_]{0,127}){1,2}$/.test(table));
   }
   if (metric !== undefined) requireValid(typeof metric === 'string' && Object.hasOwn(metrics, metric));
-  if (brand !== undefined) requireValid(metric === 'activations' && brand === 'oppo');
+  if (dateColumn !== undefined) requireValid(typeof dateColumn === 'string' && IDENT.test(dateColumn));
   if (from !== undefined || to !== undefined) requireValid(validDay(from) && validDay(to) && from <= to);
-  const allowed = metrics[metric ?? 'count'].dimensions;
-  requireValid(Array.isArray(groupBy) && groupBy.length <= allowed.length && new Set(groupBy).size === groupBy.length
-    && groupBy.every(key => allowed.includes(key)));
+  requireValid(Array.isArray(groupBy) && groupBy.length <= MAX_GROUPS && new Set(groupBy).size === groupBy.length
+    && groupBy.every(key => typeof key === 'string' && IDENT.test(key)));
   return Object.fromEntries(keys.map(key => [key, key === 'groupBy' ? [...groupBy] : input[key as keyof GenieContext]]));
 }
 
@@ -78,80 +69,53 @@ export async function caseId(question: string, context?: GenieContext): Promise<
 
 function compactSql(sql: string): string {
   requireValid(typeof sql === 'string' && sql.length <= 2048);
-  // In particular the space inside LIKE 'oppo %' is part of the business rule.
   return sql.trim().replace(/'(?:''|[^'])*'|"(?:""|[^"])*"|[ \t\r\n]+/g, part => /^[ \t\r\n]/.test(part) ? ' ' : part);
 }
 
 // Mirror the deterministic projections of GenieQueryPlanner. A success flag alone
 // cannot distinguish a supported aggregate from a detail query or an arbitrary SQL reply.
 function approvedSql(context: GenieContext, metric: Metric): string {
-  const { table, brand, from, to, groupBy = [] } = context;
-  requireValid(table && (metric === 'count' || from));
-  const name = table.split('.').at(-1)!;
-  const weekly = name === 'app_weekly';
-  if (metric === 'fingerprint_rate') requireValid(name.includes('fingerprint'));
-  if (metric === 'activations') requireValid(name === 'device_activation');
-  if (metric === 'apr' || metric === 'top_apps') requireValid(weekly);
-  if (metric === 'top_apps') requireValid(groupBy.length === 1 && groupBy[0] === 'app');
-  requireValid(groupBy.every(key => weekly ? ['app', 'os_build'].includes(key) : key !== 'app'));
-
+  const { table, dateColumn, from, to, groupBy = [] } = context;
+  requireValid(table);
   const { column, formula } = metrics[metric];
   const fields = [...groupBy, `${formula} AS ${column}`];
   let sql = `SELECT ${fields.join(', ')} FROM ${table}`;
-  const filters = [];
-  if (metric === 'activations') {
-    const filter = "LOWER(model) LIKE 'oppo %'";
-    filters.push(`launch_date = (SELECT MAX(launch_date) FROM ${table}${brand ? ' WHERE ' + filter : ''})`);
-    if (brand) filters.push(filter);
-  }
-  if (from) filters.push(`${weekly ? 'week_end' : 'dt'} BETWEEN DATE '${from}' AND DATE '${to}'`);
-  if (filters.length) sql += ' WHERE ' + filters.join(' AND ');
+  if (from) sql += ` WHERE ${dateColumn || 'dt'} BETWEEN DATE '${from}' AND DATE '${to}'`;
   if (groupBy.length) {
     const keys = groupBy.join(', ');
-    let order = `${column} DESC`;
-    if (metric === 'activations' || metric === 'top_apps') order += ', ' + keys;
-    if (metric === 'apr') order = keys;
-    sql += ` GROUP BY ${keys} ORDER BY ${order} LIMIT ${metric === 'top_apps' ? 5 : 100}`;
+    sql += ` GROUP BY ${keys} ORDER BY ${column} DESC, ${keys} LIMIT 100`;
   }
   return sql;
 }
 
-function measure(value: unknown, percentage: boolean) {
-  if (value === null && percentage) return null;
-  const numeric = percentage ? /^\d{1,38}(?:\.\d{1,38})?$/ : /^\d{1,16}$/;
-  requireValid(typeof value === 'number' || (typeof value === 'string' && numeric.test(value)));
+function measure(value: unknown) {
+  requireValid(typeof value === 'number' || (typeof value === 'string' && /^\d{1,16}$/.test(value)));
   const n = Number(value);
-  requireValid(n >= 0 && (percentage ? n <= 100 : Number.isSafeInteger(n)));
-  // Preserve exact decimal text from Trino. Do not round it through a JS double for the digest.
-  return String(value).replace(/^0+(?=\d)/, '').replace(/(\.\d*?)0+$/, '$1').replace(/\.$/, '');
+  requireValid(n >= 0 && Number.isSafeInteger(n));
+  return String(value).replace(/^0+(?=\d)/, '');
 }
 
 function checkedRows(result: NonNullable<GenieMessageItem['result']>, metric: Metric, groups: string[]) {
   const { columns, rows, rowCount } = result;
-  const percentage = metric === 'apr' || metric === 'fingerprint_rate';
   const expected = [...groups, metrics[metric].column];
   requireValid(Array.isArray(columns) && columns.length === expected.length && Array.isArray(rows)
-    && rowCount === rows.length && (groups.length ? rowCount <= (metric === 'top_apps' ? 5 : 100) : rowCount === 1));
+    && rowCount === rows.length && (groups.length ? rowCount <= 100 : rowCount === 1));
   const schema = columns.map(({ name, type }, i) => {
     requireValid(name === expected[i] && typeof type === 'string');
     const kind = type.toLowerCase();
-    if (i < groups.length) requireValid(name === 'dt' ? kind === 'date' : ['varchar', 'string'].includes(kind));
-    else requireValid(percentage ? /^(?:double|decimal(?:\(\d+,\s*\d+\))?)$/.test(kind) : ['int', 'bigint'].includes(kind));
+    if (i >= groups.length) requireValid(['int', 'integer', 'bigint'].includes(kind));
     return [name, kind];
   });
   const distinct = new Set<string>();
   const normalized = rows.map(row => {
     requireValid(Array.isArray(row) && row.length === expected.length);
     const dimensions = row.slice(0, -1);
-    dimensions.forEach((value, i) => {
-      if (value !== null) requireValid(groups[i] === 'dt' ? validDay(value) : typeof value === 'string');
-    });
     const key = JSON.stringify(dimensions);
     requireValid(!distinct.has(key));
     distinct.add(key);
-    return JSON.stringify([...dimensions, measure(row.at(-1), percentage)]);
+    return JSON.stringify([...dimensions, measure(row.at(-1))]);
   });
-  if (metric !== 'top_apps') normalized.sort();
+  normalized.sort();
   return JSON.stringify([schema, normalized]);
 }
 

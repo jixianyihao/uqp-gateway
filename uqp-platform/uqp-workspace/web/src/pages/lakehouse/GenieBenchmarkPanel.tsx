@@ -26,7 +26,7 @@ const statuses = {
   DATA_CHANGED: { label: '数据变化', tone: 'indigo', hint: '口径与 SQL 一致，聚合结果摘要有变化。' },
   LOGIC_CHANGED: { label: '口径变化', tone: 'warning', hint: '统计条件或 SQL 摘要有变化，请核对指标、日期和分组。' },
   CLARIFY: { label: '需澄清', tone: 'warning', hint: '本次问数需要补充条件，尚未得到可比结果。' },
-  UNAVAILABLE: { label: '不可用', tone: 'danger', hint: '本题未能完成，请核对所选专家、权限及服务状态。' },
+  UNAVAILABLE: { label: '不可用', tone: 'danger', hint: '本题未能完成，请核对所选问数空间、权限及服务状态。' },
   TRUNCATED: { label: '结果截断', tone: 'warning', hint: '结果不完整，无法确认是否与基准一致。' },
 } satisfies Record<Result['status'], { label: string; tone: TagTone; hint: string }>;
 

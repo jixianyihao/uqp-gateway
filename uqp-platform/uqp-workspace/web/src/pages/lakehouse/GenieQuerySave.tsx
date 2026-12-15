@@ -36,10 +36,10 @@ export function prepareQuerySave(turn: Turn, space: Source, account: string, nam
   const queryFingerprint = savableFingerprint(turn, space, account);
   if (!queryFingerprint || queryNameError(name)) return;
   // Replay the question's input, never the context inferred by this answer or SQL supplied by the client.
-  const { table, metric, brand, from, to, groupBy } = turn.context ?? {};
+  const { table, metric, dateColumn, from, to, groupBy } = turn.context ?? {};
   return {
     expectedAccount: account, expectedTenantId: space.tenantId, question: turn.question,
-    context: turn.context && { table, metric, brand, from, to, groupBy: groupBy?.slice() },
+    context: turn.context && { table, metric, dateColumn, from, to, groupBy: groupBy?.slice() },
     name: name.trim(), queryFingerprint, requestKey: requestKey(),
   };
 }

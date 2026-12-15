@@ -838,7 +838,7 @@ const OverrideCreateForm: React.FC<{
 
           {!sparkEnabled ? (
             <p className="field-hint" style={{ marginTop: '6px' }}>
-              该资源组未指定 Spark Engine，已隐藏 Spark 相关提额项。
+              该资源组未指定 Spark 引擎，已隐藏 Spark 相关提额项。
             </p>
           ) : null}
           <p className="field-hint" hidden={!hasZero} aria-live="polite">

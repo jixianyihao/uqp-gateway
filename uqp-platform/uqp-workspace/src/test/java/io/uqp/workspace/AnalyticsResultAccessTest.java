@@ -42,7 +42,6 @@ import java.time.Clock;
 import java.time.Instant;
 import java.time.LocalDate;
 import java.time.ZoneId;
-import java.util.Arrays;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -62,9 +61,8 @@ class AnalyticsResultAccessTest
             {"entries":[{"granteeId":"viewer","permission":"VIEWER"}]}
             """;
     private static final String ASK = "{\"question\":\"count orders\"}";
-    private static final String FINGERPRINT = "datalake.terminal_ops.fold_fingerprint";
-    private static final String ACTIVATIONS = "datalake.terminal_ops.device_activation";
-    private static final String APPS = "datalake.terminal_ops.app_weekly";
+    private static final String ORDERS = "lakehouse.sales.orders";
+    private static final String REVENUE = "lakehouse.sales.daily_revenue";
     private static final ZoneId SHANGHAI = ZoneId.of("Asia/Shanghai");
     private static final int VALUE = 78123456;
     private final String schema = "ws_analytics_" + UUID.randomUUID().toString().replace("-", "");
@@ -73,7 +71,7 @@ class AnalyticsResultAccessTest
     private final List<String> statements = new CopyOnWriteArrayList<>();
     private final List<String> describedTables = new CopyOnWriteArrayList<>();
     private volatile boolean denyTableAccess;
-    private volatile boolean renameSuccesses;
+    private volatile boolean renameChannel;
     private Jdbi db;
     private HttpServer upstream;
     private Javalin app;
@@ -140,14 +138,10 @@ class AnalyticsResultAccessTest
             String table = normalized.substring("describe ".length());
             describedTables.add(table);
             var fields = switch (table) {
-                case FINGERPRINT -> List.of(List.of("dt", "date"), List.of("model", "varchar"), List.of("os_build", "varchar"),
-                        List.of("attempts", "bigint"), List.of(renameSuccesses ? "new_successes" : "successes", "bigint"));
-                case ACTIVATIONS -> List.of(List.of("dt", "date"), List.of("model", "varchar"),
-                        List.of("launch_date", "date"), List.of("device_key", "varchar"));
-                case APPS -> List.of(List.of("week_end", "date"), List.of("os_build", "varchar"),
-                        List.of("app", "varchar"), List.of("device_key", "varchar"),
-                        List.of("starts", "integer"), List.of("minutes_used", "integer"),
-                        List.of("crashes", "integer"), List.of("anrs", "integer"));
+                case ORDERS -> List.of(List.of("dt", "date"), List.of("region", "varchar"),
+                        List.of(renameChannel ? "sales_channel" : "channel", "varchar"), List.of("amount", "double"));
+                case REVENUE -> List.of(List.of("dt", "date"), List.of("biz_date", "date"),
+                        List.of("region", "varchar"), List.of("revenue", "double"));
                 default -> List.of(List.of("total", "bigint"));
             };
             reply(ex, isViewer(ex) ? 200 : 403, Map.of("id", "schema",
@@ -156,45 +150,42 @@ class AnalyticsResultAccessTest
             return;
         }
         statements.add(sql);
-        // Trino pages matching docs/product-demo/iceberg/fixtures.sql for 2026-12-07 through 2026-12-13.
-        if (normalized.contains(ACTIVATIONS) && normalized.contains(" as activated")) {
-            metricPage(ex, "model", "activated", List.of(List.of("OPPO Find X10", 34820),
-                    List.of("OPPO Find X10 Pro", 21640), List.of("OPPO Find X10 Pro Max", 13780)));
+        if (normalized.contains(ORDERS) && normalized.contains(" as total_rows")) {
+            var region = Map.of("name", "region", "type", "varchar");
+            var channel = Map.of("name", "channel", "type", "varchar");
+            var totalRows = Map.of("name", "total_rows", "type", "bigint");
+            boolean byChannel = normalized.contains("channel");
+            boolean byRegion = normalized.contains("region");
+            if (byRegion && byChannel) {
+                reply(ex, isViewer(ex) ? 200 : 403, Map.of("id", "count-" + statements.size(),
+                        "columns", List.of(region, channel, totalRows),
+                        "data", List.of(List.of("华东", "线上", 420), List.of("华南", "门店", 210)),
+                        "stats", Map.of("state", "FINISHED")));
+            }
+            else if (byRegion) {
+                reply(ex, isViewer(ex) ? 200 : 403, Map.of("id", "count-" + statements.size(),
+                        "columns", List.of(region, totalRows),
+                        "data", List.of(List.of("华东", 420), List.of("华南", 210)),
+                        "stats", Map.of("state", "FINISHED")));
+            }
+            else {
+                reply(ex, isViewer(ex) ? 200 : 403, Map.of("id", "count-" + statements.size(),
+                        "columns", List.of(totalRows),
+                        "data", List.of(List.of(630)),
+                        "stats", Map.of("state", "FINISHED")));
+            }
             return;
         }
-        if (normalized.contains(APPS) && normalized.contains(" as active")) {
-            metricPage(ex, "app", "active", List.of(List.of("相机", 9632), List.of("相册", 9180),
-                    List.of("浏览器", 8876), List.of("音乐", 6835), List.of("天气", 6198)));
-            return;
-        }
-        if (normalized.contains(APPS) && normalized.contains(" as affected_pct")) {
-            // 113 and 43 distinct affected devices, respectively, out of 4,816 active per build.
-            metricPage(ex, "os_build", "affected_pct", List.of(List.of("B.31", 2.35), List.of("B.32", 0.89)));
-            return;
-        }
-        if (normalized.contains(FINGERPRINT) && normalized.contains(" as pct")) {
-            var model = Map.of("name", "model", "type", "varchar");
-            var version = Map.of("name", "os_build", "type", "varchar");
-            var pct = Map.of("name", "pct", "type", "double");
-            boolean byVersion = normalized.contains("os_build");
-            reply(ex, isViewer(ex) ? 200 : 403, Map.of("id", "rate-" + statements.size(),
-                    "columns", byVersion ? List.of(model, version, pct) : List.of(model, pct),
-                    "data", byVersion ? List.of(List.of("N", "V1", 97.5), Arrays.asList("N", "V2", null))
-                            : List.of(List.of("N", 97.5)),
+        if (normalized.contains(REVENUE) && normalized.contains(" as total_rows")) {
+            reply(ex, isViewer(ex) ? 200 : 403, Map.of("id", "count-" + statements.size(),
+                    "columns", List.of(Map.of("name", "region", "type", "varchar"), Map.of("name", "total_rows", "type", "bigint")),
+                    "data", List.of(List.of("华东", 88), List.of("华北", 54)),
                     "stats", Map.of("state", "FINISHED")));
             return;
         }
         reply(ex, isViewer(ex) ? 200 : 403, Map.of("id", "fixture",
                 "columns", List.of(Map.of("name", "total", "type", "bigint")),
                 "data", List.of(List.of(VALUE)), "stats", Map.of("state", "FINISHED")));
-    }
-
-    private void metricPage(HttpExchange ex, String group, String value, List<?> data) throws IOException
-    {
-        reply(ex, isViewer(ex) ? 200 : 403, Map.of("id", "metric-" + statements.size(),
-                "columns", List.of(Map.of("name", group, "type", "varchar"),
-                        Map.of("name", value, "type", value.equals("affected_pct") ? "double" : "bigint")),
-                "data", data, "stats", Map.of("state", "FINISHED")));
     }
 
     @AfterEach
@@ -340,12 +331,12 @@ class AnalyticsResultAccessTest
         assertTrue(request("viewer", "GET", path, null, 200).path("messages").isEmpty());
     }
 
-    private String fingerprintSpace() throws Exception
+    private String ordersSpace() throws Exception
     {
         return shared("/genie/spaces", "genie", """
-                {"name":"终端维测","cid":"10","engine":"TRINO","catalog":"datalake","schema":"terminal_ops",
+                {"name":"销售订单分析","cid":"10","engine":"TRINO","catalog":"lakehouse","schema":"sales",
                  "tables":["%s"]}
-                """.formatted(FINGERPRINT));
+                """.formatted(ORDERS));
     }
 
     private static String followUp(String question, JsonNode answer)
@@ -354,25 +345,23 @@ class AnalyticsResultAccessTest
     }
 
     @Test
-    void genieFollowUpPreservesShanghaiDayAndRateAndRechecksTableAccess() throws Exception
+    void genieFollowUpPreservesShanghaiDayAndRechecksTableAccess() throws Exception
     {
-        String path = fingerprintSpace();
+        String path = ordersSpace();
         String ask = path + "/ask";
         LocalDate before = LocalDate.now(SHANGHAI).minusDays(1);
-        JsonNode first = run(ask, "{\"question\":\"昨天各机型的指纹解锁成功率是多少？\"}");
+        JsonNode first = run(ask, "{\"question\":\"昨天按 region 统计总行数\"}");
         LocalDate after = LocalDate.now(SHANGHAI).minusDays(1);
         String day = first.at("/analysis/context/from").asText();
-        // A request can span midnight in Shanghai.
         assertTrue(day.equals(before.toString()) || day.equals(after.toString()), first::toString);
-        assertRate(first, 1, day, day, List.of("model"));
-        assertTrue(describedTables.contains(FINGERPRINT));
-        assertEquals(97.5, first.at("/result/rows/0/1").asDouble());
+        assertCount(first, ORDERS, 1, day, day, List.of("region"));
+        assertTrue(describedTables.contains(ORDERS));
+        assertEquals(420, first.at("/result/rows/0/1").asInt());
 
-        String next = followUp("按版本呢？", first);
+        String next = followUp("再按 channel 呢？", first);
         JsonNode second = run(ask, next);
-        assertRate(second, 2, day, day, List.of("model", "os_build"));
-        assertEquals(97.5, second.at("/result/rows/0/2").asDouble());
-        assertTrue(second.at("/result/rows/1/2").isNull(), "A zero denominator must not become 0%.");
+        assertCount(second, ORDERS, 2, day, day, List.of("region", "channel"));
+        assertEquals(420, second.at("/result/rows/0/2").asInt());
         assertTrue(request("viewer", "GET", path, null, 200).path("messages").isEmpty());
         assertTrue(request("alice", "GET", path, null, 200).path("messages").isEmpty());
 
@@ -383,139 +372,77 @@ class AnalyticsResultAccessTest
         assertEquals(2, statements.size(), "A prior answer must not authorize the next turn.");
     }
 
-    private void assertRate(JsonNode answer, int turn, String from, String to, List<String> dimensions)
+    private void assertCount(JsonNode answer, String table, int turn, String from, String to, List<String> dimensions)
     {
         assertEquals("SUCCEEDED", answer.path("status").asText(), answer::toString);
         JsonNode analysis = answer.path("analysis");
         JsonNode context = analysis.path("context");
-        assertEquals(FINGERPRINT, context.path("table").asText());
-        assertEquals("fingerprint_rate", context.path("metric").asText());
+        assertEquals(table, context.path("table").asText());
+        assertEquals("count", context.path("metric").asText());
         assertEquals(from, context.path("from").asText());
         assertEquals(to, context.path("to").asText());
         assertEquals(WorkspaceJson.MAPPER.valueToTree(dimensions), context.path("groupBy"));
-        assertEquals("pct", analysis.path("valueColumn").asText());
-        assertFalse(analysis.path("formula").asText().isBlank());
-        assertEquals("rate-" + turn, analysis.path("queryId").asText());
+        assertEquals("total_rows", analysis.path("valueColumn").asText());
+        assertEquals("COUNT(*)", analysis.path("formula").asText());
+        assertEquals("count-" + turn, analysis.path("queryId").asText());
         assertEquals(turn, statements.size());
         assertEquals(checkedSql, statements);
         assertEquals(answer.path("generatedSql").asText(), statements.getLast());
         String keys = String.join(", ", dimensions);
         String expected = """
-                SELECT %s, SUM(successes) * 100.0 / NULLIF(SUM(attempts), 0) AS pct
+                SELECT %s, COUNT(*) AS total_rows
                 FROM %s
                 WHERE dt BETWEEN DATE '%s' AND DATE '%s'
                 GROUP BY %s
-                ORDER BY pct DESC LIMIT 100
-                """.formatted(keys, FINGERPRINT, from, to, keys);
+                ORDER BY total_rows DESC, %s LIMIT 100
+                """.formatted(keys, table, from, to, keys, keys);
         assertEquals(expected.strip().replaceAll("\\s+", " ").toLowerCase(Locale.ROOT),
                 statements.getLast().strip().replaceAll("\\s+", " ").toLowerCase(Locale.ROOT));
     }
 
     @Test
-    void deviceMetricsSwitchSourcesAndDimensionsWithoutLosingTheRequestedDates() throws Exception
+    void multiTableSpaceSwitchesSourcesAndDatesWithoutDroppingPermissions() throws Exception
     {
         String path = shared("/genie/spaces", "genie", """
-                {"name":"终端维测","cid":"10","catalog":"datalake","schema":"terminal_ops",
-                 "tables":["%s","%s","%s"]}
-                """.formatted(FINGERPRINT, ACTIVATIONS, APPS));
+                {"name":"销售多表分析","cid":"10","catalog":"lakehouse","schema":"sales",
+                 "tables":["%s","%s"]}
+                """.formatted(ORDERS, REVENUE));
         String ask = path + "/ask";
         String question = """
-                {"question":"2026-12-07至2026-12-13 OPPO 最新产品的激活量","aggregateOnly":true}
+                {"question":"2026-12-07至2026-12-13 按 region 统计 orders 总行数","aggregateOnly":true}
                 """;
         request("stranger", "POST", ask, question, 403);
         request("other", "POST", ask, question, 404);
         assertTrue(describedTables.isEmpty());
         assertTrue(checkedSql.isEmpty());
-        var activation = run(ask, question);
-        assertMetricReceipt(activation, "activations", ACTIVATIONS, "model", "activated", """
-                SELECT model, COUNT(DISTINCT device_key) AS activated
-                FROM datalake.terminal_ops.device_activation
-                WHERE launch_date = (SELECT MAX(launch_date) FROM datalake.terminal_ops.device_activation
-                  WHERE LOWER(model) LIKE 'oppo %') AND LOWER(model) LIKE 'oppo %'
-                  AND dt BETWEEN DATE '2026-12-07' AND DATE '2026-12-13'
-                GROUP BY model ORDER BY activated DESC, model LIMIT 100
-                """);
-        assertEquals("oppo", activation.at("/analysis/context/brand").asText());
-        assertEquals(3, activation.at("/result/rowCount").asInt());
-        assertEquals("OPPO Find X10", activation.at("/result/rows/0/0").asText());
-        assertEquals(34820, activation.at("/result/rows/0/1").asInt());
+        var first = run(ask, question);
+        assertCount(first, ORDERS, 1, "2026-12-07", "2026-12-13", List.of("region"));
 
-        var top = run(ask, followUp("2026-12-07至2026-12-13 TOP 应用使用情况", activation));
-        assertMetricReceipt(top, "top_apps", APPS, "app", "active", """
-                SELECT app, COUNT(DISTINCT device_key) AS active
-                FROM datalake.terminal_ops.app_weekly
-                WHERE week_end BETWEEN DATE '2026-12-07' AND DATE '2026-12-13'
-                GROUP BY app ORDER BY active DESC, app LIMIT 5
-                """);
-        assertFalse(top.at("/analysis/context").has("brand"));
-        assertEquals(5, top.at("/result/rowCount").asInt());
-        assertEquals("相机", top.at("/result/rows/0/0").asText());
-        assertEquals(9632, top.at("/result/rows/0/1").asInt());
-        assertEquals("天气", top.at("/result/rows/4/0").asText());
+        var second = run(ask, followUp("同一时间段按 region 统计 daily_revenue 总行数", first));
+        assertCount(second, REVENUE, 2, "2026-12-07", "2026-12-13", List.of("region"));
+        assertEquals(88, second.at("/result/rows/0/1").asInt());
 
-        var apr = run(ask, followUp("同一时间段的 APR 呢？", top));
-        String aprSql = """
-                SELECT os_build, ROUND(100e0 * COUNT(DISTINCT IF(crashes + anrs > 0, device_key))
-                  / NULLIF(COUNT(DISTINCT device_key), 0), 2) AS affected_pct
-                FROM datalake.terminal_ops.app_weekly
-                WHERE week_end BETWEEN DATE '2026-12-07' AND DATE '2026-12-13'
-                GROUP BY os_build ORDER BY os_build LIMIT 100
-                """;
-        assertMetricReceipt(apr, "apr", APPS, "os_build", "affected_pct", aprSql);
-        assertEquals(2, apr.at("/result/rowCount").asInt());
-        assertEquals("B.31", apr.at("/result/rows/0/0").asText());
-        assertEquals(2.35, apr.at("/result/rows/0/1").asDouble());
-        assertEquals(0.89, apr.at("/result/rows/1/1").asDouble());
-        for (var answer : List.of(activation, top, apr)) {
-            assertEquals("2026-12-07", answer.at("/analysis/context/from").asText());
-            assertEquals("2026-12-13", answer.at("/analysis/context/to").asText());
-        }
-
-        String follow = followUp("改成2026-12-13", apr);
+        String follow = followUp("改成2026-12-13", second);
         var last = run(ask, follow);
-        assertMetricReceipt(last, "apr", APPS, "os_build", "affected_pct", aprSql.replace("2026-12-07", "2026-12-13"));
-        assertEquals("2026-12-13", last.at("/analysis/context/from").asText());
-        assertEquals("2026-12-13", last.at("/analysis/context/to").asText());
-        assertEquals(4, statements.size());
-        assertTrue(describedTables.containsAll(List.of(ACTIVATIONS, APPS)));
-        assertFalse(describedTables.contains(FINGERPRINT));
+        assertCount(last, REVENUE, 3, "2026-12-13", "2026-12-13", List.of("region"));
+        assertTrue(describedTables.containsAll(List.of(ORDERS, REVENUE)));
 
         denyTableAccess = true;
         var denied = request("viewer", "POST", ask, follow, 403);
         assertFalse(denied.hasNonNull("result"));
         assertEquals(statements.getLast(), checkedSql.getLast());
-        assertEquals(5, checkedSql.size());
-        assertEquals(4, statements.size());
+        assertEquals(4, checkedSql.size());
+        assertEquals(3, statements.size());
         assertTrue(request("alice", "GET", path, null, 200).path("messages").isEmpty());
     }
 
-    private void assertMetricReceipt(JsonNode reply, String metric, String source, String group, String value, String expectedSql)
-    {
-        assertEquals("SUCCEEDED", reply.path("status").asText(), reply::toString);
-        assertEquals("SCHEMA_ENGINE", reply.path("engineMode").asText());
-        assertEquals("viewer", reply.path("account").asText());
-        var analysis = reply.path("analysis");
-        assertEquals(metric, analysis.at("/context/metric").asText());
-        assertEquals(source, analysis.at("/context/table").asText());
-        assertEquals(WorkspaceJson.MAPPER.valueToTree(List.of(group)), analysis.at("/context/groupBy"));
-        assertEquals(value, analysis.path("valueColumn").asText());
-        assertFalse(analysis.path("formula").asText().isBlank());
-        assertEquals("metric-" + statements.size(), analysis.path("queryId").asText());
-        assertEquals(group, reply.at("/result/columns/0/name").asText());
-        assertEquals(value, reply.at("/result/columns/1/name").asText());
-        assertEquals(2, reply.at("/result/columns").size());
-        assertEquals(checkedSql, statements);
-        assertEquals(reply.path("generatedSql").asText(), statements.getLast());
-        assertEquals(expectedSql.strip().replaceAll("\\s+", " "), statements.getLast().strip().replaceAll("\\s+", " "));
-    }
-
     @Test
-    void genieClarifiesUnsupportedMetricsAndMissingDatesWithoutCountingOrPreviewingRows() throws Exception
+    void genieClarifiesUnsupportedMetricsWithoutCountingOrPreviewingRows() throws Exception
     {
-        String ask = fingerprintSpace() + "/ask";
-        JsonNode unknown = run(ask, "{\"question\":\"昨天各机型的异常设备占比是多少？\"}");
-        JsonNode missingDate = run(ask, "{\"question\":\"各机型的指纹解锁成功率是多少？\"}");
-        for (JsonNode reply : List.of(unknown, missingDate)) {
+        String ask = ordersSpace() + "/ask";
+        JsonNode unknown = run(ask, "{\"question\":\"昨天各渠道的复购率是多少？\"}");
+        JsonNode ambiguousDate = run(ask, "{\"question\":\"同一时间段按 region 统计总行数\"}");
+        for (JsonNode reply : List.of(unknown, ambiguousDate)) {
             assertEquals("NEEDS_CLARIFICATION", reply.path("status").asText(), reply::toString);
             assertTrue(reply.path("generatedSql").asText("").isBlank());
             assertFalse(reply.hasNonNull("queryFingerprint"));
@@ -526,60 +453,60 @@ class AnalyticsResultAccessTest
         assertTrue(checkedSql.isEmpty());
         assertTrue(statements.isEmpty());
 
-        JsonNode choice = missingDate.at("/analysis/choices/0");
+        JsonNode choice = ambiguousDate.at("/analysis/choices/0");
         String question = choice.path("question").asText();
-        JsonNode confirmed = run(ask, followUp(question, missingDate));
+        JsonNode confirmed = run(ask, followUp(question, ambiguousDate));
         String day = confirmed.at("/analysis/context/from").asText();
         assertTrue(question.contains(day));
-        assertRate(confirmed, 1, day, day, List.of("model"));
+        assertCount(confirmed, ORDERS, 1, day, day, List.of("region"));
     }
 
     @Test
     void genieRevalidatesContextInTheDestinationSpaceBeforeQuerying() throws Exception
     {
-        String ask = fingerprintSpace() + "/ask";
+        String ask = ordersSpace() + "/ask";
         String other = shared("/genie/spaces", "genie", """
-                {"name":"授权范围不同","cid":"10","catalog":"archive","schema":"terminal_ops",
-                 "tables":["archive.terminal_ops.fold_fingerprint"]}
+                {"name":"授权范围不同","cid":"10","catalog":"archive","schema":"sales",
+                 "tables":["archive.sales.orders"]}
                 """) + "/ask";
-        String question = WorkspaceJson.write(Map.of("question", "按版本呢？", "context", Map.of(
-                "table", FINGERPRINT, "metric", "fingerprint_rate", "from", "2026-12-07", "to", "2026-12-13",
-                "groupBy", List.of("model"))));
+        String question = WorkspaceJson.write(Map.of("question", "再按 channel 呢？", "context", Map.of(
+                "table", ORDERS, "metric", "count", "from", "2026-12-07", "to", "2026-12-13",
+                "groupBy", List.of("region"))));
         request("stranger", "POST", ask, question, 403);
         JsonNode missing = request("other", "POST", ask, question, 404);
-        assertEquals("专家不存在或不属于当前租户", missing.path("message").asText());
+        assertEquals("问数空间不存在或不属于当前租户", missing.path("message").asText());
         JsonNode forbidden = request("viewer", "POST", other, question, 403);
         assertEquals("GENIE_TABLE_FORBIDDEN", forbidden.path("code").asText());
-        assertEquals("无法从当前专家绑定的数据表中唯一确定该表，请重新选择", forbidden.path("message").asText());
-        assertFalse(describedTables.contains(FINGERPRINT));
+        assertEquals("无法从当前问数空间绑定的数据表中唯一确定该表，请重新选择", forbidden.path("message").asText());
+        assertFalse(describedTables.contains(ORDERS));
         for (String invalid : List.of(
                 question.replace("2026-12-07", "2026-12-32"),
                 question.replace("2026-12-07", "2026-12-14"),
-                question.replace("model", "model, private_column"))) {
+                question.replace("region", "region, private_column"))) {
             JsonNode rejected = request("viewer", "POST", ask, invalid, 400);
             assertEquals("INVALID_GENIE_CONTEXT", rejected.path("code").asText());
         }
         assertTrue(checkedSql.isEmpty());
         assertTrue(statements.isEmpty());
-        assertRate(run(ask, question), 1, "2026-12-07", "2026-12-13", List.of("model", "os_build"));
+        assertCount(run(ask, question), ORDERS, 1, "2026-12-07", "2026-12-13", List.of("region", "channel"));
     }
 
     @Test
     void savingAnAggregateFollowUpCreatesOnePrivateWorkspaceQueryWithoutRerunningIt() throws Exception
     {
-        String space = fingerprintSpace();
-        var first = run(space + "/ask", "{\"question\":\"2026-12-13 指纹解锁率是多少？\"}");
-        var answer = run(space + "/ask", followUp("按版本呢？", first));
+        String space = ordersSpace();
+        var first = run(space + "/ask", "{\"question\":\"2026-12-13 按 region 统计总行数\"}");
+        var answer = run(space + "/ask", followUp("再按 channel 呢？", first));
         var body = saveRequest(answer);
         body.set("context", first.at("/analysis/context"));
         String path = space + "/queries";
         String sql = answer.path("generatedSql").asText();
-        assertTrue(sql.contains("os_build"));
+        assertTrue(sql.contains("channel"));
         var created = request("viewer", "POST", path, body.toString(), 201);
         String id = created.path("id").asText();
         assertFalse(id.isBlank());
         assertEquals(WorkspaceJson.MAPPER.valueToTree(Map.of("id", id, "owner", "viewer",
-                "name", "指纹解锁率", "created", true)), created);
+                "name", "区域渠道订单量", "created", true)), created);
         var replay = run(path, body.toString());
         assertEquals(((ObjectNode) created).deepCopy().put("created", false), replay);
         assertEquals(List.of(first.path("generatedSql").asText(), sql, sql, sql), checkedSql);
@@ -591,17 +518,17 @@ class AnalyticsResultAccessTest
         assertEquals("viewer", saved.path("owner").asText());
         assertEquals("sales", saved.path("tenantId").asText());
         assertEquals("workspace", saved.path("source").asText());
-        assertEquals("指纹解锁率", saved.path("name").asText());
+        assertEquals("区域渠道订单量", saved.path("name").asText());
         assertEquals("10", saved.path("cid").asText());
-        assertEquals("datalake", saved.path("catalog").asText());
-        assertEquals("terminal_ops", saved.path("schema").asText());
+        assertEquals("lakehouse", saved.path("catalog").asText());
+        assertEquals("sales", saved.path("schema").asText());
         assertEquals("TRINO", saved.path("engine").asText());
         assertEquals(sql, saved.path("sql").asText());
         assertEquals(1, saved.path("versions").size());
         assertEquals(1, saved.at("/versions/0/version").asInt());
         assertEquals("viewer", saved.at("/versions/0/author").asText());
         assertEquals(sql, saved.at("/versions/0/sql").asText());
-        assertFalse(saved.toString().contains("97.5"));
+        assertFalse(saved.toString().contains("420"));
         var list = request("viewer", "GET", "/queries", null, 200).path("queries");
         assertEquals(1, list.size());
         assertEquals(saved, list.get(0));
@@ -618,7 +545,7 @@ class AnalyticsResultAccessTest
                         AND action='QUERY_CREATE' AND resource_kind='query' AND resource_id=:id
                         """).bind("id", id).mapTo(String.class).one());
         assertEquals("genie", WorkspaceJson.tryParse(audit).path("source").asText());
-        assertFalse(audit.contains("SELECT") || audit.contains("按版本") || audit.contains("97.5"));
+        assertFalse(audit.contains("SELECT") || audit.contains("channel") || audit.contains("420"));
         assertTrue(request("alice", "GET", space, null, 200).path("messages").isEmpty());
 
         request("viewer", "PUT", "/queries/" + id, "{\"sql\":\"SELECT 12\"}", 200);
@@ -635,7 +562,7 @@ class AnalyticsResultAccessTest
         String fingerprint = answer.path("queryFingerprint").asText();
         assertTrue(fingerprint.matches("[a-f0-9]{64}"));
         return WorkspaceJson.MAPPER.createObjectNode().put("expectedAccount", "viewer")
-                .put("expectedTenantId", "sales").put("name", "  指纹解锁率  ")
+                .put("expectedTenantId", "sales").put("name", "  区域渠道订单量  ")
                 .put("question", answer.path("question").asText()).put("queryFingerprint", fingerprint)
                 .put("requestKey", UUID.randomUUID().toString());
     }
@@ -643,8 +570,8 @@ class AnalyticsResultAccessTest
     @Test
     void concurrentFirstSavesShareTheSameQueryAndAuditEntry() throws Exception
     {
-        String space = fingerprintSpace();
-        var body = saveRequest(run(space + "/ask", "{\"question\":\"2026-12-13 指纹解锁率是多少？\"}"));
+        String space = ordersSpace();
+        var body = saveRequest(run(space + "/ask", "{\"question\":\"2026-12-13 按 region 统计总行数\"}"));
         body.put("name", " 名" + "称".repeat(99) + " ");
         var save = HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + app.port() + "/ws/api/v1" + space + "/queries"))
                 .header("Content-Type", "application/json")
@@ -671,8 +598,8 @@ class AnalyticsResultAccessTest
     @Test
     void nonTrinoSpacesCannotIssueOrReuseSavedQueryReceipts() throws Exception
     {
-        String space = fingerprintSpace();
-        String question = "{\"question\":\"2026-12-13 指纹解锁率是多少？\"}";
+        String space = ordersSpace();
+        String question = "{\"question\":\"2026-12-13 按 region 统计总行数\"}";
         var answer = run(space + "/ask", question);
         var body = saveRequest(answer);
         db.useHandle(h -> h.execute("UPDATE ws_genie_space SET engine='SPARK' WHERE id=?", answer.path("spaceId").asText()));
@@ -705,9 +632,9 @@ class AnalyticsResultAccessTest
     @Test
     void savingRequiresTheOriginalSessionAndRejectsClientSqlOrInvalidReceipts() throws Exception
     {
-        String space = fingerprintSpace();
+        String space = ordersSpace();
         String path = space + "/queries";
-        var body = saveRequest(run(space + "/ask", "{\"question\":\"2026-12-13 指纹解锁率是多少？\"}"));
+        var body = saveRequest(run(space + "/ask", "{\"question\":\"2026-12-13 按 region 统计总行数\"}"));
         for (String actor : List.of("alice", "other")) {
             var switched = request(actor, "POST", path, body.toString(), 403);
             assertEquals("GENIE_QUERY_IDENTITY_CHANGED", switched.path("code").asText());
@@ -726,7 +653,7 @@ class AnalyticsResultAccessTest
             var rejected = request("viewer", "POST", path, body.deepCopy().put(field, "SELECT 123").toString(), 400);
             assertEquals("INVALID_GENIE_QUERY", rejected.path("code").asText());
         }
-        for (String invalid : List.of(" ", "指纹\n解锁率", "名".repeat(101))) {
+        for (String invalid : List.of(" ", "订单\n统计", "名".repeat(101))) {
             request("viewer", "POST", path, body.deepCopy().put("name", invalid).toString(), 400);
         }
         for (String invalid : List.of("not-a-key", "11111111-1111-1111-8111-111111111111", "AAAAAAAA-AAAA-4AAA-8AAA-AAAAAAAAAAAA")) {
@@ -739,7 +666,7 @@ class AnalyticsResultAccessTest
         request("viewer", "POST", path, "{\"name\":\"duplicate\"," + body.toString().substring(1), 400);
         request("viewer", "POST", path, body + " {}", 400);
         var injected = body.deepCopy();
-        injected.putObject("context").put("table", FINGERPRINT).put("sql", "SELECT 123");
+        injected.putObject("context").put("table", ORDERS).put("sql", "SELECT 123");
         var rejected = request("viewer", "POST", path, injected.toString(), 400);
         assertEquals("INVALID_GENIE_CONTEXT", rejected.path("code").asText());
         assertEquals(1, describedTables.size());
@@ -751,21 +678,21 @@ class AnalyticsResultAccessTest
     @Test
     void savingRebuildsTheSamePlanAndRequiresFreshSchemaAndPermissionsEvenForRetries() throws Exception
     {
-        String space = fingerprintSpace();
+        String space = ordersSpace();
         String path = space + "/queries";
-        var first = run(space + "/ask", "{\"question\":\"2026-12-13 指纹解锁率是多少？\"}");
-        var answer = run(space + "/ask", followUp("按版本呢？", first));
+        var first = run(space + "/ask", "{\"question\":\"2026-12-13 按 region 统计总行数\"}");
+        var answer = run(space + "/ask", followUp("再按 channel 呢？", first));
         var body = saveRequest(answer);
         body.set("context", first.at("/analysis/context"));
         var changedDates = body.deepCopy();
         ((ObjectNode) changedDates.get("context")).put("from", "2026-12-12");
         for (String changed : List.of(changedDates.toString(),
                 body.deepCopy().put("queryFingerprint", first.path("queryFingerprint").asText()).toString(),
-                body.deepCopy().put("question", "SELECT attempts FROM " + FINGERPRINT).toString())) {
+                body.deepCopy().put("question", "SELECT amount FROM " + ORDERS).toString())) {
             var rejected = request("viewer", "POST", path, changed, 409);
             assertEquals("GENIE_QUERY_CHANGED", rejected.path("code").asText());
         }
-        var other = request("viewer", "POST", fingerprintSpace() + "/queries", body.toString(), 409);
+        var other = request("viewer", "POST", ordersSpace() + "/queries", body.toString(), 409);
         assertEquals("GENIE_QUERY_CHANGED", other.path("code").asText());
         String id = first.path("spaceId").asText();
         db.useHandle(h -> h.execute("UPDATE ws_genie_space SET cid='11' WHERE id=?", id));
@@ -774,12 +701,12 @@ class AnalyticsResultAccessTest
         db.useHandle(h -> h.execute("UPDATE ws_genie_space SET cid='10' WHERE id=?", id));
         // A normal interactive DESCRIBE just cached the old field. Saving must consult the gateway again.
         int before = describedTables.size();
-        renameSuccesses = true;
+        renameChannel = true;
         var schemaChanged = request("viewer", "POST", path, body.toString(), 409);
         assertEquals("GENIE_QUERY_CHANGED", schemaChanged.path("code").asText());
         assertEquals(before + 1, describedTables.size());
         assertEquals(2, checkedSql.size());
-        renameSuccesses = false;
+        renameChannel = false;
         denyTableAccess = true;
         request("viewer", "POST", path, body.toString(), 403);
         assertEquals(3, checkedSql.size());
@@ -803,12 +730,12 @@ class AnalyticsResultAccessTest
     void benchmarkUsesOnlyViewerAggregatesAndRechecksEachTurn() throws Exception
     {
         String space = shared("/genie/spaces", "genie", """
-                {"name":"指纹评测","cid":"10","tables":["datalake.terminal_ops.fold_fingerprint"],
+                {"name":"订单评测","cid":"10","tables":["%s"],
                  "aiEndpointId":"offline-endpoint"}
-                """);
+                """.formatted(ORDERS));
         String benchmark = space + "/benchmark";
         var body = WorkspaceJson.MAPPER.createObjectNode().put("expectedAccount", "viewer")
-                .put("expectedTenantId", "sales").put("question", "统计每日尝试次数中位数");
+                .put("expectedTenantId", "sales").put("question", "统计每日订单金额中位数");
         var clarification = run(benchmark, body.toString());
         assertEquals("NEEDS_CLARIFICATION", clarification.path("status").asText(), clarification::toString);
         assertEquals("SCHEMA_ENGINE", clarification.path("engineMode").asText());
@@ -816,16 +743,16 @@ class AnalyticsResultAccessTest
         assertTrue(describedTables.isEmpty());
         assertTrue(checkedSql.isEmpty());
 
-        var first = run(benchmark, body.put("question", "2026-12-13 指纹解锁率是多少？").toString());
-        assertRate(first, 1, "2026-12-13", "2026-12-13", List.of("model"));
+        var first = run(benchmark, body.put("question", "2026-12-13 按 region 统计总行数").toString());
+        assertCount(first, ORDERS, 1, "2026-12-13", "2026-12-13", List.of("region"));
         assertEquals("viewer", first.path("account").asText());
         assertEquals(space, "/genie/spaces/" + first.path("spaceId").asText());
         assertEquals("SCHEMA_ENGINE", first.path("engineMode").asText());
-        assertEquals(97.5, first.at("/result/rows/0/1").asDouble());
-        body.put("question", "按版本呢？").set("context", first.at("/analysis/context"));
+        assertEquals(420, first.at("/result/rows/0/1").asInt());
+        body.put("question", "再按 channel 呢？").set("context", first.at("/analysis/context"));
         var second = run(benchmark, body.toString());
-        assertRate(second, 2, "2026-12-13", "2026-12-13", List.of("model", "os_build"));
-        assertTrue(second.at("/result/rows/1/2").isNull());
+        assertCount(second, ORDERS, 2, "2026-12-13", "2026-12-13", List.of("region", "channel"));
+        assertEquals(420, second.at("/result/rows/0/2").asInt());
         assertTrue(request("alice", "GET", space, null, 200).path("messages").isEmpty());
 
         denyTableAccess = true;
@@ -851,8 +778,8 @@ class AnalyticsResultAccessTest
     @Test
     void benchmarkRejectsIdentityChangesAndUntrustedFieldsBeforeQuerying() throws Exception
     {
-        String path = fingerprintSpace() + "/benchmark";
-        var body = WorkspaceJson.MAPPER.createObjectNode().put("question", "2026-12-13 指纹解锁率是多少？")
+        String path = ordersSpace() + "/benchmark";
+        var body = WorkspaceJson.MAPPER.createObjectNode().put("question", "2026-12-13 按 region 统计总行数")
                 .put("expectedAccount", "viewer").put("expectedTenantId", "sales");
         var anonymous = HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + app.port() + "/ws/api/v1" + path))
                 .header("Content-Type", "application/json").POST(HttpRequest.BodyPublishers.ofString("{")).build();
@@ -878,18 +805,18 @@ class AnalyticsResultAccessTest
         request("viewer", "POST", path, body.deepCopy().putNull("context").toString(), 400);
         request("viewer", "POST", path, "{\"expectedAccount\":\"alice\"," + body.toString().substring(1), 400);
         request("viewer", "POST", path, body + " {}", 400);
-        var pastedSql = run(path, body.deepCopy().put("question", "SELECT attempts FROM " + FINGERPRINT).toString());
+        var pastedSql = run(path, body.deepCopy().put("question", "SELECT amount FROM " + ORDERS).toString());
         assertEquals("NEEDS_CLARIFICATION", pastedSql.path("status").asText());
         assertTrue(pastedSql.path("generatedSql").asText("").isBlank());
-        var context = body.putObject("context").put("metric", "fingerprint_rate").put("table", FINGERPRINT);
+        var context = body.putObject("context").put("metric", "count").put("table", ORDERS);
         context.put("sql", "SELECT 123");
         request("viewer", "POST", path, body.toString(), 400);
         context.remove("sql");
-        context.putArray("groupBy").add("model, secret_column");
+        context.putArray("groupBy").add("region, secret_column");
         request("viewer", "POST", path, body.toString(), 400);
-        context.putArray("groupBy").add("model");
+        context.putArray("groupBy").add("region");
         String another = shared("/genie/spaces", "genie", """
-                {"name":"独立评测","cid":"10","tables":["archive.terminal_ops.fold_fingerprint"]}
+                {"name":"独立评测","cid":"10","tables":["archive.sales.orders"]}
                 """);
         var outside = request("viewer", "POST", another + "/benchmark", body.toString(), 403);
         assertEquals("GENIE_TABLE_FORBIDDEN", outside.path("code").asText());
@@ -905,11 +832,11 @@ class AnalyticsResultAccessTest
         // A per-test data source keeps this live Redis entry separate from every other test run.
         String space = shared("/genie/spaces", "genie", """
                 {"name":"结果缓存验证","cid":"%s","tables":["%s"]}
-                """.formatted(schema, FINGERPRINT));
-        String question = "2026-12-13 指纹解锁率是多少？";
+                """.formatted(schema, ORDERS));
+        String question = "2026-12-13 按 region 统计总行数";
         String interactive = WorkspaceJson.write(Map.of("question", question));
         var first = run(space + "/ask", interactive);
-        assertRate(first, 1, "2026-12-13", "2026-12-13", List.of("model"));
+        assertCount(first, ORDERS, 1, "2026-12-13", "2026-12-13", List.of("region"));
         // Cache publication follows query completion. Establish an actual hit before testing bypass.
         boolean warm = false;
         for (int attempt = 0; !warm && attempt < 5; attempt++) {
@@ -926,7 +853,7 @@ class AnalyticsResultAccessTest
             assertEquals(first.path("generatedSql"), answer.path("generatedSql"));
             assertEquals(first.at("/result/rows"), answer.at("/result/rows"));
             assertEquals(before + i, statements.size());
-            assertEquals("rate-" + (before + i), answer.at("/analysis/queryId").asText());
+            assertEquals("count-" + (before + i), answer.at("/analysis/queryId").asText());
             assertEquals(checkedSql.getLast(), statements.getLast());
         }
     }
@@ -935,23 +862,23 @@ class AnalyticsResultAccessTest
     void nativeAggregateOnlyBypassesConfiguredModelBeforeAnyQuery() throws Exception
     {
         String path = shared("/genie/spaces", "genie", """
-                {"name":"终端问数","cid":"10","tables":["datalake.terminal_ops.fold_fingerprint"],"aiEndpointId":"offline-endpoint"}
-                """) + "/ask";
+                {"name":"销售问数","cid":"10","tables":["%s"],"aiEndpointId":"offline-endpoint"}
+                """.formatted(ORDERS)) + "/ask";
         JsonNode clarification = run(path, """
-                {"question":"统计每日尝试次数中位数","aggregateOnly":true}
+                {"question":"统计每日订单金额中位数","aggregateOnly":true}
                 """);
         assertEquals("NEEDS_CLARIFICATION", clarification.path("status").asText(), clarification::toString);
         assertEquals("SCHEMA_ENGINE", clarification.path("engineMode").asText());
         assertFalse(clarification.hasNonNull("result"));
         request("viewer", "POST", path, """
-                {"question":"统计每日尝试次数中位数","aggregateOnly":"true"}
+                {"question":"统计每日订单金额中位数","aggregateOnly":"true"}
                 """, 400);
         assertTrue(checkedSql.isEmpty());
         assertTrue(statements.isEmpty());
         JsonNode answer = run(path, """
-                {"question":"2026-12-13 指纹解锁率是多少？","aggregateOnly":true}
+                {"question":"2026-12-13 按 region 统计总行数","aggregateOnly":true}
                 """);
-        assertRate(answer, 1, "2026-12-13", "2026-12-13", List.of("model"));
+        assertCount(answer, ORDERS, 1, "2026-12-13", "2026-12-13", List.of("region"));
         assertEquals("SCHEMA_ENGINE", answer.path("engineMode").asText());
     }
 

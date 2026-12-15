@@ -1,6 +1,6 @@
 # Airflow 3.4.1 定时运行登记、质量检查与节点修复
 
-本目录提供企业 Git 发布后的回调接口。本地按审批快照生成定时 DAG 的步骤见[托管说明](../../docs/architecture/airflow-hosting.md)。
+本目录提供企业 Git 发布后的回调接口。共享托管与企业 Git 模式配置见 [Workspace Helm 部署说明](../../uqp-platform/deploy/k8s-workspace-production/chart/README.md)。
 
 [uqp_quality.py](uqp_quality.py) 处理由 Workspace 数据准备流程生成、审批发布后带有 `quality` 的只读节点。父 DAG 用 `TriggerDagRunOperator` 等待企业执行 DAG。检查未通过或回执未确认时，执行 DAG 必须失败，后续 `all_success` 节点才会被阻断。
 

@@ -824,7 +824,7 @@ const OverviewPage: React.FC = () => {
         </Card>
         {pools.length ? (
           <Card
-            title="Spark Engine 资源池"
+            title="Spark 引擎 资源池"
             tipKey="sparkPool"
             actions={
               <Btn kind="text" onClick={() => go('resources', { tab: 'spark' })}>

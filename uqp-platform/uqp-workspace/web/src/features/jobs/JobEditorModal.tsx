@@ -136,10 +136,10 @@ export function JobEditorModal({ job, onClose, onSaved, onError }: Props) {
       <div className="db-form-stack">
         <div className="db-form-grid">
           <Field label="作业名称" required error={name || job ? errors.name : null}>
-            <Input aria-label="作业名称" value={name} placeholder="折叠屏指纹解锁率日报" onChange={(e) => change({ name: e.target.value })} />
+            <Input aria-label="作业名称" value={name} placeholder="每日订单汇总作业" onChange={(e) => change({ name: e.target.value })} />
           </Field>
           <Field label="标签（逗号分隔）">
-            <Input aria-label="标签" placeholder="终端维测，指纹解锁" value={tagsText} onChange={(e) => change({ tagsText: e.target.value })} />
+            <Input aria-label="标签" placeholder="销售分析，日调度" value={tagsText} onChange={(e) => change({ tagsText: e.target.value })} />
           </Field>
         </div>
         <Field label="作业说明">

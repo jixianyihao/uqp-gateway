@@ -150,6 +150,30 @@ class WorkspaceProductionHelmTest(unittest.TestCase):
         self.assertEqual(pm["spec"]["podMetricsEndpoints"][0]["scheme"], "http")
         self.assertNotIn("tlsConfig", pm["spec"]["podMetricsEndpoints"][0])
 
+    def test_pod_tls_enabled_automatically_switches_service_and_ingress_ports_to_8443(self):
+        vals = base_values()
+        vals["tls"] = {"enabled": True, "secretName": "ws-pod-tls", "caConfigMap": "ws-ca-bundle"}
+        vals["ingress"] = {
+            "enabled": True,
+            "hosts": [{"host": "workspace.corp.local", "paths": [{"path": "/", "pathType": "Prefix"}]}],
+            "tls": [{"secretName": "ws-ingress-tls", "hosts": ["workspace.corp.local"]}],
+        }
+        objs = self.render(vals)
+        svc = objs[("Service", "uqp-workspace")]
+        self.assertEqual(svc["spec"]["ports"][0]["port"], 8443)
+        self.assertEqual(svc["spec"]["ports"][0]["targetPort"], 8443)
+        self.assertEqual(svc["spec"]["ports"][0]["name"], "https")
+        ing = objs[("Ingress", "uqp-workspace")]
+        self.assertEqual(ing["spec"]["rules"][0]["http"]["paths"][0]["backend"]["service"]["port"]["number"], 8443)
+
+        bad_ing = base_values()
+        bad_ing["ingress"] = {
+            "enabled": True,
+            "hosts": [{"host": "workspace.corp.local", "paths": [{"path": "/", "pathType": "Prefix"}]}],
+            "tls": [{"secretName": "uqp-gateway-tls", "hosts": ["workspace.corp.local"]}],
+        }
+        self.helm("template", "uqp-workspace", CHART, "--namespace", "uqp-workspace", "-f", self.write_values(bad_ing), ok=False)
+
     def test_cli_queries_are_opt_in_and_independent_of_token_login(self):
         for cli_enabled in (None, False, True):
             for token_login in (False, True):
@@ -188,6 +212,11 @@ class WorkspaceProductionHelmTest(unittest.TestCase):
             ("tls", "secretName", "uqp-console-tls"),
             ("tokenCrypto", "secretName", "uqp-kafka-gateway"),
             ("tokenCrypto", "secretName", "uqp-kafka-meter"),
+            ("session", "secretName", "uqp-session-secret"),
+            ("redis", "secretName", "redis-sentinel-auth"),
+            ("tokenCrypto", "secretName", "uqp-console-sign-public"),
+            ("tokenCrypto", "secretName", "uqp-usage-archive-config"),
+            ("tokenCrypto", "secretName", "uqp-usage-archive-s3"),
             ("tokenCrypto", "secretName", "uqp-trino-secret"),
         ]
         for section, key, secret_name in forbidden_cases:

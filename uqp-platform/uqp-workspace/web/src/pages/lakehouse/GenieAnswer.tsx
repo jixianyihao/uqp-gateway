@@ -6,7 +6,7 @@ import { Alert, Button, DataGrid, Segmented, toast } from '../../components';
 import { Icon } from '../../icons/Icon';
 import { copyText, formatCell, formatDuration, formatNumber } from '../../lib/format';
 import { useAppStore } from '../../store/appStore';
-import { dimensionLabel, metricLabels, usesWeekEnd } from './genieThread';
+import { dimensionLabel, metricLabels } from './genieThread';
 import './genie-answer.css';
 
 interface Props {
@@ -17,16 +17,9 @@ interface Props {
 }
 
 const formulas = new Map([
-  ['SUM(successes) * 100.0 / NULLIF(SUM(attempts), 0)', '成功总次数 ÷ 尝试总次数 × 100%（无尝试时为空）'],
   ['COUNT(*)', '统计符合条件的全部记录数'],
 ]);
-const expectedColumn = {
-  count: /^(?:cnt|count|row_count|total_count|total_rows)$/,
-  fingerprint_rate: /^(?:pct|fingerprint_rate_pct)$/,
-  activations: /^activated$/,
-  top_apps: /^active$/,
-  apr: /^affected_pct$/,
-};
+const expectedCountColumn = /^(?:cnt|count|row_count|total_count|total_rows)$/;
 const numeric = /^(?:tinyint|smallint|int(?:eger)?|bigint|double|real|decimal|float|numeric)\b/i;
 const percentage = /(?:^|_)pct$/i;
 const decimal = new Intl.NumberFormat('zh-CN', { maximumFractionDigits: 6 });
@@ -47,11 +40,7 @@ function chartData(result: QueryResult, analysis?: GenieAnalysis) {
   const valueColumn = analysis?.valueColumn?.trim().toLowerCase();
   const groups = (analysis?.context.groupBy ?? []).map((field) => names.indexOf(field.toLowerCase()));
   if (!rows.length || groups.includes(-1)) return null;
-  for (const field of ['model', 'os_build', 'app', 'dt', 'week_end']) {
-    const idx = names.indexOf(field);
-    if (idx >= 0 && !groups.includes(idx)) groups.push(idx);
-  }
-  const expected = metric ? expectedColumn[metric] : undefined;
+  const expected = metric === 'count' ? expectedCountColumn : undefined;
   if (expected && valueColumn && !expected.test(valueColumn)) return null;
   let valueIndex = valueColumn ? names.indexOf(valueColumn) : names.findIndex((name) => (expected ?? percentage).test(name));
   if (!valueColumn && valueIndex < 0 && !expected) {
@@ -63,15 +52,14 @@ function chartData(result: QueryResult, analysis?: GenieAnalysis) {
     if (category >= 0) groups.push(category);
     else if (rows.length !== 1) return null;
   }
-  const percent = metric === 'fingerprint_rate' || metric === 'apr' || percentage.test(names[valueIndex]);
-  const unit = percent ? '%' : metric === 'top_apps' || metric === 'activations' ? ' 台' : metric === 'count' ? ' 行' : '';
+  const percent = percentage.test(names[valueIndex]);
+  const unit = percent ? '%' : metric === 'count' ? ' 行' : '';
   const values = rows.map((row) => numberValue(row[valueIndex]));
   if (values.every((v) => v === null) || values.some((v) => v !== null && (v < 0 || (percent && v > 100)))) {
     return null;
   }
   const peak = values.reduce<number>((max, v) => Math.max(max, v ?? 0), 0);
-  // Low APR percentages are otherwise sub-pixel. Always show the actual axis range.
-  const maximum = metric === 'apr' ? Math.max(0.1, Math.ceil(peak * 10) / 10) : percent ? 100 : peak;
+  const maximum = percent ? 100 : peak;
   const title = (metric && metricLabels[metric]) || columns[valueIndex].name;
   return {
     title,
@@ -142,25 +130,16 @@ function AnswerResult({ result, analysis }: { result: QueryResult; analysis?: Ge
   );
 }
 
-function explainFormula({ formula, context: { metric, brand } }: GenieAnalysis) {
-  if (metric === 'activations') {
-    return `仅统计${brand === 'oppo' ? ' OPPO ' : ''}最新上市批次，每组按设备去重（台）`;
-  }
-  if (metric === 'top_apps') return '按应用统计去重活跃设备数（台），取前 5 名';
-  if (metric === 'apr') return '去重异常设备数 ÷ 去重活跃设备数 × 100%（崩溃或应用无响应均算异常）';
-  return formula && (formulas.get(formula) ?? formula);
-}
-
 function AnswerFacts({ analysis, space }: { analysis: GenieAnalysis; space: GenieSpaceItem }) {
-  const { table, from, to, groupBy } = analysis.context;
+  const { table, dateColumn, from, to, groupBy } = analysis.context;
   const source = table && !table.includes('.') ? [space.catalog, space.schema, table].filter(Boolean).join('.') : table;
   const interval = from && to ? (from === to ? from : `${from} 至 ${to}（含首尾两天）`)
     : from ? `从 ${from} 起` : to ? `截至 ${to}` : '';
-  const formula = explainFormula(analysis);
+  const formula = analysis.formula && (formulas.get(analysis.formula) ?? analysis.formula);
   if (!source && !interval && !groupBy?.length && !formula) return null;
   return (
     <dl className="genie-facts" aria-label="统计依据">
-      {interval && <div><dt>{usesWeekEnd(analysis.context) ? '周结束日（week_end）' : '统计周期'}</dt><dd>{interval}</dd></div>}
+      {interval && <div><dt>{dateColumn ? `统计周期（${dateColumn}）` : '统计周期'}</dt><dd>{interval}</dd></div>}
       {!!groupBy?.length && <div><dt>分组</dt><dd>{groupBy.map(dimensionLabel).join('、')}</dd></div>}
       {formula && <div><dt>计算口径</dt><dd title={analysis.formula}>{formula}</dd></div>}
       {source && <div><dt>数据表</dt><dd><code>{source}</code></dd></div>}
@@ -173,7 +152,7 @@ export function openAnswerQuery(space: GenieSpaceItem, message: GenieMessageItem
   const warehouse = state.warehouses.find((w) => w.cid === space.cid && w.engine === space.engine
     && (w.tags.catalog ?? '') === (space.catalog ?? ''));
   if (!warehouse || message.spaceId !== space.id || state.tenantId !== space.tenantId || state.userAccount !== message.account) {
-    toast.error('原查询的数据源或登录身份已变更，请重新选择专家');
+    toast.error('原查询的数据源或登录身份已变更，请重新选择问数空间');
     return;
   }
   state.newTab({

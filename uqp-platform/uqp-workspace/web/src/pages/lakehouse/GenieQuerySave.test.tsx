@@ -11,19 +11,19 @@ vi.mock('../../components', async (original) => ({
 }));
 
 const account = 'mei';
-const space = { id: 's/8', tenantId: 'terminal' };
+const space = { id: 's/8', tenantId: 'sales' };
 const answer: GenieMessageItem = {
-  id: 'msg', spaceId: space.id, account, question: '同一时间段的 APR 呢？', answerText: '按版本统计',
-  generatedSql: 'SELECT os_build, COUNT(*) FROM datalake.ops.app_weekly GROUP BY os_build',
+  id: 'msg', spaceId: space.id, account, question: '再按 channel 呢？', answerText: '按渠道统计',
+  generatedSql: 'SELECT channel, COUNT(*) AS total_rows FROM lakehouse.sales.orders GROUP BY channel',
   queryFingerprint: 'a0'.repeat(32), engineMode: 'SCHEMA_ENGINE', status: 'SUCCEEDED', durationMs: 12, createdAt: '',
-  analysis: { context: { metric: 'apr', groupBy: ['os_build'], from: '2026-12-01', to: '2026-12-07' } },
+  analysis: { context: { metric: 'count', groupBy: ['channel'], from: '2026-12-01', to: '2026-12-07' } },
   result: { rows: [['private', 6]], rowCount: 1, columns: [], truncated: true },
 };
 const turn: Turn = {
   id: 2, question: answer.question, response: answer,
-  context: { metric: 'top_apps', groupBy: ['app'], from: '2026-12-01', to: '2026-12-07' },
+  context: { metric: 'count', groupBy: ['region'], from: '2026-12-01', to: '2026-12-07' },
 };
-const name = '上周 APR';
+const name = '上周渠道订单数';
 const receipt = { id: 'qry-ab12345678cf', owner: account, name, created: true };
 const request = () => prepareQuerySave(turn, space, account, '  ' + name + '  ')!;
 const current = () => true;
@@ -43,13 +43,13 @@ describe('保存问数为个人查询', () => {
     expect(closed).not.toContain(answer.generatedSql);
     expect(render(false, answer, true)).toContain('disabled');
     const dialog = render(true);
-    for (const text of [answer.generatedSql, '查询名称', 'APR 异常设备占比', '不自动共享', '不会再次执行',
+    for (const text of [answer.generatedSql, '查询名称', '记录数', '不自动共享', '不会再次执行',
       '租户管理员仍可按权限查看', '确认保存', '取消']) expect(dialog).toContain(text);
     expect(dialog).not.toContain('private');
     expect(fetch).not.toHaveBeenCalled();
   });
 
-  it('只有当前用户、专家、问题的受控成功回答带有效指纹时才可保存', () => {
+  it('只有当前用户、问数空间、问题的受控成功回答带有效指纹时才可保存', () => {
     for (const change of [
       { account: 'other' }, { spaceId: 'other' }, { question: 'other' }, { generatedSql: ' ' },
       { queryFingerprint: undefined }, { queryFingerprint: 'a'.repeat(63) }, { queryFingerprint: 'F'.repeat(64) },

@@ -55,10 +55,8 @@
 {{- $sentinel := .values.redisSentinel -}}
 {{- $jvmOverride := .jvmOptions -}}
 {{- $env := list -}}
-{{- $redisClient := false -}}
 {{- $jvmWritten := false -}}
 {{- range $item := $container.env -}}
-  {{- if eq $item.name "UQP_REDIS_URI" -}}{{- $redisClient = true -}}{{- end -}}
   {{- if hasPrefix "UQP_REDIS_SENTINEL_" $item.name -}}
     {{- if $sentinel -}}
       {{- if eq $item.name "UQP_REDIS_SENTINEL_NODES" -}}{{- $_ := set $item "value" (join "," $sentinel.nodes) -}}{{- end -}}

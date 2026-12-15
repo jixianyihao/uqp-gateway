@@ -128,8 +128,14 @@ def _owned(path):
         return source.read(len(MARKER)) == MARKER
 
 
+def _runner_dir():
+    snapshot = RUNNER / "..data"
+    return snapshot.resolve(strict=True) if snapshot.exists() else RUNNER
+
+
 def sync_once():
-    scope = {field: (RUNNER / file).read_text(encoding="utf-8").strip() for field, file in (
+    runner_dir = _runner_dir()
+    scope = {field: (runner_dir / file).read_text(encoding="utf-8").strip() for field, file in (
         ("tenant", "tenant"), ("servicePrincipalClientId", "client-id"), ("servicePrincipalId", "principal-id"))}
     if not all(scope.values()):
         raise ValueError("missing machine identity")

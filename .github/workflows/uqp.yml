@@ -90,7 +90,7 @@ jobs:
           python -m unittest discover -p 'test_*.py' -v
       - name: Verify local deployment and initialization
         working-directory: uqp-platform/deploy/k8s-local
-        run: python -m pytest -q scripts/tests
+        run: python -m pytest -q scripts/tests airflow3
       - name: Validate usage-archive and receipts unit tests
         working-directory: uqp-platform/deploy/usage-archive
         run: |

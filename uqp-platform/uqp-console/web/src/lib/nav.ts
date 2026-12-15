@@ -19,8 +19,8 @@ export interface NavGroup {
 
 export const RESOURCE_TABS = [
   { id: 'overview', label: '资源池总览' },
-  { id: 'trino', label: 'Trino Engine' },
-  { id: 'spark', label: 'Spark Engine' },
+  { id: 'trino', label: 'Trino 引擎' },
+  { id: 'spark', label: 'Spark 引擎' },
   { id: 'groups', label: '全平台资源组' },
 ];
 
@@ -120,8 +120,8 @@ export const TITLES: Record<string, string> = {
   'service-accounts': '服务账号',
   'person-revocations': '按人吊销',
   networks: '入口允许网段',
-  'trino-backends': 'Trino Engine',
-  'trino-backstop': 'Trino Engine 保护上限',
+  'trino-backends': 'Trino 引擎',
+  'trino-backstop': 'Trino 引擎 保护上限',
   protection: '保护上限',
   'query-guards': '查询安全红线',
   guide: '平台模型说明',

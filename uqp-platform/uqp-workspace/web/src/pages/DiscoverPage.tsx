@@ -22,7 +22,7 @@ const KIND_LABEL: Record<DiscoverItem['kind'], string> = {
   notebook: '交互式笔记本',
   dashboard: 'BI 仪表板',
   prep: '数据准备流',
-  genie: '专家',
+  genie: '问数空间',
   feature: '特征表',
   model: '注册模型',
 };
@@ -107,7 +107,7 @@ export const DiscoverPage: React.FC = () => {
       <header className="db-page__header">
         <div className="db-page__title-group">
           <h1 className="db-page__title">资产发现中心</h1>
-          <p className="db-page__subtitle">统一检索当前租户下的全部真实数据目录、查询、笔记本、BI 仪表板、数据准备流、专家、特征表与模型资产。</p>
+          <p className="db-page__subtitle">统一检索当前租户下的全部真实数据目录、查询、笔记本、BI 仪表板、数据准备流、问数空间、特征表与模型资产。</p>
         </div>
         <div className="db-page__actions">
           <Button icon="plus" onClick={() => setDomModalOpen(true)}>
@@ -151,7 +151,7 @@ export const DiscoverPage: React.FC = () => {
               { id: 'dashboard', label: `仪表板（${items.filter((i) => i.kind === 'dashboard').length}）` },
               { id: 'query', label: `SQL 查询（${items.filter((i) => i.kind === 'query').length}）` },
               { id: 'notebook', label: `笔记本（${items.filter((i) => i.kind === 'notebook').length}）` },
-              { id: 'genie', label: `专家（${items.filter((i) => i.kind === 'genie').length}）` },
+              { id: 'genie', label: `问数空间（${items.filter((i) => i.kind === 'genie').length}）` },
               { id: 'prep', label: `数据准备（${items.filter((i) => i.kind === 'prep').length}）` },
               { id: 'feature', label: `特征表（${items.filter((i) => i.kind === 'feature').length}）` },
               { id: 'model', label: `模型（${items.filter((i) => i.kind === 'model').length}）` },

@@ -62,7 +62,7 @@ Workspace 默认关闭对 Console 管理 API 的代理（`UQP_CONSOLE_PROXY_ENAB
 
 ## 2. 术语表与核心概念
 
-共享查询、仪表板、笔记本或问数专家**只共享定义，不共享作者执行结果**；查看者点击运行/刷新时始终按本人身份校验企业表权限与本人租户配额。
+共享查询、仪表板、笔记本或问数空间**只共享定义，不共享作者执行结果**；查看者点击运行/刷新时始终按本人身份校验企业表权限与本人租户配额。
 
 | 标准名称 | 代码 / 表字段 | 定义 | 配置位置 | 维护者 |
 | --- | --- | --- | --- | --- |
@@ -144,7 +144,7 @@ Workspace 按本次请求解析出的租户判断管理资格。[身份快照](.
 
 组织架构查询失败或响应格式异常时，Console 只复用同一账号最近 5 分钟内成功获取的部门路径。没有可用记录时拒绝解析。此缓存不含管理员资格、个人吊销状态或表权限。Console 身份服务不可用或身份响应异常时，工作台请求返回 503，CLI 保存查询接口返回 502，客户端不会自行选择公共租户。
 
-- **资产 ACL**：已保存查询、准备流（`prep_flow`）、实验（`experiment`）、模型（`model`）、推理端点（`serving_endpoint`）、仪表板、笔记本、告警、问数专家均校验租户归属与 ACL（通用资产空 ACL 默认策略见 §3.4 `G02`）；跨租户共享在已保存查询返 `403 CROSS_TENANT_SHARE_DENIED`、通用 V2 资产返 `400 INVALID_ACL`、作业返 `403 JOB_FORBIDDEN`；作业日志强制脱敏 Token/Cookie/密码/SQL，推理端点隐藏凭据头并对非本人调用记录屏蔽为 `[redacted]`。
+- **资产 ACL**：已保存查询、准备流（`prep_flow`）、实验（`experiment`）、模型（`model`）、推理端点（`serving_endpoint`）、仪表板、笔记本、告警、问数空间均校验租户归属与 ACL（通用资产空 ACL 默认策略见 §3.4 `G02`）；跨租户共享在已保存查询返 `403 CROSS_TENANT_SHARE_DENIED`、通用 V2 资产返 `400 INVALID_ACL`、作业返 `403 JOB_FORBIDDEN`；作业日志强制脱敏 Token/Cookie/密码/SQL，推理端点隐藏凭据头并对非本人调用记录屏蔽为 `[redacted]`。
 - **作业与项目成员**：新建作业默认**仅创建者可见**；绑定项目后“全体”仅覆盖项目内本租户成员（项目名单与作业 ACL 取交集；移出项目成员自动清理其在该项目作业上的个人授权，重加不恢复）。`GET /jobs`、`GET /runs`、`GET /compute/overview` 均在数据库分页前过滤；项目成员与作业 ACL 支持 `revision` 乐观锁（冲突 `409`）。
 
 | 作业授权组合（`/ws/api/v1/acl/job/{id}`） | 可见与可执行范围 |
@@ -162,12 +162,12 @@ Workspace 按本次请求解析出的租户判断管理资格。[身份快照](.
 - [JobRunPolicy](../uqp-platform/uqp-workspace/src/main/java/io/uqp/workspace/domain/governance/JobRunPolicy.java) 区分个人执行和租户发布。触发企业已发布版本仍须有作业运行权，并核对审批绑定、内容摘要和租户服务主体。核对失败会拒绝触发。Airflow 已受理的排队、定时执行与重试不依赖个人登录或个人表权限。
 - [EngineeringStore](../uqp-platform/uqp-workspace/src/main/java/io/uqp/workspace/domain/engineering/EngineeringStore.java) 在事务内先锁作业再更新运行记录。按启动时间和运行 ID 降序选出最新一次运行，只有它可以更新作业摘要。旧运行迟到时只更新自己的历史记录，终态不会被重复回调覆盖。外部调度请求不持有数据库锁。
 
-### 3.3 Workspace 统一数据审批门禁与企业 OAuth2.0 主体台账（Flyway V5）
+### 3.3 Workspace 统一数据审批门禁、企业 OAuth2.0 主体台账与治理扩展（Flyway V5–V8）
 
-遵循企业统一身份认证原则，工作台**不维护任何独立本地密码体系**，通过 [V5 迁移](../uqp-platform/uqp-workspace/src/main/resources/db/migration/V5__principals_and_approvals.sql) 仅新增两张极简核心表（[PrincipalStore](../uqp-platform/uqp-workspace/src/main/java/io/uqp/workspace/domain/governance/PrincipalStore.java)、[ApprovalStore](../uqp-platform/uqp-workspace/src/main/java/io/uqp/workspace/domain/governance/ApprovalStore.java)、[ApprovalService](../uqp-platform/uqp-workspace/src/main/java/io/uqp/workspace/domain/governance/ApprovalService.java)）：
+遵循企业统一身份认证原则，工作台**不维护任何独立本地密码体系**，通过 [V5 迁移](../uqp-platform/uqp-workspace/src/main/resources/db/migration/V5__principals_and_approvals.sql) 新增两张核心治理表，并在 [V6](../uqp-platform/uqp-workspace/src/main/resources/db/migration/V6__git_etl_releases.sql) / [V7](../uqp-platform/uqp-workspace/src/main/resources/db/migration/V7__quality_observations.sql) / [V8](../uqp-platform/uqp-workspace/src/main/resources/db/migration/V8__job_repair.sql) 依次扩展 Git 发布、作业质量回执（`ws_quality_observation`）与局部修复记录（`ws_job_repair`）：
 
 1. **`ws_principal`（统一 OAuth2.0 账号主体台账）**：个人用户（`USER`）随企业 OAuth2.0 / OIDC 登录（解析 `id_token` + `/userinfo` + HR `deptPath`）自动同步 `iss`/`sub`/`email`；服务主体（`SERVICE_PRINCIPAL`）通过内部只读接口 `GET /internal/v1/workspace/service-accounts` 自动同步自 Console 权威表 `uqp_service_account`，支持管理员登记企业 OAuth2 `client_id`、离职一键交接责任人（`owner_principal_id`）及状态管控；`ws_audit_log` 同步落账 `principal_id`/`oauth_sub`/`approval_id`。
-2. **`ws_approval`（四类数据操作统一审批门禁）**　Workspace 在[平台内置审批](contracts/README.md#built-in-approvals)中处理申请、审核、执行和审计。使用规范化载荷摘要 `payload_sha256` 校验内容，支持职责分离（`enforceSoD` 禁自申自批）、有效期限（默认 24h）和原子一次性执行核销（`APPROVED → EXECUTING → EXECUTED`）。
+2. **`ws_approval`（四类数据操作统一审批门禁）**：Workspace 默认在[平台内置审批](contracts/README.md#built-in-approvals)中处理申请、审核、执行和审计（可选通过 `POST /ws/api/v1/approvals/oa-callback` 与企业 OA 双向签名联动）。使用规范化载荷摘要 `payload_sha256` 校验内容，支持职责分离（`enforceSoD` 禁自申自批）、有效期限（默认 24h）和原子一次性执行核销（`APPROVED → EXECUTING → EXECUTED`）。
 
 | 审批类型（`kind`） | 触发条件与免批范围 | 批准与执行闭环 |
 | --- | --- | --- |
@@ -215,7 +215,7 @@ Workspace 按本次请求解析出的租户判断管理资格。[身份快照](.
 
 ### 4.2 企业 Airflow 接入规范与分阶段路线
 
-公司共享 Airflow 3.4.1，按租户和服务主体划分执行范围。Airflow 托管 DAG，负责计算触发时间、节点依赖、排队、超时与重试。Workspace 管理定义、权限、审批和运行台账。分发方式可选[托管快照](architecture/airflow-hosting.md)或[企业 Git](deploy.md#git-airflow3)。同一部署只启用一种，手动触发不会恢复已暂停的 DAG。下列流程适用于企业 Git。
+公司共享 Airflow 3.4.1，按租户和服务主体划分执行范围。Airflow 托管 DAG，负责计算触发时间、节点依赖、排队、超时与重试。Workspace 管理定义、权限、审批和运行台账。分发方式可选[托管快照](../uqp-platform/deploy/k8s-workspace-production/chart/README.md)或[企业 Git](deploy.md#git-airflow3)。同一部署只启用一种，手动触发不会恢复已暂停的 DAG。下列流程适用于企业 Git。
 
 1. **提审**。Workspace 按租户提供仓库和目录范围。申请人选择范围、相对目录与服务主体。服务端校验作业编辑与运行权限、解析引用查询、检查表级读写，冻结 SQL、调度参数、执行身份和发布目标。审批详情只返回摘要。
 2. **审核**。同一作业同时最多一张 `GIT_PENDING` 单。适配器提交独立分支并发起合并请求。单据从 `SUBMITTING` 进入 `REVIEWING`。结果不明时标记 `SUBMIT_FAILED`，只允许申请人在原单重试相同分支和内容。审核关闭后进入 `CLOSED`。申请人不能自审。

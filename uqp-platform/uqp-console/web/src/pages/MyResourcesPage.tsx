@@ -566,8 +566,8 @@ const ApprovalPanelForm: React.FC<{
               value={scaleEngine}
               onChange={(e) => setScaleEngine(e.target.value)}
             >
-              <option value="TRINO">Trino Engine</option>
-              <option value="SPARK">Spark Engine</option>
+              <option value="TRINO">Trino 引擎</option>
+              <option value="SPARK">Spark 引擎</option>
             </select>
           </Field>
           {scaleEngine === 'SPARK' ? <p className="field-hint">资源池扩容申请不会自动调整 Workspace 的 Spark Connect 并发上限。</p> : null}

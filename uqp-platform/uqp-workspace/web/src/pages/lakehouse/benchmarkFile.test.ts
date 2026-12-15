@@ -5,26 +5,19 @@ import { caseId, type BenchmarkSuite } from './genieBenchmark';
 
 const scope = 'd'.repeat(64);
 const dates = { from: '2026-12-07', to: '2026-12-13' };
-const table = 'datalake.terminal_ops.app_weekly';
-const expected: GenieContext = { metric: 'apr', table, groupBy: ['os_build', 'app'], ...dates };
+const table = 'lakehouse.sales.orders';
+const expected: GenieContext = { metric: 'count', table, dateColumn: 'order_date', groupBy: ['region', 'channel'], ...dates };
 
 async function fixture(): Promise<BenchmarkSuite> {
   const questions: Pick<BenchmarkSuite['cases'][number], 'question' | 'context' | 'expected'>[] = [
-    { question: '按应用呢？', context: { table, metric: 'apr', groupBy: ['os_build'], ...dates }, expected },
-    { question: '总行数', context: {}, expected: { table: 'terminal_ops.device_activation', metric: 'count' } },
-    { question: '上周 OPPO 新品激活量', expected: {
-      table: 'terminal_ops.device_activation', metric: 'activations', brand: 'oppo', groupBy: ['model'], ...dates,
-    } },
-    { question: '上周 TOP 应用', expected: { table, metric: 'top_apps', groupBy: ['app'], ...dates } },
-    { question: '昨天', context: { metric: 'fingerprint_rate' }, expected: {
-      table: 'datalake.terminal_ops.fold_fingerprint', metric: 'fingerprint_rate', groupBy: [], ...dates,
-    } },
+    { question: '再按 channel 呢？', context: { table, metric: 'count', dateColumn: 'order_date', groupBy: ['region'], ...dates }, expected },
+    { question: '总行数', context: {}, expected: { table: 'sales.daily_revenue', metric: 'count' } },
   ];
   const cases = await Promise.all(questions.map(async (item) => ({
     ...item, id: await caseId(item.question, item.context), sqlHash: 'a'.repeat(64), resultHash: 'c'.repeat(64),
   })));
   return { version: 1, scope, cases, history: [{
-    label: '维测周报', at: '2026-12-13T00:00:00.000Z', results: [{ id: cases[0].id, status: 'MATCH', durationMs: 0 }],
+    label: '销售周报', at: '2026-12-13T00:00:00.000Z', results: [{ id: cases[0].id, status: 'MATCH', durationMs: 0 }],
   }] };
 }
 
@@ -32,7 +25,7 @@ const parse = (value: unknown) => parseBenchmarkFile(JSON.stringify(value), scop
 afterEach(() => vi.unstubAllGlobals());
 
 describe('个人问数评测文件', () => {
-  it('无请求往返保存五个指标、部分题目历史和缺省或待澄清的上下文', async () => {
+  it('无请求往返保存通用聚合口径、部分题目历史和缺省或待澄清的上下文', async () => {
     const fetch = vi.fn();
     vi.stubGlobal('fetch', fetch);
     const suite = await fixture();
@@ -62,7 +55,7 @@ describe('个人问数评测文件', () => {
     }
   });
 
-  it('按 UTF-8 字节限制大小，校验专家与题目身份并拒绝重复题目', async () => {
+  it('按 UTF-8 字节限制大小，校验问数空间与题目身份并拒绝重复题目', async () => {
     const suite = await fixture();
     const entry = suite.cases[0];
     const raw = serializeBenchmarkFile(suite);
@@ -97,13 +90,11 @@ describe('个人问数评测文件', () => {
     const suite = await fixture();
     const entry = suite.cases[0];
     for (const target of [
-      {}, { table }, { ...expected, metric: 'other' }, { ...expected, table: 'app_weekly' },
-      { ...expected, table: 'datalake.terminal_ops.device_activation' }, { ...expected, table: 'ops.app_weekly;--' },
-      { ...expected, brand: 'oppo' }, { ...expected, groupBy: ['app', 'app'] }, { ...expected, groupBy: ['dt'] },
-      { ...expected, groupBy: ['device_key'] }, { ...expected, metric: 'top_apps', groupBy: [] },
-      { ...expected, metric: 'count', groupBy: ['model'] }, { ...expected, metric: 'fingerprint_rate' },
-      { ...expected, from: '2026-12-14' }, { ...expected, from: '2026-02-29' },
-      { ...expected, from: undefined }, { ...expected, from: undefined, to: undefined },
+      {}, { table }, { ...expected, metric: 'other' }, { ...expected, table: 'orders' },
+      { ...expected, table: 'sales.orders;--' }, { ...expected, brand: 'custom' },
+      { ...expected, dateColumn: 'dt;--' }, { ...expected, groupBy: ['region', 'region'] },
+      { ...expected, groupBy: ['a', 'b', 'c', 'd', 'e'] }, { ...expected, groupBy: ['region; DROP'] },
+      { ...expected, from: '2026-12-14' }, { ...expected, from: '2026-02-29' }, { ...expected, from: undefined },
     ]) {
       await expect(parse({ ...suite, cases: [{ ...entry, expected: target }] })).rejects.toThrow();
     }

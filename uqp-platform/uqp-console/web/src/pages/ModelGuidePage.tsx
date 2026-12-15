@@ -139,7 +139,7 @@ export default function ModelGuidePage(): React.ReactElement {
   return (
     <PageLayout
       title="平台模型说明"
-      desc="Console 管理 Trino Engine 和 Spark Engine 的资源与租户配额。Trino 查询走分析网关，交互式 Spark 由 Workspace 单独提交，正式 ETL 由 Airflow 3.4.1 托管。"
+      desc="Console 管理 Trino 引擎 和 Spark 引擎 的资源与租户配额。Trino 查询走分析网关，交互式 Spark 由 Workspace 单独提交，正式 ETL 由 Airflow 3.4.1 托管。"
       crumbs={crumbsFor('guide')}
     >
       <nav className="guide-toc" aria-label="章节目录">
@@ -286,13 +286,13 @@ export default function ModelGuidePage(): React.ReactElement {
         <Card title="4. 分析、开发与批处理" sub="两种引擎分别接收交互请求。企业权限中心按表授予读写权限。">
           <div className="guide-split is-two">
             <div className="guide-engine-box is-trino">
-              <div className="guide-engine-name">Trino Engine · 交互分析</div>
+              <div className="guide-engine-name">Trino 引擎 · 交互分析</div>
               <p className="guide-engine-path">
                 Workspace SQL 编辑器通过查询网关提交 Trino SQL。网关核对访问权限并选择 Trino 集群。Iceberg 湖表和外部数据库通过已接入的 Catalog 访问。
               </p>
             </div>
             <div className="guide-engine-box is-spark">
-              <div className="guide-engine-name">Spark Engine · 交互开发</div>
+              <div className="guide-engine-name">Spark 引擎 · 交互开发</div>
               <p className="guide-engine-path">
                 Workspace 单独接收 Spark SQL，核对当前账号的表级读写权限和租户配额，直接提交到 Spark Connect。该请求不经过 Trino 查询网关。
               </p>
@@ -318,7 +318,7 @@ export default function ModelGuidePage(): React.ReactElement {
             <code>SHOW</code>、<code>DESCRIBE</code>、系统表 schema 探测，以及租户配额大于 0 时的平凡常量探测（如 <code>SELECT 1</code>）不占用并发占位；业务表查询、非平凡计算（如 <code>UNNEST</code> / 递归 CTE / 函数 / JOIN）以及零配额租户查询必须获取占位。
           </Notice>
 
-          <h3 className="guide-h3">Trino Engine 查询分层限额</h3>
+          <h3 className="guide-h3">Trino 引擎 查询分层限额</h3>
           <DataTable
             caption="Trino 查询分层限额"
             rows={[...LIMITS_TRINO]}
@@ -341,11 +341,11 @@ export default function ModelGuidePage(): React.ReactElement {
                 租户配额合计 <strong>Trino {fmtNum(liveCap.trinoPromised)}</strong> /{' '}
                 <strong>Spark {fmtNum(liveCap.sparkPromised)}</strong>，已登记上限{' '}
                 <strong>
-                  Trino Engine 业务查询层 {liveCap.trinoPhysical !== null ? fmtNum(liveCap.trinoPhysical) : '未配置'}
+                  Trino 引擎 业务查询层 {liveCap.trinoPhysical !== null ? fmtNum(liveCap.trinoPhysical) : '未配置'}
                 </strong>{' '}
                 /{' '}
                 <strong>
-                  Spark Engine {liveCap.sparkPhysical !== null ? fmtNum(liveCap.sparkPhysical) : '未配置'}
+                  Spark 引擎 {liveCap.sparkPhysical !== null ? fmtNum(liveCap.sparkPhysical) : '未配置'}
                 </strong>
                 。
               </div>

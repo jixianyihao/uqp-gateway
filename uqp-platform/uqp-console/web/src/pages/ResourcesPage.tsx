@@ -121,8 +121,8 @@ const uniq = (list: Array<string | null | undefined>): string[] =>
   [...new Set(list.filter((x): x is string => Boolean(x)))];
 
 function renderTypeBadge(kind: LedgerRow['type']): React.ReactNode {
-  if (kind === 'trino') return <span className="pool-type pool-type-trino">Trino Engine</span>;
-  return <span className="pool-type pool-type-spark">Spark Engine</span>;
+  if (kind === 'trino') return <span className="pool-type pool-type-trino">Trino 引擎</span>;
+  return <span className="pool-type pool-type-spark">Spark 引擎</span>;
 }
 
 function renderBindSummary(tenantNames: string[], groupNames: string[]): React.ReactNode {
@@ -193,7 +193,7 @@ function buildLedgerRows(d: PoolsData, selectTab: (id: string) => void, refreshA
         <NameCell
           name={b.name}
           onOpen={() => selectTab('trino')}
-          ariaLabel={`查看 Trino Engine ${b.name}`}
+          ariaLabel={`查看 Trino 引擎 ${b.name}`}
           tags={[renderTypeBadge('trino')]}
           sub={`路由组 ${b.routingGroup || '—'}`}
         />
@@ -236,11 +236,11 @@ function buildLedgerRows(d: PoolsData, selectTab: (id: string) => void, refreshA
       ),
       actions: () => (
         <RowActions>
-          <Btn kind="text" ariaLabel={`编辑 Trino Engine ${b.name}`} onClick={() => selectTab('trino')}>
+          <Btn kind="text" ariaLabel={`编辑 Trino 引擎 ${b.name}`} onClick={() => selectTab('trino')}>
             去编辑
           </Btn>
           <MoreMenu
-            ariaLabel={`Trino Engine ${b.name} 更多操作`}
+            ariaLabel={`Trino 引擎 ${b.name} 更多操作`}
             items={[{ label: '路由与分组', onClick: () => go('trino-routing') }]}
           />
         </RowActions>
@@ -262,7 +262,7 @@ function buildLedgerRows(d: PoolsData, selectTab: (id: string) => void, refreshA
         <NameCell
           name={p.name}
           onOpen={() => openPoolDialog(p, refreshAll)}
-          ariaLabel={`编辑 Spark Engine ${p.name}`}
+          ariaLabel={`编辑 Spark 引擎 ${p.name}`}
           tags={[renderTypeBadge('spark')]}
           sub={`登记并发上限 ${fmtConcLimit(p.maxConcurrency)}`}
         />
@@ -280,11 +280,11 @@ function buildLedgerRows(d: PoolsData, selectTab: (id: string) => void, refreshA
       ),
       actions: () => (
         <RowActions>
-          <Btn kind="text" ariaLabel={`编辑 Spark Engine ${p.name}`} onClick={() => openPoolDialog(p, refreshAll)}>
+          <Btn kind="text" ariaLabel={`编辑 Spark 引擎 ${p.name}`} onClick={() => openPoolDialog(p, refreshAll)}>
             编辑
           </Btn>
           <MoreMenu
-            ariaLabel={`Spark Engine ${p.name} 更多操作`}
+            ariaLabel={`Spark 引擎 ${p.name} 更多操作`}
             items={[
               { label: '连通探测', onClick: () => openProbeDialog() },
             ]}
@@ -344,8 +344,8 @@ const LedgerCard: React.FC<{
             {(
               [
                 ['all', '全部', all.length],
-                ['trino', 'Trino Engine', countType('trino')],
-                ['spark', 'Spark Engine', countType('spark')],
+                ['trino', 'Trino 引擎', countType('trino')],
+                ['spark', 'Spark 引擎', countType('spark')],
               ] as const
             ).map(([val, lbl, cnt]) => (
               <button
@@ -540,10 +540,10 @@ const PoolMapCard: React.FC<{ data: PoolsData; refreshAll: () => void }> = ({ da
         key: `trino:${group}`,
         title: group,
         badge: renderTypeBadge('trino'),
-        subText: `${backends.length} 个 Trino Engine · ${backends.filter((b) => b.active).length} 个启用`,
+        subText: `${backends.length} 个 Trino 引擎 · ${backends.filter((b) => b.active).length} 个启用`,
         tenants,
         groups,
-        foot: `Trino Engine：${backends.map((b) => b.name).join(' · ') || '—'}`,
+        foot: `Trino 引擎：${backends.map((b) => b.name).join(' · ') || '—'}`,
       });
     }
     for (const p of data.sparkPools) {
@@ -639,16 +639,16 @@ const ResourcesPage: React.FC = () => {
 
     return [
       {
-        label: 'Trino Engine',
+        label: 'Trino 引擎',
         value: `${activeBackends} / ${data.backends.length}`,
         sub: routingGroups.length ? `路由组：${routingGroups.join(' · ')}` : '暂无路由组',
         accent: 'var(--water)',
         onClick: () => selectTab('trino'),
       },
       {
-        label: 'Spark Engine',
+        label: 'Spark 引擎',
         value: `${data.sparkPools.length} 个`,
-        sub: data.sparkPools.length ? data.sparkPools.map((p) => p.name).join(' · ') : '暂无 Spark Engine',
+        sub: data.sparkPools.length ? data.sparkPools.map((p) => p.name).join(' · ') : '暂无 Spark 引擎',
         accent: 'var(--amber)',
         onClick: () => selectTab('spark'),
       },

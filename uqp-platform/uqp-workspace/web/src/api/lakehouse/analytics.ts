@@ -122,8 +122,8 @@ export interface AlertEventItem {
 
 export interface GenieContext {
   table?: string;
-  metric?: 'fingerprint_rate' | 'count' | 'activations' | 'top_apps' | 'apr';
-  brand?: 'oppo';
+  metric?: 'count';
+  dateColumn?: string;
   from?: string;
   to?: string;
   groupBy?: string[];

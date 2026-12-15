@@ -1,16 +1,8 @@
-import { useState } from 'react';
 import type { GenieSpaceItem } from '../../api/lakehouseApi';
 import { Button, Combobox } from '../../components';
-import { Icon, type IconName } from '../../icons/Icon';
-import { analysisPeriods, metricCards, starterCards, type AnalysisPeriod } from './genieThread';
+import { Icon } from '../../icons/Icon';
+import { starterCards } from './genieThread';
 import './genieQuickStart.css';
-
-const icons = {
-  activations: 'chart-line',
-  fingerprint_rate: 'chart-pie',
-  top_apps: 'chart-bar',
-  apr: 'chart-area',
-} satisfies Record<string, IconName>;
 
 interface Props {
   spaces: GenieSpaceItem[];
@@ -22,17 +14,14 @@ interface Props {
 }
 
 export function GenieQuickStart({ spaces, space, onSelect, draft, onDraft, onAsk }: Props) {
-  const [period, setPeriod] = useState<AnalysisPeriod>('上周');
-  const cards = metricCards(space.tables, period);
-  const questions = starterCards(space.tables, space.sampleQuestions ?? [])
-    .filter(card => !card.title && !cards.some(c => c.question === card.question));
-  const hint = questions[0]?.question ?? cards[0]?.question;
+  const questions = starterCards(space.tables, space.sampleQuestions ?? []);
+  const hint = questions[0]?.question;
   return (
     <section className="genie-quick" aria-label="开始问数">
       <div className="genie-quick__box">
         <div className="genie-quick__row">
           <Combobox
-            ariaLabel="选择专家"
+            ariaLabel="选择问数空间"
             icon="database"
             className="genie-quick__space"
             value={space.id}
@@ -41,8 +30,8 @@ export function GenieQuickStart({ spaces, space, onSelect, draft, onDraft, onAsk
               value: s.id, label: s.name,
               description: [s.domain, s.owner, s.engine, `${s.tables.length} 张表`].filter(Boolean).join(' · '),
             }))}
-            searchPlaceholder="搜索专家、领域或负责人"
-            emptyText="没有匹配的专家"
+            searchPlaceholder="搜索问数空间、领域或负责人"
+            emptyText="没有匹配的问数空间"
           />
           <span className="genie-quick__access">
             <Icon name="shield-check" /> 只读查询 · 按你的表权限执行
@@ -68,35 +57,9 @@ export function GenieQuickStart({ spaces, space, onSelect, draft, onDraft, onAsk
           </Button>
         </div>
       </div>
-      {cards.length > 0 && (
-        <>
-          <div className="genie-quick__row">
-            <h2>一键分析</h2>
-            <div className="genie-quick__periods" role="group" aria-label="快捷指标时间范围">
-              {analysisPeriods.map(value => (
-                <button key={value} type="button" aria-pressed={period === value} onClick={() => setPeriod(value)}>
-                  {value}
-                </button>
-              ))}
-            </div>
-          </div>
-          <div className="genie-quick__cards">
-            {cards.map(card => (
-              <button
-                type="button" key={card.metric} className="genie-quick__card" title={card.question}
-                aria-label={card.question} onClick={() => onAsk(card.question)}
-              >
-                <span><Icon name={icons[card.metric]} size={18} /><Icon name="arrow-right" /></span>
-                <strong>{card.metric === 'activations' ? 'OPPO ' : ''}{card.title}</strong>
-                <small>{card.detail}</small>
-              </button>
-            ))}
-          </div>
-        </>
-      )}
       {questions.length > 0 && (
-        <div className="genie-quick__questions" role="group" aria-label="专家常用问题">
-          <h2>专家常用问题</h2>
+        <div className="genie-quick__questions" role="group" aria-label="问数空间常用问题">
+          <h2>问数空间常用问题</h2>
           {questions.map(({ question }) => (
             <button type="button" key={question} onClick={() => onAsk(question)}>{question}</button>
           ))}

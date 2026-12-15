@@ -700,8 +700,8 @@ function scopeColumns(args: {
 
   const concMetrics: MetricSpec[] = [
     {
-      title: 'Trino Engine',
-      label: 'Trino Engine 并发',
+      title: 'Trino 引擎',
+      label: 'Trino 引擎 并发',
       used: acct ? U?.trinoAccountConcurrency : U?.trinoGroupConcurrency,
       limit: concLimit(
         acct
@@ -1217,7 +1217,7 @@ export default function UsagePage(): React.ReactElement {
         `${tenantName(snapGroup.tenant)} · Trino 在跑 ${runText(tenantUsage?.trinoConcurrency)} / 配额 ${quotaText(snapTenant?.trinoQuota)}`,
       ],
       [
-        'Spark Engine',
+        'Spark 引擎',
         [
           snapGroup.sparkPool && `计算池 ${snapGroup.sparkPool}`,
           `租户配额 ${quotaText(snapTenant?.sparkQuota)}`,

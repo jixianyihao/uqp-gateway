@@ -12,8 +12,8 @@ export interface IsoDimDef {
 
 export const CORE_ISO_DIMS: ReadonlyArray<IsoDimDef> = [
   { key: 'gatewayAnalytic', label: '查询网关', shortLabel: '网关', kind: 'gateway', entry: 'analytic' },
-  { key: 'trino', label: 'Trino Engine', shortLabel: 'Trino', kind: 'engine' },
-  { key: 'spark', label: 'Spark Engine', shortLabel: 'Spark', kind: 'engine' },
+  { key: 'trino', label: 'Trino 引擎', shortLabel: 'Trino', kind: 'engine' },
+  { key: 'spark', label: 'Spark 引擎', shortLabel: 'Spark', kind: 'engine' },
 ] as const;
 
 export const ISO_MODE_OPTIONS = [

@@ -8,7 +8,7 @@
 | 统一登录团队 | 浏览器授权码流程、客户端注册与回调地址 | [浏览器登录](#browser-login) |
 | Git 平台团队 | 审核适配器、受保护分支与目录审核规则 | [Java 接口与发布配置](../deploy.md#git-airflow3) |
 | 调度与计算团队 | Airflow 执行 DAG、服务身份、原生 Kubernetes Spark 执行环境 | [部署模式](../../uqp-platform/deploy/k8s-workspace-production/chart/README.md) · [执行与回执](../../integrations/airflow/README.md) |
-| 数据产物管理团队 | 局部重跑所需的不可变输入及产物证明 | [RepairEvidence 接口](../architecture/workspace-repair-evidence.md) |
+| 数据产物管理团队 | 局部重跑所需的不可变输入及产物证明 | [RepairEvidence 接口](../../uqp-platform/uqp-workspace/src/main/java/io/uqp/workspace/domain/engineering/RepairEvidence.java) |
 
 ## 交给企业适配团队的接口
 
@@ -45,7 +45,7 @@ Console 与 Workspace 分别注册 OIDC 回调。下表为默认路径，按各�
 | 场景 | 如何判定 |
 | --- | --- |
 | 查询、问数、资产复用 | 先检查个人身份、租户和可见性。查询每张物理源表都需要本人读权，写入另验目标表写权。资产可见、租户管理员和资源队列资格均不单独授予表权。 |
-| bd-cli 与 AresClaw | bd-cli 使用本人凭据。SQL 走分析网关，跨端查询保存经 Workspace 解析同一身份。AresClaw 按绑定账号和所选专家问数，保存或送审沿用平台接口。 |
+| `bd-cli` 与智能体 | 使用本人凭据。SQL 走分析网关，跨端查询保存经 Workspace 解析同一身份并重新校验表权限。 |
 | 开发、试跑与提交 | 按提交人核对每个节点的表级读写。没有表权限时不得把新版本交付调度器。这里只定义表级授权，不包含行、列授权或脱敏服务。 |
 | 已生效的企业 ETL | 归租户，使用冻结版本和租户服务主体。定时、重试、补数和局部重跑不查询发布人的个人表权限。人工触发仍需作业运行权。查看运行、日志及质量计数遵循各自权限。 |
 
@@ -68,17 +68,17 @@ Trino 分析网关与 Spark Connect 共用 [TableAuthorizer](../../uqp-platform/
 
 **Console**　使用 `POST /api/v1/approvals` 提交，`GET /api/v1/approvals?status=PENDING` 读取待办。以 `/api/v1/approvals/{id}` 为前缀，分别 POST 到 `/approve`、`/reject`、`/cancel` 或 `/deliver`。审批意见字段为 `note`，操作回执中的 `requestStatus` 表示工单状态。
 
-两端分别记录审批和操作审计。启用企业 Git 发布后，ETL 发布按仓库审核规则处理，其他审批仍在平台内完成。
+两端分别记录审批和操作审计。若现场需对接企业 OA，可选配置 `governance.oaWebhookUrl` / `oaWebhookSecretName`，由 OA 携带 `X-Uqp-Signature: sha256=<hex>` 回调 `POST /ws/api/v1/approvals/oa-callback`。启用企业 Git 发布后，ETL 发布按仓库审核规则处理，其他审批仍在平台内完成。
 
 ## 调度侧交接
 
 共享托管 `airflow.hostedDags` 与企业 Git 发布 `gitRelease.enabled` 互斥，生产 Chart 默认均关闭。Git 模式下，联调时应核实 Airflow 返回非空 `bundle_version`，并确认提交、运行回执和修复预览对应同一版本。配置与凭据分工见 [Workspace 生产部署](../../uqp-platform/deploy/k8s-workspace-production/chart/README.md)。
 
-Workspace 交互式 Spark 通过 `POST /ws/api/v1/spark/execute` 直连 Spark Connect。企业 Git 作业由 `runnerDagId` 指向的现场执行 DAG 承接，原生 Kubernetes Spark 由现场执行器实现。[本地托管示例](../architecture/airflow-hosting.md) 仅执行 Trino 任务。MySQL 由 Trino 原生 Catalog 访问。
+Workspace 交互式 Spark 通过 `POST /ws/api/v1/spark/execute` 直连 Spark Connect。企业 Git 作业由 `runnerDagId` 指向的现场执行 DAG 承接，原生 Kubernetes Spark 由现场执行器实现。本地托管示例（`k8s-local/airflow3`）仅执行 Trino 任务。MySQL 由 Trino 原生 Catalog 访问。
 
 - [Git 审核适配器](../../uqp-platform/uqp-workspace/src/main/java/io/uqp/workspace/domain/governance/GitReviewAdapter.java) 由企业实现。按仓库和目录匹配审核人，合并后核验 DAG 与发布版本。
 - [Airflow 回调说明](../../integrations/airflow/README.md) 覆盖周期运行登记、质量回执与修复节点决策。企业绑定自己的执行器和组织内凭据，平台只信任独立的服务身份。
-- [复用证明接口](../architecture/workspace-repair-evidence.md) 由企业核实不可变输入与产物。无证明时禁止依赖这些产物的局部重跑。独立失败分支可单独处理。
+- [RepairEvidence 接口](../../uqp-platform/uqp-workspace/src/main/java/io/uqp/workspace/domain/engineering/RepairEvidence.java) 由企业核实不可变输入与产物。无证明时禁止依赖这些产物的局部重跑。独立失败分支可单独处理。
 
 ## 联调验收
 

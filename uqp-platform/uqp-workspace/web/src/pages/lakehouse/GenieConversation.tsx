@@ -1,6 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
 import { lakehouseApi, type GenieSpaceItem, type GenieContext } from '../../api/lakehouseApi';
-import { copyText } from '../../lib/format';
 import { useAppStore } from '../../store/appStore';
 import { WorkspaceHttpError } from '../../api/httpBackend';
 import { Button, Field, Input, Spinner, Tag, Textarea, toast } from '../../components';
@@ -9,7 +8,7 @@ import { GenieAnswer } from './GenieAnswer';
 import { GenieQuerySave } from './GenieQuerySave';
 import { GenieBenchmarkPanel } from './GenieBenchmarkPanel';
 import { useBenchmark } from './useBenchmark';
-import { completeTurn, contextTags, followUps, resolvedTables, starterCards, usesWeekEnd, type Thread } from './genieThread';
+import { completeTurn, contextTags, followUps, resolvedTables, starterCards, type Thread } from './genieThread';
 import './genieConversation.css';
 
 export function FollowUpActions({ context, onAsk, pending }: {
@@ -19,7 +18,6 @@ export function FollowUpActions({ context, onAsk, pending }: {
 }) {
   const [start, setStart] = useState(context.from ?? '');
   const [end, setEnd] = useState(context.to ?? '');
-  const week = usesWeekEnd(context);
   const invalid = !!start && !!end && start > end;
   if (!context.metric) return null;
   return (
@@ -28,7 +26,7 @@ export function FollowUpActions({ context, onAsk, pending }: {
         <Button key={q} size="small" onClick={() => onAsk(q)}>{q}</Button>
       ))}
       <details>
-        <summary>{week ? '指定周结束日范围' : '指定日期范围'}</summary>
+        <summary>指定日期范围</summary>
         <form onSubmit={(event) => {
           event.preventDefault();
           if (!start || !end || invalid) return;
@@ -44,7 +42,6 @@ export function FollowUpActions({ context, onAsk, pending }: {
           </Field>
           <Button size="small" type="submit" disabled={!start || !end || invalid}>按此范围追问</Button>
           {invalid && <span role="alert" className="db-field__error">结束日期不能早于开始日期</span>}
-          {week && <span className="db-field__hint">仅统计周结束日落在上述范围内的周报记录。</span>}
         </form>
       </details>
     </div>
@@ -98,7 +95,7 @@ function Conversation({ account, space, onBack, renderStart }: ConversationProps
 
   const assessment = useBenchmark(space, () => {
     reset();
-    toast.warning('身份、专家或访问权限发生变化。已清除本页对话和评测记录，请重新选择专家。');
+    toast.warning('身份、问数空间或访问权限发生变化。已清除本页对话和评测记录，请重新选择问数空间。');
     onBack();
   });
   const saveOpen = saveTurn !== null;
@@ -160,7 +157,7 @@ function Conversation({ account, space, onBack, renderStart }: ConversationProps
     <div className="db-page uqp-thread" inert={saveOpen || assessment.open}>
       <PageBackHeader
         title={space.name}
-        subtitle="只读问数 · 按你的表权限执行 · 离开专家页面即清空本页对话"
+        subtitle="只读问数 · 按你的表权限执行 · 离开问数空间页面即清空本页对话"
         onBack={onBack}
         actions={
           <div className="row gap-2">
@@ -284,7 +281,7 @@ function Conversation({ account, space, onBack, renderStart }: ConversationProps
             </div>
           </section>
           <aside className="lh-pane uqp-space-detail">
-            <div className="lh-pane__head">专家详情</div>
+            <div className="lh-pane__head">问数空间详情</div>
             <div className="lh-pane__body">
               <strong>绑定表 · {space.tables?.length ?? 0}</strong>
               {space.tables?.map((table) => (
@@ -301,31 +298,16 @@ function Conversation({ account, space, onBack, renderStart }: ConversationProps
                   ))}
                 </code>
               ))}
-              <p className="muted">专家未配置授权或清空全部授权时，同租户成员默认可见。绑定表不会授予访问权，每次提问和评测都重新检查表权限。</p>
+              <p className="muted">问数空间未配置授权或清空全部授权时，同租户成员默认可见。绑定表不会授予访问权，每次提问和评测都重新检查表权限。</p>
               {space.instructions && (
                 <>
                   <strong>业务说明</strong>
                   <p>{space.instructions}</p>
                 </>
               )}
-              <details className="uqp-connect">
-                <summary>在 AresClaw 中问数</summary>
-                <p>复制专家 ID，在本机启动原生问数工具。使用同一账号登录后即可提问。</p>
-                <code>{space.id}</code>
-                <Button
-                  size="small"
-                  icon="copy"
-                  onClick={async () => {
-                    if (await copyText(space.id).catch(() => false)) toast.success('已复制专家 ID');
-                    else toast.error('复制失败，请手动复制专家 ID');
-                  }}
-                >
-                  复制专家 ID
-                </Button>
-              </details>
               {messages.length > 0 && starters.length > 0 && (
                 <>
-                  <strong>专家常用问题</strong>
+                  <strong>问数空间常用问题</strong>
                   <div className="uqp-starters">
                     {starters.map(({ question: q }) => (
                       <button key={q} disabled={busy} onClick={() => void ask(q)}>

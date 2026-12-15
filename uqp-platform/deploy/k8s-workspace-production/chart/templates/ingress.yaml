@@ -21,6 +21,11 @@ spec:
   ingressClassName: {{ $ing.className | quote }}
   {{- end }}
   {{- with $ing.tls }}
+  {{- range . }}
+    {{- if .secretName }}
+      {{- $_ := include "uqp-workspace.assertIsolatedSecret" .secretName -}}
+    {{- end }}
+  {{- end }}
   tls:
 {{ toYaml . | indent 4 }}
   {{- end }}

@@ -32,7 +32,7 @@ const NUMBER_FIELDS = [
 type NumberFieldKey = (typeof NUMBER_FIELDS)[number]['key'];
 
 const PART_LABEL: Record<string, string> = {
-  global: '整个 Trino Engine',
+  global: '整个 Trino 引擎',
   analytic: '业务查询（调度作业、智能体、人工查询）',
   serving: '在线服务',
   other: '其他',
@@ -86,7 +86,7 @@ function renderSyncStatus(sync?: string): React.ReactNode {
     case 'OUT_OF_SYNC':
       return <Status kind="warn">配置不一致</Status>;
     case 'NOT_WRITTEN':
-      return <Status kind="error">未写入 Trino Engine</Status>;
+      return <Status kind="error">未写入 Trino 引擎</Status>;
     case 'UNKNOWN':
       return <Status kind="error">无法读取状态</Status>;
     default:
@@ -98,7 +98,7 @@ async function applyAgain(c: BackstopCluster, reload: () => void): Promise<void>
   try {
     const r = await api.post(`/api/v1/trino-backstop/${enc(c.cluster)}/apply`);
     const w = (r && r.written) || {};
-    toast(w.inserted || w.updated || w.deleted ? '已重新写入，约 1 秒后生效' : 'Trino Engine 配置已一致，无需重复写入');
+    toast(w.inserted || w.updated || w.deleted ? '已重新写入，约 1 秒后生效' : 'Trino 引擎 配置已一致，无需重复写入');
     reload();
   } catch (e) {
     reportError(e);
@@ -109,7 +109,7 @@ async function applyAgain(c: BackstopCluster, reload: () => void): Promise<void>
 async function removeNumbers(c: BackstopCluster, reload: () => void, sheet?: SheetContext): Promise<void> {
   const ok = await confirmAction({
     title: `清除 ${c.cluster} 的保护上限托管记录？`,
-    message: '仅清除控制台中的托管记录，不会影响 Trino Engine 当前运行的配置。',
+    message: '仅清除控制台中的托管记录，不会影响 Trino 引擎 当前运行的配置。',
     confirmText: '清除托管记录',
   });
   if (!ok) return;
@@ -207,7 +207,7 @@ const BackstopFormBody: React.FC<{
   const handleSuggest = async () => {
     const v = parseNumText(memoryText, true);
     if (!v || validateNum(v, { integer: true, min: 1, required: true })) {
-      toast('请先填写 Trino Engine 可用内存（MB）。', { kind: 'error' });
+      toast('请先填写 Trino 引擎 可用内存（MB）。', { kind: 'error' });
       memInputRef.current?.querySelector('input')?.focus();
       return;
     }
@@ -279,7 +279,7 @@ const BackstopFormBody: React.FC<{
     try {
       const r = await api.put(`/api/v1/trino-backstop/${enc(cluster)}`, body);
       const w = (r && r.written) || {};
-      toast(w.inserted || w.updated || w.deleted ? '已保存并写入 Trino Engine，约 1 秒后生效' : '已保存，Trino Engine 配置已一致');
+      toast(w.inserted || w.updated || w.deleted ? '已保存并写入 Trino 引擎，约 1 秒后生效' : '已保存，Trino 引擎 配置已一致');
     } catch (e) {
       if (!(e instanceof ApiError) || e.code !== 'BACKSTOP_NOT_APPLIED') throw e;
       toast(e.message, { kind: 'error' });
@@ -316,7 +316,7 @@ const BackstopFormBody: React.FC<{
         label="环境标识"
         htmlFor={envId}
         required
-        hint="与 Trino Engine 配置保持一致，可直接从引擎读取"
+        hint="与 Trino 引擎 配置保持一致，可直接从引擎读取"
         error={errors.environment}
         name="environment"
       >
@@ -336,7 +336,7 @@ const BackstopFormBody: React.FC<{
             }}
           />
           <Btn disabled={readingEnv} onClick={() => void handleReadEnv()}>
-            从 Trino Engine 读取
+            从 Trino 引擎 读取
           </Btn>
         </div>
       </Field>
@@ -351,7 +351,7 @@ const BackstopFormBody: React.FC<{
             placeholder="例如 409600"
             autoComplete="off"
             value={memoryText}
-            aria-label="Trino Engine 可用内存（MB）"
+            aria-label="Trino 引擎 可用内存（MB）"
             data-no-dirty="true"
             onChange={(e) => setMemoryText(e.target.value)}
           />
@@ -517,7 +517,7 @@ const TrinoBackstopPage: React.FC<TrinoBackstopPageProps> = ({ embedded = false,
 
   let content: React.ReactNode;
   if (error) {
-    content = <ErrorBlock err={error} retry={() => void load()} what="Trino Engine 保护上限" />;
+    content = <ErrorBlock err={error} retry={() => void load()} what="Trino 引擎 保护上限" />;
   } else if (!data) {
     content = <LoadingBlock />;
   } else {
@@ -525,11 +525,11 @@ const TrinoBackstopPage: React.FC<TrinoBackstopPageProps> = ({ embedded = false,
     if (!clusters.length && !unset.length) {
       content = (
         <EmptyState
-          message="还没有 Trino Engine。"
+          message="还没有 Trino 引擎。"
           action={
             embedded ? undefined : (
               <a className="btn btn-primary" href={hashFor('trino-backends')}>
-                去添加 Trino Engine
+                去添加 Trino 引擎
               </a>
             )
           }
@@ -544,7 +544,7 @@ const TrinoBackstopPage: React.FC<TrinoBackstopPageProps> = ({ embedded = false,
 
       const columns: Column<BackstopCluster>[] = [
         {
-          label: 'Trino Engine',
+          label: 'Trino 引擎',
           render: (c) => (
             <NameCell
               name={c.cluster}
@@ -557,7 +557,7 @@ const TrinoBackstopPage: React.FC<TrinoBackstopPageProps> = ({ embedded = false,
           label: '路由组',
           render: (c) =>
             c.registered === false ? (
-              <span className="muted">未登记 Trino Engine</span>
+              <span className="muted">未登记 Trino 引擎</span>
             ) : (
               <>
                 {c.routingGroup || '—'}
@@ -571,7 +571,7 @@ const TrinoBackstopPage: React.FC<TrinoBackstopPageProps> = ({ embedded = false,
           render: (c) => (c.environment ? <span className="mono">{c.environment}</span> : <span className="muted">—</span>),
         },
         {
-          label: '整个 Trino Engine',
+          label: '整个 Trino 引擎',
           priority: 2,
           render: (c) => {
             const g = c.parts?.global;
@@ -605,7 +605,7 @@ const TrinoBackstopPage: React.FC<TrinoBackstopPageProps> = ({ embedded = false,
           <Attention
             items={unset.map((u) => ({
               level: 'error' as const,
-              text: `Trino Engine ${u.cluster} 尚未配置保护上限，查询将被拒绝`,
+              text: `Trino 引擎 ${u.cluster} 尚未配置保护上限，查询将被拒绝`,
               action: {
                 label: '配置',
                 onClick: () => openBackstopPanel(u.cluster, null, parts, handleMutated, u),
@@ -613,7 +613,7 @@ const TrinoBackstopPage: React.FC<TrinoBackstopPageProps> = ({ embedded = false,
             }))}
           />
           <DataTable
-            caption="Trino Engine 保护上限"
+            caption="Trino 引擎 保护上限"
             rows={rows}
             rowKey={(c) => c.cluster}
             columns={columns}
@@ -646,9 +646,9 @@ const TrinoBackstopPage: React.FC<TrinoBackstopPageProps> = ({ embedded = false,
   if (embedded) {
     return (
       <Section
-        title="Trino Engine 保护上限"
+        title="Trino 引擎 保护上限"
         tipKey="backstop"
-        note="控制单个 Trino Engine 整体的最大并发、排队与内存保护上限。"
+        note="控制单个 Trino 引擎 整体的最大并发、排队与内存保护上限。"
       >
         {content}
       </Section>
@@ -657,9 +657,9 @@ const TrinoBackstopPage: React.FC<TrinoBackstopPageProps> = ({ embedded = false,
 
   return (
     <PageLayout
-      title="Trino Engine 保护上限"
+      title="Trino 引擎 保护上限"
       tipKey="backstop"
-      desc="控制单个 Trino Engine 整体的最大并发、排队与内存保护上限。"
+      desc="控制单个 Trino 引擎 整体的最大并发、排队与内存保护上限。"
       crumbs={crumbsFor('trino-backstop')}
     >
       {content}

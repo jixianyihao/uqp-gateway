@@ -440,7 +440,7 @@ export default function DatasourcesPage(): React.ReactElement {
   return (
     <PageLayout
       title="数据源管理"
-      desc="分析网关按 Trino Catalog 路由查询。外部数据通过 Trino 连接器接入，Spark 作业由 Workspace 单独提交到 Spark Engine。目录可见范围不授予表读写权限。"
+      desc="分析网关按 Trino Catalog 路由查询。外部数据通过 Trino 连接器接入，Spark 作业由 Workspace 单独提交到 Spark 引擎。目录可见范围不授予表读写权限。"
       crumbs={crumbsFor('datasources')}
       actions={
         platformAdmin ? (

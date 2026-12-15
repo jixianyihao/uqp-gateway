@@ -123,7 +123,7 @@ paths:
                       $ref: '#/components/schemas/NonBlank'
               example:
                 employeeId: emp-001
-                deptPath: [终端事业部, 质量分析组]
+                deptPath: [数据平台部, 销售分析组]
         '404':
           description: HR 未收录该个人账号，按无员工信息处理。
         default:
@@ -155,7 +155,7 @@ paths:
                   roles:
                     $ref: '#/components/schemas/DataRoles'
               example:
-                roles: [terminal_reader]
+                roles: [sales_reader]
         default:
           $ref: '#/components/responses/UpstreamFailure'
   /table-grants:
@@ -174,7 +174,7 @@ paths:
 
         UQP 将账号角色与每项操作对应的 read 或 write 角色取交集。每项交集都非空才允许执行。
         写权限不隐含读权限。同一表既读又写时，两个方向分别判定。
-        示例中的 terminal_reader 可读取该表，不能写入。
+        示例中的 sales_reader 可读取该表，不能写入。
       requestBody:
         required: true
         content:
@@ -192,8 +192,8 @@ paths:
             example:
               tables:
                 - permissionName: lake_primary
-                  schema: terminal_ops
-                  table: device_activation
+                  schema: sales
+                  table: orders
       responses:
         '200':
           description: |
@@ -221,10 +221,10 @@ paths:
               example:
                 grants:
                   - permissionName: lake_primary
-                    schema: terminal_ops
-                    table: device_activation
-                    read: [terminal_reader]
-                    write: [terminal_writer]
+                    schema: sales
+                    table: orders
+                    read: [sales_reader]
+                    write: [sales_writer]
         default:
           $ref: '#/components/responses/UpstreamFailure'
 components:

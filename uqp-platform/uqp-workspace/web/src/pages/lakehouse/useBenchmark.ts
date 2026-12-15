@@ -64,7 +64,7 @@ export function useBenchmark(space: GenieSpaceItem, onAccessLost: () => void) {
   const capture = (turn: Turn) => operation('capture', async () => {
     const message = turn.response;
     if (!message || message.account !== account || message.spaceId !== space.id || message.question !== turn.question) {
-      throw new Error('回答与当前专家或账号不匹配');
+      throw new Error('回答与当前问数空间或账号不匹配');
     }
     if (suite.cases.length >= 20) throw new Error('已达 20 题上限，请先整理题库');
     validateBenchmarkText(turn.question, true);

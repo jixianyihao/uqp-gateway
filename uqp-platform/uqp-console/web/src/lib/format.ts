@@ -60,8 +60,8 @@ export const ISOLATION_LABEL: Record<string, string> = { SHARED: '共享', VIP_E
 export const ISO_DIM_LABEL: Record<string, string> = {
   gatewayAnalytic: '查询网关',
   gatewayServing: '在线网关',
-  trino: 'Trino Engine',
-  spark: 'Spark Engine',
+  trino: 'Trino 引擎',
+  spark: 'Spark 引擎',
   dbAnalytic: '历史数据库分析入口',
   dbServing: '历史数据库在线入口',
 };
@@ -72,8 +72,8 @@ export const ROUTING_MODE_LABEL: Record<string, string> = {
   ACTIVE: '全量生效',
 };
 export const SCALE_ENGINE_LABEL: Record<string, string> = {
-  TRINO: 'Trino Engine',
-  SPARK: 'Spark Engine',
+  TRINO: 'Trino 引擎',
+  SPARK: 'Spark 引擎',
   DB_ADAPTER: '历史数据库代理',
 };
 export const TARGET_LABEL: Record<string, string> = {
@@ -83,7 +83,7 @@ export const TARGET_LABEL: Record<string, string> = {
   'resource-group': '资源组',
   rule: '分组规则',
   'quota-override': '临时提额',
-  'spark-pool': 'Spark Engine',
+  'spark-pool': 'Spark 引擎',
   'guard-rule': '历史直连库保护规则',
   'adapter-cap': '历史实例并发上限',
   'adapter-group': '历史代理组',
@@ -96,8 +96,8 @@ export const TARGET_LABEL: Record<string, string> = {
   'person-revocation': '按人吊销',
   'allowed-network': '入口允许网段',
   datasource: '数据源',
-  'trino-backend': 'Trino Engine',
-  'trino-backstop': 'Trino Engine 保护上限',
+  'trino-backend': 'Trino 引擎',
+  'trino-backstop': 'Trino 引擎 保护上限',
   'trino-routing-policy': 'Trino 路由策略',
   'approval-request': '审批申请',
   'query-ceiling': '全局单查询上限',
@@ -116,7 +116,7 @@ export const ACTION_LABEL: Record<string, string> = {
   DEACTIVATE: '停用',
   SET_SECRET: '设置连接凭据',
   RESTORE: '回滚变更',
-  APPLY: '写入 Trino Engine',
+  APPLY: '写入 Trino 引擎',
   SUBMIT: '提交申请',
   APPROVE: '审批通过',
   DELIVER: '标记已交付',

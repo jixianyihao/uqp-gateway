@@ -1434,7 +1434,7 @@ export default function ServiceAccountsPage({ embedded = false }: { embedded?: b
   return (
     <PageLayout
       title="服务账号"
-      desc="管理调度作业与智能体的执行身份、所属租户和 Token。Spark 作业由 Workspace 提交到 Spark Engine。"
+      desc="管理调度作业与智能体的执行身份、所属租户和 Token。Spark 作业由 Workspace 提交到 Spark 引擎。"
       crumbs={crumbsFor('service-accounts')}
       actions={addBtn}
     >

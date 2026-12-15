@@ -1212,8 +1212,8 @@ class GovernanceAndApprovalsTest
             assertEquals("SCHEDULE_LOCKED", WorkspaceJson.tryParse(locked.body()).path("code").asText());
         }
 
-        // An ordinary AresClaw draft can be disabled before its first release.
-        var draft = post("/ws/api/v1/jobs", aliceCookie, Map.of("name", "AresClaw 草案", "enabled", false,
+        // An ordinary draft job can be disabled before its first release.
+        var draft = post("/ws/api/v1/jobs", aliceCookie, Map.of("name", "草稿作业", "enabled", false,
                 "scheduleCron", "@daily", "tasks", List.of(Map.of("queryId", query.get("id").asText(), "readOnly", true))));
         String draftId = WorkspaceJson.tryParse(draft.body()).get("id").asText();
         var submitted = post("/ws/api/v1/approvals", aliceCookie, Map.of("kind", "ETL_RELEASE", "reason", "提审",

@@ -3,8 +3,9 @@ import { caseId, type BenchmarkSuite } from './genieBenchmark';
 
 const maxBytes = 1024 * 1024;
 const digestPattern = /^[0-9a-f]{64}$/;
+const identPattern = /^[a-z_][a-z0-9_]{0,127}$/;
 const tablePattern = /^[a-z_][a-z0-9_]{0,127}(?:\.[a-z_][a-z0-9_]{0,127}){1,2}$/;
-const metrics = ['count', 'fingerprint_rate', 'activations', 'top_apps', 'apr'] as const;
+const metrics = ['count'] as const;
 const statuses = ['MATCH', 'DATA_CHANGED', 'LOGIC_CHANGED', 'CLARIFY', 'UNAVAILABLE', 'TRUNCATED'] as const;
 const sqlText = /```|(?:^|[^a-z0-9_])(?:select|insert|update|delete|alter|create|drop|merge|truncate|grant|revoke|show|describe|explain|call|values)(?![a-z0-9_])/i;
 
@@ -44,42 +45,31 @@ function day(value: unknown): value is string {
 }
 
 function context(value: unknown, importing: boolean, expected: boolean): GenieContext {
-  const raw = record(value, ['table', 'metric', 'brand', 'groupBy', 'from', 'to'], importing);
+  const raw = record(value, ['table', 'metric', 'dateColumn', 'groupBy', 'from', 'to'], importing);
   const out: GenieContext = {};
   if (expected || raw.table !== undefined) {
     check(typeof raw.table === 'string' && tablePattern.test(raw.table), '请使用完整的问数表名。');
     out.table = raw.table;
   }
-  const table = out.table?.split('.').at(-1);
   if (expected || raw.metric !== undefined) {
     const metric = metrics.find(item => item === raw.metric);
     check(metric, '不支持该评测指标。');
     out.metric = metric;
-    if (metric === 'fingerprint_rate' && table) check(table.includes('fingerprint'));
-    if (metric === 'activations' && table) check(table === 'device_activation');
-    if ((metric === 'top_apps' || metric === 'apr') && table) check(table === 'app_weekly');
   }
-  if (raw.brand !== undefined) {
-    check(out.metric === 'activations' && raw.brand === 'oppo');
-    out.brand = raw.brand;
+  if (raw.dateColumn !== undefined) {
+    check(typeof raw.dateColumn === 'string' && identPattern.test(raw.dateColumn), '日期列名称无效。');
+    out.dateColumn = raw.dateColumn;
   }
-  // A clarification may not have dates yet. A completed rate, ranking or activation query must have both.
-  if ((expected && out.metric !== 'count') || raw.from !== undefined || raw.to !== undefined) {
+  if (raw.from !== undefined || raw.to !== undefined) {
     check(day(raw.from) && day(raw.to) && raw.from <= raw.to, '评测的起止日期无效。');
     out.from = raw.from;
     out.to = raw.to;
   }
   if (raw.groupBy !== undefined) {
     const groups = raw.groupBy;
-    const weekly = table === 'app_weekly' || out.metric === 'apr' || out.metric === 'top_apps';
-    const allowed = weekly ? ['os_build', 'app'] : out.metric === 'activations' ? ['model', 'dt']
-      : table || out.metric === 'fingerprint_rate' ? ['model', 'dt', 'os_build'] : ['model', 'dt', 'os_build', 'app'];
-    check(Array.isArray(groups) && groups.length <= allowed.length && new Set(groups).size === groups.length &&
-      groups.every(key => typeof key === 'string' && allowed.includes(key)), '评测分组无效或重复。');
+    check(Array.isArray(groups) && groups.length <= 4 && new Set(groups).size === groups.length &&
+      groups.every(key => typeof key === 'string' && identPattern.test(key)), '评测分组无效或重复。');
     out.groupBy = [...groups];
-  }
-  if (out.metric === 'top_apps' && (table || out.groupBy?.length)) {
-    check(out.groupBy?.length === 1 && out.groupBy[0] === 'app', '应用排行只能按应用分组。');
   }
   return out;
 }
@@ -137,7 +127,7 @@ export async function parseBenchmarkFile(raw: string, scope: string): Promise<Be
     throw new Error('无法解析评测文件，请选择有效的 JSON。');
   }
   const suite = project(value, true);
-  check(suite.scope === scope, '评测文件与当前账号、租户或所选专家不匹配。');
+  check(suite.scope === scope, '评测文件与当前账号、租户或所选问数空间不匹配。');
   for (const entry of suite.cases) {
     check(await caseId(entry.question, entry.context) === entry.id, '评测问题或上下文与标识不一致。');
   }

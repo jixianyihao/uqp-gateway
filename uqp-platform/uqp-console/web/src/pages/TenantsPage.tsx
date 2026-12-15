@@ -692,7 +692,7 @@ const TenantFormBody: React.FC<{
       <Field
         label="Trino 路由组"
         required
-        hint={trinoOpts.length ? '至少选一个' : '还没有 Trino Engine，先到“资源池管理”添加'}
+        hint={trinoOpts.length ? '至少选一个' : '还没有 Trino 引擎，先到“资源池管理”添加'}
         error={errors.trinoGroups}
         name="trinoGroups"
       >
@@ -718,7 +718,7 @@ const TenantFormBody: React.FC<{
       </Field>
 
       <Field
-        label="Spark Engine 资源池"
+        label="Spark 引擎 资源池"
         hint={sparkOpts.length ? undefined : '请先到“资源池管理”新建 Spark 资源池'}
         error={errors.sparkPools}
         name="sparkPools"

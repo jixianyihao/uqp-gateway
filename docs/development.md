@@ -1,7 +1,5 @@
 # UQP 研发、本机联调与贡献指南
 
-核对本轮 ETL、定时任务和 Agent 分析的实现范围、测试与预留接口，请看 [Workspace 差距矩阵与验收进度](architecture/workspace-gap-progress.md)。
-
 本指南面向研发与测试人员，涵盖代码目录、Workspace 与 Console 的前端开发和构建、Docker Desktop Kubernetes 本机环境、全量测试命令以及分支与提交规范。生产部署请阅读 [生产部署手册](deploy.md)。
 
 ---
@@ -97,7 +95,7 @@ mvn -f uqp-platform/pom.xml -B -ntp -pl uqp-console -am package
 
 ### 3.1 构建、部署与访问入口
 
-先按[本机 Airflow 托管说明](architecture/airflow-hosting.md)准备执行主体和凭据。调度器健康只说明服务在线，验收还需检查是否载入已批准的作业。
+如需验收 Airflow 3.4.1 托管定时 DAG，按 [Workspace Helm 部署说明](../uqp-platform/deploy/k8s-workspace-production/chart/README.md) 准备执行主体和凭据；调度器健康只说明服务在线，验收还需检查是否载入已批准的作业。
 
 ```bash
 cd uqp-platform/deploy/k8s-local/scripts

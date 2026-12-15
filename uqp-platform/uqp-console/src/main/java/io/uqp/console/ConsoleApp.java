@@ -55,7 +55,8 @@ import java.util.function.Consumer;
 import static io.uqp.console.http.Router.Access.PUBLIC;
 
 /**
- * uqp-console: the management console of the unified query platform, served over HTTPS only. It serves the UI
+ * uqp-console: the management console of the unified query platform (HTTP inside cluster behind Ingress TLS, or
+ * direct HTTPS when {@code UQP_TLS_ENABLED=true}). It serves the UI
  * ({@code /ui/}), the management API for platform admins and tenant admins signed in with a console session
  * ({@code /api/v1/**}) and read-only endpoints for platform services, each with its own internal token
  * ({@code /internal/v1/**}). It writes configuration to the config database that the gateways reload on their own,

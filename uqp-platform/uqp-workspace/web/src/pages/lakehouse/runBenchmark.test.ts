@@ -5,7 +5,7 @@ import type { BenchmarkCase } from './genieBenchmark';
 import { runBenchmark } from './runBenchmark';
 
 const owner = { account: 'viewer', tenant: 'ops', spaceId: 'devices' };
-const entry: BenchmarkCase = { id: 'q1', question: '上周呢？', context: { metric: 'apr' }, expected: {},
+const entry: BenchmarkCase = { id: 'q1', question: '上周呢？', context: { metric: 'count' }, expected: {},
   sqlHash: 'sql', resultHash: 'rows' };
 const response: GenieMessageItem = { ...owner, question: entry.question, status: 'NEEDS_CLARIFICATION',
   engineMode: 'SCHEMA_ENGINE', durationMs: 17, id: 'msg', answerText: '请选择范围', generatedSql: '',
@@ -13,7 +13,7 @@ const response: GenieMessageItem = { ...owner, question: entry.question, status:
 afterEach(() => vi.restoreAllMocks());
 
 describe('逐题运行', () => {
-  it('只传本人、专家、问题与条件，停止时保留正在处理的一题', async () => {
+  it('只传本人、问数空间、问题与条件，停止时保留正在处理的一题', async () => {
     let stop = false;
     const mock = vi.spyOn(analyticsApi, 'benchmarkGenie').mockImplementation(async () => {
       stop = true;

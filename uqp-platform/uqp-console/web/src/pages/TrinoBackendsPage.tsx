@@ -69,20 +69,20 @@ function lastActiveWarning(b: TrinoBackend, data: BackendsData): string | null {
   if (others.length) return null;
   const rgs = usedByMap(data.groups).get(g) || [];
   return rgs.length
-    ? `它是路由组 ${g} 里最后一个启用的 Trino Engine，资源组 ${rgs.join('、')} 的 Trino 查询会失败。`
-    : `它是路由组 ${g} 里最后一个启用的 Trino Engine。`;
+    ? `它是路由组 ${g} 里最后一个启用的 Trino 引擎，资源组 ${rgs.join('、')} 的 Trino 查询会失败。`
+    : `它是路由组 ${g} 里最后一个启用的 Trino 引擎。`;
 }
 
 async function setActive(b: TrinoBackend, active: boolean, data: BackendsData, reload: () => void): Promise<void> {
   const ok = active
     ? await confirmAction({
-        title: `启用 Trino Engine ${b.name}？`,
+        title: `启用 Trino 引擎 ${b.name}？`,
         message: `路由组 ${groupOf(b)} 会开始往它发新查询。请先确认它能正常接查询。`,
         confirmText: '启用',
         danger: false,
       })
     : await confirmAction({
-        title: `停用 Trino Engine ${b.name}？`,
+        title: `停用 Trino 引擎 ${b.name}？`,
         message: [
           `路由组 ${groupOf(b)} 不再往它发新查询；正在跑的查询不受影响。`,
           lastActiveWarning(b, data),
@@ -106,7 +106,7 @@ async function removeBackend(
   sheet?: SheetContext,
 ): Promise<void> {
   const ok = await confirmAction({
-    title: `删除 Trino Engine ${b.name}？`,
+    title: `删除 Trino 引擎 ${b.name}？`,
     message: [
       `不能恢复，路由组 ${groupOf(b)} 不再往它发新查询；正在跑的查询不受影响。`,
       lastActiveWarning(b, data),
@@ -214,7 +214,7 @@ const BackendFormBody: React.FC<{
     <FormSheet
       sheet={sheet}
       fieldForCode={{ ENVIRONMENT_TAKEN: 'proxyTo', ENVIRONMENT_CHANGED: 'proxyTo', TRINO_UNREACHABLE: 'proxyTo' }}
-      remove={isNew ? null : { label: '删除 Trino Engine', onClick: () => void removeBackend(b, data, reload, sheet) }}
+      remove={isNew ? null : { label: '删除 Trino 引擎', onClick: () => void removeBackend(b, data, reload, sheet) }}
       onValidate={validate}
       onApiFieldError={(f, msg) => {
         if (!renderedErrorFields.has(f)) return false;
@@ -341,7 +341,7 @@ const BackendFormBody: React.FC<{
 function openBackendPanel(b: TrinoBackend | null, data: BackendsData, reload: () => void): void {
   const isNew = !b;
   openPanel({
-    title: isNew ? '添加 Trino Engine' : `编辑 Trino Engine ${b.name}`,
+    title: isNew ? '添加 Trino 引擎' : `编辑 Trino 引擎 ${b.name}`,
     subtitle: isNew ? null : `路由组 ${groupOf(b)} · ${b.active ? '启用' : '停用'}`,
     render: (sheet) => <BackendFormBody backend={b} data={data} reload={reload} sheet={sheet} />,
   });
@@ -381,13 +381,13 @@ const TrinoBackendsPage: React.FC<TrinoBackendsPageProps> = ({ embedded = false,
 
   const addBtn = (
     <Btn kind="primary" disabled={!data} onClick={() => data && openBackendPanel(null, data, handleMutated)}>
-      添加 Trino Engine
+      添加 Trino 引擎
     </Btn>
   );
 
   let content: React.ReactNode;
   if (error) {
-    content = <ErrorBlock err={error} retry={() => void load()} what="Trino Engine 列表" />;
+    content = <ErrorBlock err={error} retry={() => void load()} what="Trino 引擎 列表" />;
   } else if (!data) {
     content = <LoadingBlock />;
   } else {
@@ -414,7 +414,7 @@ const TrinoBackendsPage: React.FC<TrinoBackendsPageProps> = ({ embedded = false,
         if (!list.some((b) => b.active)) {
           items.push({
             level: 'error',
-            text: `路由组 ${g} ${list.length ? '没有启用的 Trino Engine' : '还没有 Trino Engine'}，资源组 ${rgs.join('、')} 的 Trino 查询会失败`,
+            text: `路由组 ${g} ${list.length ? '没有启用的 Trino 引擎' : '还没有 Trino 引擎'}，资源组 ${rgs.join('、')} 的 Trino 查询会失败`,
           });
         }
       }
@@ -422,12 +422,12 @@ const TrinoBackendsPage: React.FC<TrinoBackendsPageProps> = ({ embedded = false,
 
     const columns: Column<TrinoBackend>[] = [
       {
-        label: 'Trino Engine',
+        label: 'Trino 引擎',
         render: (b) => (
           <NameCell
             name={b.name}
             onOpen={() => openBackendPanel(b, data, handleMutated)}
-            ariaLabel={`编辑 Trino Engine ${b.name}`}
+            ariaLabel={`编辑 Trino 引擎 ${b.name}`}
           />
         ),
       },
@@ -455,7 +455,7 @@ const TrinoBackendsPage: React.FC<TrinoBackendsPageProps> = ({ embedded = false,
       <>
         <Attention items={items} />
         {!data.backends.length ? (
-          <EmptyState message="还没有 Trino Engine，Trino 查询会失败。" />
+          <EmptyState message="还没有 Trino 引擎，Trino 查询会失败。" />
         ) : (
           [...byGroup.keys()].sort().map((g) => {
             const list = byGroup.get(g) || [];
@@ -464,15 +464,15 @@ const TrinoBackendsPage: React.FC<TrinoBackendsPageProps> = ({ embedded = false,
             const noteNode: React.ReactNode =
               rgs.length > 3 ? (
                 <span className="muted" title={`使用该路由组的资源组：${rgs.join('、')}`}>
-                  {`${list.length} 个 Trino Engine，${activeCount} 个启用 · ${rgs.length} 个资源组在用（${rgs.slice(0, 3).join('、')} 等）`}
+                  {`${list.length} 个 Trino 引擎，${activeCount} 个启用 · ${rgs.length} 个资源组在用（${rgs.slice(0, 3).join('、')} 等）`}
                 </span>
               ) : (
-                `${list.length} 个 Trino Engine，${activeCount} 个启用 · ${rgs.length ? `资源组 ${rgs.join('、')} 在用` : '还没有资源组在用'}`
+                `${list.length} 个 Trino 引擎，${activeCount} 个启用 · ${rgs.length ? `资源组 ${rgs.join('、')} 在用` : '还没有资源组在用'}`
               );
             return (
               <Section key={g} title={`路由组 ${g}`} note={noteNode}>
                 <DataTable
-                  caption={`路由组 ${g} 的 Trino Engine`}
+                  caption={`路由组 ${g} 的 Trino 引擎`}
                   rows={list}
                   rowKey={(b) => b.name}
                   columns={columns}
@@ -480,13 +480,13 @@ const TrinoBackendsPage: React.FC<TrinoBackendsPageProps> = ({ embedded = false,
                     <RowActions>
                       <Btn
                         kind="text"
-                        ariaLabel={`编辑 Trino Engine ${b.name}`}
+                        ariaLabel={`编辑 Trino 引擎 ${b.name}`}
                         onClick={() => openBackendPanel(b, data, handleMutated)}
                       >
                         编辑
                       </Btn>
                       <MoreMenu
-                        ariaLabel={`Trino Engine ${b.name} 的更多操作`}
+                        ariaLabel={`Trino 引擎 ${b.name} 的更多操作`}
                         items={[
                           b.active
                             ? { label: '停用', onClick: () => void setActive(b, false, data, handleMutated) }
@@ -507,7 +507,7 @@ const TrinoBackendsPage: React.FC<TrinoBackendsPageProps> = ({ embedded = false,
 
   if (embedded) {
     return (
-      <Section title="Trino Engine" note="按路由组登记 Trino Engine。" actions={addBtn}>
+      <Section title="Trino 引擎" note="按路由组登记 Trino 引擎。" actions={addBtn}>
         {content}
       </Section>
     );
@@ -515,8 +515,8 @@ const TrinoBackendsPage: React.FC<TrinoBackendsPageProps> = ({ embedded = false,
 
   return (
     <PageLayout
-      title="Trino Engine"
-      desc="按路由组登记 Trino Engine。"
+      title="Trino 引擎"
+      desc="按路由组登记 Trino 引擎。"
       crumbs={crumbsFor('trino-backends')}
       actions={addBtn}
     >

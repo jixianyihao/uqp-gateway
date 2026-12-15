@@ -10,10 +10,10 @@ vi.mock('../../components', async (importOriginal) => ({
 }));
 
 const question = {
-  id: 'q1', question: '按版本呢？',
-  context: { metric: 'fingerprint_rate' as const, groupBy: ['model'] },
+  id: 'q1', question: '再按 channel 呢？',
+  context: { metric: 'count' as const, groupBy: ['region'] },
   expected: {
-    table: 'datalake.terminal_ops.fold_fingerprint', metric: 'fingerprint_rate' as const, groupBy: ['model', 'os_build'],
+    table: 'lakehouse.sales.orders', metric: 'count' as const, groupBy: ['region', 'channel'],
     from: '2026-12-07', to: '2026-12-13',
   },
   sqlHash: 'a'.repeat(64), resultHash: 'b'.repeat(64),
@@ -69,7 +69,7 @@ describe('问数基准评测面板', () => {
   it('展示追问前提和期望口径，剔除 SQL、结果行、作用域等非展示字段', () => {
     const item = { ...question, generatedSql: 'SECRET_SQL', rows: [['SECRET_ROW']] };
     const html = draw({ ...suite, cases: [item], history: [] });
-    for (const text of ['按版本呢？', '追问前提', '期望口径', '机型、系统版本', question.expected.table,
+    for (const text of ['再按 channel 呢？', '追问前提', '期望口径', 'region、channel', question.expected.table,
       question.sqlHash, question.resultHash, '基准 SQL 摘要', '聚合结果摘要', '移除本题']) expect(html).toContain(text);
     for (const text of ['SECRET_SQL', 'SECRET_ROW', suite.scope]) expect(html).not.toContain(text);
   });

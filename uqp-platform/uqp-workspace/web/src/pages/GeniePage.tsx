@@ -15,7 +15,7 @@ import {
 } from '../components';
 import { GenieConversation } from './lakehouse/GenieConversation';
 import { GenieQuickStart } from './lakehouse/GenieQuickStart';
-import { metricCards, resolvedTables } from './lakehouse/genieThread';
+import { resolvedTables } from './lakehouse/genieThread';
 import { formatDateTime } from '../lib/format';
 import { useAppStore } from '../store/appStore';
 import {
@@ -76,7 +76,7 @@ export const GeniePage: React.FC = () => {
           if (!active) return;
           setSpaces([]);
           setLoadError(true);
-          toast.error('加载专家列表失败', safeErrMsg(err));
+          toast.error('加载问数空间列表失败', safeErrMsg(err));
         })
         .finally(() => {
           if (active) setLoading(false);
@@ -87,12 +87,12 @@ export const GeniePage: React.FC = () => {
       .getGenieSpace(navParams.id)
       .then((space) => {
         if (!active) return;
-        if (space.id !== navParams.id || space.tenantId !== tenant) throw new Error('专家已变更，请重新选择');
+        if (space.id !== navParams.id || space.tenantId !== tenant) throw new Error('问数空间已变更，请重新选择');
         setActiveSpace({ ...space, messages: [] });
       })
       .catch((err) => {
         if (!active) return;
-        toast.error('打开专家失败', safeErrMsg(err));
+        toast.error('打开问数空间失败', safeErrMsg(err));
         setNavParam('id', undefined);
       });
     return () => {
@@ -148,10 +148,10 @@ export const GeniePage: React.FC = () => {
       setDomain('');
       setSchema('');
       setAiEndpointId('builtin-uqp-sql');
-      toast.success('已创建专家', created.name);
+      toast.success('已创建问数空间', created.name);
       setNavParam('id', created.id);
     } catch (err) {
-      toast.error('创建专家失败', safeErrMsg(err));
+      toast.error('创建问数空间失败', safeErrMsg(err));
     }
   };
 
@@ -168,7 +168,6 @@ export const GeniePage: React.FC = () => {
       if (!q) return true;
       return [
         s.name, s.description, s.owner, s.domain, ...(s.tables ?? []), ...(s.sampleQuestions ?? []),
-        ...metricCards(resolvedTables(s)).flatMap(c => [c.title, c.question]),
       ].some(text => text?.toLowerCase().includes(q));
     });
   }, [spaces, search, onlyFavorite]);
@@ -177,7 +176,7 @@ export const GeniePage: React.FC = () => {
     return activeSpace?.id === navParams.id ? (
       <GenieConversation key={activeSpace.id} space={activeSpace} onBack={() => setNavParam('id', undefined)} />
     ) : (
-      <Spinner label="正在读取专家详情…" />
+      <Spinner label="正在读取问数空间详情…" />
     );
   }
 
@@ -186,7 +185,7 @@ export const GeniePage: React.FC = () => {
       <header className="db-page__header">
         <div className="db-page__title-group">
           <h1 className="db-page__title">智能问数</h1>
-          <p className="db-page__subtitle">选择专家，用业务问题查数据，继续追问、查看图表或保存 SQL。</p>
+          <p className="db-page__subtitle">选择问数空间，用业务问题查数据，继续追问、查看图表或保存 SQL。</p>
         </div>
         <div className="db-page__actions">
           <Button icon="refresh" onClick={refresh}>
@@ -199,7 +198,7 @@ export const GeniePage: React.FC = () => {
               setCreateOpen(true);
             }}
           >
-            新建专家
+            新建问数空间
           </Button>
         </div>
       </header>
@@ -217,9 +216,9 @@ export const GeniePage: React.FC = () => {
           />
         )}
         <div className="lh-filterbar">
-          <h2>专家列表</h2>
+          <h2>问数空间列表</h2>
           <div className="genie-home__search">
-            <SearchInput value={search} placeholder="搜索专家、表名、指标或负责人…" onChange={setSearch} />
+            <SearchInput value={search} placeholder="搜索问数空间、表名、指标或负责人…" onChange={setSearch} />
           </div>
           <FilterChip active={onlyFavorite} onClick={() => setOnlyFavorite((v) => !v)}>
             仅看收藏
@@ -228,21 +227,21 @@ export const GeniePage: React.FC = () => {
 
         {loading ? (
           <div style={{ padding: 48, textAlign: 'center' }}>
-            <Spinner size={24} label="正在加载专家列表…" />
+            <Spinner size={24} label="正在加载问数空间列表…" />
           </div>
         ) : loadError ? (
-          <EmptyState icon="nav-assistant" title="专家列表加载失败" description="请刷新后重试。" />
+          <EmptyState icon="nav-assistant" title="问数空间列表加载失败" description="请刷新后重试。" />
         ) : !filtered.length && spaces.length > 0 ? (
-          <EmptyState icon="nav-assistant" title="没有匹配的专家"
+          <EmptyState icon="nav-assistant" title="没有匹配的问数空间"
             actions={<Button onClick={() => { setSearch(''); setOnlyFavorite(false); }}>清除筛选</Button>} />
         ) : filtered.length === 0 ? (
           <EmptyState
             icon="nav-assistant"
-            title="暂无可用专家"
-            description="请负责人将专家共享给你，或新建专家并绑定可读的数据表。"
+            title="暂无可用问数空间"
+            description="请负责人将问数空间共享给你，或新建问数空间并绑定可读的数据表。"
             actions={
               <Button variant="primary" icon="plus" onClick={() => setCreateOpen(true)}>
-                新建专家
+                新建问数空间
               </Button>
             }
           />
@@ -271,7 +270,7 @@ export const GeniePage: React.FC = () => {
                   </div>
                   <Tag tone="accent">{sp.engine}</Tag>
                 </div>
-                <div className="lh-card__desc">{sp.description || '这位专家可以根据绑定的数据表回答你的问题。'}</div>
+                <div className="lh-card__desc">{sp.description || '该问数空间可根据绑定的数据表回答你的业务问题。'}</div>
                 <CertificationBadges domain={sp.domain} certified={sp.certified} deprecated={sp.deprecated} />
                 <div className="lh-card__foot">
                   <span>
@@ -279,17 +278,17 @@ export const GeniePage: React.FC = () => {
                   </span>
                   <div className="row gap-1">
                     <Button size="small" variant="primary" onClick={() => void openSpace(sp.id)}>
-                      向专家提问
+                      进入问数
                     </Button>
                     {sp.canDelete ? (
                       <Button
                         size="small"
                         variant="ghost"
                         icon="trash"
-                        aria-label={`删除专家 ${sp.name}`}
+                        aria-label={`删除问数空间 ${sp.name}`}
                         onClick={async () => {
                           await lakehouseApi.deleteGenieSpace(sp.id);
-                          toast.success('已删除专家', sp.name);
+                          toast.success('已删除问数空间', sp.name);
                           refresh();
                         }}
                       />
@@ -305,7 +304,7 @@ export const GeniePage: React.FC = () => {
       <Modal
         open={createOpen}
         onClose={() => setCreateOpen(false)}
-        title="新建专家"
+        title="新建问数空间"
         width={640}
         footer={
           <>
@@ -318,14 +317,14 @@ export const GeniePage: React.FC = () => {
       >
         <div className="db-form-stack">
           <div className="db-form-grid">
-            <Field label="专家名称" required>
-              <Input value={name} placeholder="终端维测分析" onChange={(e) => setName(e.target.value)} />
+            <Field label="问数空间名称" required>
+              <Input value={name} placeholder="销售订单分析" onChange={(e) => setName(e.target.value)} />
             </Field>
             <Field label="业务领域">
               <Input value={domain} onChange={(e) => setDomain(e.target.value)} />
             </Field>
           </div>
-          <Field label="专家说明">
+          <Field label="问数空间说明">
             <Input
               value={desc}
               placeholder="说明面向的业务团队与核心数据表"
@@ -337,25 +336,25 @@ export const GeniePage: React.FC = () => {
           </Field>
           <div className="db-form-grid">
             <Field label="默认 Schema">
-              <Input value={schema} placeholder="terminal_ops" onChange={(e) => setSchema(e.target.value)} />
+              <Input value={schema} placeholder="sales" onChange={(e) => setSchema(e.target.value)} />
             </Field>
             <Field label="问题解析方式">
               <Select
                 aria-label="问题解析方式"
                 value={aiEndpointId}
                 options={[
-                  { value: 'builtin-uqp-sql', label: '内置指标和表结构' },
+                  { value: 'builtin-uqp-sql', label: '内置表结构与聚合统计' },
                   ...aiEndpoints.map((ep) => ({ value: ep.id, label: `${ep.name}（${ep.modelName}）` })),
                 ]}
                 onChange={setAiEndpointId}
               />
             </Field>
           </div>
-          <Field label="绑定数据表（逗号或换行分隔）" hint="专家会根据绑定表推荐起始问题，使用者仍需具备读表权限。">
+          <Field label="绑定数据表（逗号或换行分隔）" hint="问数空间会根据绑定表推荐起始问题，使用者仍需具备读表权限。">
             <Textarea
               rows={3}
               aria-label="绑定数据表"
-              placeholder={'datalake.terminal_ops.device_activation\ndatalake.terminal_ops.fold_fingerprint\ndatalake.terminal_ops.app_weekly'}
+              placeholder={'lakehouse.sales.orders\nlakehouse.sales.daily_revenue'}
               value={tablesText}
               onChange={(e) => setTablesText(e.target.value)}
             />
@@ -363,9 +362,9 @@ export const GeniePage: React.FC = () => {
           <Field label="业务口径与安全指令">
             <Textarea value={instructions} onChange={(e) => setInstructions(e.target.value)} />
           </Field>
-          <Field label="专家常用问题（每行一条）">
+          <Field label="常用问题（每行一条）">
             <Textarea
-              placeholder="昨天折叠屏指纹解锁率是多少？"
+              placeholder="昨天按 region 统计 orders 总行数"
               value={samplesText}
               onChange={(e) => setSamplesText(e.target.value)}
             />
