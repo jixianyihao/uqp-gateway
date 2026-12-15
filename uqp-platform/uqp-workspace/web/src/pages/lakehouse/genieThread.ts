@@ -1,4 +1,4 @@
-import type { GenieMessageItem, GenieContext } from '../../api/lakehouse/analytics';
+import type { GenieMessageItem, GenieContext, GenieSpaceItem } from '../../api/lakehouse/analytics';
 
 export const metricLabels = {
   activations: '最新上市产品激活量',
@@ -61,25 +61,52 @@ export function contextTags(context?: GenieContext) {
 export type Starter = { question: string; title?: string; detail?: string };
 const suggestions = [
   { table: 'device_activation', metric: 'activations', detail: '按机型去重设备',
-    question: '上周 OPPO 最新上市产品的激活量，按机型统计' },
+    question: ' OPPO 最新上市产品的激活量，按机型统计' },
   { table: 'fold_fingerprint', metric: 'fingerprint_rate', detail: '按机型和版本比较',
-    question: '上周折叠屏指纹解锁率，按机型和版本统计' },
+    question: '折叠屏指纹解锁率，按机型和版本统计' },
   { table: 'app_weekly', metric: 'top_apps', detail: '按去重活跃设备数排名',
-    question: '上周 Top 5 应用有哪些？' },
+    question: ' Top 5 应用有哪些？' },
   { table: 'app_weekly', metric: 'apr', detail: '查看崩溃或无响应的影响',
-    question: '上周 APR 稳定性如何？按版本统计' },
+    question: ' APR 稳定性如何？按版本统计' },
 ] as const;
 
+export const analysisPeriods = ['上周', '近7天', '近30天'] as const;
+export type AnalysisPeriod = typeof analysisPeriods[number];
+
+// Match GenieQueryPlanner's binding rules for suggestions. Access is still checked on each ask.
+export function resolvedTables(space: Pick<GenieSpaceItem, 'tables' | 'catalog' | 'schema'>) {
+  const bound = new Set<string>();
+  const identifier = /^[a-z_][a-z0-9_]{0,127}$/;
+  for (const raw of space.tables ?? []) {
+    const parts = raw.trim().toLowerCase().split('.');
+    if (parts.length > 3) continue;
+    const catalog = parts.length === 3 ? parts[0] : (space.catalog ?? '').trim().toLowerCase();
+    const schema = parts.at(-2) ?? (space.schema ?? '').trim().toLowerCase();
+    const table = parts.at(-1) ?? '';
+    if ((catalog || parts.length === 3) && !identifier.test(catalog)) continue;
+    if (!identifier.test(schema) || !identifier.test(table)) continue;
+    bound.add([catalog, schema, table].filter(Boolean).join('.'));
+  }
+  return [...bound];
+}
+
+export function metricCards(tables: string[], period: AnalysisPeriod = '上周') {
+  const bound = new Set(tables.map(table => table.trim().toLowerCase()));
+  const names = [...bound].map(table => table.split('.').at(-1));
+  return suggestions
+    .filter(({ table }) => names.includes(table) && names.indexOf(table) === names.lastIndexOf(table))
+    .map(({ metric, question, detail }) => ({
+      metric, title: metricLabels[metric], detail, question: period + question,
+    }));
+}
+
 export function starterCards(tables: string[], questions: string[]): Starter[] {
-  const bound = new Set(tables.map((table) => table.trim().toLowerCase().split('.').at(-1)));
   const cards = new Map<string, Starter>();
   for (const raw of questions) {
     const question = raw.trim();
     if (question) cards.set(question, { question });
   }
-  for (const { table, metric, detail, question } of suggestions) {
-    if (bound.has(table)) cards.set(question, { question, title: metricLabels[metric], detail });
-  }
+  for (const card of metricCards(tables)) cards.set(card.question, card);
   if (!cards.size) {
     return tables.slice(0, 3).map((table) => ({ question: `统计 ${table} 表总行数` }));
   }

@@ -1,0 +1,17 @@
+/* 保留问数入口的文字，先收起次要操作的标签。按编辑区宽度适配左右面板。 */
+.db-editor-toolbar--ask > .db-editor-toolbar__group:first-child {
+  flex-shrink: 1;
+  min-width: 0;
+}
+
+.db-editor-toolbar--ask .db-namespace-select {
+  min-width: 0;
+}
+
+@container (max-width: 1240px) {
+  .db-editor-toolbar--ask .db-editor-toolbar__label { display: none; }
+}
+
+@container (max-width: 900px) {
+  .db-editor-toolbar--ask .db-editor-toolbar__ask-label { display: none; }
+}

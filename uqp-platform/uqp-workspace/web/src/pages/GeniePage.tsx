@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { lakehouseApi, type AiEndpointItem, type GenieSpaceItem } from '../api/lakehouseApi';
 import {
   Button,
@@ -14,7 +14,8 @@ import {
   toast,
 } from '../components';
 import { GenieConversation } from './lakehouse/GenieConversation';
-import { starterQuestions } from './lakehouse/genieThread';
+import { GenieQuickStart } from './lakehouse/GenieQuickStart';
+import { metricCards, resolvedTables } from './lakehouse/genieThread';
 import { formatDateTime } from '../lib/format';
 import { useAppStore } from '../store/appStore';
 import {
@@ -22,7 +23,6 @@ import {
   DatasourcePicker,
   FavoriteStarButton,
   FilterChip,
-  KpiStrip,
   safeErrMsg,
   useDefaultDatasource,
 } from './lakehouse/shared';
@@ -31,6 +31,15 @@ export const GeniePage: React.FC = () => {
   const navParams = useAppStore((s) => s.navParams);
   const setNavParam = useAppStore((s) => s.setNavParam);
   const defaultDs = useDefaultDatasource();
+  const tenant = useAppStore(s => s.tenantId);
+  const [selectedId, setSelectedId] = useState('');
+  const [draft, setDraft] = useState('');
+  const [loadError, setLoadError] = useState(false);
+  const [revision, setRevision] = useState(0);
+  const refresh = () => {
+    setLoading(true);
+    setRevision(n => n + 1);
+  };
 
   const [spaces, setSpaces] = useState<GenieSpaceItem[]>([]);
   const [aiEndpoints, setAiEndpoints] = useState<AiEndpointItem[]>([]);
@@ -51,32 +60,34 @@ export const GeniePage: React.FC = () => {
   const [samplesText, setSamplesText] = useState('');
   const [aiEndpointId, setAiEndpointId] = useState('builtin-uqp-sql');
 
-  const loadList = useCallback(async () => {
-    setLoading(true);
-    try {
-      const s = await lakehouseApi.listGenieSpaces();
-      setSpaces(s);
-    } catch (err) {
-      toast.error('加载智能问数空间失败', safeErrMsg(err));
-    } finally {
-      setLoading(false);
-    }
-  }, []);
-
   const openSpace = (id: string) => setNavParam('id', id);
 
   useEffect(() => {
     let active = true;
     setActiveSpace(null);
     if (!navParams.id) {
-      void loadList();
-      return;
+      setLoading(true);
+      setLoadError(false);
+      void lakehouseApi.listGenieSpaces()
+        .then(list => {
+          if (active) setSpaces(list.filter(s => s.tenantId === tenant));
+        })
+        .catch(err => {
+          if (!active) return;
+          setSpaces([]);
+          setLoadError(true);
+          toast.error('加载智能问数空间失败', safeErrMsg(err));
+        })
+        .finally(() => {
+          if (active) setLoading(false);
+        });
+      return () => { active = false; };
     }
     void lakehouseApi
       .getGenieSpace(navParams.id)
       .then((space) => {
         if (!active) return;
-        if (space.id !== navParams.id) throw new Error('空间已变更，请重新选择');
+        if (space.id !== navParams.id || space.tenantId !== tenant) throw new Error('空间已变更，请重新选择');
         setActiveSpace({ ...space, messages: [] });
       })
       .catch((err) => {
@@ -87,7 +98,7 @@ export const GeniePage: React.FC = () => {
     return () => {
       active = false;
     };
-  }, [navParams.id, loadList, setNavParam]);
+  }, [navParams.id, revision, setNavParam, tenant]);
 
   useEffect(() => {
     if (!createOpen) return;
@@ -144,14 +155,21 @@ export const GeniePage: React.FC = () => {
     }
   };
 
+  const available = useMemo(() => spaces
+    .filter(s => !s.deprecated && s.cid?.trim())
+    .map(s => ({ ...s, tables: resolvedTables(s) }))
+    .filter(s => s.tables.length > 0), [spaces]);
+  const quickSpace = available.find(s => s.id === selectedId) ?? available.find(s => s.certified) ?? available[0];
+
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase();
     return spaces.filter((s) => {
       if (onlyFavorite && !s.favorite) return false;
       if (!q) return true;
-      return (
-        s.name.toLowerCase().includes(q) || s.description.toLowerCase().includes(q) || s.owner.toLowerCase().includes(q)
-      );
+      return [
+        s.name, s.description, s.owner, s.domain, ...(s.tables ?? []), ...(s.sampleQuestions ?? []),
+        ...metricCards(resolvedTables(s)).flatMap(c => [c.title, c.question]),
+      ].some(text => text?.toLowerCase().includes(q));
     });
   }, [spaces, search, onlyFavorite]);
 
@@ -163,19 +181,18 @@ export const GeniePage: React.FC = () => {
     );
   }
 
-  return (
-    <div className="db-page">
+  const landing = (ask?: (question: string) => void) => (
+    <div className="db-page genie-home">
       <header className="db-page__header">
         <div className="db-page__title-group">
-          <h1 className="db-page__title">智能问数空间</h1>
-          <p className="db-page__subtitle">选择业务空间，用自己的表权限提问。可追问日期和分组，核对结果口径及 SQL。</p>
+          <h1 className="db-page__title">智能问数</h1>
+          <p className="db-page__subtitle">用业务问题查数据，继续追问、查看图表或保存 SQL。</p>
         </div>
         <div className="db-page__actions">
-          <Button icon="refresh" onClick={() => void loadList()}>
+          <Button icon="refresh" onClick={refresh}>
             刷新
           </Button>
           <Button
-            variant="primary"
             icon="plus"
             onClick={() => {
               setDs(defaultDs);
@@ -188,16 +205,21 @@ export const GeniePage: React.FC = () => {
       </header>
 
       <div className="db-page__body">
-        <KpiStrip
-          items={[
-            { label: '问数空间总数', value: spaces.length },
-            { label: '可用起始问题', value: spaces.reduce((s, sp) => s + starterQuestions(sp.tables ?? [], sp.sampleQuestions ?? []).length, 0) },
-          ]}
-        />
-
+        {ask && quickSpace && (
+          <GenieQuickStart
+            space={quickSpace} spaces={available} onSelect={setSelectedId}
+            draft={draft} onDraft={setDraft}
+            onAsk={question => {
+              setSelectedId(quickSpace.id);
+              if (question === draft.trim()) setDraft('');
+              ask(question);
+            }}
+          />
+        )}
         <div className="lh-filterbar">
-          <div style={{ width: 280 }}>
-            <SearchInput value={search} placeholder="搜索问数空间名称或说明…" onChange={setSearch} />
+          <h2>问数空间</h2>
+          <div className="genie-home__search">
+            <SearchInput value={search} placeholder="搜索空间、表名、指标或负责人…" onChange={setSearch} />
           </div>
           <FilterChip active={onlyFavorite} onClick={() => setOnlyFavorite((v) => !v)}>
             仅看收藏
@@ -208,11 +230,16 @@ export const GeniePage: React.FC = () => {
           <div style={{ padding: 48, textAlign: 'center' }}>
             <Spinner size={24} label="正在加载智能问数空间…" />
           </div>
+        ) : loadError ? (
+          <EmptyState icon="nav-assistant" title="问数空间加载失败" description="请刷新后重试。" />
+        ) : !filtered.length && spaces.length > 0 ? (
+          <EmptyState icon="nav-assistant" title="没有匹配的问数空间"
+            actions={<Button onClick={() => { setSearch(''); setOnlyFavorite(false); }}>清除筛选</Button>} />
         ) : filtered.length === 0 ? (
           <EmptyState
             icon="nav-assistant"
             title="暂无智能问数空间"
-            description="创建一个绑定真实数据源表的问数空间，即可通过自然语言直接查询并返回实时图表。"
+            description="请空间负责人将问数空间共享给你，或创建空间并绑定可读的数据表。"
             actions={
               <Button variant="primary" icon="plus" onClick={() => setCreateOpen(true)}>
                 新建问数空间
@@ -230,7 +257,7 @@ export const GeniePage: React.FC = () => {
                         active={sp.favorite}
                         onClick={async () => {
                           await lakehouseApi.updateGenieSpace(sp.id, { favorite: !sp.favorite });
-                          await loadList();
+                          refresh();
                         }}
                       />
                     ) : null}
@@ -262,7 +289,7 @@ export const GeniePage: React.FC = () => {
                         onClick={async () => {
                           await lakehouseApi.deleteGenieSpace(sp.id);
                           toast.success('已删除问数空间', sp.name);
-                          await loadList();
+                          refresh();
                         }}
                       />
                     ) : null}
@@ -346,4 +373,7 @@ export const GeniePage: React.FC = () => {
       </Modal>
     </div>
   );
+
+  if (loading || !quickSpace) return landing();
+  return <GenieConversation key={revision} space={quickSpace} onBack={refresh} renderStart={landing} />;
 };

@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { GenieMessageItem, GenieContext } from '../../api/lakehouse/analytics';
-import { completeTurn, contextTags, followUps, starterCards, starterQuestions, type Thread } from './genieThread';
+import { completeTurn, contextTags, followUps, metricCards, resolvedTables, starterCards, starterQuestions, type Thread } from './genieThread';
 const base: GenieContext = {
   metric: 'fingerprint_rate',
   groupBy: ['model'],
@@ -40,6 +40,31 @@ describe('问数对话上下文', () => {
     expect(starterQuestions([base.table!], [])[0]).toContain('指纹解锁率');
     expect(starterQuestions(['datalake.ops.events'], [])[0]).not.toContain('指纹');
     expect(starterQuestions([], ['问题', '问题'])).toEqual(['问题']);
+  });
+  it('时间选择只生成受控的指标提问，不改写预设问题或附加泛化行数查询', () => {
+    const tables = ['datalake.terminal_ops.APP_WEEKLY', 'datalake.terminal_ops.device_activation'];
+    expect(metricCards(tables, '近7天').map(card => card.question)).toEqual([
+      '近7天 OPPO 最新上市产品的激活量，按机型统计',
+      '近7天 Top 5 应用有哪些？',
+      '近7天 APR 稳定性如何？按版本统计',
+    ]);
+    expect(metricCards([base.table!], '近30天')).toMatchObject([
+      { metric: 'fingerprint_rate', question: '近30天折叠屏指纹解锁率，按机型和版本统计' },
+    ]);
+    expect(metricCards(['datalake.terminal_ops.app_weekly_old'])).toEqual([]);
+    expect(starterCards(tables, ['昨天的记录数'])[0].question).toBe('昨天的记录数');
+  });
+  it('按空间补齐表名，排除缺少默认库的裸表和跨库同名的歧义指标', () => {
+    const scope = { catalog: 'datalake', schema: 'terminal_ops' };
+    const tables = resolvedTables({ ...scope, tables: [
+      'APP_WEEKLY', 'terminal_ops.app_weekly', 'datalake.terminal_ops.app_weekly', 'raw..bad', '.ops.bad',
+      'raw.extra.ops.bad', 'invalid-name', '   ',
+    ] });
+    expect(tables).toEqual(['datalake.terminal_ops.app_weekly']);
+    expect(metricCards(tables)).toHaveLength(2);
+    expect(metricCards([...tables, 'archive.terminal_ops.app_weekly'])).toEqual([]);
+    expect(resolvedTables({ catalog: '', schema: '', tables: ['fold_fingerprint', 'ops.device_activation'] }))
+      .toEqual(['ops.device_activation']);
   });
   it('按实际绑定表推荐四种指标，保留空间预设问题且不重复', () => {
     const tables = [base.table!, 'datalake.terminal_ops.device_activation', 'terminal_ops.APP_WEEKLY'];

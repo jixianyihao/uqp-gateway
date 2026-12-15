@@ -24,6 +24,7 @@ import { useAppStore } from '../store/appStore';
 import { findWarehouse, queryContextChanged } from '../store/savedQueries';
 import type { EditorTab, WarehouseStatus } from '../store/types';
 import type { EditorAction } from './MonacoEditor';
+import './EditorToolbar.css';
 
 const cx = (...parts: Array<string | false | null | undefined>) => parts.filter(Boolean).join(' ');
 
@@ -110,6 +111,8 @@ export const EditorToolbar: React.FC<EditorToolbarProps> = ({
   /** 中间列放不下全部动作时，次要动作收进 ⋮ 菜单，保证入口不丢。 */
   const compact = toolbarWidth > 0 && toolbarWidth <= COMPACT_TOOLBAR_WIDTH;
   const minimal = toolbarWidth > 0 && toolbarWidth <= MINIMAL_TOOLBAR_WIDTH;
+  const canAsk = capabilities.lakehouseFull !== false;
+  const openGenie = () => navigate('genie-agents');
   const warehouse = findWarehouse(warehouses, tab.warehouseId, tab.catalog);
   const running = tab.run.phase === 'running' || tab.run.phase === 'starting-warehouse';
   const dirty = tab.sql !== tab.savedSql || (query && queryContextChanged(tab, query, warehouses));
@@ -161,7 +164,7 @@ export const EditorToolbar: React.FC<EditorToolbarProps> = ({
   const dialectGuide = ENGINE_DIALECT_GUIDES[warehouse?.engine ?? 'TRINO'];
 
   return (
-    <div className="db-editor-toolbar" role="toolbar" aria-label="查询工具栏" ref={toolbarRef}>
+    <div className={cx('db-editor-toolbar', canAsk && 'db-editor-toolbar--ask')} role="toolbar" aria-label="查询工具栏" ref={toolbarRef}>
       <div className="db-editor-toolbar__group">
         <div className="db-split-btn">
           <Button
@@ -246,6 +249,7 @@ export const EditorToolbar: React.FC<EditorToolbarProps> = ({
             {compact ? (
               <>
                 <MenuSection>工具栏操作</MenuSection>
+                {canAsk ? <MenuItem icon="nav-assistant" label="智能问数" onSelect={openGenie} /> : null}
                 <SubMenu label={`默认库 · ${tab.schema}`} icon="catalog">
                   {catalogs.map((catalog) => (
                     <React.Fragment key={catalog.name}>
@@ -359,8 +363,14 @@ export const EditorToolbar: React.FC<EditorToolbarProps> = ({
           </Menu>
         </Dropdown>
 
+        {canAsk && !compact ? (
+          <Button variant="ghost" icon="nav-assistant" aria-label="智能问数" title="进入问数空间，用自然语言分析数据" onClick={openGenie}>
+            <span className="db-editor-toolbar__ask-label">智能问数</span>
+          </Button>
+        ) : null}
+
         {compact ? null : (
-          <Button variant="ghost" icon="sparkles" onClick={onGenerate}>
+          <Button variant="ghost" icon="sparkles" aria-label="SQL 助手" title="SQL 助手" onClick={onGenerate}>
             <span className="db-editor-toolbar__label">SQL 助手</span>
           </Button>
         )}
@@ -490,7 +500,7 @@ export const EditorToolbar: React.FC<EditorToolbarProps> = ({
         {compact || !capabilities.jobs ? null : (
           <Tooltip content={tab.queryId ? '配置定时调度' : '请先保存查询再配置定时调度'}>
             <span style={{ display: 'inline-flex' }}>
-              <Button variant="ghost" icon="calendar" disabled={!tab.queryId} onClick={() => setModal({ type: 'schedule', tabId: tab.id })}>
+              <Button variant="ghost" icon="calendar" aria-label="调度" disabled={!tab.queryId} onClick={() => setModal({ type: 'schedule', tabId: tab.id })}>
                 <span className="db-editor-toolbar__label">调度</span>
               </Button>
             </span>

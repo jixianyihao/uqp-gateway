@@ -9,7 +9,7 @@ import { GenieAnswer } from './GenieAnswer';
 import { GenieQuerySave } from './GenieQuerySave';
 import { GenieBenchmarkPanel } from './GenieBenchmarkPanel';
 import { useBenchmark } from './useBenchmark';
-import { completeTurn, contextTags, followUps, starterCards, usesWeekEnd, type Thread } from './genieThread';
+import { completeTurn, contextTags, followUps, resolvedTables, starterCards, usesWeekEnd, type Thread } from './genieThread';
 import './genieConversation.css';
 
 export function FollowUpActions({ context, onAsk, pending }: {
@@ -51,14 +51,22 @@ export function FollowUpActions({ context, onAsk, pending }: {
   );
 }
 
-export function GenieConversation({ space, onBack }: { space: GenieSpaceItem; onBack: () => void }) {
+interface ConversationProps {
+  space: GenieSpaceItem;
+  onBack: () => void;
+  renderStart?: (ask: (question: string) => void) => React.ReactElement;
+}
+
+export function GenieConversation(props: ConversationProps) {
+  const { space } = props;
   const account = useAppStore(state => state.userAccount);
   const tenant = useAppStore(state => state.tenantId);
   if (!account || tenant !== space.tenantId) return null;
-  return <Conversation key={JSON.stringify([tenant, account, space.id])} account={account} space={space} onBack={onBack} />;
+  return <Conversation key={JSON.stringify([tenant, account, space.id])} account={account} {...props} />;
 }
 
-function Conversation({ account, space, onBack }: { account: string; space: GenieSpaceItem; onBack: () => void }) {
+function Conversation({ account, space, onBack, renderStart }: ConversationProps & { account: string }) {
+  const [opened, setOpened] = useState(false);
   const [thread, setThread] = useState<Thread>({ turns: [] });
   const [question, setQuestion] = useState('');
   const [busy, setBusy] = useState(false);
@@ -68,7 +76,7 @@ function Conversation({ account, space, onBack }: { account: string; space: Geni
   const latest = useRef<HTMLElement | null>(null);
   const context = thread.clarification ?? thread.confirmed;
   const tags = contextTags(context);
-  const starters = starterCards(space.tables ?? [], space.sampleQuestions ?? []);
+  const starters = starterCards(resolvedTables(space), space.sampleQuestions ?? []);
   const messages = thread.turns;
   const reset = () => {
     request.current++;
@@ -139,6 +147,14 @@ function Conversation({ account, space, onBack }: { account: string; space: Geni
       }
     }
   };
+  // 首问和追问走同一条请求路径。仅由用户操作触发，刷新或还原路由不会重发。
+  if (renderStart && !opened) {
+    return renderStart((text) => {
+      if (!text.trim()) return;
+      setOpened(true);
+      void ask(text);
+    });
+  }
   const submit = () => void ask(question, context);
   return (
     <div className="db-page uqp-thread" inert={saveOpen || assessment.open}>
