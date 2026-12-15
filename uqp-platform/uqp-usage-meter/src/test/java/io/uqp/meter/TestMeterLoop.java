@@ -95,7 +95,7 @@ class TestMeterLoop
                     return outage.get().test(text) ? MockExecutor.breakConnection(state) : commandHandler.get().execCommand(state, command, params);
                 }))
                 .start();
-        redis = new JedisPooled(server.getHost(), server.getBindPort());
+        redis = new JedisPooled("127.0.0.1", server.getBindPort());
         metrics = new MeterMetrics(clock);
     }
 
@@ -214,7 +214,7 @@ class TestMeterLoop
             }
             return MockExecutor.proceed(state, command, params);
         });
-        try (var provider = new PooledConnectionProvider(new HostAndPort(server.getHost(), server.getBindPort()))) {
+        try (var provider = new PooledConnectionProvider(new HostAndPort("127.0.0.1", server.getBindPort()))) {
             var consumer = new MockConsumer<String, String>(OffsetResetStrategy.EARLIEST);
             MeterLoop loop = loop(consumer, new UsageStore(redis, provider));
             String event = trino(query, "1.500000000", END);

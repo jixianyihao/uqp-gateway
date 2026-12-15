@@ -62,7 +62,7 @@ class TestUsageStore
             throws IOException
     {
         server = RedisServer.newRedisServer().setClock(new Fixtures.MutableClock(NOW)).start();
-        redis = new JedisPooled(server.getHost(), server.getBindPort());
+        redis = new JedisPooled("127.0.0.1", server.getBindPort());
         store = new UsageStore(redis);
     }
 
@@ -323,7 +323,7 @@ class TestUsageStore
         redis.zadd(eventGroup, SLOT_EXPIRY, qid);
         redis.zadd(eventAccount, SLOT_EXPIRY, qid);
 
-        try (JedisPooled interrupted = new JedisPooled(server.getHost(), server.getBindPort()) {
+        try (JedisPooled interrupted = new JedisPooled("127.0.0.1", server.getBindPort()) {
             @Override
             public long zrem(String key, String... members)
             {
@@ -362,7 +362,7 @@ class TestUsageStore
         bindPerEngine(qid, "rg_default", "spark", "alice", "");
         redis.zadd(poolSetKey("pool-c"), SLOT_EXPIRY, qid);
         // The old hash names no tenant or pool. Both finishers must clean the pool from the event.
-        try (JedisPooled interleaved = new JedisPooled(server.getHost(), server.getBindPort()) {
+        try (JedisPooled interleaved = new JedisPooled("127.0.0.1", server.getBindPort()) {
             @Override
             public long zrem(String key, String... members)
             {
@@ -386,7 +386,7 @@ class TestUsageStore
     {
         String qid = "q-slow";
         bindPerEngine(qid, "rg_default", "trino", "alice", "pool-c");
-        try (JedisPooled delayed = new JedisPooled(server.getHost(), server.getBindPort()) {
+        try (JedisPooled delayed = new JedisPooled("127.0.0.1", server.getBindPort()) {
             @Override
             public long zrem(String key, String... members)
             {
