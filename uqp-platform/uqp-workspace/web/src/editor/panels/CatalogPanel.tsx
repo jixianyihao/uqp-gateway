@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { getWorkspaceBackend } from '../../api/backend';
+import { isSqlSource } from '../../api/WorkspaceBackend';
 import { httpWorkspaceBackend } from '../../api/httpBackend';
 import type { CatalogSearchHit, CatalogTreeNode, ColumnMeta, ColumnType, DatasourceEntry } from '../../api/WorkspaceBackend';
 import { IconButton, SearchInput, Spinner, Tooltip, Tree, toast, type TreeNode } from '../../components';
@@ -165,7 +166,7 @@ export const CatalogPanel: React.FC<{ tab: EditorTab | null }> = ({ tab }) => {
     if (!isHttp) {
       return { nodes: toTreeNodes(rawTree, map), extras: map };
     }
-    const dsNodes: TreeNode[] = datasources.map((ds) => {
+    const dsNodes: TreeNode[] = datasources.filter(isSqlSource).map((ds) => {
       const dsKey = `ds:${ds.cid}:${ds.catalog}`;
       map.set(dsKey, { kind: 'catalog', path: ds.catalog, ds });
       const schemas = schemasByDs[dsKey];
@@ -246,7 +247,7 @@ export const CatalogPanel: React.FC<{ tab: EditorTab | null }> = ({ tab }) => {
 
     const rootNode: TreeNode = {
       id: 'root/organization',
-      label: `本租户数据源 (${datasources.length})`,
+      label: `本租户数据源 (${dsNodes.length})`,
       icon: 'database',
       children: dsNodes.length > 0 ? dsNodes : [{ id: 'root/empty', label: '暂无可用数据源', disabled: true }],
     };

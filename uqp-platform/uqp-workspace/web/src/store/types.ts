@@ -123,6 +123,8 @@ export interface EditorTab {
   schema: string;
   /** 关联数据源/引擎节点 id（对应 UQP cid 或引擎配置）。 */
   warehouseId: string | null;
+  /** 未选择可用仓库时，复制和另存仍需保留原查询的执行目标。 */
+  source?: Pick<SavedQuery, 'engine' | 'cid'>;
   /** 是否以只读安全模式执行（对应 X-Uqp-Read-Only: true）。 */
   readOnly: boolean;
   /** 运行时的默认 LIMIT。 */
@@ -137,6 +139,7 @@ export interface EditorTab {
 export interface SavedQuery {
   id: string;
   tenantId: string;
+  engine?: string;
   source?: 'bd-cli' | 'workspace';
   cid?: string | null;
   folderId?: string | null;
@@ -162,6 +165,8 @@ export type HistoryStatus = 'success' | 'failed' | 'cancelled';
 export interface HistoryEntry {
   id: string;
   tenantId: string;
+  engine?: string;
+  cid?: string | null;
   queryId: string | null;
   name: string;
   sql: string;
@@ -179,7 +184,7 @@ export interface HistoryEntry {
 }
 
 export type WarehouseStatus = 'running' | 'starting' | 'stopping' | 'stopped';
-export type WarehouseKind = 'serverless' | 'pro' | 'classic' | 'Trino' | 'Spark' | 'DBProxy';
+export type WarehouseKind = 'serverless' | 'pro' | 'classic' | 'Trino' | 'Spark';
 
 export interface Warehouse {
   id: string;

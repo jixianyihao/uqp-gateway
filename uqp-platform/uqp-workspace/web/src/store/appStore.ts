@@ -1,7 +1,7 @@
 import { create } from 'zustand';
 import { getWorkspaceBackend } from '../api/backend';
 import { httpWorkspaceBackend, WorkspaceHttpError } from '../api/httpBackend';
-import type { QueryResult } from '../api/WorkspaceBackend';
+import { isSqlSource, isTrinoQuery, type QueryResult } from '../api/WorkspaceBackend';
 import { toast } from '../components/Toast';
 import { loadTabsDraft, saveTabsDraft } from '../lib/drafts';
 import { parseRouteHash, syncRouteHash } from '../lib/router';
@@ -299,7 +299,8 @@ export const useAppStore = create<AppState>((set, get) => {
         return existing.id;
       }
       const warehouse = queryWarehouse(query, state.warehouses);
-      const unbound = !query.cid && !query.warehouseId && !query.catalog && query.source !== 'bd-cli';
+      const unbound = !query.cid && !query.warehouseId && !query.catalog && query.source !== 'bd-cli'
+        && isTrinoQuery(query);
       const tab = makeTab({
         title: query.name,
         queryId: query.id,
@@ -308,6 +309,7 @@ export const useAppStore = create<AppState>((set, get) => {
         catalog: query.catalog || warehouse?.tags.catalog || '',
         schema: query.schema,
         warehouseId: warehouse?.id ?? (unbound ? state.defaultWarehouseId : null),
+        source: { engine: query.engine, cid: query.cid },
         versions: query.versions,
       });
       syncRouteHash('sql-editor', { id: query.id });
@@ -409,7 +411,7 @@ export const useAppStore = create<AppState>((set, get) => {
           const nextWh = findWarehouse(state.warehouses, patch.warehouseId, patch.catalog);
           const merged: Partial<EditorTab> = {
             ...patch,
-            ...(nextWh ? { warehouseId: nextWh.id } : {}),
+            ...(nextWh ? { warehouseId: nextWh.id, source: { engine: nextWh.engine, cid: nextWh.cid } } : {}),
             ...(patch.catalog === undefined ? { catalog: nextWh?.tags.catalog ?? '' } : {}),
             ...(patch.schema === undefined ? { schema: '' } : {}),
           };
@@ -439,6 +441,7 @@ export const useAppStore = create<AppState>((set, get) => {
         catalog: tab.catalog,
         schema: tab.schema,
         warehouseId: tab.warehouseId,
+        source: tab.source,
         limit: tab.limit,
         parameters: tab.parameters,
       });
@@ -693,8 +696,8 @@ export const useAppStore = create<AppState>((set, get) => {
             name,
             description: description ?? '',
             sql: tab.sql,
-            cid: wh?.cid ?? null,
-            engine: wh?.engine ?? 'TRINO',
+            cid: wh?.cid ?? tab.source?.cid ?? null,
+            engine: wh?.engine || tab.source?.engine || 'TRINO',
             catalog: tab.catalog,
             schema: tab.schema,
           })
@@ -888,7 +891,7 @@ export const useAppStore = create<AppState>((set, get) => {
             sql: source.sql,
             folderId: parentId,
             cid: source.cid ?? wh?.cid ?? null,
-            engine: wh?.engine ?? 'TRINO',
+            engine: source.engine || wh?.engine || 'TRINO',
             catalog: source.catalog,
             schema: source.schema,
             tags: source.tags,
@@ -947,7 +950,7 @@ export const useAppStore = create<AppState>((set, get) => {
     },
 
     /* ---------- 仓库 ---------- */
-    warehouses: isHttpMode() ? [] : SEED_WAREHOUSES,
+    warehouses: isHttpMode() ? [] : SEED_WAREHOUSES.filter(isSqlSource),
     defaultWarehouseId: isHttpMode() ? '' : DEFAULT_WAREHOUSE_ID,
 
     startWarehouse: async (id, options) => {

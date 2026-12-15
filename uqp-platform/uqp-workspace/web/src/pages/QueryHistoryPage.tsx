@@ -16,7 +16,7 @@ import {
   toast,
 } from '../components';
 import { copyText, downloadText, formatDateTime, formatDuration, formatRelativeTime } from '../lib/format';
-import { findWarehouse } from '../store/savedQueries';
+import { queryWarehouse } from '../store/savedQueries';
 import { useAppStore } from '../store/appStore';
 import type { HistoryEntry, HistoryStatus } from '../store/types';
 
@@ -101,8 +101,8 @@ export const QueryHistoryPage: React.FC = () => {
       if (user === 'me' && userAccount && entry.user !== userAccount) return false;
       if (user && user !== 'me' && entry.user !== user) return false;
       if (warehouse) {
-        const entryWh = findWarehouse(warehouses, entry.warehouseId, entry.catalog);
-        if ((entryWh?.id ?? entry.warehouseId) !== warehouse) return false;
+        const entryWh = queryWarehouse(entry, warehouses);
+        if (entryWh?.id !== warehouse) return false;
       }
       if (status !== 'all' && entry.status !== status) return false;
       if (source !== 'all' && entry.source !== source) return false;
@@ -125,20 +125,21 @@ export const QueryHistoryPage: React.FC = () => {
     setPage(1);
   };
 
-  const warehouseName = (id: string | null, catalog?: string | null): string => {
-    const wh = findWarehouse(warehouses, id, catalog);
-    return wh?.name ?? '—';
+  const warehouseName = (entry: HistoryEntry): string => {
+    const wh = queryWarehouse(entry, warehouses);
+    return wh?.name ?? ([entry.engine, entry.catalog].filter(Boolean).join(' · ') || '—');
   };
 
   const openInEditor = (entry: HistoryEntry) => {
-    const wh = findWarehouse(warehouses, entry.warehouseId, entry.catalog);
+    const wh = queryWarehouse(entry, warehouses);
     newTab({
       title: entry.name,
       sql: entry.sql,
       savedSql: entry.sql,
       catalog: entry.catalog || wh?.tags.catalog || '',
       schema: entry.schema,
-      warehouseId: wh?.id ?? entry.warehouseId,
+      warehouseId: wh?.id ?? null,
+      source: { engine: entry.engine, cid: entry.cid },
     });
     setDetails(null);
     toast.info('已在 SQL 编辑器中打开', entry.name);
@@ -329,7 +330,7 @@ export const QueryHistoryPage: React.FC = () => {
                       </td>
                       <td className="db-muted db-nowrap">{formatDuration(entry.durationMs)}</td>
                       <td className="db-muted db-nowrap">{entry.user}</td>
-                      <td className="db-muted db-nowrap">{warehouseName(entry.warehouseId, entry.catalog)}</td>
+                      <td className="db-muted db-nowrap">{warehouseName(entry)}</td>
                       <td>
                         <StatusIndicator status={entry.status} />
                       </td>
@@ -394,7 +395,7 @@ export const QueryHistoryPage: React.FC = () => {
                 { label: '执行耗时', value: formatDuration(details.durationMs) },
                 { label: '执行账号', value: details.user },
                 { label: '所属租户', value: details.tenantId },
-                { label: '数据源引擎', value: warehouseName(details.warehouseId, details.catalog) },
+                { label: '数据源引擎', value: warehouseName(details) },
                 { label: '目录与默认库', value: `${details.catalog}.${details.schema}` },
                 { label: '返回行数', value: details.rowCount.toLocaleString('zh-CN') },
                 { label: '语句数', value: details.statementCount },

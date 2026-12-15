@@ -19,7 +19,7 @@ import {
   toast,
 } from '../components';
 import { getWorkspaceBackend } from '../api/backend';
-import type { QueryResult } from '../api/WorkspaceBackend';
+import { isTrinoQuery, type QueryResult } from '../api/WorkspaceBackend';
 import { scheduledQueryIds } from '../features/scheduling/querySchedules';
 import { useScheduleData } from '../features/scheduling/scheduleData';
 import { ResultChart } from '../editor/ResultChart';
@@ -441,6 +441,8 @@ export const QueriesPage: React.FC = () => {
                           icon="play"
                           variant={linkedId ? 'primary' : 'default'}
                           aria-label={`只读运行 ${query.name}`}
+                          disabled={!isTrinoQuery(query)}
+                          title={isTrinoQuery(query) ? undefined : `原查询使用 ${query.engine}，只读运行仅支持 Trino`}
                           onClick={() => void handleRun(query)}
                         >
                           只读运行

@@ -168,6 +168,16 @@ export interface DatasourceEntry {
   dialect: string;
 }
 
+/** /statements 使用 Trino。目录名和方言描述底层数据，不能据此选择执行引擎。 */
+export function isSqlSource(source: { engine: string }): boolean {
+  return source.engine === 'TRINO';
+}
+
+/** 早期服务端未返回 engine，已明确记录其他执行引擎的查询不能自动改用 Trino。 */
+export function isTrinoQuery(query: Pick<SavedQuery, 'engine'>): boolean {
+  return !query.engine || query.engine.toUpperCase() === 'TRINO';
+}
+
 export interface AclEntry {
   id?: string;
   granteeKind: 'USER' | 'TENANT';

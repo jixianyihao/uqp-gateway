@@ -1,4 +1,5 @@
 import React from 'react';
+import { isSqlSource } from '../../api/WorkspaceBackend';
 import { Button, Select, Tag, toast } from '../../components';
 import { Icon } from '../../icons/Icon';
 import { useAppStore } from '../../store/appStore';
@@ -107,28 +108,30 @@ export interface DatasourceSelection {
   catalog: string;
 }
 
-/** 通用数据源下拉选择器（基于当前租户真实可访问数据源，绝不硬编码）。 */
+/** SQL 分析、问数与笔记本共用的 Trino 目录选择器。 */
 export const DatasourcePicker: React.FC<{
   value: string;
   onChange: (sel: DatasourceSelection) => void;
   ariaLabel?: string;
 }> = ({ value, onChange, ariaLabel = '选择数据源' }) => {
-  const datasources = useAppStore((s) => s.datasources);
+  const datasources = useAppStore((s) => s.datasources).filter(isSqlSource);
   const options = datasources.map((d) => ({
     value: `${d.cid}::${d.catalog}`,
     label: `[${d.engine}] ${d.name} (${d.catalog}) · cid=${d.cid}`,
   }));
   const current =
-    options.find((o) => o.value === value || o.value.startsWith(`${value}::`))?.value ?? options[0]?.value ?? '';
+    options.find((o) => o.value === value || o.value.startsWith(`${value}::`))?.value ?? '';
 
   return (
     <Select
       aria-label={ariaLabel}
       value={current}
-      options={options.length > 0 ? options : [{ value: '', label: '当前租户暂无可用数据源' }]}
+      placeholder={options.length ? '请选择 Trino 数据源' : '当前租户暂无可用 Trino 数据源'}
+      disabled={!options.length}
+      options={options}
       onChange={(next) => {
         const [cid, catalog] = next.split('::');
-        const found = datasources.find((d) => d.cid === cid && d.catalog === catalog) ?? datasources[0];
+        const found = datasources.find((d) => d.cid === cid && d.catalog === catalog);
         if (found) {
           onChange({ cid: found.cid, engine: found.engine, catalog: found.catalog });
         }
@@ -139,18 +142,21 @@ export const DatasourcePicker: React.FC<{
 
 export function useDefaultDatasource(): DatasourceSelection {
   const datasources = useAppStore((s) => s.datasources);
-  const first = datasources[0];
+  const first = datasources.find(isSqlSource);
   return first
     ? { cid: first.cid, engine: first.engine, catalog: first.catalog }
-    : { cid: '10', engine: 'TRINO', catalog: 'tpch' };
+    : { cid: '', engine: 'TRINO', catalog: '' };
 }
 
 export function openSqlInEditor(title: string, sql: string, ds?: Partial<DatasourceSelection & { schema?: string }>) {
   const state = useAppStore.getState();
   const matchedWh = ds?.cid
-    ? state.warehouses.find((w) => w.cid === ds.cid && (!ds.catalog || w.tags?.catalog === ds.catalog)) ??
-      state.warehouses.find((w) => w.cid === ds.cid)
+    ? state.warehouses.find((w) => isSqlSource(w) && w.cid === ds.cid && (!ds.catalog || w.tags.catalog === ds.catalog))
     : undefined;
+  if ((ds?.engine && ds.engine.toUpperCase() !== 'TRINO') || (ds?.cid && !matchedWh)) {
+    toast.error('无法在 SQL 编辑器中打开', '请确认原数据源为当前账号可访问的 Trino 目录。');
+    return;
+  }
   state.newTab({
     title,
     sql,

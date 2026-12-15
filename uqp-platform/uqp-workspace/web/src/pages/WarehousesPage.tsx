@@ -1,6 +1,6 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { getWorkspaceBackend } from '../api/backend';
-import type { QuotaSummary } from '../api/WorkspaceBackend';
+import { isSqlSource, type QuotaSummary } from '../api/WorkspaceBackend';
 import {
   Button,
   EmptyState,
@@ -15,23 +15,16 @@ import { Icon } from '../icons/Icon';
 import { ConsoleLink } from '../layout/ConsoleLink';
 import { copyText } from '../lib/format';
 import { useAppStore } from '../store/appStore';
-import type { EngineType, Warehouse } from '../store/types';
+import type { Warehouse } from '../store/types';
 
-const ENGINE_TONE: Record<EngineType, 'accent' | 'success' | 'warning' | 'neutral'> = {
-  TRINO: 'accent',
-  SPARK: 'warning',
-  MYSQL: 'success',
-  DORIS: 'success',
-  CLICKHOUSE: 'neutral',
-};
-
-const ENGINE_LABEL: Record<EngineType, string> = {
-  TRINO: 'Trino 联邦分析',
-  SPARK: 'Spark SQL',
-  MYSQL: 'MySQL',
-  DORIS: 'Apache Doris',
-  CLICKHOUSE: 'ClickHouse',
-};
+export function trinoExamples(endpoint: string, catalog?: string) {
+  const name = catalog?.trim() || '';
+  const option = name && /^[a-zA-Z0-9_.-]+$/.test(name) ? ` --catalog ${name}` : '';
+  return {
+    cli: name && !option ? '' : `bd-cli${option} --read-only --execute "SELECT 1"`,
+    jdbc: `jdbc:trino://${endpoint.replace(/^https?:\/\//, '').replace(/\/$/, '')}/${encodeURIComponent(name)}?SSL=true`,
+  };
+}
 
 function formatQuotaSeconds(sec: number | null | undefined): string {
   if (!sec || sec <= 0) return '不限';
@@ -54,6 +47,8 @@ function formatUsedSeconds(sec: number | null | undefined): string {
  */
 export const WarehousesPage: React.FC = () => {
   const warehouses = useAppStore((s) => s.warehouses);
+  const canOpenJobs = useAppStore((s) => s.capabilities.jobs && s.capabilities.lakehouseFull !== false);
+  const navigate = useAppStore((s) => s.navigate);
   const defaultWarehouseId = useAppStore((s) => s.defaultWarehouseId);
   const setDefaultWarehouse = useAppStore((s) => s.setDefaultWarehouse);
   const tenantId = useAppStore((s) => s.tenantId);
@@ -63,7 +58,6 @@ export const WarehousesPage: React.FC = () => {
   const refreshWorkspaceData = useAppStore((s) => s.refreshWorkspaceData);
 
   const [search, setSearch] = useState('');
-  const [engineFilter, setEngineFilter] = useState<string>('ALL');
   const [detailTarget, setDetailTarget] = useState<Warehouse | null>(null);
   const [quota, setQuota] = useState<QuotaSummary | null>(null);
   const [quotaLoading, setQuotaLoading] = useState(true);
@@ -93,7 +87,7 @@ export const WarehousesPage: React.FC = () => {
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase();
     return warehouses.filter((w) => {
-      if (engineFilter !== 'ALL' && w.engine !== engineFilter) return false;
+      if (!isSqlSource(w)) return false;
       if (!q) return true;
       return (
         w.name.toLowerCase().includes(q) ||
@@ -102,14 +96,13 @@ export const WarehousesPage: React.FC = () => {
         w.description.toLowerCase().includes(q)
       );
     });
-  }, [warehouses, search, engineFilter]);
+  }, [warehouses, search]);
 
   const openQueryForDatasource = (ds: Warehouse) => {
     const catalog = ds.tags?.catalog || '';
-    const sampleSql =
-      ds.engine === 'TRINO' && catalog
-        ? `-- 数据源：${ds.name}（cid=${ds.cid} · ${ds.engine}）\nSHOW SCHEMAS FROM "${catalog}";\n`
-        : `-- 数据源：${ds.name}（cid=${ds.cid} · ${ds.engine}）\nSHOW DATABASES;\n`;
+    const sampleSql = catalog
+      ? `-- 数据源：${ds.name}（cid=${ds.cid} · ${ds.engine}）\nSHOW SCHEMAS FROM "${catalog}";\n`
+      : 'SHOW CATALOGS;\n';
     newTab({
       title: `${ds.name} 查询`,
       sql: sampleSql,
@@ -128,6 +121,7 @@ export const WarehousesPage: React.FC = () => {
   };
 
   const gatewayEndpoint = quota?.dedicatedEndpoint || gatewayPublicUrl || 'https://uqp-gateway.internal:8443';
+  const examples = trinoExamples(gatewayEndpoint, detailTarget?.tags.catalog);
 
   return (
     <div className="db-page">
@@ -215,21 +209,18 @@ export const WarehousesPage: React.FC = () => {
           </div>
         </div>
 
-        {/* 筛选条 */}
-        <div className="row gap-2" style={{ marginBottom: 12, flexWrap: 'wrap' }}>
-          <div style={{ width: 280 }}>
-            <SearchInput value={search} onChange={setSearch} placeholder="按名称、编号或引擎搜索数据源…" aria-label="搜索数据源" />
+        {canOpenJobs && (
+          <div className="row gap-2" style={{ marginBottom: 16, flexWrap: 'wrap' }}>
+            <Tag tone="warning">Spark ETL</Tag>
+            <span className="muted">在作业编辑器中选择 Spark ETL。可用通道与调度能力取决于部署配置。</span>
+            <Button size="small" onClick={() => navigate('jobs')}>前往作业调度</Button>
           </div>
-          {(['ALL', 'TRINO', 'SPARK', 'MYSQL', 'DORIS', 'CLICKHOUSE'] as const).map((eng) => (
-            <Button
-              key={eng}
-              size="small"
-              variant={engineFilter === eng ? 'primary' : 'default'}
-              onClick={() => setEngineFilter(eng)}
-            >
-              {eng === 'ALL' ? `全部 (${warehouses.length})` : eng}
-            </Button>
-          ))}
+        )}
+        <div className="row gap-2" style={{ marginBottom: 12, flexWrap: 'wrap' }}>
+          <strong>Trino 查询目录（{filtered.length}）</strong>
+          <div style={{ width: 280 }}>
+            <SearchInput value={search} onChange={setSearch} placeholder="按名称、编号或目录搜索…" aria-label="搜索数据源" />
+          </div>
         </div>
 
         {/* 数据源清单 */}
@@ -267,7 +258,7 @@ export const WarehousesPage: React.FC = () => {
                       </td>
                       <td><code>{ds.cid}</code></td>
                       <td>
-                        <Tag tone={ENGINE_TONE[ds.engine]}>{ENGINE_LABEL[ds.engine] ?? ds.engine}</Tag>
+                        <Tag tone="accent">Trino 联邦分析</Tag>
                       </td>
                       <td>
                         <code>{ds.tags?.catalog || '—'}</code>
@@ -318,7 +309,7 @@ export const WarehousesPage: React.FC = () => {
               items={[
                 { label: '数据源编号', value: detailTarget.cid },
                 { label: '引擎 / 方言', value: `${detailTarget.engine} (${detailTarget.size})` },
-                { label: '数据目录', value: detailTarget.tags?.catalog || `c${detailTarget.cid}` },
+                { label: '数据目录', value: detailTarget.tags.catalog || '未指定' },
                 { label: '分析网关地址', value: gatewayEndpoint },
               ]}
             />
@@ -333,14 +324,13 @@ export const WarehousesPage: React.FC = () => {
                   overflowX: 'auto',
                   margin: 0,
                 }}
-              >{`bd-cli --cid ${detailTarget.cid} --read-only --execute "SELECT 1"`}</pre>
+              >{examples.cli || '此目录名含特殊字符，请在客户端中手动选择。'}</pre>
               <div style={{ marginTop: 6 }}>
                 <Button
                   size="small"
                   icon="copy"
-                  onClick={() =>
-                    void copyCommand('bd-cli 命令', `bd-cli --cid ${detailTarget.cid} --read-only --execute "SELECT 1"`)
-                  }
+                  disabled={!examples.cli}
+                  onClick={() => void copyCommand('bd-cli 命令', examples.cli)}
                 >
                   复制 bd-cli 命令
                 </Button>
@@ -357,17 +347,12 @@ export const WarehousesPage: React.FC = () => {
                   overflowX: 'auto',
                   margin: 0,
                 }}
-              >{`jdbc:trino://${gatewayEndpoint.replace(/^https?:\/\//, '')}/${detailTarget.tags?.catalog || `c${detailTarget.cid}`}?SSL=true`}</pre>
+              >{examples.jdbc}</pre>
               <div style={{ marginTop: 6 }}>
                 <Button
                   size="small"
                   icon="copy"
-                  onClick={() =>
-                    void copyCommand(
-                      'JDBC 连接串',
-                      `jdbc:trino://${gatewayEndpoint.replace(/^https?:\/\//, '')}/${detailTarget.tags?.catalog || `c${detailTarget.cid}`}?SSL=true`,
-                    )
-                  }
+                  onClick={() => void copyCommand('JDBC 连接串', examples.jdbc)}
                 >
                   复制 JDBC 连接串
                 </Button>

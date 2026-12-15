@@ -11,7 +11,6 @@ import {
   Input,
   Modal,
   SearchInput,
-  Select,
   Spinner,
   Tabs,
   Tag,
@@ -45,7 +44,6 @@ export const MarketplacePage: React.FC = () => {
   const [title, setTitle] = useState('');
   const [summary, setSummary] = useState('');
   const [category, setCategory] = useState('经营分析');
-  const [engine, setEngine] = useState('TRINO');
   const [sqlBody, setSqlBody] = useState('SELECT orderpriority, COUNT(*) AS cnt, ROUND(SUM(totalprice), 2) AS total_amount FROM tpch.tiny.orders GROUP BY orderpriority ORDER BY total_amount DESC');
 
   const loadAll = useCallback(async () => {
@@ -113,8 +111,8 @@ export const MarketplacePage: React.FC = () => {
         summary: summary.trim(),
         category: category.trim(),
         assetKind: 'QUERY_PACK',
-        engine,
-        tags: [category.trim(), engine],
+        engine: 'TRINO',
+        tags: [category.trim(), 'TRINO'],
         payload: { queryName: title.trim(), sql: sqlBody.trim() },
       });
       setPubOpen(false);
@@ -295,13 +293,8 @@ export const MarketplacePage: React.FC = () => {
             <Field label="业务分类">
               <Input value={category} onChange={(e) => setCategory(e.target.value)} />
             </Field>
-            <Field label="推荐执行引擎">
-              <Select
-                aria-label="推荐引擎"
-                value={engine}
-                options={['TRINO', 'SPARK', 'MYSQL', 'DORIS', 'CLICKHOUSE'].map((e) => ({ value: e, label: e }))}
-                onChange={setEngine}
-              />
+            <Field label="SQL 分析包执行引擎">
+              <Tag tone="accent">Trino</Tag>
             </Field>
           </div>
           <Field label="产品摘要">

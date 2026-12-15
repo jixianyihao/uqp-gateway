@@ -9,6 +9,7 @@ export interface PersistedTabDraft {
   catalog: string;
   schema: string;
   warehouseId: string | null;
+  source?: EditorTab['source'];
   readOnly: boolean;
   limit: number;
   parameters: QueryParameter[];
@@ -41,6 +42,7 @@ export function serializeTabsDraft(tabs: EditorTab[], activeTabId: string | null
       catalog: tab.catalog,
       schema: tab.schema,
       warehouseId: tab.warehouseId,
+      source: tab.source,
       readOnly: tab.readOnly,
       limit: tab.limit,
       parameters: tab.parameters,

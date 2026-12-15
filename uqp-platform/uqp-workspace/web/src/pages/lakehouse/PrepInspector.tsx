@@ -207,6 +207,8 @@ export function PrepInspector({ flow, saved, selected, ready, onSelect }: Props)
               <Button
                 size="small"
                 icon="terminal"
+                disabled={flow.sourceEngine.toUpperCase() !== 'TRINO'}
+                title="SQL 编辑器仅支持 Trino，Spark SQL 请在数据准备中预览"
                 onClick={() =>
                   openSqlInEditor(`${flow.name} · ${stageTitle(stage)}预览`, preview.sql, {
                     cid: flow.sourceCid,

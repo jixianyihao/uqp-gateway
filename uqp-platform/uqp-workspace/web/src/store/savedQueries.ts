@@ -61,10 +61,11 @@ export function findWarehouse(
 
 // 一个 cid 可挂多个 Catalog。兼容旧响应的 cid-<id> 和编辑器保存的完整标识。
 export function queryWarehouse(
-  query: Pick<SavedQuery, 'cid' | 'catalog' | 'warehouseId'>,
+  query: Pick<SavedQuery, 'cid' | 'catalog' | 'warehouseId' | 'engine'>,
   warehouses: Warehouse[],
 ): Warehouse | undefined {
   const matches = warehouses.filter((w) => {
+    if (query.engine && query.engine.toUpperCase() !== w.engine) return false;
     if (query.catalog && (query.cid || w.tags.catalog) && query.catalog !== w.tags.catalog) return false;
     if (query.cid) return w.cid === query.cid;
     if (query.warehouseId) return query.warehouseId === w.id || query.warehouseId === `cid-${w.cid}`;

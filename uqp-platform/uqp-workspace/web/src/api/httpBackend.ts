@@ -1,4 +1,5 @@
 import type { Comment, EngineType, HistoryEntry, RecentItem, SavedQuery, TenantInfo, WorkspaceFile } from '../store/types';
+import { isSqlSource, isTrinoQuery } from './WorkspaceBackend';
 import type {
   AclEntry,
   BootstrapPayload,
@@ -149,10 +150,12 @@ export class HttpWorkspaceBackend implements WorkspaceBackend {
     return normalizeBootstrap(raw);
   }
 
-  async listDatasources(): Promise<DatasourceEntry[]> {
+  async listDatasources(scope: 'sql' | 'workspace' = 'sql'): Promise<DatasourceEntry[]> {
     const res = await wsRequest<{ catalogs?: DatasourceEntry[] }>('GET', '/ws/api/v1/catalogs');
-    this.cachedDatasources = Array.isArray(res.catalogs) ? res.catalogs : [];
-    return this.cachedDatasources;
+    const sources = Array.isArray(res.catalogs) ? res.catalogs : [];
+    // 目录树、自动补全和表预览复用 SQL 缓存。只有工作区初始化还需要 Spark 作业与准备流的数据源。
+    this.cachedDatasources = sources.filter(isSqlSource);
+    return scope === 'workspace' ? sources : this.cachedDatasources;
   }
 
   async listSchemas(cid: string, engine: EngineType, catalog: string): Promise<string[]> {
@@ -339,10 +342,13 @@ export class HttpWorkspaceBackend implements WorkspaceBackend {
   }
 
   async executeQuery(request: RunQueryRequest): Promise<RunOutcome> {
+    if (request.engine !== undefined && request.engine !== 'TRINO') {
+      throw new Error('SQL 编辑器仅通过 Trino 执行，请重新选择 Trino 数据源。');
+    }
     const payload: Record<string, unknown> = {
       sql: request.sql,
       cid: request.cid,
-      engine: request.engine ?? 'TRINO',
+      engine: 'TRINO',
       catalog: request.defaultCatalog ?? '',
       schema: request.defaultSchema ?? '',
       queryId: request.queryId ?? null,
@@ -367,11 +373,12 @@ export class HttpWorkspaceBackend implements WorkspaceBackend {
 
   // 已保存查询由服务端按权限取回 SQL 和数据源，前端只提交查询编号和参数值。
   async runSavedQuery(
-    { id }: Pick<SavedQuery, 'id'>,
+    query: Pick<SavedQuery, 'id' | 'engine'>,
     parameters: Record<string, string>,
     signal?: AbortSignal,
   ): Promise<RunOutcome> {
-    const submitted = await wsRequest<Record<string, unknown>>('POST', `/ws/api/v1/queries/${enc(id)}/run`, {
+    if (!isTrinoQuery(query)) throw new Error('只读运行仅支持 Trino 查询。');
+    const submitted = await wsRequest<Record<string, unknown>>('POST', `/ws/api/v1/queries/${enc(query.id)}/run`, {
       limit: 1000,
       parameters,
     });

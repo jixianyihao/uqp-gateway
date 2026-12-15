@@ -18,7 +18,7 @@ import { QueryScheduleModal, ScheduleSummary } from '../features/scheduling/Quer
 import type { AclEntry } from '../api/WorkspaceBackend';
 import { copyText, formatDateTime, formatRelativeTime } from '../lib/format';
 import { buildRouteHash } from '../lib/router';
-import { findWarehouse, queryContextChanged } from '../store/savedQueries';
+import { queryContextChanged, queryWarehouse } from '../store/savedQueries';
 import { nextScheduleRun, useAppStore } from '../store/appStore';
 import { CURRENT_USER } from '../store/seed';
 import type { QuerySchedule } from '../store/types';
@@ -509,7 +509,7 @@ const QueryDetailsModal: React.FC<{ queryId: string; onClose: () => void }> = ({
   const openQueryInTab = useAppStore((s) => s.openQueryInTab);
   const query = queries.find((item) => item.id === queryId);
   if (!query) return null;
-  const warehouse = findWarehouse(warehouses, query.warehouseId, query.catalog);
+  const warehouse = queryWarehouse(query, warehouses);
   return (
     <Modal
       open
@@ -540,7 +540,7 @@ const QueryDetailsModal: React.FC<{ queryId: string; onClose: () => void }> = ({
             { label: '负责人', value: query.owner },
             { label: '数据目录', value: query.catalog },
             { label: '默认库（Schema）', value: query.schema },
-            { label: '数据源引擎', value: warehouse ? `[${warehouse.engine}] ${warehouse.name}` : '—' },
+            { label: '数据源引擎', value: warehouse ? `[${warehouse.engine}] ${warehouse.name}` : query.engine || '—' },
             { label: '创建时间', value: formatDateTime(query.createdAt) },
             { label: '最近修改', value: formatRelativeTime(query.updatedAt) },
             { label: '累计运行', value: `${query.runCount} 次` },

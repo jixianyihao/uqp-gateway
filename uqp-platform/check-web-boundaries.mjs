@@ -82,6 +82,12 @@ for (const project of [...apps, 'uqp-ui']) {
       report(`${relative(root, file)}:${line + 1}:${character + 1}`, message);
     }
     function visit(node) {
+      // Catalogs are reached through Trino. Spark is submitted separately by Workspace.
+      // Keep legacy backend records readable without reintroducing proxy controls in either app.
+      if (!test && !ui && (ts.isStringLiteralLike(node) || ts.isTemplateHead(node) || ts.isJsxText(node)) &&
+          /\/api\/v1\/adapter-(?:caps|groups)\b|\b(?:DB|Spark)\s*Proxy\b|直连 DB 通用/i.test(node.text)) {
+        fail(node, 'Retired proxy in an active UI. Use Trino catalogs or the Workspace Spark submission path.');
+      }
       const specifier = moduleSpecifier(node);
       if (specifier) {
         const error = checkImport(file, specifier, test);

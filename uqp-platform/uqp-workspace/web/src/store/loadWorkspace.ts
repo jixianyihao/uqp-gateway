@@ -1,5 +1,5 @@
 import { httpWorkspaceBackend, WorkspaceHttpError } from '../api/httpBackend';
-import type { BootstrapPayload } from '../api/WorkspaceBackend';
+import { isSqlSource, type BootstrapPayload } from '../api/WorkspaceBackend';
 import { loadTabsDraft } from '../lib/drafts';
 import type { AppState } from './appState';
 import { queryFile, queryWarehouse, warehouseIdOf } from './savedQueries';
@@ -21,7 +21,7 @@ async function loadPanel<T>(request: Promise<T[]>): Promise<T[]> {
 export async function loadWorkspace(boot: BootstrapPayload, makeTab: MakeTab): Promise<Partial<AppState>> {
   const draft = loadTabsDraft(boot.tenantId, boot.account);
   const [datasources, folders, queries, history, recents, favTables] = await Promise.all([
-    loadPanel(httpWorkspaceBackend.listDatasources()),
+    loadPanel(httpWorkspaceBackend.listDatasources('workspace')),
     loadPanel(httpWorkspaceBackend.listFolders()),
     loadPanel(httpWorkspaceBackend.listQueries()),
     loadPanel(httpWorkspaceBackend.listHistory(150)),
@@ -29,11 +29,8 @@ export async function loadWorkspace(boot: BootstrapPayload, makeTab: MakeTab): P
     loadPanel(httpWorkspaceBackend.listFavoriteTables()),
   ]);
 
-  const ENGINE_PRIORITY: Record<string, number> = { TRINO: 0, SPARK: 1, MYSQL: 2, DORIS: 3, CLICKHOUSE: 4 };
-  const sortedDatasources = [...datasources].sort((a, b) => {
-    const ea = ENGINE_PRIORITY[a.engine] ?? 9;
-    const eb = ENGINE_PRIORITY[b.engine] ?? 9;
-    if (ea !== eb) return ea - eb;
+  const sortedDatasources = datasources.filter((ds) => isSqlSource(ds) || ds.engine === 'SPARK').sort((a, b) => {
+    if (a.engine !== b.engine) return isSqlSource(a) ? -1 : 1;
     if (a.engine === 'TRINO') {
       const am = a.catalog === 'memory' ? 1 : 0;
       const bm = b.catalog === 'memory' ? 1 : 0;
@@ -42,12 +39,13 @@ export async function loadWorkspace(boot: BootstrapPayload, makeTab: MakeTab): P
     return Number(a.cid) - Number(b.cid) || a.catalog.localeCompare(b.catalog);
   });
 
-  const realWarehouses: Warehouse[] = sortedDatasources.map((ds) => ({
+  const sqlSources = sortedDatasources.filter(isSqlSource);
+  const realWarehouses: Warehouse[] = sqlSources.map((ds) => ({
     id: warehouseIdOf(ds.cid, ds.catalog),
     cid: ds.cid,
     engine: ds.engine,
     name: `${ds.name}（${ds.catalog}）`,
-    kind: ds.engine === 'SPARK' ? 'Spark' : ds.engine === 'TRINO' ? 'Trino' : 'DBProxy',
+    kind: 'Trino',
     size: ds.dialect,
     status: 'running',
     autoStopMinutes: 0,
@@ -61,22 +59,28 @@ export async function loadWorkspace(boot: BootstrapPayload, makeTab: MakeTab): P
     description: `数据源编号 ${ds.cid} · 目录 ${ds.catalog} · 引擎 ${ds.engine}`,
   }));
   const defaultWh = realWarehouses[0]?.id ?? '';
-  const defaultDs = sortedDatasources[0];
+  const defaultDs = sqlSources[0];
 
   const starterSql = defaultDs
-    ? `-- 当前数据源：${defaultDs.name}（编号 ${defaultDs.cid} · ${defaultDs.engine}）\n${defaultDs.engine === 'TRINO' ? `SHOW SCHEMAS FROM "${defaultDs.catalog}";\n` : 'SHOW DATABASES;\n'}`
+    ? `-- 当前数据源：${defaultDs.name}（编号 ${defaultDs.cid} · Trino）\nSHOW SCHEMAS FROM "${defaultDs.catalog}";\n`
     : 'SELECT 1 AS ok;\n';
 
   const restoredTabs: EditorTab[] = draft
-    ? draft.tabs.map((d) =>
-        makeTab({
+    ? draft.tabs.map((d) => {
+        const saved = queries.find((q) => q.id === d.queryId);
+        const source = d.source ?? (saved && { engine: saved.engine, cid: saved.cid });
+        const matched = d.warehouseId && (!d.queryId || saved)
+          ? queryWarehouse({ ...d, engine: saved?.engine ?? source?.engine }, realWarehouses)
+          : undefined;
+        return makeTab({
           ...d,
-          warehouseId: d.warehouseId ? (queryWarehouse(d, realWarehouses)?.id ?? null) : null,
-          catalog: d.catalog || defaultDs?.catalog || '',
+          source,
+          warehouseId: matched?.id ?? null,
+          catalog: d.catalog || matched?.tags.catalog || '',
           schema: d.schema || '',
           readOnly: d.readOnly ?? true,
-        }),
-      )
+        });
+      })
     : [
         makeTab({
           title: '新建查询',

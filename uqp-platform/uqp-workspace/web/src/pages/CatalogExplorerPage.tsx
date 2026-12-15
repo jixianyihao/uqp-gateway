@@ -15,6 +15,7 @@ import {
   type TreeNode,
 } from '../components';
 import { getWorkspaceBackend } from '../api/backend';
+import { isSqlSource } from '../api/WorkspaceBackend';
 import { httpWorkspaceBackend } from '../api/httpBackend';
 import type {
   CatalogSearchHit,
@@ -215,7 +216,8 @@ export const CatalogExplorerPage: React.FC = () => {
   const recents = useAppStore((s) => s.recents);
   const openTablePreview = useAppStore((s) => s.openTablePreview);
   const newTab = useAppStore((s) => s.newTab);
-  const storeDatasources = useAppStore((s) => s.datasources);
+  const sources = useAppStore((s) => s.datasources);
+  const storeDatasources = useMemo(() => sources.filter(isSqlSource), [sources]);
 
   const isHttp = getWorkspaceBackend().mode === 'http';
 
