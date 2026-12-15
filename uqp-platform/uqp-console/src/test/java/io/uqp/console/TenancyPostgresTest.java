@@ -174,6 +174,7 @@ class TenancyPostgresTest
         Files.createDirectories(tokensDir);
         Files.writeString(tokensDir.resolve("adapter"), "shared-adapter-token\n");
         Files.writeString(tokensDir.resolve("adapter-db-bi-1"), "bi-pool-token\n");
+        Files.writeString(tokensDir.resolve("workspace"), "workspace-token\n");
         InternalTokens internalTokens = new InternalTokens(tokensDir, Clock.systemUTC());
         AccessGuard guard = new AccessGuard(sessions, internalTokens, users::of, s -> SessionService.isRevoked(jdbi, s));
         console = WebServer.create(guard::check,
@@ -241,7 +242,7 @@ class TenancyPostgresTest
             }
             case "/uqp/v1/usage" -> {
                 if (query.startsWith("tenant=")) {
-                    String tenant = query.substring("tenant=".length());
+                    String tenant = query.substring("tenant=".length()).split("&", 2)[0];
                     int[] n = TENANT_COUNTS.getOrDefault(tenant, new int[] {0, 0});
                     reply(ex, 200, "{\"tenant\":\"" + tenant + "\",\"trinoConcurrency\":" + n[0] + ",\"sparkConcurrency\":" + n[1] + "}");
                 }
@@ -757,6 +758,41 @@ class TenancyPostgresTest
     }
 
     @Test
+    @Order(29)
+    void onlyPlatformAdminsCanGrantAndRevokeServingAccess()
+            throws Exception
+    {
+        jdbi.useTransaction(h -> {
+            h.execute("INSERT INTO uqp_tenant (id, name, updated_by, updated_at) VALUES ('webgrant', 'web grant', 'root', CURRENT_TIMESTAMP)");
+            h.execute("INSERT INTO uqp_tenant_admin (tenant, account) VALUES ('webgrant', 'web_admin')");
+            h.execute("INSERT INTO uqp_service_account (account, tenant, workload) VALUES ('svc_web_grant', 'webgrant', 'SERVING')");
+        });
+        var grant = Map.of("account", "svc_web_grant", "cid", "10");
+        String row = "SELECT COUNT(*) FROM uqp_serving_grant WHERE account = 'svc_web_grant' AND cid = '10'";
+        refused(call("web_admin", "POST", "/api/v1/serving-grants", grant), 403, "PLATFORM_ADMIN_ONLY");
+        assertEquals(0, count(row));
+
+        Answer added = root("POST", "/api/v1/serving-grants", grant);
+        ok(added);
+        assertEquals("svc_web_grant", added.json().path("account").asText());
+        assertEquals("10", added.json().path("cid").asText());
+        assertEquals(1, count(row));
+        long created = lastChange("serving-grant", "svc_web_grant/10", "CREATE");
+        Answer listed = root("GET", "/api/v1/serving-grants", null);
+        ok(listed);
+        assertTrue(names(listed.json().path("grants"), "account").contains("svc_web_grant"));
+
+        refused(call("web_admin", "DELETE", "/api/v1/serving-grants?account=svc_web_grant&cid=10", null), 403, "PLATFORM_ADMIN_ONLY");
+        assertEquals(1, count(row));
+        Answer removed = root("DELETE", "/api/v1/serving-grants?account=svc_web_grant&cid=10", null);
+        ok(removed);
+        assertEquals("svc_web_grant", removed.json().path("account").asText());
+        assertEquals("10", removed.json().path("cid").asText());
+        assertEquals(0, count(row));
+        assertTrue(lastChange("serving-grant", "svc_web_grant/10", "DELETE") > created);
+    }
+
+    @Test
     @Order(9)
     void serviceAccountsAreRegisteredInATenantAndMovedOnlyByPlatformAdmins()
             throws Exception
@@ -969,6 +1005,53 @@ class TenancyPostgresTest
     }
 
     @Test
+    @Order(11)
+    void platformAdminCreatesAndRotatesAnIsolatedDatasourceSecretOverHttp()
+            throws Exception
+    {
+        String cid = "probe_secret_blank";
+        String path = "/api/v1/datasources/" + cid + "/secret";
+        jdbi.useHandle(h -> h.execute("INSERT INTO uqp_datasource (cid, name, engine, status, catalogs_json) VALUES (?, ?, 'TRINO', 'INACTIVE', '[]')", cid, cid));
+        try {
+            var initial = Map.of("password", "synthetic-probe-first");
+            var replacement = Map.of("usage", "analytic", "password", "synthetic-probe-next");
+            refused(li("PUT", path, initial), 403, "PLATFORM_ADMIN_ONLY");
+            Answer created = root("PUT", path, initial);
+            ok(created);
+            assertEquals(cid, created.json().path("cid").asText());
+            assertEquals("analytic", created.json().path("usage").asText());
+            assertFalse(created.raw().contains("synthetic-probe-"));
+            assertEquals(1, count("SELECT secret_version FROM uqp_datasource_secret WHERE cid = 'probe_secret_blank'"));
+
+            refused(li("POST", path, replacement), 403, "PLATFORM_ADMIN_ONLY");
+            Answer rotated = root("POST", path, replacement);
+            ok(rotated);
+            assertEquals(cid, rotated.json().path("cid").asText());
+            assertEquals("analytic", rotated.json().path("usage").asText());
+            assertFalse(rotated.raw().contains("synthetic-probe-"));
+            String stored = jdbi.withHandle(h -> h.createQuery("SELECT secret_version, key_version, ciphertext FROM uqp_datasource_secret WHERE cid = :cid")
+                    .bind("cid", cid)
+                    .map((rs, _) -> {
+                        assertEquals(2, rs.getInt("secret_version"));
+                        return crypto.decrypt(rs.getBytes("ciphertext"), rs.getInt("key_version"));
+                    })
+                    .one());
+            assertEquals(Json.MAPPER.valueToTree(replacement), Json.tryParse(stored));
+            Answer directory = root("GET", "/api/v1/datasources", null);
+            ok(directory);
+            assertFalse(directory.raw().contains("synthetic-probe-"));
+            assertEquals(2, count("SELECT COUNT(*) FROM uqp_console_audit WHERE target_type = 'datasource' AND target_id = 'probe_secret_blank' AND action = 'SET_SECRET'"));
+            assertEquals(0, count("SELECT COUNT(*) FROM uqp_console_audit WHERE target_id = 'probe_secret_blank' AND detail_json LIKE '%synthetic-probe-%'"));
+        }
+        finally {
+            jdbi.useHandle(h -> {
+                h.execute("DELETE FROM uqp_datasource_secret WHERE cid = ?", cid);
+                h.execute("DELETE FROM uqp_datasource WHERE cid = ?", cid);
+            });
+        }
+    }
+
+    @Test
     void historicalMySqlRegistrationDoesNotBlockTrinoCatalogs()
             throws Exception
     {
@@ -1003,6 +1086,39 @@ class TenancyPostgresTest
     }
 
     @Test
+    void platformAdminCanUpdateALegacyAdapterGroupAndManageItsDefaultCap()
+            throws Exception
+    {
+        String group = "legacy-caps";
+        ok(root("POST", "/api/v1/adapter-groups", bi("name", group, "groupSlug", "legacycaps", "kind", "DB",
+                "entry", "analytic", "statefulSet", group, "headlessService", group)));
+        try {
+            Answer updated = root("PUT", "/api/v1/adapter-groups", bi("name", group, "strategy", "RANDOM"));
+            ok(updated);
+            assertEquals("RANDOM", updated.json().path("strategy").asText());
+            assertEquals("RANDOM", text("SELECT strategy FROM uqp_adapter_group WHERE name = 'legacy-caps'"));
+
+            String cap = " FROM uqp_adapter_cap WHERE adapter_group = 'legacy-caps' AND data_source = '*'";
+            for (int limit : List.of(7, 4)) {
+                Answer saved = root("PUT", "/api/v1/adapter-caps", bi("adapterGroup", group, "dataSource", "*", "maxConcurrencyPerInstance", limit));
+                ok(saved);
+                assertEquals(group, saved.json().path("adapterGroup").asText());
+                assertEquals("*", saved.json().path("dataSource").asText());
+                assertEquals(limit, count("SELECT max_concurrency_per_instance" + cap));
+            }
+
+            Answer deleted = root("DELETE", "/api/v1/adapter-caps?adapterGroup=legacy-caps&dataSource=*", null);
+            ok(deleted);
+            assertEquals("ok", deleted.json().path("status").asText());
+            assertEquals(0, count("SELECT COUNT(*)" + cap));
+            assertEquals(1, count("SELECT COUNT(*) FROM uqp_adapter_group WHERE name = 'legacy-caps'"));
+        }
+        finally {
+            ok(root("DELETE", "/api/v1/adapter-groups/" + group, null));
+        }
+    }
+
+    @Test
     void adapterRoutesMustMatchTheMergedEngineAndEntry()
             throws Exception
     {
@@ -1029,6 +1145,49 @@ class TenancyPostgresTest
         ok(root("PUT", path, bi("cid", cid, "engine", "TRINO", "adapterGroupAnalytic", null, "adapterGroupServing", null, "trinoClusterServing", "trino-local-1")));
         assertEquals("trinoClusterServing", root("PUT", path, bi("cid", cid, "engine", "DORIS")).field());
         ok(root("PUT", path, bi("cid", cid, "engine", "DORIS", "trinoClusterServing", null, "adapterGroupServing", "db-serving-g1")));
+    }
+
+    @Test
+    @Order(12)
+    void sparkPoolProbeChecksLoopbackTcpWithoutRegisteringAPool()
+            throws Exception
+    {
+        String path = "/api/v1/spark-pools/probe";
+        // The route checks TCP reachability only. Reuse this suite's loopback listener.
+        int port = fakes.getAddress().getPort();
+        String endpoint = "sc://127.0.0.1:" + port;
+        int before = count("SELECT COUNT(*) FROM uqp_spark_pool");
+        refused(li("POST", path, bi("endpoint", endpoint)), 403, "PLATFORM_ADMIN_ONLY");
+        Answer invalid = root("POST", path, bi("endpoint", "http://127.0.0.1:" + port));
+        refused(invalid, 400, "VALIDATION_FAILED");
+        assertEquals("endpoint", invalid.field());
+
+        Answer result = root("POST", path, bi("endpoint", endpoint));
+        ok(result);
+        assertEquals(endpoint, result.json().path("endpoint").asText());
+        assertEquals("127.0.0.1", result.json().path("host").asText());
+        assertEquals(port, result.json().path("port").asInt());
+        assertTrue(result.json().path("reachable").asBoolean(), result.raw());
+        assertTrue(result.json().path("latencyMs").asLong(-1) >= 0);
+        assertEquals(before, count("SELECT COUNT(*) FROM uqp_spark_pool"));
+    }
+
+    @Test
+    @Order(12)
+    void onlyPlatformAdminsCanDeleteAnUnusedSparkPoolAndOnlyOnce()
+            throws Exception
+    {
+        String path = "/api/v1/spark-pools/pool-unused";
+        ok(root("PUT", "/api/v1/spark-pools", bi("name", "pool-unused", "maxConcurrency", 3)));
+        refused(li("DELETE", path, null), 403, "PLATFORM_ADMIN_ONLY");
+        assertEquals(3, count("SELECT max_concurrency FROM uqp_spark_pool WHERE name = 'pool-unused'"));
+        Answer deleted = root("DELETE", path, null);
+        ok(deleted);
+        assertEquals("pool-unused", deleted.json().path("name").asText());
+        assertEquals("ok", deleted.json().path("status").asText());
+        assertEquals(0, count("SELECT COUNT(*) FROM uqp_spark_pool WHERE name = 'pool-unused'"));
+        refused(root("DELETE", path, null), 404, "NOT_FOUND");
+        assertEquals(1, count("SELECT COUNT(*) FROM uqp_console_audit WHERE target_type = 'spark-pool' AND target_id = 'pool-unused' AND action = 'DELETE'"));
     }
 
     @Test
@@ -1267,6 +1426,52 @@ class TenancyPostgresTest
     }
 
     @Test
+    void trinoBackendActivationAndDeactivationReachTheGatewayAndAreAudited()
+            throws Exception
+    {
+        String gatewayPath = "/gateway/backend/";
+        AtomicBoolean active = new AtomicBoolean(false);
+        List<String> mutations = new CopyOnWriteArrayList<>();
+        fakes.createContext(gatewayPath, ex -> {
+            String request = ex.getRequestMethod() + " " + ex.getRequestURI();
+            if (request.equals("GET /gateway/backend/all")) {
+                reply(ex, 200, Json.write(List.of(Map.of("name", "trino-toggle", "routingGroup", "bi",
+                        "proxyTo", "http://127.0.0.1:9", "active", active.get()))));
+                return;
+            }
+            mutations.add(request);
+            switch (request) {
+                case "POST /gateway/backend/activate/trino-toggle" -> active.set(true);
+                case "POST /gateway/backend/deactivate/trino-toggle" -> active.set(false);
+                default -> {
+                    reply(ex, 404, "{}");
+                    return;
+                }
+            }
+            reply(ex, 200, "");
+        });
+        try {
+            Answer enabled = root("POST", "/api/v1/trino-backends/trino-toggle/activate", null);
+            ok(enabled);
+            assertEquals(Json.tryParse("{\"status\":\"ok\",\"name\":\"trino-toggle\",\"active\":true}"), enabled.json());
+            assertTrue(active.get());
+
+            Answer disabled = root("POST", "/api/v1/trino-backends/trino-toggle/deactivate", null);
+            ok(disabled);
+            assertEquals(Json.tryParse("{\"status\":\"ok\",\"name\":\"trino-toggle\",\"active\":false}"), disabled.json());
+            assertFalse(active.get());
+            assertEquals(List.of("POST /gateway/backend/activate/trino-toggle", "POST /gateway/backend/deactivate/trino-toggle"), mutations);
+
+            Answer changes = root("GET", "/api/v1/changes?targetType=trino-backend&targetId=trino-toggle", null);
+            ok(changes);
+            assertEquals(List.of("DEACTIVATE", "ACTIVATE"), names(changes.json().path("entries"), "action"));
+        }
+        finally {
+            fakes.removeContext(gatewayPath);
+        }
+    }
+
+    @Test
     @Order(18)
     void registeringAClusterReadsItsEnvironmentAndWritesItsTreeFirst()
             throws Exception
@@ -1294,6 +1499,53 @@ class TenancyPostgresTest
         ok(root("PUT", "/api/v1/trino-backends", bi("name", "trino-bi-2", "proxyTo", url, "routingGroup", "bi")));
         assertEquals(1, count("SELECT COUNT(*) FROM uqp_trino_backstop WHERE cluster = 'trino-bi-2' AND part = 'analytic'"),
                 "registered again: the tree already in Trino is taken over");
+    }
+
+    @Test
+    @Order(29)
+    void manualApplyRepairsDriftAndDeletingBackstopKeepsTheRegisteredTree()
+            throws Exception
+    {
+        String cluster = "manual-backstop";
+        String environment = "manual_backstop";
+        String path = "/api/v1/trino-backstop/" + cluster;
+        HttpServer coordinator = fakeTrino(environment);
+        try {
+            String url = "http://127.0.0.1:" + coordinator.getAddress().getPort();
+            ok(root("PUT", "/api/v1/trino-backends", bi("name", cluster, "proxyTo", url, "routingGroup", "bi", "memoryMb", 1024)));
+            var expected = TrinoBackstop.suggested(1024);
+            long initialWrite = lastChange("trino-backstop", cluster, "APPLY");
+            rg.useHandle(h -> assertEquals(1, h.execute(
+                    "UPDATE resource_groups SET hard_concurrency_limit = 99 WHERE environment = ? AND name = 'analytic'", environment)));
+
+            Answer applied = root("POST", path + "/apply", null);
+            ok(applied);
+            assertEquals("ok", applied.json().path("status").asText());
+            assertEquals(cluster, applied.json().path("cluster").asText());
+            assertEquals(environment, applied.json().path("environment").asText());
+            assertEquals(1, applied.json().at("/written/updated").asInt());
+            assertEquals(expected, writer.existing(environment).orElseThrow());
+            long repaired = lastChange("trino-backstop", cluster, "APPLY");
+            assertTrue(repaired > initialWrite);
+
+            Answer deleted = root("DELETE", path, null);
+            ok(deleted);
+            assertEquals("ok", deleted.json().path("status").asText());
+            assertEquals(cluster, deleted.json().path("cluster").asText());
+            assertEquals(0, count("SELECT COUNT(*) FROM uqp_trino_backstop WHERE cluster = 'manual-backstop'"));
+            assertEquals(url, text("SELECT backend_url FROM gateway_backend WHERE name = 'manual-backstop'"));
+            assertEquals(expected, writer.existing(environment).orElseThrow());
+            assertTrue(lastChange("trino-backstop", cluster, "DELETE") > repaired);
+            refused(root("POST", path + "/apply", null), 404, "NOT_FOUND");
+        }
+        finally {
+            coordinator.stop(0);
+            jdbi.useTransaction(h -> {
+                h.execute("DELETE FROM uqp_trino_backstop WHERE cluster = ?", cluster);
+                h.execute("DELETE FROM gateway_backend WHERE name = ?", cluster);
+            });
+            rg.useHandle(h -> h.execute("DELETE FROM resource_groups WHERE environment = ?", environment));
+        }
     }
 
     @Test
@@ -1560,6 +1812,67 @@ class TenancyPostgresTest
         finally {
             routerSvc.stop(0);
         }
+    }
+
+    private static JsonNode workspaceLookup(String path)
+            throws Exception
+    {
+        HttpResponse<String> response = CLIENT.send(HttpRequest.newBuilder(URI.create(base + path))
+                .header("Authorization", "Bearer workspace-token").GET().build(), HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+        assertEquals(200, response.statusCode(), response.body());
+        assertEquals("no-store", response.headers().firstValue("Cache-Control").orElse(""));
+        return Json.MAPPER.readTree(response.body());
+    }
+
+    @Test
+    @Order(29)
+    void workspaceReadsTheSameTenantForIdentityQuotaAndServiceAccounts()
+            throws Exception
+    {
+        JsonNode identity = workspaceLookup("/internal/v1/workspace/identity/zhang");
+        assertEquals("zhang", identity.path("account").asText());
+        assertEquals("bi", identity.path("tenant").asText());
+        assertEquals("rg_bi", identity.path("defaultResourceGroup").asText());
+        assertEquals(12, identity.path("trinoQuota").asInt(-1));
+        assertEquals(0, identity.path("sparkQuota").asInt(-1));
+
+        JsonNode quota = workspaceLookup("/internal/v1/workspace/quota?tenant=bi&account=zhang");
+        assertEquals("bi", quota.path("tenantId").asText());
+        assertEquals("rg_bi", quota.path("resourceGroup").asText());
+        assertEquals(identity.path("trinoQuota"), quota.path("trinoQuota"));
+        assertEquals(identity.path("sparkQuota"), quota.path("sparkQuota"));
+        assertTrue(quota.path("liveUsageAvailable").asBoolean());
+        assertEquals("bi", quota.path("liveUsage").path("tenant").asText());
+
+        JsonNode directory = workspaceLookup("/internal/v1/workspace/service-accounts?tenant=bi");
+        assertEquals("bi", directory.path("tenant").asText());
+        JsonNode accounts = directory.path("serviceAccounts");
+        assertEquals(List.of("svc_bi_etl"), names(accounts, "account"));
+        assertEquals("bi", accounts.path(0).path("tenant").asText());
+        assertEquals("AGENT", accounts.path(0).path("workload").asText());
+        assertEquals("ACTIVE", accounts.path(0).path("status").asText());
+    }
+
+    @Test
+    @Order(30)
+    void rejectingAQuotaRequestRecordsTheReviewWithoutChangingTheQuota()
+            throws Exception
+    {
+        int before = count("SELECT trino_quota FROM uqp_tenant WHERE id = 'bi'");
+        Answer submitted = li("POST", "/api/v1/approvals", bi("tenant", "bi", "kind", "TENANT_QUOTA",
+                "payload", Map.of("trinoQuota", before + 1), "reason", "申请增加一个并发"));
+        ok(submitted);
+        long id = submitted.json().path("id").asLong();
+        String path = "/api/v1/approvals/" + id + "/reject";
+        refused(li("POST", path, bi("note", "self")), 403, "PLATFORM_ADMIN_ONLY");
+        Answer rejected = root("POST", path, bi("note", "容量不足"));
+        ok(rejected);
+        assertEquals("REJECTED", rejected.json().path("requestStatus").asText());
+        assertEquals(ROOT, rejected.json().path("reviewer").asText());
+        assertEquals("容量不足", rejected.json().path("reviewNote").asText());
+        assertEquals("REJECTED", text("SELECT status FROM uqp_approval_request WHERE id = " + id));
+        assertEquals(before, count("SELECT trino_quota FROM uqp_tenant WHERE id = 'bi'"));
+        refused(root("POST", "/api/v1/approvals/" + id + "/approve", bi()), 409, "ALREADY_REVIEWED");
     }
 
     @Test
