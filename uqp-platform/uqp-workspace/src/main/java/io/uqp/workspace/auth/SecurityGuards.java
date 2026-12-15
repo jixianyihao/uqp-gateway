@@ -108,7 +108,7 @@ public final class SecurityGuards
         if ("null".equalsIgnoreCase(source)) {
             blockCsrf("请求 Origin 为 null，拒绝跨站写入");
         }
-        String expectedHost = effectiveHost(ctx);
+        String expectedHost = extractHostPort(requestOrigin(ctx.req(), trustProxyHeaders));
         String sourceHost = extractHostPort(source);
         if (sourceHost == null || expectedHost == null || !hostsMatch(expectedHost, sourceHost)) {
             blockCsrf("检测到跨站 Origin/Referer（" + sourceHost + " ≠ " + expectedHost + "），已被 CSRF 防护拦截");
@@ -164,16 +164,58 @@ public final class SecurityGuards
         throw WorkspaceApiException.forbidden("CSRF_ORIGIN_MISMATCH", message);
     }
 
-    private String effectiveHost(Context ctx)
+    public boolean trustsProxyHeaders()
     {
-        if (trustProxyHeaders) {
-            String xfHost = ctx.header("X-Forwarded-Host");
-            if (xfHost != null && !xfHost.isBlank()) {
-                return xfHost.split(",")[0].trim().toLowerCase(Locale.ROOT);
+        return trustProxyHeaders;
+    }
+
+    /** HTTP/2 carries :authority instead of Host. The servlet container resolves both. */
+    public static String requestOrigin(jakarta.servlet.http.HttpServletRequest request, boolean trustProxyHeaders)
+    {
+        String scheme = trustProxyHeaders ? firstValue(request.getHeader("X-Forwarded-Proto")) : null;
+        if (scheme == null) {
+            scheme = request.getScheme();
+        }
+        String host = trustProxyHeaders ? firstValue(request.getHeader("X-Forwarded-Host")) : null;
+        if (host == null) {
+            host = request.getServerName();
+            if (host == null || host.isBlank()) {
+                throw invalidOrigin();
+            }
+            if (host.contains(":") && !host.startsWith("[")) {
+                host = "[" + host + "]";
+            }
+            int port = request.getServerPort();
+            if (port > 0 && !(port == 443 && "https".equalsIgnoreCase(scheme))
+                    && !(port == 80 && "http".equalsIgnoreCase(scheme))) {
+                host += ":" + port;
             }
         }
-        String host = ctx.header("Host");
-        return host == null ? null : host.trim().toLowerCase(Locale.ROOT);
+        if (!"http".equalsIgnoreCase(scheme) && !"https".equalsIgnoreCase(scheme)) {
+            throw invalidOrigin();
+        }
+        String origin = scheme + "://" + host;
+        try {
+            URI uri = URI.create(origin);
+            if (uri.getHost() != null && uri.getRawUserInfo() == null && host.equals(uri.getRawAuthority())
+                    && uri.getPort() != 0 && uri.getPort() <= 65535 && !host.endsWith(":")) {
+                return origin;
+            }
+        }
+        catch (IllegalArgumentException ignored) {
+            // Do not include the raw header in the response.
+        }
+        throw invalidOrigin();
+    }
+
+    private static String firstValue(String header)
+    {
+        return header == null || header.isBlank() ? null : header.split(",", 2)[0].trim();
+    }
+
+    private static WorkspaceApiException invalidOrigin()
+    {
+        return WorkspaceApiException.badRequest("INVALID_REQUEST_ORIGIN", "请求来源地址无效");
     }
 
     private static String extractHostPort(String url)

@@ -230,9 +230,7 @@ public final class WorkspaceRoutes
         if (oidcAuth == null || !oidcAuth.isEnabled()) {
             throw WorkspaceApiException.badRequest("OIDC_NOT_CONFIGURED", "尚未启用标准 OIDC 单点登录");
         }
-        String proto = ctx.header("X-Forwarded-Proto") != null ? ctx.header("X-Forwarded-Proto") : ctx.scheme();
-        String host = ctx.header("X-Forwarded-Host") != null ? ctx.header("X-Forwarded-Host") : ctx.host();
-        String origin = proto + "://" + host;
+        String origin = SecurityGuards.requestOrigin(ctx.req(), securityGuards != null && securityGuards.trustsProxyHeaders());
         String next = ctx.queryParam("next");
         String authorizeUrl = oidcAuth.beginLogin(origin, next);
         ctx.redirect(authorizeUrl);
