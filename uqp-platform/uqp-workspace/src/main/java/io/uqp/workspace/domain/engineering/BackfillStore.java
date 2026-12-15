@@ -203,9 +203,15 @@ public final class BackfillStore
         days.forEach((date, entry) -> {
             if (!"READY".equals(entry.get("status"))) skipped.put(date, str(entry.get("status")));
         });
-        // Claiming a day resets started_at. Keep a stable, database-ordered batch timestamp for history.
-        long queuedAt = h.createQuery("SELECT CAST(EXTRACT(EPOCH FROM clock_timestamp()) * 1000000 AS BIGINT)").mapTo(Long.class).one();
         String jobId = str(job.get("id"));
+        // submit() holds the job row lock. Allocate a strictly increasing batch key even when the
+        // database clock repeats or moves backwards. Claiming a day can change its started_at.
+        long queuedAt = h.createQuery("""
+                        SELECT GREATEST(CAST(EXTRACT(EPOCH FROM clock_timestamp()) * 1000000 AS BIGINT),
+                            MAX(CAST(CAST(task_results_json AS jsonb)->0->>'queuedAt' AS BIGINT)) + 1)
+                        FROM ws_job_run
+                        WHERE tenant=:tenant AND job_id=:job AND trigger_type='BACKFILL' AND git_release_id IS NOT NULL
+                        """).bind("tenant", user.tenant()).bind("job", jobId).mapTo(Long.class).one();
         String runId = null;
         for (var entry : days.entrySet()) {
             if (skipped.containsKey(entry.getKey())) continue;
@@ -250,11 +256,11 @@ public final class BackfillStore
                                 AND git_release_id IS NOT NULL %s
                         ), recent AS (
                             SELECT task->>'batchId' AS batch, MAX(CAST(task->>'queuedAt' AS BIGINT)) AS submitted
-                            FROM runs GROUP BY task->>'batchId' ORDER BY submitted DESC, batch DESC LIMIT 20
+                            FROM runs GROUP BY task->>'batchId' ORDER BY submitted DESC NULLS LAST, batch DESC LIMIT 20
                         )
                         SELECT id, status, git_release_id, CAST(task AS text) AS metadata
                         FROM runs JOIN recent ON recent.batch=task->>'batchId'
-                        ORDER BY submitted DESC, batch DESC, task->>'businessDate'
+                        ORDER BY submitted DESC NULLS LAST, batch DESC, task->>'businessDate'
                         """.formatted(filter)).bind("t", user.tenant()).bind("job", jobId);
         if (requestKey != null) query.bind("actor", user.account()).bind("key", requestKey);
         var batches = new LinkedHashMap<String, Map<String, Object>>();

@@ -2154,6 +2154,12 @@ class GovernanceAndApprovalsTest
         var retry = new LinkedHashMap<>(range);
         retry.put("failedOnly", true);
         assertBackfillDays(backfillResponse(post(path + "/preview", aliceCookie, retry)), "NOT_FAILED", "READY");
+        // Reproduce a backwards wall-clock step between two accepted batches without changing the host clock.
+        assertEquals(2, (int) jdbi.withHandle(h -> h.execute("""
+                UPDATE ws_job_run SET task_results_json=CAST(jsonb_set(CAST(task_results_json AS jsonb),
+                    '{0,queuedAt}', to_jsonb(CAST(EXTRACT(EPOCH FROM (clock_timestamp()+INTERVAL '1 hour')) * 1000000 AS BIGINT))) AS text)
+                WHERE id IN (?, ?)
+                """, firstId, secondId)));
         var repair = backfillResponse(post(path, aliceCookie, release.confirm(retry, "2024-02-29")));
         assertBackfillDays(repair, "NOT_FAILED", "QUEUED");
         assertFalse(repair.at("/days/0").hasNonNull("runId"));
@@ -2166,6 +2172,8 @@ class GovernanceAndApprovalsTest
         assertEquals("2024-02-29", upstream.triggers.getLast().at("/conf/businessDate").asText());
         var batches = backfillResponse(get(path, aliceCookie)).path("batches");
         assertEquals(2, batches.size());
+        assertEquals(repair.get("batchId"), batches.get(0).get("batchId"), batches::toString);
+        assertEquals(queued.get("batchId"), batches.get(1).get("batchId"), batches::toString);
         assertBackfillDays(batches.get(0), "NOT_FAILED", "SUCCEEDED");
         assertBackfillDays(batches.get(1), "SUCCEEDED", "FAILED");
         assertBackfillDays(backfillResponse(post(path + "/preview", aliceCookie, retry)), "NOT_FAILED", "NOT_FAILED");
