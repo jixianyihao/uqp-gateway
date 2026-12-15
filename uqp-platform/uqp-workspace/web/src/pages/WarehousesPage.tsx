@@ -20,8 +20,10 @@ import type { Warehouse } from '../store/types';
 export function trinoExamples(endpoint: string, catalog?: string) {
   const name = catalog?.trim() || '';
   const option = name && /^[a-zA-Z0-9_.-]+$/.test(name) ? ` --catalog ${name}` : '';
+  const server = endpoint.replace(/\/$/, '');
+  const usable = /^https:\/\/(?:[a-zA-Z0-9_.-]+|\[[a-fA-F0-9:]+\])(?::[0-9]+)?$/.test(server) && (!name || option);
   return {
-    cli: name && !option ? '' : `bd-cli${option} --read-only --execute "SELECT 1"`,
+    cli: usable ? `bd-cli --server ${server}${option} --read-only --execute "SELECT 1"` : '',
     jdbc: `jdbc:trino://${endpoint.replace(/^https?:\/\//, '').replace(/\/$/, '')}/${encodeURIComponent(name)}?SSL=true`,
   };
 }
@@ -120,7 +122,7 @@ export const WarehousesPage: React.FC = () => {
     else toast.error('复制失败', '当前浏览器不允许访问剪贴板。');
   };
 
-  const gatewayEndpoint = quota?.dedicatedEndpoint || gatewayPublicUrl || 'https://uqp-gateway.internal:8443';
+  const gatewayEndpoint = quota?.dedicatedEndpoint || currentTenant?.dedicatedEndpoint || gatewayPublicUrl || 'https://uqp-gateway.internal:8443';
   const examples = trinoExamples(gatewayEndpoint, detailTarget?.tags.catalog);
 
   return (
@@ -324,7 +326,7 @@ export const WarehousesPage: React.FC = () => {
                   overflowX: 'auto',
                   margin: 0,
                 }}
-              >{examples.cli || '此目录名含特殊字符，请在客户端中手动选择。'}</pre>
+              >{examples.cli || '请在客户端中手动配置此网关地址和目录。'}</pre>
               <div style={{ marginTop: 6 }}>
                 <Button
                   size="small"

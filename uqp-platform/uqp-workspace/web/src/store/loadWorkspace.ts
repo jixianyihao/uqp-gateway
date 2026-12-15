@@ -68,9 +68,13 @@ export async function loadWorkspace(boot: BootstrapPayload, makeTab: MakeTab): P
   const restoredTabs: EditorTab[] = draft
     ? draft.tabs.map((d) => {
         const saved = queries.find((q) => q.id === d.queryId);
+        // An explicit draft selection can differ from the last saved query. Old drafts have no engine.
         const source = d.source ?? (saved && { engine: saved.engine, cid: saved.cid });
-        const matched = d.warehouseId && (!d.queryId || saved)
-          ? queryWarehouse({ ...d, engine: saved?.engine ?? source?.engine }, realWarehouses)
+        const ambiguous = !source?.engine && datasources.some((ds) => !isSqlSource(ds)
+          && (d.warehouseId === warehouseIdOf(ds.cid, ds.catalog) || d.warehouseId === warehouseIdOf(ds.cid))
+          && (!d.catalog || ds.catalog === d.catalog));
+        const matched = d.warehouseId && (!d.queryId || saved) && !ambiguous
+          ? queryWarehouse({ ...d, engine: source?.engine }, realWarehouses)
           : undefined;
         return makeTab({
           ...d,

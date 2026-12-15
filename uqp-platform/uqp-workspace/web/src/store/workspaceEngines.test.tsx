@@ -4,6 +4,7 @@ import { getWorkspaceBackend, setWorkspaceBackend } from '../api/backend';
 import { httpWorkspaceBackend } from '../api/httpBackend';
 import type { DatasourceEntry } from '../api/WorkspaceBackend';
 import { toast } from '../components';
+import * as drafts from '../lib/drafts';
 import { DatasourcePicker, openSqlInEditor, useDefaultDatasource } from '../pages/lakehouse/shared';
 import { newPrepForm, prepFlowBody } from '../pages/VisualDataPrepPage';
 import { trinoExamples, WarehousesPage } from '../pages/WarehousesPage';
@@ -42,7 +43,7 @@ describe('Workspace engine boundaries', () => {
     expect(state.warehouses).toHaveLength(2);
     for (const wh of state.warehouses) {
       const examples = trinoExamples('https://gateway:8443/', wh.tags.catalog);
-      expect(examples.cli).toContain(`--catalog ${wh.tags.catalog} `);
+      expect(examples.cli).toContain(`--server https://gateway:8443 --catalog ${wh.tags.catalog} `);
       expect(examples.jdbc).toBe(`jdbc:trino://gateway:8443/${wh.tags.catalog}?SSL=true`);
     }
     expect(trinoExamples('https://gateway', 'bad;name').cli).toBe('');
@@ -107,6 +108,22 @@ describe('Workspace engine boundaries', () => {
     state.updateTab(tab, { warehouseId: state.warehouses[0].id });
     state.saveTabAs(tab, '切换后另存');
     expect(create).toHaveBeenLastCalledWith(expect.objectContaining({ engine: 'TRINO', cid: '17', catalog: 'mysql', schema: '' }));
+  });
+
+  it('restores an explicit Trino choice, leaves ambiguous old drafts unbound and honors deselection', async () => {
+    const state = await bootstrap([spark, mysql]);
+    const tab = state.openQueryInTab(saved.id)!;
+    state.updateTab(tab, { warehouseId: state.warehouses[0].id });
+    const selected = store.useAppStore.getState().tabs.find((t) => t.id === tab)!;
+    const old = { ...selected, id: 'legacy', queryId: null, source: undefined };
+    vi.spyOn(drafts, 'loadTabsDraft').mockReturnValue(drafts.serializeTabsDraft([selected, old], tab));
+    const restored = await bootstrap([spark, mysql]);
+    expect(restored.tabs[0].warehouseId).toBe('cid-17-mysql');
+    expect(restored.tabs[1].warehouseId).toBeNull();
+    restored.updateTab(tab, { warehouseId: null });
+    const create = vi.spyOn(httpWorkspaceBackend, 'createQuery').mockResolvedValue({ ...saved, id: 'copy' });
+    restored.saveTabAs(tab, '取消选择');
+    expect(create).toHaveBeenCalledWith(expect.objectContaining({ engine: 'SPARK', cid: '17' }));
   });
 
   it('blocks incompatible statement and saved query requests before sending anything', async () => {

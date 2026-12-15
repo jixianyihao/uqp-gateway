@@ -411,7 +411,8 @@ export const useAppStore = create<AppState>((set, get) => {
           const nextWh = findWarehouse(state.warehouses, patch.warehouseId, patch.catalog);
           const merged: Partial<EditorTab> = {
             ...patch,
-            ...(nextWh ? { warehouseId: nextWh.id, source: { engine: nextWh.engine, cid: nextWh.cid } } : {}),
+            ...(nextWh ? { warehouseId: nextWh.id } : {}),
+            source: nextWh ? { engine: nextWh.engine, cid: nextWh.cid } : undefined,
             ...(patch.catalog === undefined ? { catalog: nextWh?.tags.catalog ?? '' } : {}),
             ...(patch.schema === undefined ? { schema: '' } : {}),
           };
@@ -690,14 +691,16 @@ export const useAppStore = create<AppState>((set, get) => {
       if (!tab) return;
       if (isHttpMode()) {
         const wh = findWarehouse(state.warehouses, tab.warehouseId, tab.catalog);
+        const original = state.queries.find((query) => query.id === tab.queryId);
+        const source = tab.source ?? original;
         const currentSession = captureSession();
         void httpWorkspaceBackend
           .createQuery({
             name,
             description: description ?? '',
             sql: tab.sql,
-            cid: wh?.cid ?? tab.source?.cid ?? null,
-            engine: wh?.engine || tab.source?.engine || 'TRINO',
+            cid: wh?.cid ?? source?.cid ?? null,
+            engine: wh?.engine || source?.engine || 'TRINO',
             catalog: tab.catalog,
             schema: tab.schema,
           })
