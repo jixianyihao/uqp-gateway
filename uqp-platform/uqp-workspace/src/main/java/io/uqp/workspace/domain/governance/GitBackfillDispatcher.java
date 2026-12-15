@@ -3,6 +3,7 @@ package io.uqp.workspace.domain.governance;
 import com.fasterxml.jackson.databind.JsonNode;
 import io.uqp.workspace.WorkspaceApiException;
 import io.uqp.workspace.WorkspaceJson;
+import io.uqp.workspace.domain.engineering.Airflow3Client;
 import io.uqp.workspace.domain.engineering.EngineeringStore;
 import io.uqp.workspace.domain.engineering.JobBusinessDate;
 import org.jdbi.v3.core.Jdbi;
@@ -140,16 +141,7 @@ final class GitBackfillDispatcher
             return git.trigger(release, run.id(), date).state();
         }
         catch (WorkspaceApiException failure) {
-            // Only failures known to precede the POST are terminal. A conflict or lost response
-            // must be reconciled by GitReleaseLedger against the original remote ID.
-            return switch (failure.code()) {
-                case "AIRFLOW_RELEASE_MISMATCH" -> "release_changed";
-                case "AIRFLOW_DAG_PAUSED", "AIRFLOW_DAG_NOT_LOADED", "AIRFLOW_DAG_UNAVAILABLE",
-                     "AIRFLOW_DAG_UNVERIFIED", "AIRFLOW_INVALID_DAG_ID", "AIRFLOW_INVALID_RUN_ID",
-                     "AIRFLOW_INVALID_RELEASE", "AIRFLOW_NOT_CONFIGURED", "AIRFLOW_UNREACHABLE",
-                     "AIRFLOW_INTERRUPTED" -> "dispatch_rejected";
-                default -> "unknown";
-            };
+            return Airflow3Client.submissionFailureState(failure);
         }
         catch (RuntimeException failure) {
             log.warn("Backfill submission uncertain for run {} ({})", run.id(), failure.getClass().getSimpleName());

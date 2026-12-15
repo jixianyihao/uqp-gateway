@@ -24,6 +24,19 @@ const draw = (run: JobRunItem, snapshot?: TimelineSnapshot) =>
 afterEach(() => vi.unstubAllGlobals());
 
 describe('作业运行节点时间线', () => {
+  it.each([
+    ['dispatch_rejected', '任务未投递'], ['release_changed', '本次未投递'],
+    ['unknown', '请勿重复提交'], ['unverified', '缺少调度回执'],
+  ])('未取得调度回执时单独说明 %s，避免误报节点失败', async (airflowState, note) => {
+    const fetch = vi.fn();
+    vi.stubGlobal('fetch', fetch);
+    const run = { ...remote, taskResults: [{ ...remote.taskResults[0], airflowState }] };
+    expect(await readJobTimeline(run, current)).toBeUndefined();
+    expect(fetch).not.toHaveBeenCalled();
+    expect(draw(run)).toContain(note);
+    expect(draw(run)).not.toContain('正在获取');
+  });
+
   it('直连及旧调度记录只读本地信息，等待投递的补数也不查询远端', async () => {
     const fetch = vi.fn();
     vi.stubGlobal('fetch', fetch);

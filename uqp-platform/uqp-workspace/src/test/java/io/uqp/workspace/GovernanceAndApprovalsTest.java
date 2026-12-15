@@ -1601,6 +1601,89 @@ class GovernanceAndApprovalsTest
     }
 
     @Test
+    void failedOnlyBackfillRequiresAnAirflowFailureRatherThanARejectedDispatch() throws Exception
+    {
+        var upstream = new GitReleaseUpstream();
+        var release = publishDateJob(upstream, ZoneId.of("Asia/Shanghai"));
+        String run = release.path() + "/run";
+        String path = release.path() + "/backfills";
+        Map<String, Object> range = Map.of("from", "2024-02-28", "to", "2024-02-29", "failedOnly", true);
+        tableChecks.clear();
+        denyTableAccess = true;
+
+        upstream.loaded = false;
+        var rejected = post(run, aliceCookie, Map.of("businessDate", "2024-02-28"));
+        assertEquals(200, rejected.statusCode(), rejected.body());
+        var local = WorkspaceJson.tryParse(rejected.body());
+        assertEquals("FAILED", local.path("status").asText());
+        assertEquals("dispatch_rejected", local.at("/taskResults/0/airflowState").asText());
+        assertTrue(upstream.triggers.isEmpty(), "An unloaded DAG must fail before submission");
+
+        upstream.loaded = true;
+        upstream.failedDate = "2024-02-29";
+        var failed = post(run, aliceCookie, Map.of("businessDate", upstream.failedDate));
+        assertEquals(200, failed.statusCode(), failed.body());
+        var remote = WorkspaceJson.tryParse(failed.body());
+        assertEquals("FAILED", remote.path("status").asText());
+        assertEquals("failed", remote.at("/taskResults/0/airflowState").asText());
+        String version = jdbi.withHandle(h -> h.createQuery("""
+                        SELECT CAST(task_results_json AS jsonb)->0->>'bundleVersion' FROM ws_job_run WHERE id=:id
+                        """).bind("id", remote.path("id").asText()).mapTo(String.class).one());
+        assertEquals(GitReleaseUpstream.MERGE, version);
+        assertBackfillDays(backfillResponse(post(path + "/preview", aliceCookie, range)), "NOT_FAILED", "READY");
+
+        // Older versions recorded pre-POST failures as "failed" with an error but no Airflow receipt.
+        int updated = jdbi.withHandle(h -> h.execute("""
+                UPDATE ws_job_run SET task_results_json=CAST(
+                    jsonb_set(CAST(task_results_json AS jsonb), '{0,airflowState}', '"failed"') AS TEXT)
+                WHERE id=? AND NULLIF(CAST(task_results_json AS jsonb)->0->>'error','') IS NOT NULL
+                    AND CAST(task_results_json AS jsonb)->0->'bundleVersion' IS NULL
+                """, local.path("id").asText()));
+        assertEquals(1, updated);
+        assertBackfillDays(backfillResponse(post(path + "/preview", aliceCookie, range)), "NOT_FAILED", "READY");
+        var retry = backfillResponse(post(path, aliceCookie, release.confirm(range, upstream.failedDate)));
+        assertBackfillDays(retry, "NOT_FAILED", "QUEUED");
+        assertFalse(retry.at("/days/0").hasNonNull("runId"));
+        assertEquals(1, upstream.triggers.size());
+        assertTrue(tableChecks.isEmpty());
+    }
+
+    @Test
+    void manualAirflowConflictBlocksBackfillUntilTheOriginalRunIsReconciled() throws Exception
+    {
+        var upstream = new GitReleaseUpstream();
+        var release = publishDateJob(upstream, ZoneId.of("Asia/Shanghai"));
+        String day = "2024-02-29";
+        String preview = release.path() + "/backfills/preview";
+        Map<String, Object> range = Map.of("from", "2024-02-28", "to", day, "failedOnly", true);
+        tableChecks.clear();
+        denyTableAccess = true;
+        upstream.runConflict = true;
+        var response = post(release.path() + "/run", aliceCookie, Map.of("businessDate", day));
+        assertEquals(200, response.statusCode(), response.body());
+        var run = WorkspaceJson.tryParse(response.body());
+        String id = run.path("id").asText();
+        assertEquals("RUNNING", run.path("status").asText());
+        assertEquals("unknown", run.at("/taskResults/0/airflowState").asText());
+        assertEquals("uqp_" + id, upstream.triggers.getFirst().path("dag_run_id").asText());
+        assertBackfillDays(backfillResponse(post(preview, aliceCookie, range)), "NOT_FAILED", "IN_PROGRESS");
+        assertEquals(409, post(release.path() + "/run", aliceCookie, Map.of("businessDate", day)).statusCode());
+
+        upstream.runConflict = false;
+        upstream.failedDate = day;
+        jdbi.useHandle(h -> h.execute("UPDATE ws_job_run SET started_at=NOW()-INTERVAL '1 minute' WHERE id=?", id));
+        gitReleases.refresh();
+        gitReleases.refresh();
+        assertTrue(upstream.polled);
+        assertEquals(1, upstream.triggers.size(), "A conflict must only be reconciled by GET");
+        var reconciled = WorkspaceJson.tryParse(get("/ws/api/v1/runs/" + id, aliceCookie).body());
+        assertEquals("FAILED", reconciled.path("status").asText());
+        assertEquals("failed", reconciled.at("/taskResults/0/airflowState").asText());
+        assertBackfillDays(backfillResponse(post(preview, aliceCookie, range)), "NOT_FAILED", "READY");
+        assertTrue(tableChecks.isEmpty());
+    }
+
+    @Test
     void backfillReconcilesAnUncertainPostBeforeStartingTheNextDayAndRetriesOnlyFailures() throws Exception
     {
         var upstream = new GitReleaseUpstream();
@@ -1837,6 +1920,7 @@ class GovernanceAndApprovalsTest
         private volatile Runnable onTaskRead = () -> {};
         private volatile boolean failCommit;
         private volatile boolean loseResponse;
+        private volatile boolean runConflict;
         private volatile boolean pending;
         private volatile String failedDate;
         private volatile String approver;
@@ -1911,8 +1995,8 @@ class GovernanceAndApprovalsTest
             }
             if ("POST".equals(method) && path.equals(dag + "/dagRuns")) {
                 triggers.add(WorkspaceJson.MAPPER.readTree(ex.getRequestBody()));
-                if (loseResponse) {
-                    reply(ex, 503, "{}");
+                if (loseResponse || runConflict) {
+                    reply(ex, runConflict ? 409 : 503, "{}");
                     return;
                 }
             }

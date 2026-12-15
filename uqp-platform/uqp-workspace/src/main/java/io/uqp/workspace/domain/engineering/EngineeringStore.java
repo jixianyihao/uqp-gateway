@@ -859,6 +859,10 @@ public final class EngineeringStore
                     "attempts", "durationMs", "rowCount", "airflowState")) {
                 if (task.path(field).isTextual() || task.path(field).isNumber()) node.set(field, task.get(field));
             }
+            if ("AIRFLOW3".equals(task.path("scheduler").asText()) && "failed".equals(task.path("airflowState").asText())
+                    && task.has("error") && !task.has("bundleVersion")) {
+                node.put("airflowState", "unverified");
+            }
             airflow |= !task.path("airflowRunId").asText("").isBlank() || !task.path("airflowLog").asText("").isBlank();
         }
         m.put("taskResults", summary);

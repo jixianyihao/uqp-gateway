@@ -12,14 +12,21 @@ export type TimelineSnapshot = { runId: string; tenantId: string } & (
 
 const airflow3 = (run: JobRunItem) => run.taskResults.find((task) => task.scheduler === 'AIRFLOW3');
 const dagStates = new Map([
+  ['dispatch_rejected', '未投递'], ['release_changed', '版本已变更'], ['unknown', '回执待确认'], ['unverified', '缺少回执'],
   ['queued', '排队中'], ['running', '运行中'], ['success', '成功'], ['failed', '失败'],
+]);
+const dispatchNotes = new Map([
+  ['dispatch_rejected', '提交前检查未通过，任务未投递。请核对调度器配置、DAG 装载和暂停状态。'],
+  ['release_changed', '调度器加载的版本已变更，本次未投递。请先核对已审核的发布版本。'],
+  ['unknown', '提交结果待确认。系统只按原运行 ID 核对，请勿重复提交。'],
+  ['unverified', '历史记录缺少调度回执，无法确认是否实际执行。请先核查调度器。'],
 ]);
 const nodeStates = new Set(['SUCCEEDED', 'FAILED', 'SKIPPED', 'RUNNING', 'QUEUED', 'UNKNOWN']);
 
 // Only a selected Airflow 3 run has a separate, permission-checked node endpoint.
 // The local summary represents the whole DAG and must never masquerade as an individual node.
 export async function readJobTimeline(run: JobRunItem, current: () => boolean): Promise<TimelineSnapshot | undefined> {
-  if (!current() || !airflow3(run) || run.status === 'QUEUED') return;
+  if (!current() || !airflow3(run) || run.status === 'QUEUED' || dispatchNotes.has(airflow3(run)?.airflowState ?? '')) return;
   const identity = { runId: run.id, tenantId: run.tenantId };
   try {
     const data = await engineeringApi.getRunTimeline(run.id);
@@ -139,7 +146,8 @@ export function JobRunTimeline({ run, snapshot, onRefresh }: {
 }) {
   const remote = airflow3(run);
   const valid = snapshot?.runId === run.id && snapshot.tenantId === run.tenantId ? snapshot : undefined;
-  const loading = !!remote && run.status !== 'QUEUED' && !valid;
+  const note = dispatchNotes.get(remote?.airflowState ?? '');
+  const loading = !!remote && !note && run.status !== 'QUEUED' && !valid;
   return (
     <section className="db-drawersection run-time" aria-label="节点时间线">
       <div className="run-time-title">
@@ -152,6 +160,7 @@ export function JobRunTimeline({ run, snapshot, onRefresh }: {
       </div>
       {!remote ? <TaskRows run={run} tasks={run.taskResults} /> :
         run.status === 'QUEUED' ? <div className="db-field__hint">整单正在排队，投递到 Airflow 后可刷新节点记录。</div> :
+        note ? <Alert tone="warning">{note}</Alert> :
         !valid ? <Spinner label="正在获取 Airflow 节点记录…" /> :
         valid.status === 'ready' ? <TaskRows run={run} tasks={valid.tasks} /> :
           <Alert tone="warning">暂时无法核对节点时间线，请刷新详情。整单状态以运行记录为准。</Alert>}

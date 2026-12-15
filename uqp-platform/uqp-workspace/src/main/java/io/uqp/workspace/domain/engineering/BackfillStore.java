@@ -172,7 +172,9 @@ public final class BackfillStore
                               AND (git_release_id=:approval OR status IN ('QUEUED', 'RUNNING'))
                         )
                         SELECT DISTINCT ON (task->>'businessDate') task->>'businessDate' AS day,
-                            status, task->>'airflowState' AS state
+                            status, task->>'airflowState' AS state,
+                            -- Old manual rejections were marked failed without any remote receipt.
+                            (task->'error' IS NULL OR task->'bundleVersion' IS NOT NULL) AS verified
                         FROM candidates WHERE task->>'businessDate' BETWEEN :first AND :last
                         ORDER BY task->>'businessDate', (status IN ('QUEUED', 'RUNNING')) DESC, started_at DESC, id DESC
                         """).bind("t", tenant).bind("job", jobId).bind("approval", approvalId)
@@ -187,7 +189,7 @@ public final class BackfillStore
             if ("QUEUED".equals(status) || "RUNNING".equals(status)) {
                 days.put(date, day(date, "IN_PROGRESS", null));
             }
-            else if ("FAILED".equals(status) && "failed".equals(row.get("state"))) {
+            else if ("FAILED".equals(status) && "failed".equals(row.get("state")) && Boolean.TRUE.equals(row.get("verified"))) {
                 days.put(date, day(date, "READY", null));
             }
         }

@@ -99,6 +99,20 @@ public final class Airflow3Client
         return parseRun(response, dagId, dagRunId, dag);
     }
 
+    public static String submissionFailureState(WorkspaceApiException failure)
+    {
+        // Only failures known to precede the POST are terminal. A conflict or lost response
+        // must be reconciled by GitReleaseLedger against the original remote ID.
+        return switch (failure.code()) {
+            case "AIRFLOW_RELEASE_MISMATCH" -> "release_changed";
+            case "AIRFLOW_DAG_PAUSED", "AIRFLOW_DAG_NOT_LOADED", "AIRFLOW_DAG_UNAVAILABLE",
+                 "AIRFLOW_DAG_UNVERIFIED", "AIRFLOW_INVALID_DAG_ID", "AIRFLOW_INVALID_RUN_ID",
+                 "AIRFLOW_INVALID_RELEASE", "AIRFLOW_NOT_CONFIGURED", "AIRFLOW_UNREACHABLE",
+                 "AIRFLOW_INTERRUPTED" -> "dispatch_rejected";
+            default -> "unknown";
+        };
+    }
+
     private static WorkspaceApiException submissionUnknown()
     {
         return new WorkspaceApiException(502, "AIRFLOW_SUBMISSION_UNKNOWN", "调度提交结果待确认，将按原运行 ID 查询，请勿再次提交");

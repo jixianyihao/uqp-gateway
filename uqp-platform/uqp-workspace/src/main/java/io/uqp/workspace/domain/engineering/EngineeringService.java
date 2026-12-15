@@ -269,10 +269,11 @@ public final class EngineeringService
             }
             catch (WorkspaceApiException error) {
                 // An ambiguous POST must only be reconciled by its original run ID.
-                stillRunning = "AIRFLOW_SUBMISSION_UNKNOWN".equals(error.code());
+                String state = Airflow3Client.submissionFailureState(error);
+                stillRunning = "unknown".equals(state);
                 allOk = false;
                 firstErr = error.getMessage();
-                task.put("airflowState", stillRunning ? "unknown" : "failed");
+                task.put("airflowState", state);
             }
             task.put("status", stillRunning ? "RUNNING" : (allOk ? "SUCCEEDED" : "FAILED"));
             if (firstErr != null) task.put("error", firstErr);
