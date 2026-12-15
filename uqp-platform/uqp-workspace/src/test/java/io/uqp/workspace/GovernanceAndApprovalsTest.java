@@ -467,6 +467,41 @@ class GovernanceAndApprovalsTest
     }
 
     @Test
+    void overwriteValidatesAllBatchesBeforeAnySqlEvenForLegacyApprovals()
+            throws Exception
+    {
+        List<List<String>> rows = new java.util.ArrayList<>(java.util.Collections.nCopies(200, List.of("42")));
+        rows.add(List.of("invalid"));
+        Map<String, Object> payload = Map.of(
+                "mode", "FILE_UPLOAD", "fileName", "old.csv", "targetEngine", "TRINO", "targetCid", "10",
+                "targetCatalog", "lake", "targetSchema", "sales", "targetTable", "dim_channel", "writeMode", "OVERWRITE",
+                "columns", List.of(Map.of("name", "id", "type", "BIGINT")), "rows", rows);
+        Map<String, Object> submission = Map.of("kind", "DATA_INGESTION", "reason", "覆盖导入", "payload", payload);
+        executedSqls.clear();
+        HttpResponse<String> rejected = post("/ws/api/v1/approvals", aliceCookie, submission);
+        assertEquals(400, rejected.statusCode(), rejected.body());
+        assertEquals("INVALID_VALUE", WorkspaceJson.tryParse(rejected.body()).path("code").asText());
+        assertTrue(executedSqls.isEmpty());
+
+        rows.removeLast();
+        HttpResponse<String> valid = post("/ws/api/v1/approvals", aliceCookie, submission);
+        assertEquals(201, valid.statusCode(), valid.body());
+        String id = WorkspaceJson.tryParse(valid.body()).path("id").asText();
+        String path = "/ws/api/v1/approvals/" + id;
+        // Emulate an upload accepted before the all-batches validation was introduced.
+        rows.add(List.of("invalid"));
+        String json = ApprovalStore.canonicalJson(payload);
+        jdbi.useHandle(h -> h.execute("UPDATE ws_approval SET payload_json=?,payload_sha256=? WHERE id=?",
+                json, ApprovalStore.sha256Hex(json), id));
+        assertEquals(200, post(path + "/approve", leadCookie, Map.of("comment", "ok")).statusCode());
+        executedSqls.clear();
+        HttpResponse<String> execution = post(path + "/execute", aliceCookie, Map.of());
+        assertEquals(400, execution.statusCode(), execution.body());
+        assertEquals("INVALID_VALUE", WorkspaceJson.tryParse(execution.body()).path("code").asText());
+        assertTrue(executedSqls.isEmpty(), "No TRUNCATE or INSERT is allowed before all rows pass");
+    }
+
+    @Test
     void fileIngestionExportThresholdEtlReleaseAndOaCallbackWorkEndToEnd()
             throws Exception
     {

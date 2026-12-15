@@ -17,6 +17,7 @@ import {
 } from '../components';
 import { formatDateTime } from '../lib/format';
 import { useAppStore } from '../store/appStore';
+import { parseIngestionFile } from './fileIngestion';
 import {
   DatasourcePicker,
   KpiStrip,
@@ -25,30 +26,6 @@ import {
   safeErrMsg,
   useDefaultDatasource,
 } from './lakehouse/shared';
-
-interface ParsedCsv {
-  columns: Array<{ name: string; inferredType: 'BIGINT' | 'DOUBLE' | 'VARCHAR' }>;
-  rows: string[][];
-}
-
-function parseDelimitedText(raw: string): ParsedCsv {
-  const lines = raw
-    .split(/\r?\n/)
-    .map((l) => l.trim())
-    .filter(Boolean);
-  if (lines.length === 0) return { columns: [], rows: [] };
-  const sep = lines[0].includes('\t') ? '\t' : ',';
-  const splitLine = (line: string) => line.split(sep).map((c) => c.trim().replace(/^"|"$/g, ''));
-  const headers = splitLine(lines[0]).map((h, i) => h.replace(/[^A-Za-z0-9_]/g, '_') || `col_${i + 1}`);
-  const rows = lines.slice(1, 5001).map(splitLine);
-  const columns = headers.map((name, idx) => {
-    const vals = rows.slice(0, 200).map((r) => r[idx] ?? '').filter((v) => v !== '');
-    if (vals.length > 0 && vals.every((v) => /^-?\d+$/.test(v))) return { name, inferredType: 'BIGINT' as const };
-    if (vals.length > 0 && vals.every((v) => /^-?\d+(\.\d+)?$/.test(v))) return { name, inferredType: 'DOUBLE' as const };
-    return { name, inferredType: 'VARCHAR' as const };
-  });
-  return { columns, rows };
-}
 
 const CONNECTORS = [
   { type: 'FILE_UPLOAD', name: '本地 CSV / TSV / JSON 文件', desc: '解析本地文件，自动推断 Schema 并生成建表 / VALUES SQL', badge: '即用' },
@@ -70,7 +47,8 @@ export const DataIngestionPage: React.FC = () => {
   const [triggeringId, setTriggeringId] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
 
-  // Local CSV/TSV parser workbench
+  const [fileName, setFileName] = useState('');
+  const [reading, setReading] = useState(false);
   const [tableName, setTableName] = useState('uploaded_sales_sample');
   const [rawText, setRawText] = useState(
     'region,channel,orders,revenue\n华东,线上旗舰,128,45200.5\n华南,企业直客,96,68100.0\n华北,渠道分销,74,31900.2',
@@ -118,49 +96,39 @@ export const DataIngestionPage: React.FC = () => {
     void loadPipelines();
   }, [loadPipelines]);
 
-  const parsed = useMemo(() => parseDelimitedText(rawText), [rawText]);
+  const parsed = useMemo(() => parseIngestionFile(rawText, fileName), [rawText, fileName]);
+  const validFile = !reading && !parsed.error && parsed.rows.length > 0;
 
   const generatedSql = useMemo(() => {
-    if (parsed.columns.length === 0) return '-- 请上传或粘贴 CSV / TSV 文本数据';
+    if (parsed.columns.length === 0) return '-- 请上传或粘贴有效的 CSV、TSV 或 JSON 数据';
     const ddlCols = parsed.columns.map((c) => `  ${c.name} ${c.inferredType}`).join(',\n');
     const valuesRows = parsed.rows.slice(0, 20).map((r) => {
       const cells = parsed.columns.map((c, i) => {
         const v = r[i] ?? '';
-        if (c.inferredType === 'VARCHAR') return `'${v.replace(/'/g, "''")}'`;
-        return v || 'NULL';
+        if (!v.trim()) return 'NULL';
+        return c.inferredType === 'VARCHAR' ? `'${v.replace(/'/g, "''")}'` : v;
       });
       return `  (${cells.join(', ')})`;
     });
     const colNames = parsed.columns.map((c) => c.name).join(', ');
-    return `-- 1) 参考建表 DDL\n-- CREATE TABLE ${tableName} (\n-- ${ddlCols.replace(/\n/g, '\n-- ')}\n-- );\n\n-- 2) 可直接在 Trino / Spark 运行的只读 VALUES 探测查询\nSELECT *\nFROM (VALUES\n${valuesRows.join(',\n')}\n) AS ${tableName} (${colNames});`;
+    return `-- 1) 参考建表 DDL\n-- CREATE TABLE ${tableName} (\n-- ${ddlCols.replace(/\n/g, '\n-- ')}\n-- );\n\n-- 2) 只读探测只取前 20 行，入湖审批提交全部 ${parsed.rows.length} 行\nSELECT *\nFROM (VALUES\n${valuesRows.join(',\n')}\n) AS ${tableName} (${colNames});`;
   }, [parsed, tableName]);
 
-  const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
+  const handleFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
+    e.target.value = '';
+    setReading(true);
+    setRawText('');
+    setFileName(file.name);
     setTableName(file.name.replace(/\.[^.]+$/, '').replace(/[^A-Za-z0-9_]/g, '_') || 'uploaded_table');
-    const reader = new FileReader();
-    reader.onload = () => {
-      const content = String(reader.result ?? '');
-      if (file.name.toLowerCase().endsWith('.json')) {
-        try {
-          const arr = JSON.parse(content) as Array<Record<string, unknown>>;
-          if (Array.isArray(arr) && arr.length > 0) {
-            const keys = Object.keys(arr[0]);
-            const lines = [keys.join(','), ...arr.slice(0, 200).map((row) => keys.map((k) => String(row[k] ?? '')).join(','))];
-            setRawText(lines.join('\n'));
-            toast.success('JSON 文件解析成功', `${file.name} · ${arr.length} 条记录`);
-            return;
-          }
-        } catch {
-          toast.error('JSON 格式解析失败', '请上传对象数组格式的 JSON 文件');
-          return;
-        }
-      }
-      setRawText(content);
-      toast.success('文件已载入解析', file.name);
-    };
-    reader.readAsText(file, 'utf-8');
+    try {
+      setRawText(new TextDecoder('utf-8', { fatal: true }).decode(await file.arrayBuffer()));
+    } catch {
+      toast.error('读取文件失败', '请检查文件并使用 UTF-8 编码。');
+    } finally {
+      setReading(false);
+    }
   };
 
   const createPipeline = async () => {
@@ -189,7 +157,7 @@ export const DataIngestionPage: React.FC = () => {
   };
 
   const submitFileUploadApproval = async () => {
-    if (parsed.columns.length === 0 || parsed.rows.length === 0 || !tableName.trim() || !uSchema.trim()) return;
+    if (!validFile || !tableName.trim() || !uSchema.trim() || !uDs.cid) return;
     setSubmitting(true);
     try {
       const created = await lakehouseApi.submitApproval({
@@ -198,7 +166,7 @@ export const DataIngestionPage: React.FC = () => {
         reason: uReason.trim() || `导入本地文件数据（${parsed.rows.length} 行，${uWriteMode}）`,
         payload: {
           mode: 'FILE_UPLOAD',
-          fileName: `${tableName.trim()}.csv`,
+          fileName: fileName || `${tableName.trim()}.csv`,
           targetEngine: uDs.engine,
           targetCid: uDs.cid,
           targetCatalog: uDs.catalog,
@@ -364,11 +332,12 @@ export const DataIngestionPage: React.FC = () => {
                 <div className="row gap-2">
                   <label className="db-btn db-btn--default db-btn--small" style={{ cursor: 'pointer' }}>
                     选择本地文件 (.csv/.tsv/.json)
-                    <input type="file" accept=".csv,.tsv,.json,.txt" style={{ display: 'none' }} onChange={handleFileChange} />
+                    <input type="file" accept=".csv,.tsv,.json,.txt" disabled={reading} style={{ display: 'none' }} onChange={handleFileChange} />
                   </label>
                   <Button
                     size="small"
                     icon="terminal"
+                    disabled={!validFile}
                     onClick={() => openSqlInEditor(`文件导入 · ${tableName}`, generatedSql, defaultDs)}
                   >
                     在 SQL 编辑器探测
@@ -377,7 +346,7 @@ export const DataIngestionPage: React.FC = () => {
                     size="small"
                     variant="primary"
                     icon="shield"
-                    disabled={parsed.columns.length === 0 || parsed.rows.length === 0}
+                    disabled={!validFile}
                     onClick={() => {
                       setUDs(defaultDs);
                       setUploadAprOpen(true);
@@ -402,13 +371,18 @@ export const DataIngestionPage: React.FC = () => {
                     </div>
                   </Field>
                 </div>
+                {reading ? <div role="status">正在读取文件…</div> : parsed.error && <p role="alert">{parsed.error}</p>}
                 <div className="lh-split" style={{ minHeight: 280 }}>
                   <div>
                     <div style={{ fontSize: 12, fontWeight: 600, marginBottom: 6 }}>原始文本数据（可直接粘贴或上传文件）</div>
                     <Textarea
                       value={rawText}
+                      disabled={reading}
                       style={{ fontFamily: 'var(--db-mono)', minHeight: 210 }}
-                      onChange={(e) => setRawText(e.target.value)}
+                      onChange={(e) => {
+                        setFileName('');
+                        setRawText(e.target.value);
+                      }}
                     />
                   </div>
                   <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
@@ -589,7 +563,7 @@ export const DataIngestionPage: React.FC = () => {
             <Button
               variant="primary"
               loading={submitting}
-              disabled={!tableName.trim() || !uSchema.trim() || parsed.rows.length === 0}
+              disabled={!validFile || !tableName.trim() || !uSchema.trim() || !uDs.cid}
               onClick={() => void submitFileUploadApproval()}
             >
               提交入湖审批

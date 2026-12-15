@@ -29,7 +29,11 @@ import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.time.Duration;
+import java.time.LocalDate;
+import java.time.LocalDateTime;
+import java.time.format.DateTimeParseException;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -395,17 +399,14 @@ public final class ApprovalService
                 String mode = nonBlank(payloadNode.path("mode").asText(""), "FILE_UPLOAD").toUpperCase(Locale.ROOT);
                 if ("FILE_UPLOAD".equals(mode)) {
                     String fileName = nonBlank(payloadNode.path("fileName").asText(""), "upload.csv");
-                    String engine = nonBlank(payloadNode.path("targetEngine").asText(""), "TRINO").toUpperCase(Locale.ROOT);
+                    String engine = ingestionOption(payloadNode, "targetEngine", "TRINO", Set.of("TRINO", "SPARK"));
                     String cid = payloadNode.path("targetCid").asText("").trim();
                     String catalog = payloadNode.path("targetCatalog").asText("").trim();
                     String schema = SqlSafetyGuard.requireSafeIdent(payloadNode.path("targetSchema").asText(""), "目标 Schema");
                     String table = SqlSafetyGuard.requireSafeIdent(payloadNode.path("targetTable").asText(""), "目标表名");
-                    String writeMode = nonBlank(payloadNode.path("writeMode").asText(""), "CREATE").toUpperCase(Locale.ROOT);
-                    if (!ALLOWED_WRITE_MODES.contains(writeMode)) {
-                        throw WorkspaceApiException.badRequest("INVALID_WRITE_MODE", "写模式仅支持 CREATE / APPEND / OVERWRITE");
-                    }
+                    String writeMode = ingestionOption(payloadNode, "writeMode", "CREATE", ALLOWED_WRITE_MODES);
                     List<Map<String, String>> columns = validateIngestionColumns(payloadNode.get("columns"));
-                    List<List<String>> rows = validateIngestionRows(payloadNode.get("rows"), columns.size());
+                    List<List<String>> rows = validateIngestionRows(payloadNode.get("rows"), columns);
                     String fqn = SqlSafetyGuard.buildQualifiedTable(engine, catalog, schema, table);
                     // Preflight WRITE authorization on the target table before creating approval
                     String probeDdl = buildCreateTableSql(fqn, columns);
@@ -716,14 +717,14 @@ public final class ApprovalService
         }
 
         // FILE_UPLOAD real lakehouse ingestion
-        String engine = nonBlank(payload.path("targetEngine").asText(""), "TRINO").toUpperCase(Locale.ROOT);
+        String engine = ingestionOption(payload, "targetEngine", "TRINO", Set.of("TRINO", "SPARK"));
         String cid = payload.path("targetCid").asText("");
         String catalog = payload.path("targetCatalog").asText("");
         String schema = SqlSafetyGuard.requireSafeIdent(payload.path("targetSchema").asText(""), "目标 Schema");
         String table = SqlSafetyGuard.requireSafeIdent(payload.path("targetTable").asText(""), "目标表名");
-        String writeMode = nonBlank(payload.path("writeMode").asText(""), "CREATE").toUpperCase(Locale.ROOT);
+        String writeMode = ingestionOption(payload, "writeMode", "CREATE", ALLOWED_WRITE_MODES);
         List<Map<String, String>> columns = validateIngestionColumns(payload.get("columns"));
-        List<List<String>> rows = validateIngestionRows(payload.get("rows"), columns.size());
+        List<List<String>> rows = validateIngestionRows(payload.get("rows"), columns);
         String fqn = SqlSafetyGuard.buildQualifiedTable(engine, catalog, schema, table);
 
         if ("CREATE".equals(writeMode)) {
@@ -831,14 +832,28 @@ public final class ApprovalService
         bridge.checkTaskAccess(caller, cid, catalog, schema, sql, false);
     }
 
+    private static String ingestionOption(JsonNode payload, String key, String fallback, Set<String> allowed)
+    {
+        String value = payload.has(key) ? payload.path(key).asText("").trim().toUpperCase(Locale.ROOT) : fallback;
+        if (!allowed.contains(value)) {
+            throw WorkspaceApiException.badRequest("writeMode".equals(key) ? "INVALID_WRITE_MODE" : "INVALID_ENGINE",
+                    key + " 仅支持 " + String.join(" / ", allowed));
+        }
+        return value;
+    }
+
     private static List<Map<String, String>> validateIngestionColumns(JsonNode colsNode)
     {
         if (colsNode == null || !colsNode.isArray() || colsNode.isEmpty() || colsNode.size() > 100) {
             throw WorkspaceApiException.badRequest("INVALID_COLUMNS", "入湖字段定义不能为空且不超过 100 列");
         }
         List<Map<String, String>> out = new ArrayList<>();
+        Set<String> names = new HashSet<>();
         for (JsonNode c : colsNode) {
             String name = SqlSafetyGuard.requireSafeIdent(c.path("name").asText(""), "字段名");
+            if (!names.add(name.toLowerCase(Locale.ROOT))) {
+                throw WorkspaceApiException.badRequest("INVALID_COLUMNS", "入湖字段名重复：" + name);
+            }
             String type = nonBlank(c.path("type").asText(""), "VARCHAR").toUpperCase(Locale.ROOT);
             if (!ALLOWED_INGEST_TYPES.contains(type)) {
                 throw WorkspaceApiException.badRequest("INVALID_COLUMN_TYPE", "不支持的入湖字段类型：" + type);
@@ -848,7 +863,7 @@ public final class ApprovalService
         return out;
     }
 
-    private static List<List<String>> validateIngestionRows(JsonNode rowsNode, int colCount)
+    private static List<List<String>> validateIngestionRows(JsonNode rowsNode, List<Map<String, String>> columns)
     {
         if (rowsNode == null || !rowsNode.isArray() || rowsNode.isEmpty()) {
             throw WorkspaceApiException.badRequest("EMPTY_ROWS", "入湖数据行不能为空");
@@ -857,14 +872,27 @@ public final class ApprovalService
             throw WorkspaceApiException.badRequest("TOO_MANY_ROWS", "单次小文件入湖上限为 " + MAX_FILE_INGEST_ROWS + " 行，大批量请走批量入湖管道");
         }
         List<List<String>> rows = new ArrayList<>(rowsNode.size());
+        int colCount = columns.size();
         for (JsonNode r : rowsNode) {
-            if (!r.isArray()) {
-                throw WorkspaceApiException.badRequest("INVALID_ROW", "每行数据必须是数组");
+            if (!r.isArray() || r.size() != colCount) {
+                throw WorkspaceApiException.badRequest("INVALID_ROW", "第 " + (rows.size() + 1) + " 行的列数与字段定义不符");
             }
             List<String> cells = new ArrayList<>(colCount);
             for (int i = 0; i < colCount; i++) {
-                JsonNode v = i < r.size() ? r.get(i) : null;
-                cells.add(v == null || v.isNull() ? null : v.asText());
+                JsonNode v = r.get(i);
+                if (!v.isValueNode() || (v.isTextual() && v.asText().indexOf('\0') >= 0)) {
+                    throw WorkspaceApiException.badRequest("INVALID_VALUE", "入湖字段必须是标量且不能含空字符");
+                }
+                String cell = v.isNull() ? null : v.asText();
+                // Validate every batch before any DDL, including previously approved uploads.
+                try {
+                    formatTypedSqlLiteral(cell, columns.get(i).get("type"));
+                }
+                catch (WorkspaceApiException | DateTimeParseException e) {
+                    throw WorkspaceApiException.badRequest("INVALID_VALUE",
+                            "第 " + (rows.size() + 1) + " 行字段 " + columns.get(i).get("name") + " 不符合 " + columns.get(i).get("type") + " 类型");
+                }
+                cells.add(cell);
             }
             rows.add(cells);
         }
@@ -913,12 +941,14 @@ public final class ApprovalService
                 if (!val.matches("^\\d{4}-\\d{2}-\\d{2}$")) {
                     throw WorkspaceApiException.badRequest("INVALID_VALUE", "DATE 字段须为 YYYY-MM-DD：" + val);
                 }
+                LocalDate.parse(val);
                 yield "DATE '" + val + "'";
             }
             case "TIMESTAMP" -> {
                 if (!val.matches("^\\d{4}-\\d{2}-\\d{2}[ T]\\d{2}:\\d{2}:\\d{2}(?:\\.\\d{1,6})?$")) {
                     throw WorkspaceApiException.badRequest("INVALID_VALUE", "TIMESTAMP 格式非法：" + val);
                 }
+                LocalDateTime.parse(val.replace(' ', 'T'));
                 yield "TIMESTAMP '" + val.replace('T', ' ') + "'";
             }
             default -> "'" + val.replace("'", "''") + "'";
