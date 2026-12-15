@@ -2,6 +2,7 @@ package io.uqp.workspace.domain.engineering;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import io.uqp.workspace.WorkspaceApiException;
+import io.uqp.workspace.WorkspaceJson;
 import io.uqp.workspace.auth.WorkspaceAuth;
 import io.uqp.workspace.auth.WorkspaceAuth.AuthenticatedUser;
 import io.uqp.workspace.domain.governance.ApprovalService;
@@ -201,6 +202,7 @@ public final class EngineeringService
         boolean gitRun = dispatch && release.gitManaged();
         String ssoToken = plan.ssoToken();
         List<Map<String, Object>> resolvedTasks = plan.tasks();
+        JobGraph graph = JobGraph.parse(WorkspaceJson.MAPPER.valueToTree(resolvedTasks));
 
         List<Map<String, Object>> taskResults = new ArrayList<>();
         long t0Ns = System.nanoTime();
@@ -254,7 +256,8 @@ public final class EngineeringService
                     conf.put("servicePrincipalId", str(job.get("servicePrincipalId")));
                     conf.put("servicePrincipalClientId", release.clientId());
                 }
-                conf.put("tasks", resolvedTasks);
+                // The shared legacy runner is serial and fail-fast. Never reorder the approved snapshot.
+                conf.put("tasks", graph.explicit() ? graph.order().stream().map(resolvedTasks::get).toList() : resolvedTasks);
                 // Only the opt-in k8s-local demo replays interactive queries. Enterprise DAGs
                 // execute the checked task snapshot independently of the submitter's session.
                 if (!demoCallbackUrl.isBlank() && "uqp_workspace_runner".equals(dagId)) {
@@ -300,10 +303,12 @@ public final class EngineeringService
                 if (metrics != null) {
                     metrics.recordBackend("airflow", succeeded ? "success" : (inProgress ? "running" : "error"), afDur);
                 }
-                for (Map<String, Object> rt : resolvedTasks) {
+                // The legacy runner returns no per-node outcome for an explicit graph.
+                List<Map<String, Object>> reports = graph.explicit() ? List.of(Map.of("name", jobName)) : resolvedTasks;
+                for (Map<String, Object> rt : reports) {
                     Map<String, Object> tr = new LinkedHashMap<>();
                     tr.put("taskName", rt.get("name"));
-                    tr.put("engine", rt.get("engine"));
+                    if (rt.containsKey("engine")) tr.put("engine", rt.get("engine"));
                     tr.put("scheduler", "AIRFLOW");
                     tr.put("airflowDagId", dagId);
                     tr.put("airflowRunId", airflowRunId);
@@ -336,94 +341,30 @@ public final class EngineeringService
                         "error", firstErr));
             }
         }
-        else if (allOk) {
-            for (Map<String, Object> rt : resolvedTasks) {
-                String taskName = str(rt.get("name"));
-                String sql = str(rt.get("sql"));
-                String cid = str(rt.get("cid"));
-                String engine = str(rt.get("engine"));
-                String catalog = str(rt.get("catalog"));
-                String schema = str(rt.get("schema"));
-                boolean readOnly = Boolean.TRUE.equals(rt.get("readOnly"));
-                String qid = str(rt.get("queryId"));
-
-                if ("SPARK".equalsIgnoreCase(engine) && sparkEtl != null && sparkEtl.isEnabled()) {
-                    long spStart = System.currentTimeMillis();
-                    try {
-                        Map<String, Object> sparkRes = sparkEtl.executeSql(
-                                user, sql, schema.isBlank() ? "default" : schema, readOnly, 500, (int) Math.min(timeoutMs / 1000L, 300L),
-                                (id, detail) -> workspaceStore.audit(user.tenant(), user.account(), "SPARK_AUTHZ", "job", jobId,
-                                        clientIp, Map.of("executionId", id, "authorization", detail)));
-                        long spDur = System.currentTimeMillis() - spStart;
-                        if (metrics != null) {
-                            metrics.recordBackend("spark", "success", spDur);
-                        }
-                        Map<String, Object> tr = new LinkedHashMap<>();
-                        tr.put("taskName", taskName);
-                        tr.put("engine", "SPARK");
-                        tr.put("channel", "DIRECT_SPARK_CONNECT");
-                        tr.put("scheduler", "DIRECT");
-                        tr.put("status", "SUCCEEDED");
-                        tr.put("attempts", 1);
-                        tr.put("durationMs", spDur);
-                        tr.put("rowCount", sparkRes.getOrDefault("rowCount", 0));
-                        tr.put("authorizedTables", sparkRes.getOrDefault("authorizedTables", List.of()));
-                        tr.put("error", null);
-                        taskResults.add(tr);
-                    }
-                    catch (RuntimeException e) {
-                        long spDur = System.currentTimeMillis() - spStart;
-                        if (metrics != null) {
-                            metrics.recordBackend("spark", "error", spDur);
-                        }
-                        allOk = false;
-                        firstErr = e.getMessage();
-                        Map<String, Object> tr = new LinkedHashMap<>();
-                        tr.put("taskName", taskName);
-                        tr.put("engine", "SPARK");
-                        tr.put("channel", "DIRECT_SPARK_CONNECT");
-                        tr.put("scheduler", "DIRECT");
-                        tr.put("status", "FAILED");
-                        tr.put("attempts", 1);
-                        tr.put("durationMs", spDur);
-                        tr.put("rowCount", 0L);
-                        tr.put("error", firstErr);
-                        taskResults.add(tr);
-                        break;
-                    }
+        else {
+            var failed = new java.util.HashSet<String>();
+            for (int index : graph.order()) {
+                Map<String, Object> task = resolvedTasks.get(index);
+                Map<String, Object> result = new LinkedHashMap<>();
+                result.put("taskName", task.get("name"));
+                result.put("engine", task.get("engine"));
+                result.put("scheduler", "DIRECT");
+                if (graph.explicit()) result.put("taskKey", graph.key(index));
+                taskResults.add(result);
+                if (graph.parents(index).stream().anyMatch(failed::contains)) {
+                    result.put("status", "SKIPPED");
+                    result.put("attempts", 0);
+                    result.put("durationMs", 0L);
+                    result.put("rowCount", 0L);
+                    failed.add(graph.key(index));
                     continue;
                 }
-
-                ExecutionSession exec = null;
-                int attempts = 0;
-                for (int r = 0; r <= maxRetries; r++) {
-                    attempts = r + 1;
-                    exec = bridge.executeSync(
-                            user.tenant(), user.account(), ssoToken, clientIp, user.identity().dedicatedEndpoint(),
-                            qid.isEmpty() ? null : qid, "作业:" + jobName + "/" + taskName,
-                            cid, engine, catalog, schema, sql, readOnly, 200, Math.min(timeoutMs, 60_000L));
-                    if ("SUCCEEDED".equals(exec.status)) {
-                        break;
-                    }
-                }
-                Map<String, Object> view = exec.toView();
-                long tdur = view.get("durationMs") instanceof Number n ? n.longValue() : 0L;
-                Map<String, Object> tr = new LinkedHashMap<>();
-                tr.put("taskName", taskName);
-                tr.put("engine", "TRINO");
-                tr.put("scheduler", "DIRECT");
-                tr.put("status", exec.status);
-                tr.put("attempts", attempts);
-                tr.put("durationMs", tdur);
-                tr.put("rowCount", exec.totalRows);
-                tr.put("gatewayQueryId", exec.gatewayQueryId);
-                tr.put("error", exec.error != null ? exec.error.message() : null);
-                taskResults.add(tr);
-
-                if (!"SUCCEEDED".equals(exec.status)) {
+                executeDirectTask(user, clientIp, jobId, jobName, ssoToken, maxRetries, timeoutMs, task, result);
+                if (!"SUCCEEDED".equals(result.get("status"))) {
                     allOk = false;
-                    firstErr = exec.error != null ? exec.error.message() : ("任务 " + taskName + " 执行失败");
-                    break;
+                    if (firstErr == null) firstErr = nonBlank(str(result.get("error")), "任务执行失败");
+                    if (!graph.explicit()) break;
+                    failed.add(graph.key(index));
                 }
             }
         }
@@ -439,6 +380,64 @@ public final class EngineeringService
         workspaceStore.audit(user.tenant(), user.account(), "JOB_RUN", "job", jobId, clientIp,
                 Map.of("runId", runId, "status", finalStatus, "scheduler", useAirflow ? "AIRFLOW" : "DIRECT", "durationMs", totalDur));
         return store.getJobRun(user, runId);
+    }
+
+    private void executeDirectTask(AuthenticatedUser user, String clientIp, String jobId, String jobName,
+            String ssoToken, int maxRetries, long timeoutMs, Map<String, Object> task, Map<String, Object> result)
+    {
+        String taskName = str(task.get("name"));
+        String sql = str(task.get("sql"));
+        String engine = str(task.get("engine"));
+        String schema = str(task.get("schema"));
+        boolean readOnly = Boolean.TRUE.equals(task.get("readOnly"));
+        boolean spark = "SPARK".equalsIgnoreCase(engine);
+        long start = System.nanoTime();
+        result.put("status", "FAILED");
+        result.put("attempts", 0);
+        result.put("rowCount", 0L);
+        try {
+            if (spark) {
+                if (sparkEtl == null || !sparkEtl.isEnabled()) {
+                    result.put("error", "Spark ETL 未启用");
+                    return;
+                }
+                result.put("channel", "DIRECT_SPARK_CONNECT");
+                result.put("attempts", 1);
+                Map<String, Object> response = sparkEtl.executeSql(
+                        user, sql, schema.isBlank() ? "default" : schema, readOnly, 500, (int) Math.min(timeoutMs / 1000L, 300L),
+                        (id, detail) -> workspaceStore.audit(user.tenant(), user.account(), "SPARK_AUTHZ", "job", jobId,
+                                clientIp, Map.of("executionId", id, "authorization", detail)));
+                result.put("status", "SUCCEEDED");
+                result.put("rowCount", response.getOrDefault("rowCount", 0));
+                result.put("authorizedTables", response.getOrDefault("authorizedTables", List.of()));
+                return;
+            }
+            String qid = str(task.get("queryId"));
+            for (int r = 0; r <= maxRetries; r++) {
+                result.put("attempts", r + 1);
+                ExecutionSession exec = bridge.executeSync(
+                        user.tenant(), user.account(), ssoToken, clientIp, user.identity().dedicatedEndpoint(),
+                        qid.isEmpty() ? null : qid, "作业:" + jobName + "/" + taskName,
+                        str(task.get("cid")), engine, str(task.get("catalog")), schema, sql, readOnly, 200, Math.min(timeoutMs, 60_000L));
+                result.put("status", exec.status);
+                result.put("rowCount", exec.totalRows);
+                result.put("gatewayQueryId", exec.gatewayQueryId);
+                result.put("error", exec.error != null ? exec.error.message() : null);
+                if ("SUCCEEDED".equals(exec.status)) break;
+            }
+        }
+        catch (RuntimeException e) {
+            // A transport failure may follow a committed write. Do not replay it.
+            result.put("status", "FAILED");
+            result.put("error", JobLogRedactor.redact(nonBlank(e.getMessage(), "任务执行失败")));
+        }
+        finally {
+            long duration = Math.max(0L, (System.nanoTime() - start) / 1_000_000L);
+            result.put("durationMs", duration);
+            if (spark && metrics != null) {
+                metrics.recordBackend("spark", "SUCCEEDED".equals(result.get("status")) ? "success" : "error", duration);
+            }
+        }
     }
 
     public Map<String, Object> getRunAirflowLogs(AuthenticatedUser user, String runId)

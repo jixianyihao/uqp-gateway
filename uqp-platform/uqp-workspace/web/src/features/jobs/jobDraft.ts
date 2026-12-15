@@ -1,6 +1,7 @@
 import { engineeringApi, type JobItem, type JobTaskDef } from '../../api/lakehouse/engineering';
 import type { DatasourceSelection } from '../../pages/lakehouse/shared';
 import { scheduleError } from '../scheduling/cron';
+import { inspectTaskGraph } from './jobGraph';
 
 type EditableJob = Pick<JobItem,
   'name' | 'description' | 'scheduleCron' | 'timezone' | 'enabled' | 'maxRetries' | 'timeoutSec' | 'tags' | 'tasks' | 'updatedAt'>;
@@ -73,7 +74,7 @@ function inRange(value: string, min: number, max: number) {
   return /^\d+$/.test(value) && Number(value) >= min && Number(value) <= max;
 }
 
-export function jobDraftErrors(draft: JobDraft) {
+export function jobDraftErrors(draft: JobDraft, graph = inspectTaskGraph(draft.tasks)) {
   // JobTaskPreflight resolves blank SQL and the engine from a bound query.
   const missingSql = draft.tasks.findIndex((task) => !task.sql?.trim() && !isQueryReference(task));
   return {
@@ -82,6 +83,7 @@ export function jobDraftErrors(draft: JobDraft) {
     maxRetries: inRange(draft.maxRetries, 0, 5) ? null : '重试次数须为 0 到 5 的整数',
     timeoutSec: inRange(draft.timeoutSec, 10, 3600) ? null : '超时秒数须为 10 到 3600 的整数',
     tasks: !draft.tasks.length ? '请至少添加一个任务节点'
+      : graph.kind === 'invalid' ? graph.error
       : missingSql >= 0 ? `请填写第 ${missingSql + 1} 个任务节点的 SQL` : null,
   };
 }

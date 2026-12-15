@@ -5,6 +5,7 @@ import io.uqp.workspace.WorkspaceApiException;
 import io.uqp.workspace.WorkspaceJson;
 import io.uqp.workspace.auth.WorkspaceAuth.AuthenticatedUser;
 import io.uqp.workspace.domain.engineering.EngineeringStore;
+import io.uqp.workspace.domain.engineering.JobGraph;
 import io.uqp.workspace.domain.engineering.JobTaskPreflight;
 import io.uqp.workspace.store.WorkspaceStore;
 import org.jdbi.v3.core.Handle;
@@ -36,6 +37,13 @@ final class EtlReview
         if (!jobId.equals(job.get("id")) || !user.tenant().equals(job.get("tenantId"))) throw mismatch();
 
         JsonNode submitted = release.get("tasks");
+        JobGraph graph;
+        try {
+            graph = JobGraph.parse(submitted);
+        }
+        catch (WorkspaceApiException e) {
+            throw mismatch();
+        }
         JsonNode current = WorkspaceJson.MAPPER.valueToTree(job.get("tasks"));
         // An owner may have removed a reference to recover a job after unsharing. The
         // new job ACL alone must never restore access to that old review.
@@ -54,6 +62,13 @@ final class EtlReview
             var node = compare(i + 1, submitted.get(i), current.path(i), queries);
             matches &= "MATCHED".equals(node.get("status"));
             tasks.add(node);
+        }
+        // A matching child may still identify a changed parent. Only disclose the complete, current graph.
+        if (matches && graph.explicit()) {
+            for (int i = 0; i < tasks.size(); i++) {
+                tasks.get(i).put("taskKey", current.get(i).get("taskKey"));
+                tasks.get(i).put("dependsOn", current.get(i).get("dependsOn"));
+            }
         }
         Map<String, Object> response = new LinkedHashMap<>();
         response.put("approvalId", row.get("id"));

@@ -4,6 +4,7 @@ import { enc, lhRequest } from '../../api/lakehouse/http';
 import { Tag } from '../../components';
 import { formatDateTime } from '../../lib/format';
 import { buildRouteHash } from '../../lib/router';
+import { inspectTaskGraph } from './jobGraph';
 import './release-job-summary.css';
 
 export async function loadReleaseJob(id: string, tenantId: string) {
@@ -12,6 +13,8 @@ export async function loadReleaseJob(id: string, tenantId: string) {
     throw new Error('作业或发布权限已变化，请刷新作业列表后重新核对');
   }
   if (!Array.isArray(job.tasks) || !job.tasks.length) throw new Error('未获取到可供核对的作业任务');
+  const graph = inspectTaskGraph(job.tasks);
+  if (graph.kind === 'invalid') throw new Error(graph.error);
   return job;
 }
 
@@ -90,9 +93,18 @@ function ReleaseTask({ task, index, tenantId, onUnavailable }: {
   return (
     <li>
       <div className="release-review__title">
-        <strong>{index + 1}. {task.name?.trim() || `任务-${index + 1}`}</strong>
+        <strong>
+          {task.taskKey ? <code>{task.taskKey}</code> : index + 1} · {task.name?.trim() || `任务-${index + 1}`}
+        </strong>
         {task.readOnly === false ? <Tag tone="warning">允许写入</Tag> : <Tag>只读</Tag>}
       </div>
+      {task.taskKey && (
+        <div className="release-review__source">
+          {task.dependsOn?.length ? (
+            <>上游全部成功后执行 · <code>{task.dependsOn.join('、')}</code></>
+          ) : '起点'}
+        </div>
+      )}
       {queryId && (
         <div className="release-review__source">
           <a href={buildRouteHash('queries', { id: queryId })} target="_blank" rel="noopener noreferrer">
@@ -123,6 +135,8 @@ function ReleaseTask({ task, index, tenantId, onUnavailable }: {
 
 export function ReleaseJobSummary({ job, onUnavailable }: { job: JobItem; onUnavailable?: () => void }) {
   if (job.canEdit !== true || job.canRun !== true) return null;
+  const graph = inspectTaskGraph(job.tasks);
+  if (graph.kind === 'invalid') return <div role="alert">{graph.error}</div>;
   return (
     <section className="release-review" aria-label="送审前核对">
       <div className="release-review__title">
@@ -139,7 +153,7 @@ export function ReleaseJobSummary({ job, onUnavailable }: { job: JobItem; onUnav
         <div><dt>超时设置</dt><dd>{job.timeoutSec} 秒</dd></div>
         <div><dt>最大重试</dt><dd>{job.maxRetries} 次</dd></div>
       </dl>
-      <strong>按顺序执行的任务（{job.tasks.length}）</strong>
+      <strong>{graph.kind === 'graph' ? '按依赖执行的任务' : '按顺序执行的任务'}（{job.tasks.length}）</strong>
       <ol>
         {job.tasks.map((task, index) => (
           <ReleaseTask key={index} index={index} task={task} tenantId={job.tenantId} onUnavailable={onUnavailable} />

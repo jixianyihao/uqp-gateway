@@ -3,11 +3,18 @@ import { WorkspaceHttpError } from '../../api/httpBackend';
 import { governanceApi, type ApprovalItem, type EtlReview } from '../../api/lakehouse/governance';
 import { Alert, Button, Spinner, Tag } from '../../components';
 import { formatDateTime } from '../../lib/format';
+import { inspectTaskGraph } from './jobGraph';
 import './etlSubmissionReview.css';
 
 type ReadState = { status: 'loading' | 'restricted' | 'invalid' | 'failed' } | { status: 'reviewed'; data: EtlReview };
 
 export function reviewMatches(item: ApprovalItem, data: EtlReview) {
+  if (!Array.isArray(data.tasks) || !data.tasks.length || data.tasks.some((task) => !task || typeof task !== 'object')) return false;
+  const graph = inspectTaskGraph(data.tasks);
+  if (graph.kind === 'invalid') return false;
+  if (graph.kind === 'graph' && (!data.definitionMatches || data.tasks.some((task) => task.status !== 'MATCHED'))) {
+    return false;
+  }
   return (
     item.kind === 'ETL_RELEASE' &&
     item.id === data.approvalId &&
@@ -15,8 +22,6 @@ export function reviewMatches(item: ApprovalItem, data: EtlReview) {
     /^[a-f0-9]{64}$/i.test(data.payloadSha256) &&
     item.payloadSha256 === data.payloadSha256 &&
     typeof data.definitionMatches === 'boolean' &&
-    Array.isArray(data.tasks) &&
-    data.tasks.length > 0 &&
     data.tasks.length === Number(item.payload.taskCount) &&
     data.tasks.every(
       (task, i) =>
@@ -129,6 +134,7 @@ export function EtlSubmissionReview({ item, review }: { item: ApprovalItem; revi
 function ReviewDetails({ data }: { data: EtlReview }) {
   const matched = data.tasks.filter((t) => t.status === 'MATCHED').length;
   const current = matched === data.tasks.length && data.definitionMatches;
+  const graph = current && !!data.tasks[0]?.taskKey;
   return (
     <>
       <dl className="etl-facts">
@@ -159,21 +165,28 @@ function ReviewDetails({ data }: { data: EtlReview }) {
       </dl>
       <div className="etl-review-heading">
         <strong>
-          任务顺序 · {matched}/{data.tasks.length} 个节点内容一致
+          {graph ? '任务依赖' : current ? '任务顺序' : '送审任务'} · {matched}/{data.tasks.length} 个节点内容一致
         </strong>
         <Tag tone={current ? 'success' : 'warning'}>{current ? '与当前作业一致' : '当前定义或节点有变化'}</Tag>
       </div>
       {!current && (
         <Alert tone="warning" title="当前作业与送审内容存在差异">
-          排期与参数来自送审记录。仅展示当前仍有权读取、且与送审内容一致的 SQL。
+          排期与参数来自送审记录。仅展示当前仍有权读取、且与送审内容一致的 SQL。无法核对全部内容时隐藏任务依赖。
         </Alert>
       )}
       {data.tasks.map((task) => (
         <details key={task.index} open={data.tasks.length <= 3 || task.index === 1} className="etl-task">
           <summary>
             <strong>
-              {task.index} · {task.name || '任务节点'}
+              {graph ? <code>{task.taskKey}</code> : task.index} · {task.name || '任务节点'}
             </strong>
+            {graph && (
+              <span>
+                {task.dependsOn?.length ? (
+                  <>上游全部成功后执行 · <code>{task.dependsOn.join('、')}</code></>
+                ) : '起点'}
+              </span>
+            )}
             <span>{task.engine}</span>
             {typeof task.readOnly === 'boolean' && (
               <Tag tone={task.readOnly ? 'neutral' : 'warning'}>{task.readOnly ? '只读' : '允许写入'}</Tag>

@@ -77,6 +77,8 @@ export interface ApprovalItem {
 
 export interface EtlReviewTask {
   index: number;
+  taskKey?: string;
+  dependsOn?: string[];
   name?: string;
   queryId?: string;
   engine?: string;

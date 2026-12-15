@@ -6,9 +6,12 @@ import io.uqp.workspace.WorkspaceApiException;
 import io.uqp.workspace.WorkspaceJson;
 import org.junit.jupiter.api.Test;
 
+import java.io.File;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
 import java.util.Base64;
+import java.util.HexFormat;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
 import java.util.regex.Pattern;
@@ -43,6 +46,43 @@ class GitDagFileTest
     private static String render(JsonNode payload)
     {
         return GitDagFile.render(payload, DIGEST, "apr1");
+    }
+
+    private static ObjectNode graphPayload()
+    {
+        ObjectNode plan = payload().put("definitionSha256", "cd".repeat(32));
+        var tasks = plan.withArray("tasks");
+        ObjectNode first = (ObjectNode) tasks.get(0);
+        first.put("taskKey", "clean").putArray("dependsOn");
+        ((ObjectNode) tasks.get(1)).put("taskKey", "daily").putArray("dependsOn").add("clean").add("check");
+        // The second parent is deliberately listed after its child.
+        tasks.add(first.deepCopy().put("taskKey", "check").put("name", "校验").put("sql", "SELECT 2").put("queryId", "q2"));
+        return plan;
+    }
+
+    @Test
+    void retainsExactBytesForPreviouslyApprovedSequentialJobs()
+            throws Exception
+    {
+        ObjectNode plan = payload();
+        plan.withArray("tasks").remove(1);
+        ((ObjectNode) plan.at("/tasks/0")).put("name", "query").put("sql", "SELECT 1");
+        byte[] digest = MessageDigest.getInstance("SHA-256").digest(render(plan).getBytes(StandardCharsets.UTF_8));
+        // Captured from the renderer before graph support, including whitespace and final newline.
+        assertEquals("b3c651167d5bdaa41afe681a8971bbccf8d5b65e9c3c8e7827b5f080ccc23389", HexFormat.of().formatHex(digest));
+    }
+
+    @Test
+    void rejectsInvalidGraphsAndExcludesPersonalCredentialsFromNodeReleases()
+    {
+        ObjectNode plan = graphPayload();
+        String source = render(plan);
+        plan.put("account", "alice").put("token", "private");
+        ((ObjectNode) plan.at("/tasks/1")).put("token", "private");
+        assertEquals(source, render(plan));
+        assertFalse(source.contains("{{"));
+        ((ObjectNode) plan.at("/tasks/0")).putArray("dependsOn").add("daily");
+        assertEquals(400, assertThrows(WorkspaceApiException.class, () -> render(plan)).status());
     }
 
     @Test
@@ -132,19 +172,83 @@ class GitDagFileTest
                         pass
                 assert keys["uqp_sales"] != keys["uqp_other"]
                 """;
+        var cases = WorkspaceJson.MAPPER.createArrayNode();
+        cases.addArray().add(render(payload())).add("uqp_sales").add("0 2 * * MON-FRI").add(SQL);
+        cases.addArray().add(render(payload().put("dagId", "uqp_other"))).add("uqp_other").add("0 2 * * MON-FRI").add(SQL);
+        cases.addArray().add(render(payload().put("scheduleCron", ""))).add("uqp_sales").addNull().add(SQL);
+        runPython(check, cases);
+    }
+
+    @Test
+    void generatedGraphUsesNativeDependenciesAndOneFrozenTaskPerRunnerCall()
+            throws Exception
+    {
+        String check = """
+                import json, sys
+                from contextlib import nullcontext
+                from types import SimpleNamespace
+
+                calls = {}
+                class Operator:
+                    def __init__(self, task_id, **kw):
+                        assert task_id not in calls
+                        self.task_id, self.kw, self.parents = task_id, kw, []
+                        calls[task_id] = self
+                    def set_upstream(self, parent):
+                        self.parents.append(parent.task_id)
+
+                sys.modules["airflow.sdk"] = SimpleNamespace(DAG=lambda **kw: nullcontext(kw))
+                sys.modules["airflow.providers.standard.operators.trigger_dagrun"] = SimpleNamespace(TriggerDagRunOperator=Operator)
+                sys.modules["pendulum"] = SimpleNamespace(datetime=lambda y, m, d, tz: tz)
+                source, expected = json.load(sys.stdin)
+                ns = {}
+                exec(compile(source, "graph.py", "exec"), ns)
+                assert ns["dag"]["schedule"] == expected["scheduleCron"]
+                assert set(calls) == {"node_clean", "node_check", "node_daily"}
+                assert not calls["node_clean"].parents and not calls["node_check"].parents
+                assert sorted(calls["node_daily"].parents) == ["node_check", "node_clean"]
+                ids = set()
+                for node in expected["tasks"]:
+                    task = calls["node_" + node["taskKey"]]
+                    op = task.kw
+                    assert op["trigger_rule"] == "all_success" and op["trigger_dag_id"] == "enterprise_runner"
+                    assert op["wait_for_completion"] and not op["reset_dag_run"] and not op["skip_when_already_exists"]
+                    assert op["retries"] == 2 and op["execution_timeout"].total_seconds() == 300
+                    run = SimpleNamespace(conf={"tasks": [], "servicePrincipalId": "other", "token": "private",
+                                                "taskKey": "daily", "payloadSha256": expected["payloadSha256"]})
+                    ctx = {"task": task, "dag_run": run, "run_id": "scheduled__2026"}
+                    key = op["trigger_run_id"]
+                    child_id = key(ctx, None)
+                    assert child_id == key(dict(ctx, try_number=2), None)
+                    assert child_id != key(dict(ctx, run_id="manual__next"), None)
+                    ids.add(child_id)
+                    approved = op["conf"](context=ctx, jinja_env=None)
+                    assert approved == dict(expected, tasks=[node], runId=child_id, sourceRunId=ctx["run_id"])
+                    run.conf["payloadSha256"] = "stale"
+                    try:
+                        op["conf"](context=ctx, jinja_env=None)
+                        raise AssertionError("Stale graph accepted")
+                    except ValueError:
+                        pass
+                assert len(ids) == len(calls)
+                """;
+        ObjectNode expected = graphPayload().put("approvalId", "apr1").put("payloadSha256", DIGEST);
+        runPython(check, WorkspaceJson.MAPPER.createArrayNode().add(render(graphPayload())).add(expected));
+    }
+
+    private static void runPython(String check, JsonNode cases)
+            throws Exception
+    {
         Process python;
         try {
-            python = new ProcessBuilder("python3", "-I", "-S", "-B", "-c", check).redirectErrorStream(true).start();
+            String executable = File.separatorChar == '\\' ? "python" : "python3";
+            python = new ProcessBuilder(executable, "-I", "-S", "-B", "-c", check).redirectErrorStream(true).start();
         }
         catch (IOException e) {
             abort("Python 3 unavailable for DAG syntax check");
             return;
         }
         try {
-            var cases = WorkspaceJson.MAPPER.createArrayNode();
-            cases.addArray().add(render(payload())).add("uqp_sales").add("0 2 * * MON-FRI").add(SQL);
-            cases.addArray().add(render(payload().put("dagId", "uqp_other"))).add("uqp_other").add("0 2 * * MON-FRI").add(SQL);
-            cases.addArray().add(render(payload().put("scheduleCron", ""))).add("uqp_sales").addNull().add(SQL);
             try (var input = python.getOutputStream()) {
                 input.write(WorkspaceJson.MAPPER.writeValueAsBytes(cases));
             }

@@ -1,6 +1,8 @@
 import { enc, lhRequest } from './http';
 
 export interface JobTaskDef {
+  taskKey?: string;
+  dependsOn?: string[];
   name: string;
   queryId?: string;
   // A saved-query reference can omit all three. The server resolves them together.
@@ -77,6 +79,7 @@ async function projectMembers(projectId: string, members?: string[], revision?: 
 }
 
 export interface JobTaskRunResult {
+  taskKey?: string;
   taskName: string;
   engine?: string;
   scheduler?: string;

@@ -116,6 +116,13 @@ public final class EngineeringStore
         return cron;
     }
 
+    private static String jobTasks(JsonNode tasks)
+    {
+        if (tasks == null) return "[]";
+        JobGraph.parse(tasks);
+        return WorkspaceJson.write(tasks);
+    }
+
     private static Map<String, Object> insertJob(Handle h, AuthenticatedUser user, JsonNode body)
     {
         String tenant = user.tenant();
@@ -136,7 +143,7 @@ public final class EngineeringStore
                 .bind("ret", clamp(body.path("maxRetries").asInt(0), 0, 5))
                 .bind("to", clamp(body.path("timeoutSec").asInt(300), 10, 3600))
                 .bind("tags", toJsonArray(body.get("tags")))
-                .bind("tasks", toJsonArray(body.get("tasks")))
+                .bind("tasks", jobTasks(body.get("tasks")))
                 .bind("now", ts(now)).execute();
         return jobRow(JobAccess.requireJob(h, user, id, Action.EDIT));
     }
@@ -238,7 +245,7 @@ public final class EngineeringStore
                     .bind("ret", body.has("maxRetries") ? clamp(body.path("maxRetries").asInt(0), 0, 5) : null)
                     .bind("to", body.has("timeoutSec") ? clamp(body.path("timeoutSec").asInt(300), 10, 3600) : null)
                     .bind("tags", body.has("tags") ? toJsonArray(body.get("tags")) : null)
-                    .bind("tasks", body.has("tasks") ? toJsonArray(body.get("tasks")) : null)
+                    .bind("tasks", body.has("tasks") ? jobTasks(body.get("tasks")) : null)
                     .bind("spId", !publishedGit && body.has("servicePrincipalId") ? blankToNull(body.path("servicePrincipalId").asText("")) : null)
                     .bind("inv", invalidateApproval)
                     .bind("id", id).bind("t", tenant).execute();
@@ -725,6 +732,8 @@ public final class EngineeringStore
         boolean airflow = false;
         for (JsonNode task : taskResults(r)) {
             var node = summary.addObject();
+            String key = task.path("taskKey").textValue();
+            if (JobGraph.validKey(key)) node.put("taskKey", key);
             for (String field : List.of("taskName", "engine", "scheduler", "channel", "status",
                     "attempts", "durationMs", "rowCount", "airflowState")) {
                 if (task.path(field).isTextual() || task.path(field).isNumber()) node.set(field, task.get(field));

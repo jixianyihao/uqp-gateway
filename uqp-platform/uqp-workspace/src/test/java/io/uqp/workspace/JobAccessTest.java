@@ -571,6 +571,99 @@ class JobAccessTest
     }
 
     @Test
+    void invalidDependencyGraphCannotCreateOrOverwriteAJobOrBypassEditAccess() throws Exception
+    {
+        String cycle = """
+                {"name":"cycle","tasks":[
+                  {"taskKey":"a","dependsOn":["b"],"sql":"SELECT 1"},
+                  {"taskKey":"b","dependsOn":["a"],"sql":"SELECT 2"}]}
+                """;
+        request("alice", "PUT", acl, SHARED, 200);
+        JsonNode before = get("alice", job);
+        assertEquals("INVALID_JOB_GRAPH", request("alice", "POST", "/jobs", cycle, 400).path("code").asText());
+        request("other", "PUT", job, cycle, 404);
+        request("bob", "PUT", job, cycle, 403);
+        assertEquals("INVALID_JOB_GRAPH", request("writer", "PUT", job, cycle, 400).path("code").asText());
+        request("alice", "PUT", job, """
+                {"tasks":[{"taskKey":"load","dependsOn":["removed"],"sql":"SELECT 3"}]}
+                """, 400);
+        assertEquals(1, get("alice", "/jobs").path("jobs").size());
+        assertEquals(before, get("alice", job));
+        assertTrue(checkedSql.isEmpty());
+        assertNoNewRun();
+    }
+
+    @Test
+    @EnabledIfEnvironmentVariable(named = "UQP_WORKSPACE_TEST_REDIS_URI", matches = "redis.+")
+    void directGraphExecutesReadyBranchesAndSkipsOnlyDescendantsOfFailure() throws Exception
+    {
+        List<String> executed = new CopyOnWriteArrayList<>();
+        upstream.createContext("/v1/statement", ex -> {
+            String sql = new String(ex.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
+            executed.add(sql);
+            if ("SELECT 'gate'".equals(sql)) {
+                reply(ex, 200, """
+                        {"id":"q-gate","error":{"errorName":"INVALID_DATA","message":"private-gate-failure"}}
+                        """);
+                return;
+            }
+            reply(ex, 200, """
+                    {"id":"q-ok","columns":[{"name":"ok","type":"bigint"}],"data":[[1]],"stats":{"state":"FINISHED"}}
+                    """);
+        });
+        var runner = auth.loginWithSsoToken("fixture-runner");
+        signedRunner = auth.encodeCookie(runner.cookie());
+        request("alice", "PUT", acl, SHARED, 200);
+        String graph = """
+                {"tasks":[
+                  {"taskKey":"report","dependsOn":["publish"],"sql":"SELECT 'report'"},
+                  {"taskKey":"publish","dependsOn":["aggregate","gate"],"sql":"SELECT 'publish'"},
+                  {"taskKey":"aggregate","dependsOn":["total","valid"],"sql":"SELECT 'aggregate'"},
+                  {"taskKey":"gate","dependsOn":["source"],"sql":"SELECT 'gate'"},
+                  {"taskKey":"total","dependsOn":["source"],"sql":"SELECT 'total'"},
+                  {"taskKey":"valid","dependsOn":["source"],"sql":"SELECT 'valid'"},
+                  {"taskKey":"source","dependsOn":[],"sql":"SELECT 'source'"}]}
+                """;
+        request("writer", "PUT", job, graph, 200);
+        assertEquals(WorkspaceJson.tryParse(graph).path("tasks"), get("runner", job).path("tasks"));
+        assertTrue(get("bob", job).path("tasks").isEmpty());
+        request("writer", "POST", job + "/run", "{}", 403);
+        assertTrue(checkedSql.isEmpty());
+
+        // Use the same authenticated account, Trino bridge and database, with Airflow disabled.
+        var direct = new EngineeringService(new EngineeringStore(db), new WorkspaceStore(db), auth, bridge);
+        var result = direct.runJob(runner, "127.0.0.1", job.substring("/jobs/".length()), "MANUAL");
+        assertEquals("FAILED", result.get("status"));
+        // Preflight still covers *all* submitted nodes, including ones the executor eventually skips.
+        assertEquals(List.of("SELECT 'report'", "SELECT 'publish'", "SELECT 'aggregate'", "SELECT 'gate'",
+                "SELECT 'total'", "SELECT 'valid'", "SELECT 'source'"), checkedSql.subList(0, 7));
+        assertEquals(List.of("SELECT 'source'", "SELECT 'gate'", "SELECT 'total'", "SELECT 'valid'", "SELECT 'aggregate'"), executed);
+        assertTrue(airflowCalls.isEmpty());
+        assertEquals(WorkspaceJson.tryParse(graph).path("tasks"), get("alice", job).path("tasks"));
+
+        String path = "/runs/" + result.get("id");
+        JsonNode run = get("bob", path);
+        assertActions(run, false, false);
+        assertFalse(run.toString().contains("private-gate-failure"));
+        assertFalse(run.toString().contains("SELECT"));
+        assertEquals(7, run.path("taskResults").size());
+        var keyed = WorkspaceJson.MAPPER.createObjectNode();
+        for (JsonNode task : run.path("taskResults")) {
+            keyed.set(task.path("taskKey").asText(), task);
+        }
+        for (String key : List.of("source", "total", "valid", "aggregate", "gate")) {
+            assertEquals(key.equals("gate") ? "FAILED" : "SUCCEEDED", keyed.path(key).path("status").asText(), key);
+            assertEquals(1, keyed.path(key).path("attempts").asInt(-1), key);
+        }
+        for (String key : List.of("publish", "report")) {
+            assertEquals("SKIPPED", keyed.path(key).path("status").asText(), key);
+            assertEquals(0, keyed.path(key).path("attempts").asInt(-1), key);
+        }
+        request("other", "GET", path, null, 404);
+        request("bob", "GET", path + "/airflow-logs", null, 403);
+    }
+
+    @Test
     @EnabledIfEnvironmentVariable(named = "UQP_WORKSPACE_TEST_REDIS_URI", matches = "redis.+")
     void schedulerGetsOnlyPrecheckedTasksAndRunMetadataWithoutUserCredentials() throws Exception
     {

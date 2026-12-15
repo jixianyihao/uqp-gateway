@@ -4,6 +4,8 @@ import type { DatasourceEntry } from '../../api/WorkspaceBackend';
 import { Button, Field, Input, Modal, Select, Switch, Tag, Textarea, toast } from '../../components';
 import { useAppStore } from '../../store/appStore';
 import { ScheduleFields } from '../scheduling/ScheduleFields';
+import { JobDependencyFields, JobDependencyMap } from './JobDependencies';
+import { inspectTaskGraph, linkSequentialTasks, nextTaskKey } from './jobGraph';
 import { editTask, isQueryReference, jobDraft, jobDraftErrors, newTask, saveJobDraft, switchTaskEngine, type JobDraft } from './jobDraft';
 
 interface Props {
@@ -69,13 +71,33 @@ export function JobEditorModal({ job, onClose, onSaved, onError }: Props) {
   const trinoSources = datasources.filter((ds) => ds.engine === 'TRINO');
   const [draft, setDraft] = useState(() => jobDraft(job, defaultDs));
   const [saving, setSaving] = useState(false);
+  const [selected, setSelected] = useState(0);
+  const [pendingKey, setPendingKey] = useState<string | null>(null);
   const { name, description, scheduleCron, timezone, tagsText, maxRetries, timeoutSec, enabled, tasks } = draft;
-  const errors = jobDraftErrors(draft);
-  const canSave = !Object.values(errors).some(Boolean);
+  const graph = inspectTaskGraph(tasks);
+  const errors = jobDraftErrors(draft, graph);
+  const locked = saving || pendingKey !== null || graph.kind === 'invalid';
+  const canSave = !locked && !Object.values(errors).some(Boolean);
 
   const change = (patch: Partial<JobDraft>) => setDraft((prev) => ({ ...prev, ...patch }));
   const changeTask = (index: number, patch: Partial<JobTaskDef>) => {
     change({ tasks: tasks.map((task, i) => i === index ? editTask(task, patch) : task) });
+  };
+  const appendTask = (downstream = false) => {
+    const task = newTask(defaultDs, tasks.length + 1);
+    if (graph.kind === 'graph') {
+      task.taskKey = nextTaskKey(tasks);
+      task.dependsOn = downstream ? [graph.nodes[selected].key] : [];
+      setSelected(tasks.length);
+    }
+    change({ tasks: [...tasks, task] });
+  };
+  const canDelete = (index: number) => !locked && tasks.length > 1
+    && (graph.kind !== 'graph' || graph.nodes[index].children.length === 0);
+  const removeTask = (index: number) => {
+    if (!canDelete(index)) return;
+    setSelected(Math.max(0, index - 1));
+    change({ tasks: tasks.filter((_, i) => i !== index) });
   };
 
   const save = async () => {
@@ -141,24 +163,44 @@ export function JobEditorModal({ job, onClose, onSaved, onError }: Props) {
         </div>
         <Switch checked={enabled} onChange={(next) => change({ enabled: next })} label="启用该作业" />
 
-        <div className="row" style={{ justifyContent: 'space-between', marginTop: 6 }}>
-          <strong>SQL 任务节点列表（顺序执行）</strong>
-          <Button
-            size="small"
-            icon="plus"
-            onClick={() => change({ tasks: [...tasks, newTask(defaultDs, tasks.length + 1)] })}
-          >
-            添加任务节点
+        <div className="row gap-2" style={{ flexWrap: 'wrap', marginTop: 6 }}>
+          <strong style={{ marginRight: 'auto' }}>
+            SQL 任务 · {graph.kind === 'sequence' ? '顺序执行' : '依赖编排'}（{tasks.length}）
+          </strong>
+          {graph.kind === 'sequence' && (
+            <Button size="small" disabled={saving || tasks.length === 0}
+              title="按当前执行顺序连接节点，随后可调整上游"
+              onClick={() => {
+                setSelected(tasks.length - 1);
+                change({ tasks: linkSequentialTasks(tasks) });
+              }}>
+              按依赖编排
+            </Button>
+          )}
+          <Button size="small" icon="plus" disabled={locked} onClick={() => appendTask()}>
+            {graph.kind === 'graph' ? '添加起点' : '添加任务节点'}
           </Button>
+          {graph.kind === 'graph' && (
+            <Button size="small" icon="plus" disabled={locked} onClick={() => appendTask(true)}>添加下游</Button>
+          )}
         </div>
 
+        {graph.kind === 'graph' && (
+          <>
+            <div className="db-field__hint">
+              点击节点编辑任务。只有所选上游全部成功，该任务才会执行。添加下游时会自动连接当前节点。
+            </div>
+            <JobDependencyMap tasks={tasks} graph={graph} selected={selected} disabled={locked} select={setSelected} />
+          </>
+        )}
         {errors.tasks && <div role="alert" className="db-field__error">{errors.tasks}</div>}
-        {tasks.map((task, idx) => (
+        {tasks.map((task, idx) => (graph.kind !== 'graph' || idx === selected) && (
           <div key={idx} className="lh-step-card" style={{ flexDirection: 'column', alignItems: 'stretch' }}>
             <div className="row gap-2" style={{ flexWrap: 'wrap' }}>
               <Tag tone="accent">#{idx + 1}</Tag>
               <div style={{ flex: 1, minWidth: 160 }}>
                 <Input
+                  aria-label={`第 ${idx + 1} 个任务的名称`}
                   value={task.name}
                   placeholder="任务名称"
                   onChange={(e) => changeTask(idx, { name: e.target.value })}
@@ -169,13 +211,18 @@ export function JobEditorModal({ job, onClose, onSaved, onError }: Props) {
                 size="small"
                 variant="ghost"
                 icon="trash"
-                disabled={tasks.length <= 1}
-                onClick={() => change({ tasks: tasks.filter((_, i) => i !== idx) })}
+                aria-label={`删除第 ${idx + 1} 个任务`}
+                disabled={!canDelete(idx)}
+                onClick={() => removeTask(idx)}
               />
             </div>
+            {graph.kind === 'graph' && (
+              <JobDependencyFields tasks={tasks} graph={graph} selected={selected} disabled={saving}
+                pendingKey={pendingKey} setPendingKey={setPendingKey} onChange={(tasks) => change({ tasks })} />
+            )}
             {isQueryReference(task) ? (
               <div className="db-field__hint">
-                引用查询 {task.queryId} 的 SQL 和引擎。此处只能修改节点名称，如需改动 SQL 请编辑原查询。
+                SQL 和引擎来自已保存查询 {task.queryId}。如需改动 SQL 请编辑原查询。
               </div>
             ) : (
               <>

@@ -50,6 +50,30 @@ describe('ETL pre-submission review', () => {
     expect(html).not.toContain('查看引用 SQL');
   });
 
+  it('shows a fan-in draft without implying that array order controls execution', () => {
+    const tasks = [
+      { ...job.tasks[1], taskKey: 'daily', dependsOn: ['activation', 'unlock'] },
+      { ...job.tasks[0], taskKey: 'activation', dependsOn: [] },
+      { ...job.tasks[2], taskKey: 'unlock', dependsOn: [] },
+    ];
+    const html = render({ tasks });
+    expect(html).toContain('按依赖执行的任务');
+    expect(html).not.toContain('按顺序执行');
+    expect(html).toContain('daily');
+    expect(html).toContain('上游全部成功后执行');
+    expect(html).toContain('activation、unlock');
+    expect(html).toContain('起点');
+    expect(html).toContain('查看引用 SQL');
+    expect(render({ canEdit: false, tasks })).toBe('');
+  });
+
+  it('blocks a broken dependency before offering the draft for release', async () => {
+    const tasks = [{ ...job.tasks[0], taskKey: 'daily', dependsOn: ['missing'] }];
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValueOnce(Response.json({ ...job, tasks })));
+    await expect(loadReleaseJob(job.id, job.tenantId)).rejects.toThrow();
+    expect(render({ tasks })).not.toContain('节点 SQL');
+  });
+
   it('does not expose SQL if either release permission is lost', () => {
     expect(render({ canEdit: false })).toBe('');
     expect(render({ canRun: false })).toBe('');

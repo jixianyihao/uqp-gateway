@@ -48,13 +48,14 @@ const data: EtlReview = {
     },
   ],
 };
-const draw = (state: ReturnType<typeof useEtlReview>['state']) =>
-  renderToStaticMarkup(<EtlSubmissionReview item={item} review={{ state, retry: vi.fn(), pending: false }} />);
+const draw = (state: ReturnType<typeof useEtlReview>['state'], approval = item) =>
+  renderToStaticMarkup(<EtlSubmissionReview item={approval} review={{ state, retry: vi.fn(), pending: false }} />);
 describe('ETL 送审核对', () => {
   it('核对编号和 SHA 后展示完整内容及执行边界', () => {
     const html = draw({ status: 'reviewed', data });
     for (const label of [
       '按版本汇总',
+      '任务顺序',
       '只读',
       '15 8 * * *',
       'Asia/Shanghai',
@@ -68,6 +69,39 @@ describe('ETL 送审核对', () => {
       item.reason,
     ])
       expect(html).toContain(label);
+  });
+  it('核对整份依赖图，保留提交位置并在折叠的任务标题中标明上游', () => {
+    const tasks = [
+      { ...data.tasks[0], index: 1, taskKey: 'daily', dependsOn: ['check', 'source'] },
+      { ...data.tasks[0], index: 2, taskKey: 'source', dependsOn: [] },
+      { ...data.tasks[0], index: 3, taskKey: 'check', dependsOn: [] },
+      { ...data.tasks[0], index: 4, taskKey: 'archive', dependsOn: ['daily'] },
+    ];
+    const approval = { ...item, payload: { ...item.payload, taskCount: tasks.length } };
+    const html = draw({ status: 'reviewed', data: { ...data, tasks } }, approval);
+    expect(html).toContain('任务依赖');
+    expect(html).not.toContain('任务顺序');
+    expect(html).toContain('起点');
+    expect(html).toContain('上游全部成功后执行');
+    expect(html).toContain('check、source');
+    const lastSummary = html.slice(html.lastIndexOf('<summary>'), html.lastIndexOf('</summary>'));
+    expect(lastSummary).toContain('archive');
+    expect(lastSummary).toContain('<code>daily</code>');
+  });
+  it.each([
+    { taskKey: 'daily' },
+    { taskKey: 'daily', dependsOn: ['missing'] },
+    { taskKey: 'daily', dependsOn: ['daily'] },
+  ])('拒绝无法核对的依赖图 %o', (patch) => {
+    const html = draw({ status: 'reviewed', data: { ...data, tasks: [{ ...data.tasks[0], ...patch }] } });
+    expect(html).toContain('核对未通过');
+    expect(html).not.toContain('daily');
+  });
+  it('作业版本已经变化时拒绝返回旧的依赖图', () => {
+    const tasks = [{ ...data.tasks[0], taskKey: 'private_rollup', dependsOn: [] }];
+    const html = draw({ status: 'reviewed', data: { ...data, tasks, definitionMatches: false } });
+    expect(html).toContain('核对未通过');
+    expect(html).not.toContain('private_rollup');
   });
   it.each([
     { approvalId: 'else' },

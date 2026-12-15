@@ -821,8 +821,10 @@ class GovernanceAndApprovalsTest
         var job = post("/ws/api/v1/jobs", aliceCookie, Map.of(
                 "name", "终端日报", "scheduleCron", "15 8 * * *", "timezone", "Asia/Shanghai",
                 "maxRetries", 2, "timeoutSec", 180, "tasks", List.of(
-                        Map.of("name", "汇总激活", "queryId", first, "readOnly", true),
-                        Map.of("name", "汇总解锁", "queryId", second, "readOnly", true))));
+                        Map.of("name", "汇总激活", "queryId", first, "readOnly", true,
+                                "taskKey", "activation_rollup", "dependsOn", List.of("unlock_rollup")),
+                        Map.of("name", "汇总解锁", "queryId", second, "readOnly", true,
+                                "taskKey", "unlock_rollup", "dependsOn", List.of()))));
         assertEquals(201, job.statusCode(), job.body());
         String jobId = WorkspaceJson.tryParse(job.body()).path("id").asText();
         JsonNode approval = submitLocalReview(jobId);
@@ -831,7 +833,7 @@ class GovernanceAndApprovalsTest
         String acl = "/ws/api/v1/acl/job/" + jobId;
         tableChecks.clear();
         assertEtlSummariesHideSql(id, "reviewed_");
-        reviewResponse(get(review, otherTenantCookie), 404, "reviewed_", jobId);
+        reviewResponse(get(review, otherTenantCookie), 404, "reviewed_", jobId, "unlock_rollup");
         // A tenant administrator can read the approval but has no automatic job access.
         reviewResponse(get(review, leadCookie), 404, "reviewed_", jobId);
         assertEquals(200, put(acl, aliceCookie, Map.of("entries", List.of(
@@ -839,7 +841,7 @@ class GovernanceAndApprovalsTest
                 Map.of("granteeId", "lead", "permission", "VIEWER")))).statusCode());
         assertTrue(WorkspaceJson.tryParse(get("/ws/api/v1/jobs/" + jobId, runner).body()).path("canEdit").asBoolean());
         assertEquals("APPROVAL_FORBIDDEN", reviewResponse(get(review, runner), 403, "reviewed_", jobId).path("code").asText());
-        assertEquals("JOB_FORBIDDEN", reviewResponse(get(review, leadCookie), 403, "reviewed_", jobId).path("code").asText());
+        assertEquals("JOB_FORBIDDEN", reviewResponse(get(review, leadCookie), 403, "reviewed_", jobId, "unlock_rollup").path("code").asText());
 
         // EDIT without RUN is sufficient for inspection. No personal table preflight is performed here.
         assertEquals(200, put(acl, aliceCookie, Map.of("entries", List.of(
@@ -858,6 +860,11 @@ class GovernanceAndApprovalsTest
         assertTrue(matched.path("definitionMatches").asBoolean());
         assertEquals(2, matched.path("tasks").size());
         assertEquals("MATCHED", matched.at("/tasks/0/status").asText());
+        assertEquals("activation_rollup", matched.at("/tasks/0/taskKey").asText());
+        assertEquals("unlock_rollup", matched.at("/tasks/0/dependsOn/0").asText());
+        assertEquals("unlock_rollup", matched.at("/tasks/1/taskKey").asText());
+        assertTrue(matched.at("/tasks/1/dependsOn").isArray());
+        assertTrue(matched.at("/tasks/1/dependsOn").isEmpty());
         assertEquals(firstSql, matched.at("/tasks/0/sql").asText());
         assertEquals(secondSql, matched.at("/tasks/1/sql").asText());
         assertEquals(second, matched.at("/tasks/1/queryId").asText());
@@ -870,7 +877,8 @@ class GovernanceAndApprovalsTest
         String query = "/ws/api/v1/queries/" + second;
         String replacement = "SELECT SUM(successes) AS new_metric FROM datalake.terminal_ops.fold_fingerprint";
         assertEquals(200, put(query, runner, Map.of("sql", replacement)).statusCode());
-        var changed = reviewResponse(get(review, aliceCookie), 200, "reviewed_attempts", "new_metric");
+        var changed = reviewResponse(get(review, aliceCookie), 200, "reviewed_attempts", "new_metric",
+                "activation_rollup", "unlock_rollup", "taskKey", "dependsOn");
         assertFalse(changed.path("definitionMatches").asBoolean(true));
         assertEquals(firstSql, changed.at("/tasks/0/sql").asText());
         assertEquals("CHANGED", changed.at("/tasks/1/status").asText());
@@ -910,6 +918,8 @@ class GovernanceAndApprovalsTest
         assertEquals(approval.path("payloadSha256"), original.path("payloadSha256"));
         assertTrue(original.path("definitionMatches").asBoolean());
         assertEquals("MATCHED", original.at("/tasks/0/status").asText());
+        assertFalse(original.at("/tasks/0").has("taskKey"));
+        assertFalse(original.at("/tasks/0").has("dependsOn"));
         assertEquals(sql, original.at("/tasks/0/sql").asText());
         assertEquals("TRINO", original.at("/tasks/0/engine").asText());
         assertFalse(original.at("/tasks/0/readOnly").asBoolean(true));

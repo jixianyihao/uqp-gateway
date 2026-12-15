@@ -75,6 +75,7 @@ public final class JobTaskPreflight
         if (tasksNode == null || !tasksNode.isArray() || tasksNode.isEmpty()) {
             throw WorkspaceApiException.badRequest("EMPTY_JOB_TASKS", "该作业尚未配置任何 SQL 任务节点");
         }
+        JobGraph.parse(tasksNode);
         List<Map<String, Object>> resolved = new ArrayList<>();
         int idx = 0;
         for (JsonNode t : tasksNode) {
@@ -120,6 +121,11 @@ public final class JobTaskPreflight
         rt.put("catalog", catalog);
         rt.put("schema", schema);
         rt.put("readOnly", readOnly);
+        // Keep the original node order and legacy release hashes intact.
+        if (t.has("taskKey")) {
+            rt.put("taskKey", t.get("taskKey").textValue());
+            rt.put("dependsOn", t.path("dependsOn").valueStream().map(JsonNode::textValue).toList());
+        }
         return rt;
     }
 
