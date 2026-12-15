@@ -39,6 +39,12 @@ describe('手动作业业务日期', () => {
     expect(runDateSettings({ ...job, runBusinessDateOffsetDays: -4 })).toEqual({ timezone: job.timezone, offset: -1 });
   });
 
+  it('排队中或未取得终态时不提供手动重跑', () => {
+    for (const status of ['QUEUED', 'RUNNING'] as const) {
+      expect(renderToStaticMarkup(<ManualJobRun job={job} run={{ ...run, status }} onRun={vi.fn()}>重跑</ManualJobRun>)).toBe('');
+    }
+  });
+
   it('只接受完整的 1900 至 9999 年公历日期', () => {
     for (const value of ['1900-01-01', '2000-02-29', '9999-12-31']) expect(validBusinessDate(value)).toBe(true);
     for (const value of ['', '1899-12-31', '1900-02-29', '2026-2-08', '2026-04-31', '2024-01-01Z', '10000-01-01']) {

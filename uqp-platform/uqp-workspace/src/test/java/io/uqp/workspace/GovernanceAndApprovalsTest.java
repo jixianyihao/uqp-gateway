@@ -48,11 +48,13 @@ import java.time.Clock;
 import java.time.LocalDate;
 import java.time.ZoneId;
 import java.util.HexFormat;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.Executors;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -1179,13 +1181,24 @@ class GovernanceAndApprovalsTest
         assertEquals(upstream.submissions.getFirst(), upstream.submissions.getLast());
     }
 
-    @Test
-    void publishedGitDateAndTimezoneSurviveRemovingDatesFromTheNextDraft() throws Exception
+    private record PublishedDateJob(String id, String approvalId, String digest)
     {
-        var upstream = new GitReleaseUpstream();
+        String path() { return "/ws/api/v1/jobs/" + id; }
+
+        Map<String, Object> confirm(Map<String, Object> range, String... ready)
+        {
+            var request = new LinkedHashMap<>(range);
+            request.put("approvalId", approvalId);
+            request.put("payloadSha256", digest);
+            request.put("requestKey", UUID.randomUUID().toString());
+            request.put("previewReadyDates", List.of(ready));
+            return request;
+        }
+    }
+
+    private PublishedDateJob publishDateJob(GitReleaseUpstream upstream, ZoneId publishedZone) throws Exception
+    {
         enableGitReleases(upstream);
-        // These two zones are a full day apart, regardless of the test host's local time.
-        var publishedZone = ZoneId.of("Pacific/Kiritimati");
         String sql = "SELECT COUNT(*) FROM datalake.terminal_ops.fold_fingerprint WHERE dt = DATE '${business_date}'";
         var created = post("/ws/api/v1/jobs", aliceCookie, Map.of(
                 "name", "指纹日批次", "timezone", publishedZone.getId(), "scheduleCron", "0 6 * * *",
@@ -1196,13 +1209,24 @@ class GovernanceAndApprovalsTest
         assertFalse(draft.has("runBusinessDateOffsetDays"));
         assertFalse(draft.has("runTimezone"));
         String id = draft.path("id").asText();
-        String job = "/ws/api/v1/jobs/" + id;
         JsonNode approval = submitGitRelease(id, "sales", 201);
         String digest = approval.path("payloadSha256").asText();
         mockUpstream.createContext("/api/v2/dags/", ex -> upstream.airflow(ex, approval.at("/result/dagId").asText(), digest));
         upstream.approver = "lead";
         upstream.loaded = true;
         assertGitPhase("/ws/api/v1/approvals/" + approval.path("id").asText(), "PUBLISHED");
+        return new PublishedDateJob(id, approval.path("id").asText(), digest);
+    }
+
+    @Test
+    void publishedGitDateAndTimezoneSurviveRemovingDatesFromTheNextDraft() throws Exception
+    {
+        var upstream = new GitReleaseUpstream();
+        // These two zones are a full day apart, regardless of the test host's local time.
+        var publishedZone = ZoneId.of("Pacific/Kiritimati");
+        var release = publishDateJob(upstream, publishedZone);
+        String job = release.path();
+        String digest = release.digest();
 
         var edited = put(job, aliceCookie, Map.of("timezone", "Pacific/Honolulu",
                 "tasks", List.of(Map.of("name", "下一版", "sql", "SELECT 1"))));
@@ -1234,6 +1258,203 @@ class GovernanceAndApprovalsTest
         }
         assertTrue(airflowConfs.isEmpty());
         assertTrue(tableChecks.isEmpty());
+    }
+
+    @Test
+    void backfillRequiresRunAccessAndConfirmsThePreviewIdempotently() throws Exception
+    {
+        var upstream = new GitReleaseUpstream();
+        var release = publishDateJob(upstream, ZoneId.of("Asia/Shanghai"));
+        String path = release.path() + "/backfills";
+        String preview = path + "/preview";
+        tableChecks.clear();
+        denyTableAccess = true;
+        Map<String, Object> range = Map.of("from", "2024-02-28", "to", "2024-02-29", "failedOnly", false);
+        var confirm = release.confirm(range, "2024-02-28", "2024-02-29");
+        var grant = put("/ws/api/v1/acl/job/" + release.id(), aliceCookie,
+                Map.of("entries", List.of(Map.of("granteeId", "runner", "permission", "VIEWER"))));
+        assertEquals(200, grant.statusCode(), grant.body());
+        String reader = loginCookie("runner");
+        assertEquals(403, post(preview, reader, range).statusCode());
+        assertEquals(403, post(path, reader, confirm).statusCode());
+        assertEquals(404, get(path, otherTenantCookie).statusCode());
+        assertEquals(404, post(preview, otherTenantCookie, range).statusCode());
+        assertEquals(404, post(path, otherTenantCookie, confirm).statusCode());
+        for (Map<String, Object> invalid : List.<Map<String, Object>>of(
+                Map.of("from", "2024-01-01", "to", "2024-02-01", "failedOnly", false),
+                Map.of("from", "2024-03-01", "to", "2024-02-29", "failedOnly", true),
+                Map.of("from", "2024-02-28", "to", "2024-02-30", "failedOnly", false),
+                Map.of("from", "2024-02-28", "to", "2024-02-29", "failedOnly", "true"),
+                Map.of("from", "2024-02-28", "to", "2024-02-29", "failedOnly", false, "sql", "SELECT 1"))) {
+            assertEquals(400, post(preview, aliceCookie, invalid).statusCode(), invalid::toString);
+        }
+        var full = backfillResponse(post(preview, aliceCookie, Map.of(
+                "from", "2024-01-01", "to", "2024-01-31", "failedOnly", false)));
+        assertEquals(31, full.path("days").size());
+        var proposal = backfillResponse(post(preview, aliceCookie, range));
+        assertEquals(release.id(), proposal.path("jobId").asText());
+        assertEquals(release.approvalId(), proposal.path("approvalId").asText());
+        assertEquals(release.digest(), proposal.path("payloadSha256").asText());
+        assertEquals("Asia/Shanghai", proposal.path("timezone").asText());
+        assertEquals(1, proposal.path("parallelism").asInt());
+        assertFalse(proposal.hasNonNull("batchId"));
+        assertBackfillDays(proposal, "READY", "READY");
+        var stale = release.confirm(range, "2024-02-28", "2024-02-29");
+        stale.put("payloadSha256", "0".repeat(64));
+        var conflict = post(path, aliceCookie, stale);
+        assertEquals(409, conflict.statusCode(), conflict.body());
+        assertEquals("BACKFILL_RELEASE_CHANGED", WorkspaceJson.tryParse(conflict.body()).path("code").asText());
+        var invalidKey = release.confirm(range, "2024-02-28", "2024-02-29");
+        invalidKey.put("requestKey", "bad-request-key");
+        assertEquals(400, post(path, aliceCookie, invalidKey).statusCode());
+        var missingDays = release.confirm(range);
+        missingDays.remove("previewReadyDates");
+        assertEquals(400, post(path, aliceCookie, missingDays).statusCode());
+        assertEquals(400, post(path, aliceCookie, release.confirm(range, "2024-02-29", "2024-02-28")).statusCode());
+        // A second client saw no ready days. Confirmation must not silently add newly eligible days.
+        var outdated = post(path, aliceCookie, release.confirm(range));
+        assertEquals(409, outdated.statusCode(), outdated.body());
+        assertEquals("BACKFILL_PREVIEW_CHANGED", WorkspaceJson.tryParse(outdated.body()).path("code").asText());
+        assertTrue(backfillResponse(get(path, reader)).path("batches").isEmpty());
+        assertTrue(WorkspaceJson.tryParse(get(release.path() + "/runs", aliceCookie).body()).path("runs").isEmpty());
+
+        // A duplicated confirmation through two HTTP requests must allocate the same run IDs.
+        JsonNode queued;
+        try (var pool = Executors.newVirtualThreadPerTaskExecutor()) {
+            var first = pool.submit(() -> post(path, aliceCookie, confirm));
+            var second = pool.submit(() -> post(path, aliceCookie, confirm));
+            queued = backfillResponse(first.get());
+            var replay = backfillResponse(second.get());
+            assertFalse(queued.path("batchId").asText().isBlank());
+            assertEquals(queued.get("batchId"), replay.get("batchId"));
+            assertEquals(queued.get("days"), replay.get("days"));
+        }
+        assertBackfillDays(queued, "QUEUED", "QUEUED");
+        for (JsonNode day : queued.path("days")) assertFalse(day.path("runId").asText().isBlank());
+        var manual = post(release.path() + "/run", aliceCookie, Map.of("businessDate", "2024-02-29"));
+        assertEquals(409, manual.statusCode(), manual.body());
+        assertEquals("JOB_DATE_IN_PROGRESS", WorkspaceJson.tryParse(manual.body()).path("code").asText());
+        assertEquals(400, post(release.path() + "/run", aliceCookie, Map.of("triggerType", "BACKFILL")).statusCode());
+        // Conversely, a request based on the original two ready days has also become stale.
+        var raced = post(path, aliceCookie, release.confirm(range, "2024-02-28", "2024-02-29"));
+        assertEquals(409, raced.statusCode(), raced.body());
+        assertEquals("BACKFILL_PREVIEW_CHANGED", WorkspaceJson.tryParse(raced.body()).path("code").asText());
+        var overlap = backfillResponse(post(path, aliceCookie, release.confirm(range)));
+        assertBackfillDays(overlap, "IN_PROGRESS", "IN_PROGRESS");
+        assertFalse(overlap.hasNonNull("batchId"));
+        var changed = new LinkedHashMap<>(confirm);
+        changed.put("failedOnly", true);
+        var duplicate = post(path, aliceCookie, changed);
+        assertEquals(409, duplicate.statusCode(), duplicate.body());
+        assertEquals("BACKFILL_REQUEST_CONFLICT", WorkspaceJson.tryParse(duplicate.body()).path("code").asText());
+        var batches = backfillResponse(get(path, reader)).path("batches");
+        assertEquals(1, batches.size());
+        assertEquals(queued.get("batchId"), batches.get(0).get("batchId"));
+        assertBackfillDays(batches.get(0), "QUEUED", "QUEUED");
+        assertEquals(2, WorkspaceJson.tryParse(get(release.path() + "/runs", aliceCookie).body()).path("runs").size());
+        assertTrue(upstream.triggers.isEmpty());
+        assertTrue(tableChecks.isEmpty());
+    }
+
+    @Test
+    void backfillReconcilesAnUncertainPostBeforeStartingTheNextDayAndRetriesOnlyFailures() throws Exception
+    {
+        var upstream = new GitReleaseUpstream();
+        var release = publishDateJob(upstream, ZoneId.of("Asia/Shanghai"));
+        String path = release.path() + "/backfills";
+        tableChecks.clear();
+        denyTableAccess = true;
+        Map<String, Object> range = Map.of("from", "2024-02-28", "to", "2024-02-29", "failedOnly", false);
+        var confirm = release.confirm(range, "2024-02-28", "2024-02-29");
+        var queued = backfillResponse(post(path, aliceCookie, confirm));
+        String firstId = queued.at("/days/0/runId").asText();
+        String secondId = queued.at("/days/1/runId").asText();
+        upstream.loseResponse = true;
+        upstream.pending = true;
+        gitReleases.refresh();
+        assertEquals(1, upstream.triggers.size());
+        assertEquals("uqp_" + firstId, upstream.triggers.getFirst().path("dag_run_id").asText());
+        assertEquals("2024-02-28", upstream.triggers.getFirst().at("/conf/businessDate").asText());
+        upstream.loseResponse = false;
+        jdbi.useHandle(h -> h.execute("UPDATE ws_job_run SET started_at=NOW()-INTERVAL '1 minute' WHERE id=?", firstId));
+        gitReleases.refresh();
+        assertTrue(upstream.polled);
+        assertEquals(1, upstream.triggers.size(), "The original run still owns this job's only slot");
+        assertBackfillDays(backfillResponse(get(path, aliceCookie)).at("/batches/0"), "RUNNING", "QUEUED");
+
+        upstream.pending = false;
+        upstream.failedDate = "2024-02-29";
+        gitReleases.refresh();
+        assertEquals(2, upstream.triggers.size());
+        assertEquals("uqp_" + secondId, upstream.triggers.getLast().path("dag_run_id").asText());
+        assertEquals("2024-02-29", upstream.triggers.getLast().at("/conf/businessDate").asText());
+        var replay = backfillResponse(post(path, aliceCookie, confirm));
+        assertEquals(queued.get("batchId"), replay.get("batchId"));
+        assertBackfillDays(replay, "SUCCEEDED", "FAILED");
+        var retry = new LinkedHashMap<>(range);
+        retry.put("failedOnly", true);
+        assertBackfillDays(backfillResponse(post(path + "/preview", aliceCookie, retry)), "NOT_FAILED", "READY");
+        var repair = backfillResponse(post(path, aliceCookie, release.confirm(retry, "2024-02-29")));
+        assertBackfillDays(repair, "NOT_FAILED", "QUEUED");
+        assertFalse(repair.at("/days/0").hasNonNull("runId"));
+        String retryId = repair.at("/days/1/runId").asText();
+        assertFalse(retryId.isBlank() || retryId.equals(secondId));
+        upstream.failedDate = null;
+        gitReleases.refresh();
+        assertEquals(3, upstream.triggers.size());
+        assertEquals("uqp_" + retryId, upstream.triggers.getLast().path("dag_run_id").asText());
+        assertEquals("2024-02-29", upstream.triggers.getLast().at("/conf/businessDate").asText());
+        var batches = backfillResponse(get(path, aliceCookie)).path("batches");
+        assertEquals(2, batches.size());
+        assertBackfillDays(batches.get(0), "NOT_FAILED", "SUCCEEDED");
+        assertBackfillDays(batches.get(1), "SUCCEEDED", "FAILED");
+        assertBackfillDays(backfillResponse(post(path + "/preview", aliceCookie, retry)), "NOT_FAILED", "NOT_FAILED");
+        for (var trigger : upstream.triggers) {
+            assertEquals(release.approvalId(), trigger.at("/conf/approvalId").asText());
+            assertEquals(release.digest(), trigger.at("/conf/payloadSha256").asText());
+            assertFalse(trigger.path("conf").has("tasks"));
+            assertFalse(trigger.toString().contains(TOKEN_PREFIX));
+        }
+        assertTrue(airflowConfs.isEmpty());
+        assertTrue(tableChecks.isEmpty());
+    }
+
+    @Test
+    void queuedBackfillNeverDispatchesAfterItsReleaseBindingWasRemoved() throws Exception
+    {
+        var upstream = new GitReleaseUpstream();
+        var release = publishDateJob(upstream, ZoneId.of("Asia/Shanghai"));
+        String path = release.path() + "/backfills";
+        var confirm = release.confirm(Map.of("from", "2024-02-29", "to", "2024-02-29", "failedOnly", false), "2024-02-29");
+        var queued = backfillResponse(post(path, aliceCookie, confirm));
+        assertEquals(1, queued.path("days").size());
+        String runId = queued.at("/days/0/runId").asText();
+        jdbi.useHandle(h -> h.execute("UPDATE ws_job SET approved_approval_id=NULL,approved_payload_sha256=NULL WHERE id=?", release.id()));
+        gitReleases.refresh();
+        var run = WorkspaceJson.tryParse(get("/ws/api/v1/runs/" + runId, aliceCookie).body());
+        assertEquals("FAILED", run.path("status").asText(), run::toString);
+        assertEquals("release_changed", run.at("/taskResults/0/airflowState").asText());
+        assertTrue(upstream.triggers.isEmpty());
+    }
+
+    private static JsonNode backfillResponse(HttpResponse<String> response)
+    {
+        assertEquals(200, response.statusCode(), response.body());
+        var result = WorkspaceJson.tryParse(response.body());
+        for (String key : List.of("requestKey", "sql", "tasks", "bearerToken", "sessionCookie")) {
+            assertTrue(result.findValues(key).isEmpty(), key);
+        }
+        assertFalse(response.body().contains("fold_fingerprint"));
+        return result;
+    }
+
+    private static void assertBackfillDays(JsonNode batch, String first, String second)
+    {
+        assertEquals(2, batch.path("days").size(), batch::toString);
+        assertEquals("2024-02-28", batch.at("/days/0/businessDate").asText());
+        assertEquals("2024-02-29", batch.at("/days/1/businessDate").asText());
+        assertEquals(first, batch.at("/days/0/status").asText());
+        assertEquals(second, batch.at("/days/1/status").asText());
     }
 
     @Test
@@ -1369,6 +1590,8 @@ class GovernanceAndApprovalsTest
         private final List<JsonNode> triggers = new CopyOnWriteArrayList<>();
         private volatile boolean failCommit;
         private volatile boolean loseResponse;
+        private volatile boolean pending;
+        private volatile String failedDate;
         private volatile String approver;
         private volatile boolean loaded;
         private volatile int dagReads;
@@ -1434,9 +1657,13 @@ class GovernanceAndApprovalsTest
                 reply(ex, 404, "{}");
                 return;
             }
+            String state = !polled || pending ? "queued" : "success";
+            if (failedDate != null && failedDate.equals(triggers.getLast().at("/conf/businessDate").asText())) {
+                state = "failed";
+            }
             reply(ex, 200, WorkspaceJson.write(Map.of(
                     "dag_id", dagId, "dag_run_id", triggers.getLast().path("dag_run_id").asText(),
-                    "bundle_version", MERGE, "state", polled ? "success" : "queued")));
+                    "bundle_version", MERGE, "state", state)));
         }
     }
 

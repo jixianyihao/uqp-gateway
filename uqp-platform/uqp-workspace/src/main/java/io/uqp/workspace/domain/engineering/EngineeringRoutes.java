@@ -46,6 +46,12 @@ public final class EngineeringRoutes
         app.delete("/ws/api/v1/jobs/{id}", this::deleteJob);
         app.post("/ws/api/v1/jobs/{id}/run", this::runJob);
         app.get("/ws/api/v1/jobs/{id}/runs", this::listJobRuns);
+        app.post("/ws/api/v1/jobs/{id}/backfills/preview", ctx ->
+                ctx.json(service.backfill(requireUser(auth, ctx), clientIp(ctx), ctx.pathParam("id"), parseBody(ctx), true)));
+        app.post("/ws/api/v1/jobs/{id}/backfills", ctx ->
+                ctx.json(service.backfill(requireUser(auth, ctx), clientIp(ctx), ctx.pathParam("id"), parseBody(ctx), false)));
+        app.get("/ws/api/v1/jobs/{id}/backfills", ctx ->
+                ctx.json(Map.of("batches", store.backfills().list(requireUser(auth, ctx), ctx.pathParam("id")))));
         app.get("/ws/api/v1/runs", this::listAllRuns);
         app.get("/ws/api/v1/runs/{runId}", this::getRun);
         app.get("/ws/api/v1/runs/{runId}/airflow-logs", this::getRunAirflowLogs);

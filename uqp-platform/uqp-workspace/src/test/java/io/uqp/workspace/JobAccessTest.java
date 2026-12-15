@@ -368,6 +368,24 @@ class JobAccessTest
     }
 
     @Test
+    void deletingChecksOwnershipBeforeBlockingActiveRunsAndKeepsTheirGrants() throws Exception
+    {
+        request("alice", "PUT", acl, SHARED, 200);
+        for (String state : List.of("QUEUED", "RUNNING")) {
+            db.useHandle(h -> h.execute("UPDATE ws_job_run SET trigger_type=?,status=? WHERE id='run-visible'",
+                    state.equals("QUEUED") ? "BACKFILL" : "MANUAL", state));
+            request("other", "DELETE", job, null, 404);
+            request("writer", "DELETE", job, null, 403);
+            assertEquals("JOB_RUN_IN_PROGRESS", request("delegate", "DELETE", job, null, 409).path("code").asText());
+            assertEquals(state, get("bob", RUN).path("status").asText());
+            assertEquals(5, get("alice", acl).path("entries").size());
+        }
+        db.useHandle(h -> h.execute("UPDATE ws_job_run SET status='CANCELLED' WHERE id='run-visible'"));
+        request("delegate", "DELETE", job, null, 204);
+        request("alice", "GET", RUN, null, 404);
+    }
+
+    @Test
     void genericJobUpdatesHonorOptionalVersionAndRejectOversizedCron() throws Exception
     {
         String oversized = WorkspaceJson.write(Map.of("name", "过长", "scheduleCron", "1".repeat(65)));

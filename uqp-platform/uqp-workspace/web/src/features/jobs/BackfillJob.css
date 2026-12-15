@@ -1,0 +1,57 @@
+.backfill-inputs, .backfill-title {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+}
+.backfill-title {
+  justify-content: space-between;
+}
+.backfill-inputs {
+  align-items: flex-end;
+}
+.backfill-inputs > .db-field {
+  flex: 1 1 155px;
+}
+.backfill-inputs .db-switch-row {
+  align-self: end;
+  min-height: var(--db-input-height);
+}
+.backfill-summary {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 10px;
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+.backfill-summary summary {
+  color: var(--db-accent-text);
+  cursor: pointer;
+}
+.backfill-summary code, .backfill-failures {
+  user-select: text;
+}
+.backfill-days {
+  overflow: auto;
+  max-height: 224px;
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(205px, 100%), 1fr));
+  gap: 6px;
+}
+.backfill-days > div {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 4px;
+  padding: 8px;
+  font-size: 12px;
+  background: var(--db-surface-subtle);
+  border-radius: var(--db-radius-sm);
+}
+.backfill-days code {
+  grid-column: 1 / -1;
+  color: var(--db-text-subtle);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}

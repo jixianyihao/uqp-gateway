@@ -33,6 +33,7 @@ public final class GitReleaseService implements AutoCloseable
     private final EngineeringStore jobs;
     private final WorkspaceStore audit;
     private final GitReleaseLedger ledger;
+    private final GitBackfillDispatcher backfills;
     private final Map<String, GitTarget> targets;
     private final GitReviewAdapter git;
     private final Airflow3Client airflow;
@@ -47,6 +48,7 @@ public final class GitReleaseService implements AutoCloseable
         this.jobs = jobs;
         this.audit = audit;
         this.ledger = new GitReleaseLedger(db);
+        this.backfills = new GitBackfillDispatcher(db, jobs);
         JsonNode config = WorkspaceJson.tryParse(jsonConfig);
         if (config == null || !config.isObject()) throw new IllegalArgumentException("Invalid Git release configuration");
         targets = GitTarget.parse(config);
@@ -146,7 +148,7 @@ public final class GitReleaseService implements AutoCloseable
         }
     }
 
-    /** One pass for the periodic worker. Never resubmit a branch or a DAG run from this method. */
+    /** Reconcile existing runs before claiming new dates. Never resubmit an ambiguous run. */
     public synchronized void refresh()
     {
         if (git == null) return;
@@ -160,6 +162,7 @@ public final class GitReleaseService implements AutoCloseable
                 }
             }
             ledger.refreshRuns(airflow, jobs);
+            backfills.dispatch(this);
         }
         catch (RuntimeException error) {
             log.warn("Git release refresh interrupted ({})", error.getClass().getSimpleName());

@@ -182,6 +182,25 @@ public final class EngineeringService
         }
     }
 
+    public Map<String, Object> backfill(AuthenticatedUser user, String clientIp, String jobId, JsonNode request, boolean preview)
+    {
+        Map<String, Object> job = store.prepareRun(user, jobId, true);
+        // A backfill is always a dispatch of the published version. No path into personal preflight.
+        if (!jobRunPolicy.gitEnabled() || job.get("approvedApprovalId") == null) throw EtlRelease.approvalRequired();
+        if (!approvalService.gitReleases().connected()) {
+            throw new WorkspaceApiException(503, "GIT_REVIEW_NOT_CONFIGURED", "尚未接入企业 Git，无法提交区间补数");
+        }
+        EtlRelease release = jobRunPolicy.authorize(user, clientIp, job).dispatch();
+        if (release == null || !release.gitManaged()) throw EtlRelease.approvalRequired();
+        var result = store.backfills().submit(user, job, release, request, preview);
+        if (!preview && result.get("batchId") != null) {
+            workspaceStore.audit(user.tenant(), user.account(), "JOB_BACKFILL", "job", jobId, clientIp,
+                    Map.of("batchId", result.get("batchId"), "approvalId", release.approvalId(),
+                            "from", result.get("from"), "to", result.get("to"), "failedOnly", result.get("failedOnly")));
+        }
+        return result;
+    }
+
     public Map<String, Object> runJob(AuthenticatedUser user, String clientIp, String jobId, String triggerType)
     {
         return runJob(user, clientIp, jobId, triggerType, null);
@@ -196,6 +215,9 @@ public final class EngineeringService
             String sessionCookie, LocalDate requestedDate)
     {
         String normalizedTrigger = nonBlank(triggerType, "MANUAL");
+        if ("BACKFILL".equalsIgnoreCase(normalizedTrigger.strip())) {
+            throw WorkspaceApiException.badRequest("INVALID_TRIGGER", "补数须通过区间补数入口确认并排队");
+        }
         boolean airflowEnabled = airflow != null && airflow.isEnabled();
         if ((jobRunPolicy.gitEnabled() || airflowEnabled) && "SYNC_LOCAL".equalsIgnoreCase(normalizedTrigger)) {
             throw WorkspaceApiException.badRequest("INVALID_TRIGGER", "已启用 Airflow，作业不能指定本地直连执行");
@@ -225,7 +247,7 @@ public final class EngineeringService
         boolean allOk = true;
         String firstErr = null;
         String runId = store.insertJobRunStart(user, jobId, job, normalizedTrigger, dispatch,
-                gitRun ? release.approvalId() : null);
+                gitRun ? release.approvalId() : null, businessDate);
         boolean useAirflow = airflowEnabled || gitRun;
         boolean stillRunning = false;
         if (gitRun) {

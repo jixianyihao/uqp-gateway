@@ -29,6 +29,7 @@ import { JobAclModal } from './JobAclModal';
 import { JobEditorModal } from './JobEditorModal';
 import { JobProjectMembersModal } from './JobProjectMembersModal';
 import { ManualJobRun } from './ManualJobRun';
+import { BackfillJob } from './BackfillJob';
 import { loadReleaseJob, ReleaseJobSummary } from './ReleaseJobSummary';
 import { jobAccessLost } from './jobAccess';
 import {
@@ -447,6 +448,16 @@ export const JobsPage: React.FC = () => {
                         disabled={runningId !== null}
                         onRun={(date) => void triggerRun(j, date)}
                       />
+                      {j.tenantId === tenantId && (
+                        <BackfillJob
+                          key={JSON.stringify([userAccount, tenantId, j.id, j.approvedApprovalId, j.approvedPayloadSha256, j.canRun])}
+                          job={j}
+                          onDenied={() => {
+                            toast.error('补数权限已变化，已刷新作业列表');
+                            refreshAccess();
+                          }}
+                        />
+                      )}
                       {j.canEdit && j.canRun && (
                         <Button size="small" variant="ghost" icon="shield" onClick={() => void openReleaseModal(j)}>
                           发布审批

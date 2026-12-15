@@ -1,6 +1,10 @@
 package io.uqp.workspace.domain.engineering;
 
+import io.uqp.workspace.ConsoleInternalClient.IdentitySnapshot;
+import io.uqp.workspace.WorkspaceApiException;
 import io.uqp.workspace.WorkspaceJson;
+import io.uqp.workspace.auth.WorkspaceAuth.AuthenticatedUser;
+import io.uqp.workspace.support.RetentionCleaner;
 import org.flywaydb.core.Flyway;
 import org.jdbi.v3.core.Handle;
 import org.jdbi.v3.core.Jdbi;
@@ -10,6 +14,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
 import org.postgresql.ds.PGSimpleDataSource;
 
+import java.time.LocalDate;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
@@ -48,6 +53,85 @@ class JobRunStateTest
     {
         if (db != null) {
             db.useHandle(h -> h.execute("DROP SCHEMA IF EXISTS " + schema + " CASCADE"));
+        }
+    }
+
+    @Test
+    void retentionKeepsOldReservationsAndRunningJobsUntilTheyFinish()
+    {
+        db.useHandle(h -> h.execute("""
+                INSERT INTO ws_job_run (id,job_id,job_name,tenant,triggered_by,trigger_type,status,started_at)
+                SELECT id,'job','日报','sales','alice',trigger_type,status,now() - age * INTERVAL '1 day'
+                FROM (VALUES
+                    ('queued','BACKFILL','QUEUED',90), ('running','BACKFILL','RUNNING',90),
+                    ('manual','MANUAL','RUNNING',90), ('cancelled','BACKFILL','CANCELLED',90),
+                    ('failed','BACKFILL','FAILED',90), ('done','MANUAL','SUCCEEDED',90), ('recent','MANUAL','SUCCEEDED',1)
+                ) AS fixture(id,trigger_type,status,age)
+                """));
+        try (var cleaner = new RetentionCleaner(db, 30, 30)) {
+            assertEquals(3, cleaner.runOnce().get("ws_job_run"));
+            assertEquals(List.of("manual", "queued", "recent", "running"),
+                    db.withHandle(h -> h.createQuery("SELECT id FROM ws_job_run ORDER BY id").mapTo(String.class).list()));
+            db.useHandle(h -> h.execute("UPDATE ws_job_run SET status='CANCELLED' WHERE id='queued'"));
+            assertEquals(1, cleaner.runOnce().get("ws_job_run"));
+        }
+    }
+
+    @Test
+    void manualStartWaitsForCommittedBackfillAndReservesOnlyItsOwnDate() throws Exception
+    {
+        var owner = new AuthenticatedUser(null, new IdentitySnapshot("alice", List.of(), "sales", "sales", "",
+                1, 1, "", false, "", false, List.of(), List.of(), null, 60, ""));
+        LocalDate day = LocalDate.of(2026, 12, 12);
+        store.updateJob(owner, "job", WorkspaceJson.tryParse("""
+                {"tasks":[{"name":"汇总","sql":"SELECT DATE '${business_date}'","businessDateOffsetDays":-1}]}
+                """));
+        var prepared = store.prepareRun(owner, "job", false);
+        try (var h = db.open()) {
+            h.begin();
+            h.createQuery("SELECT id FROM ws_job WHERE id='job' FOR UPDATE").mapTo(String.class).one();
+            h.execute("""
+                    INSERT INTO ws_job_run (id,job_id,job_name,tenant,triggered_by,trigger_type,status,task_results_json)
+                    VALUES ('reserved','job','日报','sales','alice','BACKFILL','QUEUED','[{"businessDate":"2026-12-12"}]')
+                    """);
+            var pending = CompletableFuture.supplyAsync(() -> assertThrows(WorkspaceApiException.class,
+                    () -> store.insertJobRunStart(owner, "job", prepared, "MANUAL", false, null, day)));
+            awaitJobLock(h, pending);
+            h.commit();
+            var conflict = pending.get(5, TimeUnit.SECONDS);
+            assertEquals(409, conflict.status());
+            assertEquals("JOB_DATE_IN_PROGRESS", conflict.code());
+        }
+        assertEquals(1, db.withHandle(h -> h.createQuery("SELECT count(*) FROM ws_job_run").mapTo(int.class).one()).intValue());
+        String runId = store.insertJobRunStart(owner, "job", prepared, "MANUAL", false, null, day.plusDays(1));
+        var summary = WorkspaceJson.MAPPER.valueToTree(store.getJobRun(owner, runId));
+        assertEquals("2026-12-13", summary.at("/taskResults/0/businessDate").asText());
+        assertEquals("RUNNING", summary.at("/taskResults/0/status").asText());
+        assertEquals("JOB_DATE_IN_PROGRESS", assertThrows(WorkspaceApiException.class,
+                () -> store.insertJobRunStart(owner, "job", prepared, "RERUN", false, null, day.plusDays(1))).code());
+        db.useHandle(h -> h.execute("UPDATE ws_job_run SET status='CANCELLED' WHERE id='reserved'"));
+        assertNotNull(store.insertJobRunStart(owner, "job", prepared, "RERUN", false, null, day));
+    }
+
+    @Test
+    void rejectedDispatchRetainsItsDateAndFailsOnlyTheMatchingGitRelease()
+    {
+        for (String reason : List.of("release_changed", "dispatch_rejected")) {
+            db.useTransaction(h -> {
+                startRun(h, reason, 0, "release");
+                h.execute("""
+                        UPDATE ws_job_run SET trigger_type='BACKFILL',task_results_json='[{"businessDate":"2026-12-13"}]'
+                        WHERE id=?
+                        """, reason);
+            });
+            store.finishGitJobRun("sales", "job", reason, "other", reason);
+            assertEquals("RUNNING", run(reason).get("status"));
+            store.finishGitJobRun("sales", "job", reason, "release", reason);
+            var failed = run(reason);
+            assertEquals("FAILED", failed.get("status"));
+            var task = WorkspaceJson.tryParse((String) failed.get("task_results_json")).get(0);
+            assertEquals(reason, task.path("airflowState").asText());
+            assertEquals("2026-12-13", task.path("businessDate").asText());
         }
     }
 
@@ -123,14 +207,7 @@ class JobRunStateTest
             startRun(h, "a", 1, null);
             var completion = CompletableFuture.runAsync(() ->
                     store.finishJobRun("sales", "job", "z", "FAILED", 80, List.of(), "timeout"));
-            // Wait for PostgreSQL to confirm contention before committing the newer start.
-            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
-            while (!h.createQuery("""
-                    SELECT EXISTS (SELECT FROM pg_locks WHERE NOT granted AND pg_backend_pid() = ANY(pg_blocking_pids(pid)))
-                    """).mapTo(Boolean.class).one()) {
-                assertTrue(System.nanoTime() < deadline && !completion.isDone(), "Expected completion to wait for the job lock");
-                Thread.sleep(10);
-            }
+            awaitJobLock(h, completion);
             // The waiter must not hold the child row while waiting for its parent.
             h.createQuery("SELECT id FROM ws_job_run WHERE id='z' FOR UPDATE NOWAIT").mapTo(String.class).one();
             h.commit();
@@ -139,6 +216,18 @@ class JobRunStateTest
         assertEquals("FAILED", run("z").get("status"));
         assertEquals("RUNNING", job().get("last_run_status"));
         assertEquals(run("a").get("started_at"), job().get("last_run_at"));
+    }
+
+    // Confirm actual contention, rather than relying on timing to stage a concurrent reservation.
+    private static void awaitJobLock(Handle h, CompletableFuture<?> waiter) throws InterruptedException
+    {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+        while (!h.createQuery("""
+                SELECT EXISTS (SELECT FROM pg_locks WHERE NOT granted AND pg_backend_pid() = ANY(pg_blocking_pids(pid)))
+                """).mapTo(Boolean.class).one()) {
+            assertTrue(System.nanoTime() < deadline && !waiter.isDone(), "Expected operation to wait for the job lock");
+            Thread.sleep(10);
+        }
     }
 
     private static void startRun(Handle h, String id, int offsetSeconds, String release)

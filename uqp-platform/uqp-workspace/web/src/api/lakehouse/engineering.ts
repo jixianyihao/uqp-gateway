@@ -1,5 +1,35 @@
 import { enc, lhRequest } from './http';
 
+export interface BackfillRange {
+  from: string;
+  to: string;
+  failedOnly: boolean;
+}
+
+export interface BackfillSubmission extends BackfillRange {
+  previewReadyDates: string[];
+  approvalId: string;
+  payloadSha256: string;
+  requestKey: string;
+}
+
+export interface BackfillDay {
+  failureReason?: 'release_changed' | 'dispatch_rejected';
+  businessDate: string;
+  status: string;
+  runId?: string;
+}
+
+export interface BackfillBatch extends BackfillRange {
+  jobId: string;
+  approvalId: string;
+  payloadSha256: string;
+  timezone: string;
+  parallelism: number;
+  batchId?: string;
+  days: BackfillDay[];
+}
+
 export interface JobTaskDef {
   businessDateOffsetDays?: number;
   taskKey?: string;
@@ -163,7 +193,7 @@ export interface JobRunItem {
   tenantId: string;
   triggerType: string;
   triggeredBy: string;
-  status: 'RUNNING' | 'SUCCEEDED' | 'FAILED';
+  status: 'QUEUED' | 'RUNNING' | 'SUCCEEDED' | 'FAILED' | 'CANCELLED';
   startedAt: string;
   finishedAt?: string | null;
   durationMs: number;
@@ -255,6 +285,12 @@ export const engineeringApi = {
   deleteJob: (id: string) => lhRequest<void>('DELETE', `/ws/api/v1/jobs/${enc(id)}`),
   runJob: (id: string, triggerType = 'MANUAL', businessDate?: string) =>
     lhRequest<JobRunItem>('POST', `/ws/api/v1/jobs/${enc(id)}/run`, { triggerType, businessDate }),
+  previewBackfill: (id: string, body: BackfillRange) =>
+    lhRequest<BackfillBatch>('POST', `/ws/api/v1/jobs/${enc(id)}/backfills/preview`, body),
+  submitBackfill: (id: string, body: BackfillSubmission) =>
+    lhRequest<BackfillBatch>('POST', `/ws/api/v1/jobs/${enc(id)}/backfills`, body),
+  listBackfills: async (id: string) =>
+    (await lhRequest<{ batches: BackfillBatch[] }>('GET', `/ws/api/v1/jobs/${enc(id)}/backfills`)).batches,
   listRuns: async (jobId?: string, limit = 100) => {
     const qs = jobId ? `?jobId=${enc(jobId)}&limit=${limit}` : `?limit=${limit}`;
     return (await lhRequest<{ runs?: JobRunItem[] }>('GET', `/ws/api/v1/runs${qs}`)).runs ?? [];

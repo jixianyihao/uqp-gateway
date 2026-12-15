@@ -94,7 +94,9 @@ public final class RetentionCleaner
     private static int deleteOlder(org.jdbi.v3.core.Handle h, String table, String col, Timestamp cutoff)
     {
         try {
-            return h.createUpdate("DELETE FROM " + table + " WHERE " + col + " < :cutoff")
+            // Queued backfills and live executions may have been reserved before the cutoff.
+            String guard = table.equals("ws_job_run") ? " AND status NOT IN ('QUEUED','RUNNING')" : "";
+            return h.createUpdate("DELETE FROM " + table + " WHERE " + col + " < :cutoff" + guard)
                     .bind("cutoff", cutoff)
                     .execute();
         }

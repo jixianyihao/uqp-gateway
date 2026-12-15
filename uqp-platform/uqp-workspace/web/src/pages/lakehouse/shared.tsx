@@ -54,6 +54,7 @@ export const RunStatusTag: React.FC<{ status?: string | null }> = ({ status }) =
     case 'FINISHED':
     case 'PRODUCTION':
       return <Tag tone="success">{translateStatus(st)}</Tag>;
+    case 'QUEUED':
     case 'RUNNING':
     case 'STAGING':
       return <Tag tone="accent">{translateStatus(st)}</Tag>;
@@ -76,6 +77,8 @@ export function translateStatus(st: string): string {
     SUCCEEDED: '成功',
     FAILED: '失败',
     RUNNING: '运行中',
+    QUEUED: '排队中',
+    SKIPPED: '已跳过',
     CANCELLED: '已取消',
     OK: '正常',
     TRIGGERED: '已触发告警',

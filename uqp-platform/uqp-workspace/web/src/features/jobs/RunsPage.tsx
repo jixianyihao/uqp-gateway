@@ -172,8 +172,9 @@ export const RunsPage: React.FC = () => {
     }
   };
 
-  const avgMs = filtered.length
-    ? Math.round(filtered.reduce((s, r) => s + (r.durationMs || 0), 0) / filtered.length)
+  const finished = filtered.filter((r) => r.status === 'SUCCEEDED' || r.status === 'FAILED');
+  const avgMs = finished.length
+    ? Math.round(finished.reduce((s, r) => s + (r.durationMs || 0), 0) / finished.length)
     : 0;
 
   return (
@@ -199,11 +200,11 @@ export const RunsPage: React.FC = () => {
             { label: '运行总次数', value: filtered.length },
             { label: '成功次数', value: filtered.filter((r) => r.status === 'SUCCEEDED').length },
             { label: '失败次数', value: filtered.filter((r) => r.status === 'FAILED').length },
-            { label: '平均耗时', value: formatDuration(avgMs) },
+            { label: '已结束运行平均耗时', value: finished.length ? formatDuration(avgMs) : '—' },
           ]}
         />
 
-        <RunHistogram runs={filtered} onSelect={(r) => void openRunDetail(r)} />
+        <RunHistogram runs={finished} onSelect={(r) => void openRunDetail(r)} />
 
         <div className="lh-filterbar">
           <div style={{ width: 260 }}>
@@ -219,6 +220,12 @@ export const RunsPage: React.FC = () => {
           </div>
           <FilterChip active={statusFilter === ''} onClick={() => setStatusFilter('')}>
             全部状态
+          </FilterChip>
+          <FilterChip active={statusFilter === 'QUEUED'} onClick={() => setStatusFilter('QUEUED')}>
+            排队中
+          </FilterChip>
+          <FilterChip active={statusFilter === 'RUNNING'} onClick={() => setStatusFilter('RUNNING')}>
+            运行中
           </FilterChip>
           <FilterChip active={statusFilter === 'SUCCEEDED'} onClick={() => setStatusFilter('SUCCEEDED')}>
             仅看成功
@@ -256,7 +263,7 @@ export const RunsPage: React.FC = () => {
                   <th>触发人</th>
                   <th>任务进度</th>
                   <th>总耗时</th>
-                  <th>开始时间</th>
+                  <th>入队或开始时间</th>
                   <th style={{ textAlign: 'right' }}>操作</th>
                 </tr>
               </thead>
@@ -274,11 +281,11 @@ export const RunsPage: React.FC = () => {
                       <RunStatusTag status={r.status} />
                     </td>
                     <td>
-                      <Tag>{r.triggerType}</Tag>
+                      <Tag>{r.triggerType === 'BACKFILL' ? '区间补数' : r.triggerType}</Tag>
                     </td>
                     <td>{r.triggeredBy}</td>
-                    <td>{r.taskResults?.length ?? 0} 个任务</td>
-                    <td className="db-nowrap">{formatDuration(r.durationMs)}</td>
+                    <td>{r.taskResults?.some((task) => task.scheduler === 'AIRFLOW3') ? '整单状态' : `${r.taskResults?.length ?? 0} 个任务`}</td>
+                    <td className="db-nowrap">{r.status === 'QUEUED' ? '—' : formatDuration(r.durationMs)}</td>
                     <td className="db-nowrap">{formatDateTime(r.startedAt)}</td>
                     <td style={{ textAlign: 'right' }} className="db-nowrap">
                       <Button size="small" variant="ghost" onClick={() => void openRunDetail(r)}>
@@ -329,12 +336,12 @@ export const RunsPage: React.FC = () => {
                 { label: '所属作业', value: selectedRun.jobName },
                 { label: '业务日期', value: showBusinessDate(selectedRun) },
                 { label: '触发方式', value: `${selectedRun.triggerType}（${selectedRun.triggeredBy}）` },
-                { label: '开始时间', value: formatDateTime(selectedRun.startedAt) },
-                { label: '总耗时', value: formatDuration(selectedRun.durationMs) },
+                { label: selectedRun.status === 'QUEUED' ? '入队时间' : '开始时间', value: formatDateTime(selectedRun.startedAt) },
+                { label: '总耗时', value: selectedRun.status === 'QUEUED' ? '—' : formatDuration(selectedRun.durationMs) },
               ]}
             />
             <div className="db-drawersection">
-              <div className="db-drawersection__title">逐任务执行明细</div>
+              <div className="db-drawersection__title">执行明细</div>
               {(selectedRun.taskResults ?? []).map((tr, idx) => (
                 <div key={idx} className="lh-step-card" style={{ flexDirection: 'column', alignItems: 'stretch' }}>
                   <div className="row" style={{ justifyContent: 'space-between', flexWrap: 'wrap', gap: 6 }}>
@@ -343,18 +350,20 @@ export const RunsPage: React.FC = () => {
                         #{idx + 1} {tr.taskName}
                       </strong>
                       {tr.engine ? <Tag tone="accent">{tr.engine === 'SPARK' ? 'Spark ETL' : 'Trino 分析'}</Tag> : null}
-                      {tr.scheduler ? <Tag>{tr.scheduler === 'AIRFLOW' ? 'Apache Airflow' : '直连执行'}</Tag> : null}
+                      {tr.scheduler ? <Tag>{tr.scheduler === 'AIRFLOW3' ? 'Airflow 3 · 整单' : tr.scheduler === 'AIRFLOW' ? 'Apache Airflow' : '直连执行'}</Tag> : null}
                     </div>
                     <RunStatusTag status={tr.status} />
                   </div>
                   <div className="muted" style={{ fontSize: 12, marginTop: 4 }}>
-                    耗时 {formatDuration(tr.durationMs)} · 返回 {tr.rowCount} 行 · 尝试 {tr.attempts ?? 1} 次
+                    {tr.scheduler === 'AIRFLOW3'
+                      ? (tr.status === 'QUEUED' ? '等待投递' : `调度状态 · ${tr.airflowState ?? '等待回执'}`)
+                      : <>耗时 {formatDuration(tr.durationMs)} · 返回 {tr.rowCount} 行 · 尝试 {tr.attempts ?? 1} 次</>}
                   </div>
                 </div>
               ))}
             </div>
 
-            {!selectedRun.canViewLogs && selectedRun.taskResults.some((task) => task.scheduler === 'AIRFLOW') && (
+            {!selectedRun.canViewLogs && selectedRun.taskResults.some((task) => task.scheduler === 'AIRFLOW' || task.scheduler === 'AIRFLOW3') && (
               <Alert tone="info" title="当前账号没有日志查看权限" />
             )}
             {selectedRun.canViewLogs && selectedRun.hasAirflowLogs ? (

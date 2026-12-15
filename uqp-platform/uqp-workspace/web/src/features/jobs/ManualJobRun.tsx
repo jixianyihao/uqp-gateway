@@ -37,6 +37,7 @@ type RunProps = {
 export function ManualJobRun({ job, run, onRun, children, ...button }: RunProps) {
   const [open, setOpen] = useState(false);
   if (!job?.canRun || (run && (!run.canRun || run.jobId !== job.id || run.tenantId !== job.tenantId))) return null;
+  if (run && (run.status === 'QUEUED' || run.status === 'RUNNING')) return null;
   const original = run && recordedBusinessDate(run.taskResults);
   const { timezone, offset } = runDateSettings(job);
   if (original === null || (original && offset === undefined)) {

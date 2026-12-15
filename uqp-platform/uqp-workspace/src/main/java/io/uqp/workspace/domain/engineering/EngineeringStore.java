@@ -16,6 +16,7 @@ import org.jdbi.v3.core.Handle;
 import org.jdbi.v3.core.Jdbi;
 
 import java.time.Instant;
+import java.time.LocalDate;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
@@ -40,6 +41,11 @@ public final class EngineeringStore
     }
 
     /* ==================== Jobs & Runs ==================== */
+
+    BackfillStore backfills()
+    {
+        return new BackfillStore(jdbi);
+    }
 
     public List<Map<String, Object>> listJobs(AuthenticatedUser user)
     {
@@ -259,6 +265,13 @@ public final class EngineeringStore
         jdbi.useTransaction(h -> {
             JobAccess.lockJob(h, user, id, Action.MANAGE);
             JobAccess.requireNoGitSchedule(h, user.tenant(), id);
+            // ws_job_run cascades on deletion. Check under the same parent lock used to reserve runs.
+            if (h.createQuery("""
+                            SELECT EXISTS (SELECT 1 FROM ws_job_run WHERE tenant=:t AND job_id=:id
+                                AND status IN ('QUEUED','RUNNING'))
+                            """).bind("t", user.tenant()).bind("id", id).mapTo(Boolean.class).one()) {
+                throw new WorkspaceApiException(409, "JOB_RUN_IN_PROGRESS", "作业有排队中或运行中的记录，请待其结束后再删除");
+            }
             h.createUpdate("DELETE FROM ws_acl WHERE tenant=:t AND resource_kind='job' AND resource_id=:id")
                     .bind("t", user.tenant()).bind("id", id).execute();
             h.createUpdate("DELETE FROM ws_job WHERE tenant=:t AND id=:id")
@@ -268,6 +281,12 @@ public final class EngineeringStore
 
     String insertJobRunStart(AuthenticatedUser user, String jobId, Map<String, Object> prepared, String triggerType,
             boolean released, String gitReleaseId)
+    {
+        return insertJobRunStart(user, jobId, prepared, triggerType, released, gitReleaseId, null);
+    }
+
+    String insertJobRunStart(AuthenticatedUser user, String jobId, Map<String, Object> prepared, String triggerType,
+            boolean released, String gitReleaseId, LocalDate businessDate)
     {
         String tenant = user.tenant();
         String runId = newId("run");
@@ -279,12 +298,26 @@ public final class EngineeringStore
                     throw new WorkspaceApiException(409, "JOB_CHANGED", "作业或授权已变化，请刷新后重新运行");
                 }
             }
+            String initial = "[]";
+            if (businessDate != null) {
+                // Reserve before any external submission, including manual runs racing a backfill.
+                if (h.createQuery("""
+                                SELECT EXISTS (SELECT 1 FROM ws_job_run WHERE tenant=:t AND job_id=:job
+                                    AND status IN ('QUEUED','RUNNING')
+                                    AND CAST(task_results_json AS jsonb)->0->>'businessDate'=:day)
+                                """).bind("t", tenant).bind("job", jobId).bind("day", businessDate.toString())
+                        .mapTo(Boolean.class).one()) {
+                    throw new WorkspaceApiException(409, "JOB_DATE_IN_PROGRESS", "该业务日期已有排队中或运行中的任务");
+                }
+                initial = WorkspaceJson.write(List.of(Map.of("taskName", current.get("name"), "status", "RUNNING",
+                        "businessDate", businessDate.toString())));
+            }
             h.createUpdate("""
                             INSERT INTO ws_job_run (id, job_id, job_name, tenant, trigger_type, triggered_by, status,
                                 started_at, task_results_json, git_release_id)
-                            VALUES (:id, :jid, :jname, :t, :tr, :by, 'RUNNING', clock_timestamp(), '[]', :release)
+                            VALUES (:id, :jid, :jname, :t, :tr, :by, 'RUNNING', clock_timestamp(), :initial, :release)
                             """)
-                    .bind("release", gitReleaseId)
+                    .bind("initial", initial).bind("release", gitReleaseId)
                     .bind("id", runId).bind("jid", jobId).bind("jname", current.get("name")).bind("t", tenant)
                     .bind("tr", triggerType).bind("by", user.account()).execute();
             refreshSummary(h, tenant, jobId, runId);
@@ -319,7 +352,7 @@ public final class EngineeringStore
     {
         String status = switch (airflowState) {
             case "success" -> "SUCCEEDED";
-            case "failed" -> "FAILED";
+            case "failed", "release_changed", "dispatch_rejected" -> "FAILED";
             default -> throw new IllegalArgumentException("Expected a terminal Airflow state");
         };
         updateActiveRun(tenant, jobId, runId, h -> h.createUpdate("""
@@ -346,7 +379,7 @@ public final class EngineeringStore
     }
 
     /** Same ordering as the run list. A late result belongs in its history row only. */
-    private static void refreshSummary(Handle h, String tenant, String jobId, String runId)
+    public static void refreshSummary(Handle h, String tenant, String jobId, String runId)
     {
         h.createUpdate("""
                         UPDATE ws_job j SET last_run_status=r.status, last_run_at=COALESCE(r.finished_at,r.started_at),
