@@ -319,7 +319,8 @@ class TestUqpPlatformResource
         AtomicInteger trinoChecks = new AtomicInteger();
         server.createContext("/v1/query/q_trino", exchange -> {
             try (exchange) {
-                if (exchange.getRequestHeaders().getFirst("Authorization") == null) {
+                if (exchange.getRequestHeaders().getFirst("Authorization") == null
+                        || !"https".equals(exchange.getRequestHeaders().getFirst("X-Forwarded-Proto"))) {
                     exchange.sendResponseHeaders(401, -1);
                 }
                 else if ("DELETE".equals(exchange.getRequestMethod())) {
@@ -341,7 +342,10 @@ class TestUqpPlatformResource
         try {
             String baseUrl = "http://127.0.0.1:" + server.getAddress().getPort();
             when(history.getBackendForQueryId("q_trino")).thenReturn(baseUrl);
-            Response result = resource.cancelQuery(console("/uqp/v1/queries/cancel"), Map.of("queryId", "q_trino"));
+            HttpServletRequest admin = console("/uqp/v1/queries/cancel");
+            when(admin.isSecure()).thenReturn(true);
+            when(admin.getHeader("X-Forwarded-Proto")).thenReturn("http");
+            Response result = resource.cancelQuery(admin, Map.of("queryId", "q_trino"));
             assertThat(trinoDeletes.get()).isEqualTo(1);
             assertThat(trinoChecks.get()).isEqualTo(deleteStatus >= 200 && deleteStatus < 300 ? 1 : 0);
             return result;

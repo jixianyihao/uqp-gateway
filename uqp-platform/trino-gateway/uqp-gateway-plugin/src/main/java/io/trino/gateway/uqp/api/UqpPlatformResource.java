@@ -344,6 +344,10 @@ public class UqpPlatformResource
                     .header("X-Trino-User", UqpForwardJwtSigner.INTERNAL_SUBJECT)
                     .header("X-Trino-Original-User", UqpForwardJwtSigner.INTERNAL_SUBJECT)
                     .header("Authorization", "Bearer " + forwardJwtSigner.signForSubject(UqpForwardJwtSigner.INTERNAL_SUBJECT));
+            // As on the statement path, use the actual TLS connection, never a caller-supplied forwarding header.
+            if (request.isSecure()) {
+                backend.header("X-Forwarded-Proto", "https");
+            }
             int status = cancelHttpClient.send(backend.DELETE().build(), HttpResponse.BodyHandlers.discarding()).statusCode();
             answer.put("backendStatus", status);
             if (status != 200 && status != 202 && status != 204) {
