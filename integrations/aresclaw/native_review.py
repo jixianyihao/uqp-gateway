@@ -67,7 +67,12 @@ class Review:
             if action == "ask":
                 _require(self.questions is not None, "请先配置 UQP_GENIE_SPACE_ID 并重新启动")
                 self.sid = sid
-                return {"view": self.questions.ask(body)}
+                return self.questions.ask(body)
+            if action in ("save_query", "cancel_save_query"):
+                _require(self.sid == sid and self.questions is not None, "请先在本会话完成问数")
+                return self.questions.confirm(body, cancel=action == "cancel_save_query")
+            if self.questions:
+                self.questions.pending = None
             _require(not self.ask_only, "问数专用模式不能操作 ETL")
             _require(not self.blocked, "操作状态不确定，请先到 Workspace 核对")
             self.sid = sid

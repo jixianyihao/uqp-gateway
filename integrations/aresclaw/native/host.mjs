@@ -1,5 +1,6 @@
 import { pathToFileURL } from 'node:url'
 import { join, dirname, resolve } from 'node:path'
+import { randomUUID } from 'node:crypto'
 
 // Resolve against the installed runtime so the Session class is the host's own.
 const sdk = join(dirname(process.execPath), 'resources', 'app.asar', 'dsh',
@@ -41,13 +42,75 @@ export async function apply(ctx) {
   return registerTools(ctx, appendPluginRecord)
 }
 
+// Native question details render Markdown. Neither SQL nor a typed name should create active content.
+function literal(value, language = '') {
+  const fence = '`'.repeat(Math.max(3, ...Array.from(value.matchAll(/`+/g), m => m[0].length + 1)))
+  return [fence + language, value, fence].join('\n')
+}
+
+const validName = value => typeof value === 'string' && value === value.trim() &&
+  value.length >= 1 && value.length <= 100 && !/[\p{Cc}\p{Cf}\p{Cs}\p{Zl}\p{Zp}]/u.test(value)
+const validTicket = value => typeof value === 'string' && /^[a-zA-Z0-9_-]{43}$/.test(value)
+
+// This is deliberately not a tool. Only the live native human-question service can supply these choices.
+async function offerQuerySave({ view, saveOffer }, answer, request, show) {
+  const sql = view.generatedSql
+  let ticket = saveOffer.ticket
+  if (!validTicket(ticket) || !validName(saveOffer.name) || typeof sql !== 'string' || !sql.trim()) {
+    throw new Error('保存信息不完整')
+  }
+  const reply = await answer({
+    id: 'query_name_' + randomUUID(), header: '问数结果',
+    question: '需要保留这条 SQL 吗？可选用默认名称，也可在自定义回答中输入新名称（去除首尾空白后 1–100 个字符）。',
+    options: [{ label: '仅查看', description: '保留本次问数结果，不保存查询' },
+      { label: '保存为个人查询', description: '下一步核对名称和 SQL，默认名称为「' + saveOffer.name + '」' }]
+  })
+  const custom = reply?.selected.length === 0 && typeof reply.custom === 'string'
+  const useDefault = reply && reply.custom === undefined && reply.selected.length === 1 && reply.selected[0] === '保存为个人查询'
+  const name = custom ? reply.custom.trim() : saveOffer.name
+  if ((!custom && !useDefault) || !validName(name)) {
+    await request('cancel_save_query', { ticket })
+    if (custom) show({ ...view, saveStatus: 'INVALID_NAME' })
+    return
+  }
+  const detail = ['保存到 Workspace 的个人查询。不自动共享，不重跑 SQL。租户管理员按权限可查。',
+    '查询名称', literal(name), '本次执行的 SQL', literal(sql, 'sql')].join('\n\n')
+  let retry = false
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const confirm = await answer({
+      id: 'query_confirm_' + randomUUID(), header: '确认个人查询',
+      question: retry ? '上次保存状态未确认。是否用同一请求重试？' : '确认按以下名称保存这条 SQL？',
+      detail, options: [{ label: '返回', description: retry ? '停止重试，请在 Workspace 核对' : '取消保存' },
+        { label: retry ? '确认重试' : '确认保存', description: '只保存查询定义，不保存结果行' }]
+    })
+    if (!confirm || confirm.custom !== undefined || confirm.selected.length !== 1 ||
+        confirm.selected[0] !== (retry ? '确认重试' : '确认保存')) break
+    const result = await request('save_query', { ticket, name })
+    if (result.view.status !== 'SUCCEEDED' || result.view.generatedSql !== sql) throw new Error('问数结果已变化')
+    const saved = result.view.savedQuery
+    if (!result.retry && typeof saved?.id === 'string' && /^qry-[0-9a-f]{12}$/.test(saved.id) &&
+        saved.name === name && typeof saved.created === 'boolean') {
+      show({ ...view, savedQuery: { id: saved.id, name, created: saved.created } })
+      return
+    }
+    if (result.retry !== true || saved || result.saveOffer?.name !== name || !validTicket(result.saveOffer.ticket)) {
+      throw new Error('保存回执异常')
+    }
+    ticket = result.saveOffer.ticket
+    retry = true
+  }
+  await request('cancel_save_query', { ticket })
+  if (retry) show({ ...view, saveStatus: 'UNKNOWN' })
+}
+
 export async function registerTools(ctx, appendPluginRecord) {
   const askEnabled = process.env.UQP_NATIVE_ASK === '1'
   const askOnly = process.env.UQP_NATIVE_ASK_ONLY === '1'
+  const saveQuery = process.env.UQP_ASK_SAVE_QUERY === '1'
   const url = process.env.UQP_NATIVE_URL
   const key = process.env.UQP_NATIVE_KEY
   const cwd = process.env.UQP_NATIVE_CWD
-  for (const k of ['UQP_NATIVE_URL', 'UQP_NATIVE_KEY', 'UQP_NATIVE_CWD', 'UQP_NATIVE_ASK', 'UQP_NATIVE_ASK_ONLY']) delete process.env[k]
+  for (const k of ['UQP_NATIVE_URL', 'UQP_NATIVE_KEY', 'UQP_NATIVE_CWD', 'UQP_NATIVE_ASK', 'UQP_NATIVE_ASK_ONLY', 'UQP_ASK_SAVE_QUERY']) delete process.env[k]
   if (!cwd || !key || !/^http:\/\/127\.0\.0\.1:\d+\/review$/.test(url)) throw new Error('需要本机 Workspace 连接')
   await ctx.workspaceRegistry.create(cwd)
   let busy = false
@@ -68,12 +131,19 @@ export async function registerTools(ctx, appendPluginRecord) {
         if (analytical && (typeof args.question !== 'string' || !args.question.trim() || args.question.length > 2000
           || ('reset' in args && typeof args.reset !== 'boolean'))) throw new Error('请输入一个有效的问数问题')
         busy = true
+        let saving = false
+        const sid = session.id
+        const show = view => appendPluginRecord(session, channel, { sid, view })
         const request = async (step, body) => {
           signal?.throwIfAborted()
+          if (saving && (agent.session !== session || session.id !== sid || session.header.origin === 'subagent'
+              || !session.header.cwd || resolve(session.header.cwd).toLowerCase() !== resolve(cwd).toLowerCase())) {
+            throw new Error('会话已变化')
+          }
           const response = await fetch(url, {
             method: 'POST', signal, redirect: 'error',
             headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + key },
-            body: JSON.stringify({ session: session.id, action: step, body })
+            body: JSON.stringify({ session: sid, action: step, body })
           })
           if (!response.ok) throw new Error('无法连接本地工作台，请先核实操作状态')
           const result = await response.json()
@@ -82,18 +152,22 @@ export async function registerTools(ctx, appendPluginRecord) {
             throw new Error('问数服务返回格式异常')
           }
           // Only the view is persisted in this native conversation. Never record a write ticket.
-          appendPluginRecord(session, channel, { sid: session.id, view: result.view })
+          if (!analytical || step === 'ask') show(result.view)
           return result
         }
-        const choose = async question => {
+        const humanAnswer = async question => {
           const { answers } = await ctx.userQuestions.ask({ agent, signal, questions: [question] })
           const answer = answers?.[0]
-          if (answers?.length !== 1 || answer.id !== question.id || answer.custom
-            || !Array.isArray(answer.selected) || answer.selected.length !== 1) return -1
+          return Array.isArray(answers) && answers.length === 1 && answer?.id === question.id
+            && Array.isArray(answer.selected) ? answer : null
+        }
+        const choose = async question => {
+          const answer = await humanAnswer(question)
+          if (!answer || answer.custom || answer.selected.length !== 1) return -1
           return question.options.findIndex(item => item.label === answer.selected[0])
         }
         try {
-          if (analytical) appendPluginRecord(session, channel, { sid: session.id, view: null })
+          if (analytical) show(null)
           let result = await request(action, args)
           if (analytical) {
             // Answers belong to the local sidebar. Only a fixed status goes back to the model.
@@ -123,6 +197,10 @@ export async function registerTools(ctx, appendPluginRecord) {
             }
             if (result.view.status === 'NEEDS_CLARIFICATION') return '尚未执行查询，请用户在会话中补充右侧所缺条件。不要自行选择。'
             if (result.view.status === 'FAILED') return '本次问数未成功，请用户核对右侧状态。不要猜测数据或自动重试。'
+            if (saveQuery && result.saveOffer) {
+              saving = true
+              await offerQuerySave(result, humanAnswer, request, show)
+            }
             return '问数成功。请提示用户在右侧查看本次口径、结果和 SQL。数据仅在本地展示，不要编造数值。'
           }
           if (action === 'plan' && !planned) {
@@ -156,7 +234,8 @@ export async function registerTools(ctx, appendPluginRecord) {
           }
           return summarize(result.view)
         } catch (error) {
-          appendPluginRecord(session, channel, { sid: session.id, view: null })
+          show(null)
+          if (saving) throw new Error('个人查询状态未确认，请在 Workspace 的已保存查询中核对，不要重跑。')
           if (analytical) throw new Error('本次问数未完成。请检查当前会话、问数空间及本人表权限。')
           throw error
         } finally {

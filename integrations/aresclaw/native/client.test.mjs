@@ -253,3 +253,35 @@ test('untrusted strings remain text and unexpected fields or row shapes stay hid
     assert.doesNotMatch(invalid, /<table>|SELECT 1|hidden-cell|85\.00%/)
   }
 })
+
+test('个人查询回执在当前问数会话内显示编号和入口，不暴露票据和未核实字段', () => {
+  const ui = client()
+  const savedQuery = { id: 'qry-abcdef123456', name: '<日报>', created: true, ticket: 'never-visible' }
+  ui.publish('ask', { ...rate(), savedQuery })
+  const html = ui.render()
+  assert.match(html, /已保存为个人查询/)
+  assert.match(html, /&lt;日报&gt;/)
+  assert.match(html, /qry-abcdef123456/)
+  assert.match(html, /Workspace → 已保存查询.*未重跑 SQL.*租户管理员按权限可查/)
+  assert.doesNotMatch(html, /never-visible|<日报>|仅本人可见/)
+  ui.mounted.set('B')
+  assert.doesNotMatch(ui.render(), /qry-abcdef123456/)
+  ui.mounted.set('A')
+  ui.publish('ask', { ...rate(), savedQuery: { ...savedQuery, created: false } })
+  assert.match(ui.render(), /未重复创建/)
+  for (const invalid of [{ id: 'unknown' }, { name: '\u202E日报' }, { created: 'true' }]) {
+    ui.publish('ask', { ...rate(), savedQuery: { ...savedQuery, ...invalid } })
+    assert.doesNotMatch(ui.render(), /已保存为个人查询|查询编号/)
+  }
+  ui.publish('ask', { ...rate(), savedQuery, status: 'FAILED' })
+  assert.doesNotMatch(ui.render(), /已保存为个人查询|查询编号/)
+})
+
+test('保存状态不明与无效名称不误报成功，保留原查询结果', () => {
+  const ui = client()
+  ui.publish('ask', { ...rate(), saveStatus: 'UNKNOWN' })
+  assert.match(ui.render(), /保存状态未确认.*已保存查询.*97\.25%/s)
+  ui.publish('ask', { ...rate(), saveStatus: 'INVALID_NAME' })
+  assert.match(ui.render(), /未保存.*1–100.*97\.25%/s)
+  assert.doesNotMatch(ui.render(), /已保存为个人查询|查询编号/)
+})

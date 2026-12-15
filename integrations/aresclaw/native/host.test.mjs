@@ -8,7 +8,8 @@ async function runtime(t, replies = [], option = 0, mode = 'ask') {
   const agent = {session: { id: 'local-session-for-native-analysis', header: { cwd } }}
   const original = process.env
   process.env = { ...original, UQP_NATIVE_URL: 'http://127.0.0.1:43821/review', UQP_NATIVE_CWD: cwd,
-    UQP_NATIVE_KEY: 'ephemeral-test', UQP_NATIVE_ASK: mode === 'etl' ? '0':'1', UQP_NATIVE_ASK_ONLY: mode === 'ask' ? '1':'0' }
+    UQP_NATIVE_KEY: 'ephemeral-test', UQP_NATIVE_ASK: mode === 'etl' ? '0':'1', UQP_NATIVE_ASK_ONLY: mode === 'etl' ? '0':'1',
+    UQP_ASK_SAVE_QUERY: mode === 'ask-save' ? '1':'0' }
   t.after(() => { process.env = original })
   t.mock.method(globalThis, 'fetch', async (url, init) => {
     assert.equal(url,'http://127.0.0.1:43821/review')
@@ -21,10 +22,13 @@ async function runtime(t, replies = [], option = 0, mode = 'ask') {
     workspaceRegistry:{create:async dir=>assert.equal(dir,cwd)},
     userQuestions:{ask:async ({questions:[q]})=>{
       cards.push(q)
-      return {answers:[{id:q.id,selected:[q.options[Array.isArray(option)?option.shift():option].label]}]}
+      const choice = Array.isArray(option) ? option.shift() : option
+      if (typeof choice === 'function') return choice(q, agent)
+      return {answers:[{id:q.id, ...(typeof choice === 'number' ? {selected:[q.options[choice].label]} : choice)}]}
     }}
   },(_,type,data)=>events.push({type,data}))
   assert.equal(process.env.UQP_NATIVE_KEY,undefined)
+  assert.equal(process.env.UQP_ASK_SAVE_QUERY,undefined)
   return {calls,events,cards,tools,agent,ask:(args)=>tools.uqp_ask.execute(args,{agent})}
 }
 
@@ -95,4 +99,100 @@ test('多个候选表分页，并仅执行本人选择的选项',async t=>{
   assert.ok(cards.every(card=>card.options.length<=4))
   assert.equal(calls.length,2)
   assert.deepEqual(calls.at(-1).body,{question:'统计表 5 总行数'})
+})
+
+const first = 'a'.repeat(43), next = 'b'.repeat(43)
+const offer = { ...success, saveOffer: { ticket: first, name: '新品激活' } }
+const prompt = { question: '昨天新品激活量' }
+const receipt = (name, created = true) => ({ view: { ...success.view, savedQuery: { name, id: 'qry-abcdef123456', created } } })
+
+test('默认只读，即使收到保存凭据也不显示保存操作，工具拒绝任何保存参数', async t => {
+  const { cards, calls, ask, tools, events } = await runtime(t, [offer])
+  assert.deepEqual(Object.keys(tools), ['uqp_ask'])
+  for (const field of ['ticket', 'name', 'saveQuery', 'generatedSql', 'action']) {
+    await assert.rejects(ask({ ...prompt, [field]: 'save_query' }))
+  }
+  await ask(prompt)
+  assert.deepEqual(calls.map(c => c.action), ['ask'])
+  assert.equal(cards.length, 0)
+  assert.ok(!JSON.stringify(events).includes(first))
+})
+
+test('原生卡片选用名称后核对确切 SQL，第二次确认才可写入，回执不透传给模型', async t => {
+  const name = '新品```[日报](https://invalid)'
+  const saved = receipt(name)
+  saved.view.savedQuery.extra = 'opaque-secret'
+  const { calls, cards, ask, tools, events } = await runtime(t, [offer, saved],
+    [{ selected: [], custom: '  ' + name + '  ' }, 1], 'ask-save')
+  assert.deepEqual(Object.keys(tools), ['uqp_ask'])
+  await assert.rejects(ask({ ...prompt, name }))
+  const text = await ask(prompt)
+  assert.deepEqual(calls.map(c => c.action), ['ask', 'save_query'])
+  assert.deepEqual(calls[1].body, { ticket: first, name })
+  assert.equal(cards.length, 2)
+  assert.equal(cards[0].options[0].label, '仅查看')
+  assert.equal(cards[1].options[1].label, '确认保存')
+  assert.ok(cards[1].detail.includes('````\n' + name + '\n````'))
+  assert.ok(cards[1].detail.includes(success.view.generatedSql))
+  assert.match(cards[1].detail, /不自动共享.*不重跑.*租户管理员按权限可查/)
+  assert.deepEqual(events.at(-1).data.view, receipt(name).view)
+  assert.ok(!JSON.stringify([events, cards, text]).includes(first))
+  assert.doesNotMatch(text, /qry-|private_value|98\.32|新品|opaque-secret/)
+})
+
+for (const [label, choices] of [
+  ['仅查看', [0]], ['核对后取消', [1, 0]], ['手输确认文本', [1, { selected: [], custom: '确认保存' }]],
+  ['多选', [1, { selected: ['确认保存', '返回'] }]], ['回答不匹配', [1, { id: 'old', selected: ['确认保存'] }]],
+  ['选择与输入并存', [1, { selected: ['确认保存'], custom: '同意' }]],
+  ['空白名称', [{ selected: [], custom: '   ' }]], ['过长名称', [{ selected: [], custom: '查'.repeat(101) }]],
+  ['控制字符', [{ selected: [], custom: '查询\u202E名称' }]],
+]) {
+  test(label + '均不写入，只注销保存凭据', async t => {
+    const { calls, ask } = await runtime(t, [offer, success], choices, 'ask-save')
+    await ask(prompt)
+    assert.deepEqual(calls.map(c => c.action), ['ask', 'cancel_save_query'])
+    assert.deepEqual(calls[1].body, { ticket: first })
+  })
+}
+
+const uncertain = { ...success, retry: true, saveOffer: { name: offer.saveOffer.name, ticket: next } }
+test('回执不确定时仅用户再次选择确认重试才能使用更新后的票据，不再执行 SQL', async t => {
+  const saved = receipt(offer.saveOffer.name, false)
+  const { ask, events, cards, calls } = await runtime(t, [offer, uncertain, saved], [1, 1, 1], 'ask-save')
+  await ask(prompt)
+  assert.deepEqual(calls.map(c => c.action), ['ask', 'save_query', 'save_query'])
+  assert.deepEqual(calls.slice(1).map(c => c.body), [offer.saveOffer, uncertain.saveOffer])
+  assert.equal(cards[2].options[1].label, '确认重试')
+  assert.equal(cards[2].detail, cards[1].detail)
+  assert.notEqual(cards[2].id, cards[1].id)
+  assert.deepEqual(events.at(-1).data.view, saved.view)
+  assert.ok(!JSON.stringify(events).includes(next))
+})
+
+test('回执不确定时用户放弃重试，提示到 Workspace 核对', async t => {
+  const { ask, calls, events } = await runtime(t, [offer, uncertain, success], [1, 1, 0], 'ask-save')
+  await ask(prompt)
+  assert.deepEqual(calls.map(c => c.action), ['ask', 'save_query', 'cancel_save_query'])
+  assert.deepEqual(calls[2].body, { ticket: next })
+  assert.equal(events.at(-1).data.view.saveStatus, 'UNKNOWN')
+})
+
+test('问数回复被替换时不确认保存，不泄露错误内容', async t => {
+  const saved = receipt(offer.saveOffer.name)
+  saved.view.generatedSql = 'SELECT other_private_value'
+  const { ask, events } = await runtime(t, [offer, saved], [1, 1], 'ask-save')
+  await assert.rejects(ask(prompt), /个人查询状态未确认/)
+  assert.equal(events.at(-1).data.view, null)
+  assert.doesNotMatch(JSON.stringify(events), /other_private_value|qry-/)
+})
+
+test('人工确认期间切换了会话时不会写入', async t => {
+  const switchSession = (q, agent) => {
+    agent.session = { ...agent.session, id: 'another-session' }
+    return { answers: [{ id: q.id, selected: ['确认保存'] }] }
+  }
+  const { ask, calls, events } = await runtime(t, [offer], [1, switchSession], 'ask-save')
+  await assert.rejects(ask(prompt), /个人查询状态未确认/)
+  assert.deepEqual(calls.map(c => c.action), ['ask'])
+  assert.equal(events.at(-1).data.view, null)
 })

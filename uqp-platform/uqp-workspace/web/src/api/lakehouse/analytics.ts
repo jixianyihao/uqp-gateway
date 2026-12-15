@@ -139,6 +139,7 @@ export interface GenieAnalysis {
 
 export interface GenieMessageItem {
   analysis?: GenieAnalysis;
+  queryFingerprint?: string;
   id: string;
   spaceId: string;
   account: string;
@@ -151,6 +152,23 @@ export interface GenieMessageItem {
   errorMessage?: string | null;
   durationMs: number;
   createdAt: string;
+}
+
+export interface GenieQueryRequest {
+  expectedAccount: string;
+  expectedTenantId: string;
+  question: string;
+  context?: GenieContext;
+  name: string;
+  queryFingerprint: string;
+  requestKey: string;
+}
+
+export interface GenieQueryReceipt {
+  id: string;
+  name: string;
+  owner: string;
+  created: boolean;
 }
 
 export interface GenieSpaceItem extends AnalyticsAccess {
@@ -274,4 +292,8 @@ export const analyticsApi = {
       { question, context, expectedAccount, expectedTenantId }),
   askGenie: (spaceId: string, question: string, context?: GenieContext) =>
     lhRequest<GenieMessageItem>('POST', `/ws/api/v1/genie/spaces/${enc(spaceId)}/ask`, { question, context }),
+  saveGenieQuery: (spaceId: string, { expectedAccount, expectedTenantId, question, context, name,
+    queryFingerprint, requestKey }: GenieQueryRequest) =>
+    lhRequest<GenieQueryReceipt>('POST', `/ws/api/v1/genie/spaces/${enc(spaceId)}/queries`,
+      { expectedAccount, expectedTenantId, question, context, name, queryFingerprint, requestKey }),
 };

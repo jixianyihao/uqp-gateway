@@ -298,21 +298,84 @@ public final class AnalyticsService
 
     public Map<String, Object> benchmarkGenie(AuthenticatedUser user, String clientIp, String spaceId, JsonNode body)
     {
-        if (body == null || !body.isObject() || !body.path("expectedAccount").isTextual()
-                || !body.path("expectedTenantId").isTextual() || !body.path("question").isTextual()
-                || (body.has("context") && !body.get("context").isObject())
-                || body.size() != (body.has("context") ? 4 : 3)) {
+        if (!isScopedQuestion(body, 3)) {
             throw WorkspaceApiException.badRequest("INVALID_GENIE_BENCHMARK", "评测仅接受问题、可选的分析上下文、预期账号和租户");
         }
-        // These values only detect a session switch between cases. They never select an execution identity.
-        if (!user.account().equals(body.get("expectedAccount").textValue())
-                || !user.tenant().equals(body.get("expectedTenantId").textValue())) {
+        if (!matchesSession(user, body)) {
             throw WorkspaceApiException.forbidden("GENIE_BENCHMARK_IDENTITY_CHANGED", "当前账号或租户已变化，请重新开始评测");
         }
         var ask = WorkspaceJson.MAPPER.createObjectNode().put("question", body.get("question").textValue())
                 .put("aggregateOnly", true);
         if (body.has("context")) ask.set("context", body.get("context"));
         return askGenie(user, clientIp, spaceId, ask, true);
+    }
+
+    private static boolean isScopedQuestion(JsonNode body, int requiredFields)
+    {
+        return body != null && body.isObject() && body.path("expectedAccount").isTextual()
+                && body.path("expectedTenantId").isTextual() && body.path("question").isTextual()
+                && (!body.has("context") || body.get("context").isObject())
+                && body.size() == requiredFields + (body.has("context") ? 1 : 0);
+    }
+
+    // Expected identity only detects a session switch. It never selects an execution identity.
+    private static boolean matchesSession(AuthenticatedUser user, JsonNode body)
+    {
+        return user.account().equals(body.get("expectedAccount").textValue())
+                && user.tenant().equals(body.get("expectedTenantId").textValue());
+    }
+
+    private static String genieQuestion(JsonNode body)
+    {
+        String question = body.path("question").isTextual() ? body.get("question").textValue().strip() : "";
+        if (question.isEmpty() || question.length() > 2000) {
+            throw WorkspaceApiException.badRequest("INVALID_QUESTION", "请填写 1 到 2000 字的自然语言问题");
+        }
+        return question;
+    }
+
+    public Map<String, Object> saveGenieQuery(AuthenticatedUser user, String clientIp, String spaceId, JsonNode body)
+    {
+        if (!isScopedQuestion(body, 6) || !body.path("name").isTextual()
+                || !body.path("queryFingerprint").isTextual() || !body.path("requestKey").isTextual()) {
+            throw WorkspaceApiException.badRequest("INVALID_GENIE_QUERY", "请提供原始问题、可选上下文、账号、租户、查询名称、指纹和请求编号");
+        }
+        if (!matchesSession(user, body)) {
+            throw WorkspaceApiException.forbidden("GENIE_QUERY_IDENTITY_CHANGED", "当前账号或租户已变化，请重新问数后保存");
+        }
+        String question = genieQuestion(body);
+        var save = GenieQuerySave.parse(body, question);
+        var plan = save.resolve(user, spaceId, visibleGenieSpace(user, spaceId));
+        var draft = plan.draft();
+        String token = auth.requireUserSsoToken(user);
+        var columns = genieColumns(user, token, clientIp, draft.cid(), draft.engine(), plan.query().source(), true);
+        if (!plan.query().supportedBy(columns)) throw GenieQuerySave.changed();
+        var reader = new TrinoStatementBridge.ResultReader(user.tenant(), user.account(), token, clientIp,
+                user.identity().dedicatedEndpoint());
+        bridge.checkTaskAccess(reader, draft.cid(), draft.catalog(), draft.schema(), draft.sql(), true);
+
+        // The space grant or binding may change while metadata or table access is being checked.
+        save.resolve(user, spaceId, visibleGenieSpace(user, spaceId));
+        var result = workspaceStore.createQuery(user.tenant(), user.account(), null, draft, save.request(clientIp));
+        return save.receipt(user, draft, result);
+    }
+
+    private Map<String, Object> visibleGenieSpace(AuthenticatedUser user, String spaceId)
+    {
+        return store.requireVisible(user, "genie", store.getGenieSpace(user.tenant(), spaceId));
+    }
+
+    private Map<String, String> genieColumns(AuthenticatedUser user, String token, String clientIp, String cid,
+            String engine, GenieQueryPlanner.Source source, boolean bypassCache)
+    {
+        // Never use the space defaults to describe a fully qualified table from another catalog.
+        var metadata = bridge.listColumns(user.tenant(), user.account(), token, clientIp,
+                user.identity().dedicatedEndpoint(), cid, engine, source.catalog(), source.schema(), source.table(), bypassCache);
+        Map<String, String> columns = new LinkedHashMap<>();
+        for (var column : metadata) {
+            columns.put(str(column.get("name")).toLowerCase(Locale.ROOT), str(column.get("type")));
+        }
+        return columns;
     }
 
     public Map<String, Object> askGenie(AuthenticatedUser user, String clientIp, String spaceId, JsonNode body)
@@ -322,17 +385,14 @@ public final class AnalyticsService
 
     private Map<String, Object> askGenie(AuthenticatedUser user, String clientIp, String spaceId, JsonNode body, boolean bypassCache)
     {
-        String question = body.path("question").isTextual() ? body.get("question").textValue().strip() : "";
-        if (question.isEmpty() || question.length() > 2000) {
-            throw WorkspaceApiException.badRequest("INVALID_QUESTION", "请填写 1 到 2000 字的自然语言问题");
-        }
+        String question = genieQuestion(body);
         boolean aggregateOnly = body.has("aggregateOnly");
         if ((aggregateOnly && !body.get("aggregateOnly").isBoolean())
                 || body.size() != 1 + (body.has("context") ? 1 : 0) + (aggregateOnly ? 1 : 0)) {
             throw WorkspaceApiException.badRequest("INVALID_GENIE_CONTEXT", "问数只接受问题、结构化分析上下文和聚合限制");
         }
         long started = System.currentTimeMillis();
-        Map<String, Object> space = store.requireVisible(user, "genie", store.getGenieSpace(user.tenant(), spaceId));
+        Map<String, Object> space = visibleGenieSpace(user, spaceId);
         String cid = str(space.get("cid")).strip();
         String engine = nonBlank(str(space.get("engine")), "TRINO");
         String endpoint = str(space.get("aiEndpointId")).strip();
@@ -353,13 +413,7 @@ public final class AnalyticsService
 
         var source = plan.source();
         String ssoToken = auth.requireUserSsoToken(user);
-        // Never use the space defaults to describe a fully qualified table from another catalog.
-        var metadata = bridge.listColumns(user.tenant(), user.account(), ssoToken, clientIp,
-                user.identity().dedicatedEndpoint(), cid, engine, source.catalog(), source.schema(), source.table());
-        Map<String, String> columns = new LinkedHashMap<>();
-        for (var column : metadata) {
-            columns.put(str(column.get("name")).toLowerCase(Locale.ROOT), str(column.get("type")));
-        }
+        var columns = genieColumns(user, ssoToken, clientIp, cid, engine, source, false);
         if (!plan.supportedBy(columns)) {
             return genieAnswer(spaceId, user.account(), question, "当前表缺少指标、日期或分组所需的字段，请核对空间绑定。", "", mode,
                     "FAILED", null, "GENIE_SCHEMA_MISMATCH", started, analysis);
@@ -403,8 +457,13 @@ public final class AnalyticsService
         Map<String, Object> compact = Map.of("columns", exec.columns, "rows", new ArrayList<>(exec.previewRows),
                 "rowCount", exec.totalRows, "truncated", exec.truncated, "durationMs", System.currentTimeMillis() - started);
         workspaceStore.audit(user.tenant(), user.account(), "GENIE_ASK", "genie", spaceId, clientIp, Map.of("mode", mode));
-        return genieAnswer(spaceId, user.account(), question, summarizeResultInChinese(exec), sql, mode,
+        var answer = genieAnswer(spaceId, user.account(), question, summarizeResultInChinese(exec), sql, mode,
                 "SUCCEEDED", compact, null, started, analysis);
+        // The statement bridge executes on Trino even if a legacy space names another engine.
+        if (plan.controlledAggregate() && "TRINO".equals(exec.engine) && exec.engine.equals(engine)) {
+            answer.put("queryFingerprint", GenieQuerySave.fingerprint(user, spaceId, cid, engine, source, sql));
+        }
+        return answer;
     }
 
     // Questions, generated SQL and answers never become part of the shared space.

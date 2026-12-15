@@ -1,7 +1,7 @@
-"""One authenticated Workspace session for one proposed, disabled fingerprint job.
+"""Workspace session for governed fingerprint drafts and native aggregate questions.
 
-The model cannot supply SQL, HTTP endpoints or approval identities. The only
-mutations available are creating a new draft and requesting its local review.
+The model cannot supply SQL, endpoints or approval identities. Personal queries
+require a separate native confirmation and an explicit startup opt-in.
 """
 from __future__ import annotations
 
@@ -20,6 +20,10 @@ from urllib.parse import urlsplit
 
 class WorkspaceError(RuntimeError):
     """Safe to display. No Workspace response body or token is included."""
+
+
+class ResponseUnknown(WorkspaceError):
+    """The server may have accepted the request. Only idempotent recovery is safe."""
 
 
 def _require(ok, message):
@@ -99,6 +103,7 @@ class Workspace:
             context.check_hostname = False
             context.verify_mode = ssl.CERT_NONE
         self._ask_space = configured_space() if ask_only else ""
+        self._save_query_space = configured_space() if local and os.environ.get("UQP_ASK_SAVE_QUERY") == "1" else ""
         if ask_only:
             _require(local and token and self._ask_space and not query_id and not service_id,
                      "单独问数需配置 UQP_GENIE_SPACE_ID 并使用本机 Workspace 登录")
@@ -120,6 +125,18 @@ class Workspace:
     def _api(self, path, data=None):
         if self._ask_space:
             _require(path in ("session", f"genie/spaces/{self._ask_space}/ask"), "此连接仅支持问数")
+        return self._request(path, data)
+
+    def _save_personal_query(self, space, payload):
+        # The general ask-only API retains its read-only allowlist. This POST has no caller-supplied path.
+        _require(space and self._save_query_space == space and self._ask_space in ("", space)
+                 and payload.keys() - {"context"} == {"question", "name", "expectedAccount", "expectedTenantId",
+                                                    "queryFingerprint", "requestKey"}
+                 and payload.get("expectedAccount") == self._account
+                 and payload.get("expectedTenantId") == self._tenant, "请重新核对问数保存权限与当前空间")
+        return self._request(f"genie/spaces/{space}/queries", payload)
+
+    def _request(self, path, data):
         body = json.dumps(data).encode() if data is not None else None
         request = urllib.request.Request(self._base + "/ws/api/v1/" + path, data=body,
                                          headers={"Origin": self._base, "Content-Type": "application/json"})
@@ -134,10 +151,12 @@ class Workspace:
                 code = ""
             finally:
                 exc.close()
-            raise WorkspaceError(f"Workspace 请求未成功（HTTP {exc.code} {code}），请到工作台核对") from None
+            error = ResponseUnknown if exc.code >= 500 or exc.code == 408 else WorkspaceError
+            raise error(f"Workspace 请求未成功（HTTP {exc.code} {code}），请到工作台核对") from None
         except (OSError, ValueError, http.client.HTTPException):
-            raise WorkspaceError("Workspace 响应异常，请到工作台核对后再操作") from None
-        _require(isinstance(result, dict), "Workspace 返回格式异常")
+            raise ResponseUnknown("Workspace 响应异常，请到工作台核对后再操作") from None
+        if not isinstance(result, dict):
+            raise ResponseUnknown("Workspace 返回格式异常")
         return result
 
     def source(self) -> dict:

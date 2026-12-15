@@ -151,6 +151,7 @@ final class GenieQueryPlanner
     {
         Source source() { return context.source(); }
         boolean usesModel() { return clarification.isEmpty() && context.metric().isEmpty(); }
+        boolean controlledAggregate() { return clarification.isEmpty() && METRICS.contains(context.metric()); }
         String valueColumn()
         {
             return switch (context.metric()) {

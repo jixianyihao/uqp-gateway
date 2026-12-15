@@ -7,8 +7,11 @@ from copy import deepcopy
 from datetime import date
 import math
 import re
+import secrets
+import unicodedata
+import uuid
 
-from workspace import WorkspaceError, _require
+from workspace import ResponseUnknown, WorkspaceError, _require
 
 
 _IDENT = r"[a-z_][a-z0-9_]{0,127}"
@@ -30,6 +33,28 @@ _METRICS = {
 }
 _INVALID = "问数回执与受支持的聚合口径不一致，未展示数据"
 _IDENTITY = "请使用启动时的 Workspace 账号、租户与问数空间重新核对"
+_EXPIRED = "保存确认已失效，请重新问数并核对回答"
+_TITLES = {
+    "count": "记录数", "fingerprint_rate": "指纹解锁成功率", "activations": "最新上市产品激活量",
+    "top_apps": "应用活跃设备数 Top 5", "apr": "APR 异常设备占比",
+}
+
+
+def _title(context):
+    name = ("OPPO " if context.get("brand") else "") + _TITLES[context["metric"]]
+    if "from" in context:
+        name += " · " + context["from"]
+        if context["from"] != context["to"]:
+            name += " 至 " + context["to"]
+    return name
+
+
+def _name(raw):
+    error = "请使用 1 到 100 个字符的查询名称，不含控制字符"
+    _require(type(raw) is str and not any(unicodedata.category(c) in {"Cc", "Cf", "Cs", "Zl", "Zp"} for c in raw), error)
+    value = raw.strip()
+    _require(value and len(value.encode("utf-16-le")) <= 200, error)
+    return value
 
 
 def _question(text):
@@ -183,6 +208,8 @@ class Questions:
         self.ws, self.space = ws, space
         self.account, self.tenant = ws._account, ws._tenant
         self.confirmed = self.clarifying = None
+        self.can_save = bool(space and getattr(ws, "_save_query_space", None) == space)
+        self.pending = None
 
     def _identity(self):
         session = self.ws._api("session")
@@ -190,6 +217,7 @@ class Questions:
                  and self.tenant == self.ws._tenant == session.get("tenantId"), _IDENTITY)
 
     def ask(self, body):
+        self.pending = None
         _require(body.keys() <= {"question", "reset"} and type(body.get("reset", False)) is bool,
                  "仅接受问题和可选的重新开始标记")
         question = _question(body.get("question"))
@@ -211,6 +239,50 @@ class Questions:
             if view["status"] == "SUCCEEDED":
                 self.confirmed = deepcopy(view["analysis"]["context"])
                 self.clarifying = None
+                digest = message.get("queryFingerprint")
+                if self.can_save and type(digest) is str and re.fullmatch(r"[0-9a-f]{64}", digest):
+                    # Replan the original turn, including its input context, never the resolved answer or SQL.
+                    request = dict(question=question, expectedAccount=self.account, expectedTenantId=self.tenant,
+                                   queryFingerprint=digest, requestKey=str(uuid.uuid4()))
+                    if "context" in payload:
+                        request["context"] = deepcopy(payload["context"])
+                    return self._offer(view, request)
             elif view["status"] == "NEEDS_CLARIFICATION":
                 self.clarifying = deepcopy(view["analysis"]["context"])
-            return view
+            return {"view": view}
+
+    def _offer(self, view, request):
+        # Only the host receives the ticket. Neither the transcript nor the model receives it.
+        ticket = secrets.token_urlsafe(32)
+        self.pending = (ticket, self.space, deepcopy(view), deepcopy(request))
+        name = request.get("name") or _title(view["analysis"]["context"])
+        return {"view": view, "saveOffer": {"ticket": ticket, "name": name}}
+
+    def confirm(self, body, *, cancel):
+        pending, self.pending = self.pending, None
+        ticket = body.get("ticket")
+        _require(self.can_save and pending and set(body) == ({"ticket"} if cancel else {"ticket", "name"})
+                 and type(ticket) is str and re.fullmatch(r"[A-Za-z0-9_-]{43}", ticket)
+                 and secrets.compare_digest(ticket, pending[0]) and self.space == pending[1], _EXPIRED)
+        _, space, view, request = pending
+        with self.ws._lock:
+            self._identity()
+            if cancel:
+                return {"view": view}
+            name = _name(body["name"])
+            _require(request.get("name", name) == name, _EXPIRED)
+            request["name"] = name
+            try:
+                saved = self.ws._save_personal_query(space, request)
+            except ResponseUnknown:
+                # A second explicit click uses a fresh confirmation but the exact same request and UUID.
+                self._identity()
+                return dict(self._offer(view, request), retry=True)
+            self._identity()
+            _require(type(saved) is dict and type(saved.get("id")) is str
+                     and re.fullmatch(r"qry-[0-9a-f]{12}", saved["id"])
+                     and saved.get("name") == name and saved.get("owner") == self.account
+                     and type(saved.get("created")) is bool,
+                     "保存回执未通过核对，请到 Workspace 的已保存查询中查看")
+            view["savedQuery"] = {"id": saved["id"], "name": name, "created": saved["created"]}
+            return {"view": view}

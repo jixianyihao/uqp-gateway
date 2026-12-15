@@ -287,7 +287,8 @@ public final class WorkspaceStore
     {
         return jdbi.withHandle(h -> visibleQueries(h, """
                         q.id, q.name, q.owner, q.cid, q.catalog_name AS catalog, q.schema_name AS schema,
-                               CASE WHEN q.cli_request_key IS NULL THEN 'workspace' ELSE 'bd-cli' END AS source
+                               CASE WHEN q.cli_request_key IS NULL OR q.cli_request_key LIKE '@genie/%'
+                                    THEN 'workspace' ELSE 'bd-cli' END AS source
                         """, tenant, account, admin)
                 .mapToMap().list());
     }
@@ -368,7 +369,21 @@ public final class WorkspaceStore
     public record QueryDraft(String name, String description, String sql, String cid, String catalog,
             String schema, String engine, List<String> tags) {}
 
-    public record CliRequest(String key, String hash, String clientIp) {}
+    /** Both channels use the existing (tenant, owner, key) uniqueness constraint. The CLI rejects @ and /. */
+    public record CliRequest(String key, String hash, String clientIp)
+    {
+        private static final String GENIE_PREFIX = "@genie/";
+
+        public static CliRequest genie(String requestKey, String hash, String clientIp)
+        {
+            return new CliRequest(GENIE_PREFIX + requestKey, hash, clientIp);
+        }
+
+        private static boolean fromGenie(Object key)
+        {
+            return key instanceof String value && value.startsWith(GENIE_PREFIX);
+        }
+    }
 
     public record QueryCreation(boolean created, Map<String, Object> query) {}
 
@@ -425,7 +440,8 @@ public final class WorkspaceStore
                         .bind("key", request.key()).bind("hash", request.hash())
                         .mapTo(String.class).findOne()
                         .orElseThrow(() -> new WorkspaceApiException(409, "REQUEST_ID_CONFLICT",
-                                "该请求编号已用于其他内容，请更换 --request-id"));
+                                CliRequest.fromGenie(request.key()) ? "本次保存请求已用于其他内容，请重新核对回答"
+                                        : "该请求编号已用于其他内容，请更换 --request-id"));
             }
             h.createUpdate("""
                             INSERT INTO ws_query_version (id, tenant, query_id, version_num, sql_text, author, comment, created_at)
@@ -444,7 +460,8 @@ public final class WorkspaceStore
                                 VALUES (:tenant, :account, 'QUERY_CREATE', 'query', :id, :ip, :detail, :now)
                                 """)
                         .bind("tenant", tenant).bind("account", account).bind("id", id)
-                        .bind("ip", request.clientIp()).bind("detail", WorkspaceJson.write(Map.of("source", "bd-cli")))
+                        .bind("ip", request.clientIp())
+                        .bind("detail", WorkspaceJson.write(Map.of("source", CliRequest.fromGenie(request.key()) ? "genie" : "bd-cli")))
                         .bind("now", Timestamp.from(now)).execute();
             }
             return id;
@@ -905,7 +922,8 @@ public final class WorkspaceStore
     private static Map<String, Object> queryRow(Map<String, Object> r, boolean favorite, List<Map<String, Object>> versions)
     {
         Map<String, Object> m = new LinkedHashMap<>();
-        m.put("source", r.get("cli_request_key") == null ? "workspace" : "bd-cli");
+        Object key = r.get("cli_request_key");
+        m.put("source", key == null || CliRequest.fromGenie(key) ? "workspace" : "bd-cli");
         m.put("id", r.get("id"));
         m.put("tenantId", r.get("tenant"));
         m.put("folderId", r.get("folder_id"));

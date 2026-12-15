@@ -6,6 +6,7 @@ import { WorkspaceHttpError } from '../../api/httpBackend';
 import { Button, Field, Input, Spinner, Tag, Textarea, toast } from '../../components';
 import { PageBackHeader, safeErrMsg } from './shared';
 import { GenieAnswer } from './GenieAnswer';
+import { GenieQuerySave } from './GenieQuerySave';
 import { GenieBenchmarkPanel } from './GenieBenchmarkPanel';
 import { useBenchmark } from './useBenchmark';
 import { completeTurn, contextTags, followUps, starterCards, usesWeekEnd, type Thread } from './genieThread';
@@ -54,13 +55,14 @@ export function GenieConversation({ space, onBack }: { space: GenieSpaceItem; on
   const account = useAppStore(state => state.userAccount);
   const tenant = useAppStore(state => state.tenantId);
   if (!account || tenant !== space.tenantId) return null;
-  return <Conversation key={JSON.stringify([tenant, account, space.id])} space={space} onBack={onBack} />;
+  return <Conversation key={JSON.stringify([tenant, account, space.id])} account={account} space={space} onBack={onBack} />;
 }
 
-function Conversation({ space, onBack }: { space: GenieSpaceItem; onBack: () => void }) {
+function Conversation({ account, space, onBack }: { account: string; space: GenieSpaceItem; onBack: () => void }) {
   const [thread, setThread] = useState<Thread>({ turns: [] });
   const [question, setQuestion] = useState('');
   const [busy, setBusy] = useState(false);
+  const [saveTurn, setSaveTurn] = useState<number | null>(null);
   const request = useRef(0);
   const waiting = useRef(false);
   const latest = useRef<HTMLElement | null>(null);
@@ -71,6 +73,7 @@ function Conversation({ space, onBack }: { space: GenieSpaceItem; onBack: () => 
   const reset = () => {
     request.current++;
     waiting.current = false;
+    setSaveTurn(null);
     setThread({ turns: [] });
     setBusy(false);
     setQuestion('');
@@ -90,9 +93,11 @@ function Conversation({ space, onBack }: { space: GenieSpaceItem; onBack: () => 
     toast.warning('身份、空间或访问权限发生变化。已清除本页对话和评测记录，请重新打开空间。');
     onBack();
   });
+  const saveOpen = saveTurn !== null;
+  const unavailable = busy || assessment.pending || assessment.open;
   const ask = async (text: string, base?: GenieContext) => {
     const q = text.trim();
-    if (!q || waiting.current) return;
+    if (!q || waiting.current || saveOpen || assessment.open) return;
     waiting.current = true;
     const id = ++request.current;
     const started = { ...thread, turns: [...thread.turns, { id, question: q, context: base }] };
@@ -136,17 +141,17 @@ function Conversation({ space, onBack }: { space: GenieSpaceItem; onBack: () => 
   };
   const submit = () => void ask(question, context);
   return (
-    <div className="db-page uqp-thread">
+    <div className="db-page uqp-thread" inert={saveOpen || assessment.open}>
       <PageBackHeader
         title={space.name}
         subtitle="只读问数 · 按你的表权限执行 · 离开空间即清空本页对话"
         onBack={onBack}
         actions={
           <div className="row gap-2">
-            <Button onClick={assessment.show} disabled={busy || assessment.pending}>
+            <Button onClick={assessment.show} disabled={unavailable || saveOpen}>
               问数评测{assessment.count ? ` · ${assessment.count}` : ''}
             </Button>
-            <Button icon="plus" onClick={reset} disabled={!messages.length && !question}>
+            <Button icon="plus" onClick={reset} disabled={saveOpen || (!messages.length && !question)}>
               新对话
             </Button>
           </div>
@@ -206,11 +211,17 @@ function Conversation({ space, onBack }: { space: GenieSpaceItem; onBack: () => 
                           <Spinner size={16} label="问题已发送，正在等待问数服务返回…" />
                         </div>
                       )}
-                      {answer?.status === 'SUCCEEDED' && answer.engineMode === 'SCHEMA_ENGINE'
-                        && !!answer.analysis?.context?.metric && !answer.result?.truncated && (
-                        <Button size="small" variant="ghost" disabled={busy || assessment.pending}
-                          title="核对回答后，将问题和本次口径设为个人评测基准"
-                          onClick={() => void assessment.capture(turn)}>设为基准</Button>
+                      {answer?.status === 'SUCCEEDED' && answer.engineMode === 'SCHEMA_ENGINE' && (
+                        <div className="row gap-2" style={{ flexWrap: 'wrap' }}>
+                          <GenieQuerySave turn={turn} space={space} account={account} open={saveTurn === turn.id}
+                            busy={unavailable || (saveOpen && saveTurn !== turn.id)} onOpen={() => setSaveTurn(turn.id)}
+                            onClose={() => setSaveTurn(null)} onAccessLost={assessment.invalidate} />
+                          {!!answer.analysis?.context?.metric && !answer.result?.truncated && (
+                            <Button size="small" variant="ghost" disabled={unavailable || saveOpen}
+                              title="核对回答后，将问题和本次口径设为个人评测基准"
+                              onClick={() => void assessment.capture(turn)}>设为基准</Button>
+                          )}
+                        </div>
                       )}
                       {isLast && !busy && context && answer?.analysis?.context === context && (
                         <FollowUpActions context={context} pending={answer.status === 'NEEDS_CLARIFICATION'}

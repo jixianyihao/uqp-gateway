@@ -64,6 +64,8 @@ def bridge(review):
             pipe = {"UQP_NATIVE_URL": "http://" + server.url + "/review", "UQP_NATIVE_KEY": key}
             if review.questions:
                 pipe["UQP_NATIVE_ASK"] = "1"
+                if review.questions.can_save:
+                    pipe["UQP_ASK_SAVE_QUERY"] = "1"
             if review.ask_only:
                 pipe["UQP_NATIVE_ASK_ONLY"] = "1"
             yield pipe

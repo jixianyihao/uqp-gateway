@@ -23,7 +23,7 @@ import static io.uqp.workspace.support.RouteSupport.*;
  */
 public final class AnalyticsRoutes
 {
-    private static final ObjectReader BENCHMARK_BODY = WorkspaceJson.MAPPER.readerFor(JsonNode.class)
+    private static final ObjectReader STRICT_GENIE_BODY = WorkspaceJson.MAPPER.readerFor(JsonNode.class)
             .with(DeserializationFeature.FAIL_ON_READING_DUP_TREE_KEY)
             .with(DeserializationFeature.FAIL_ON_TRAILING_TOKENS);
 
@@ -97,6 +97,7 @@ public final class AnalyticsRoutes
         app.delete("/ws/api/v1/genie/spaces/{id}", this::deleteGenieSpace);
         app.post("/ws/api/v1/genie/spaces/{id}/ask", this::askGenie);
         app.post("/ws/api/v1/genie/spaces/{id}/benchmark", this::benchmarkGenie);
+        app.post("/ws/api/v1/genie/spaces/{id}/queries", this::saveGenieQuery);
     }
 
     private void listNotebooks(Context ctx)
@@ -369,15 +370,27 @@ public final class AnalyticsRoutes
     private void benchmarkGenie(Context ctx)
     {
         AuthenticatedUser user = requireUser(auth, ctx);
+        var body = strictGenieBody(ctx, "INVALID_GENIE_BENCHMARK");
+        ctx.json(service.benchmarkGenie(user, clientIp(ctx), ctx.pathParam("id"), body));
+    }
+
+    private void saveGenieQuery(Context ctx)
+    {
+        AuthenticatedUser user = requireUser(auth, ctx);
+        var body = strictGenieBody(ctx, "INVALID_GENIE_QUERY");
+        var result = service.saveGenieQuery(user, clientIp(ctx), ctx.pathParam("id"), body);
+        ctx.status(Boolean.TRUE.equals(result.get("created")) ? 201 : 200).json(result);
+    }
+
+    private static JsonNode strictGenieBody(Context ctx, String errorCode)
+    {
         ctx.header("Cache-Control", "no-store");
-        JsonNode body;
         try {
             // Reject duplicate identity fields and additional JSON values before projecting the question.
-            body = BENCHMARK_BODY.readValue(ctx.body());
+            return STRICT_GENIE_BODY.readValue(ctx.body());
         }
         catch (JsonProcessingException malformed) {
-            throw WorkspaceApiException.badRequest("INVALID_GENIE_BENCHMARK", "请提供一个字段不重复的评测请求");
+            throw WorkspaceApiException.badRequest(errorCode, "请提供一个字段不重复的问数请求");
         }
-        ctx.json(service.benchmarkGenie(user, clientIp(ctx), ctx.pathParam("id"), body));
     }
 }

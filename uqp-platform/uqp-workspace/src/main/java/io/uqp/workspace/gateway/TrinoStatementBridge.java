@@ -779,9 +779,26 @@ public final class TrinoStatementBridge
             String schema,
             String table)
     {
+        return listColumns(tenant, account, bearerToken, clientIp, dedicatedEndpoint, cid, engine, catalog, schema, table, false);
+    }
+
+    /** Persisted query definitions must check the live schema even if a recent answer primed the cache. */
+    public List<Map<String, Object>> listColumns(
+            String tenant,
+            String account,
+            String bearerToken,
+            String clientIp,
+            String dedicatedEndpoint,
+            String cid,
+            String engine,
+            String catalog,
+            String schema,
+            String table,
+            boolean bypassCache)
+    {
         String cacheKey = "cols:" + tenant + ":" + account + ":" + cid + ":" + catalog + ":" + schema + ":" + table;
         @SuppressWarnings("unchecked")
-        List<Map<String, Object>> cached = (List<Map<String, Object>>) getCached(cacheKey);
+        List<Map<String, Object>> cached = bypassCache ? null : (List<Map<String, Object>>) getCached(cacheKey);
         if (cached != null) {
             return cached;
         }

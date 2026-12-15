@@ -35,7 +35,7 @@ APR_SQL = ("SELECT os_build, ROUND(100e0 * COUNT(DISTINCT IF(crashes + anrs > 0,
 
 class NativeAskTests(unittest.TestCase):
     def setUp(self):
-        env = patch.dict(os.environ, UQP_GENIE_SPACE_ID=SPACE)
+        env = patch.dict(os.environ, UQP_GENIE_SPACE_ID=SPACE, UQP_ASK_SAVE_QUERY="")
         env.start()
         self.addCleanup(env.stop)
         self.actor = dict(account="dev", tenantId="lab")

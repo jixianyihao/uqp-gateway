@@ -187,6 +187,7 @@ window.__ModuleLoader__.load({
         series.every(item => Number(item.value) >= 0 && Number(item.value) <= maximum)
       const limited = r.truncated || r.rowCount > rows.length
       return h('div', null,
+        h(QueryReceipt, { view: v }),
         h('div', { className: 'info' },
           text(c.table) && row('数据表', c.table),
           row(weekly ? '周结束日' : '统计日期', dateRange(c) || '未限定日期'),
@@ -215,6 +216,20 @@ window.__ModuleLoader__.load({
                 h('td', { key: i, className: i === index ? 'num' : '' }, i === index ? measure(cell, rate) : cell ?? '—'))))))),
         text(v.generatedSql) && h('details', null, h('summary', null, '查看执行 SQL'),
           h('code', { className: 'sql' }, v.generatedSql)))
+    }
+    function QueryReceipt({ view }) {
+      const saved = view.savedQuery
+      if (view.saveStatus === 'UNKNOWN') return h('p', { role: 'alert' },
+        '保存状态未确认。请到 Workspace → 已保存查询核对，避免重复创建。')
+      if (view.saveStatus === 'INVALID_NAME') return h('p', { role: 'alert' },
+        '未保存。查询名称去除首尾空白后需为 1–100 个字符，不可包含控制字符或换行。')
+      const name = text(saved?.name)
+      if (!/^qry-[0-9a-f]{12}$/.test(text(saved?.id)) || typeof saved.created !== 'boolean' ||
+          !name || name !== name.trim() || name.length > 100 || /[\p{Cc}\p{Cf}\p{Cs}\p{Zl}\p{Zp}]/u.test(name)) return null
+      return h('div', { className: 'info', role: 'status' },
+        h('strong', { className: 'label' }, saved.created ? '已保存为个人查询' : '已核对个人查询，未重复创建'),
+        row('查询名称', name), row('查询编号', h('code', null, saved.id)),
+        h('div', { className: 'sub' }, '在 Workspace → 已保存查询中按名称查找。未重跑 SQL，未自动共享。租户管理员按权限可查。'))
     }
     const starters = [
       ['新品激活', '昨天 OPPO 最新产品的激活量'],

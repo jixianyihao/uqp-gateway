@@ -1,6 +1,7 @@
 package io.uqp.workspace;
 
 import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
 import io.javalin.Javalin;
@@ -68,6 +69,7 @@ class AnalyticsResultAccessTest
     private final List<String> statements = new CopyOnWriteArrayList<>();
     private final List<String> describedTables = new CopyOnWriteArrayList<>();
     private volatile boolean denyTableAccess;
+    private volatile boolean renameSuccesses;
     private Jdbi db;
     private HttpServer upstream;
     private Javalin app;
@@ -133,7 +135,7 @@ class AnalyticsResultAccessTest
             describedTables.add(table);
             var fields = switch (table) {
                 case FINGERPRINT -> List.of(List.of("dt", "date"), List.of("model", "varchar"), List.of("os_build", "varchar"),
-                        List.of("attempts", "bigint"), List.of("successes", "bigint"));
+                        List.of("attempts", "bigint"), List.of(renameSuccesses ? "new_successes" : "successes", "bigint"));
                 case ACTIVATIONS -> List.of(List.of("dt", "date"), List.of("model", "varchar"),
                         List.of("launch_date", "date"), List.of("device_key", "varchar"));
                 case APPS -> List.of(List.of("week_end", "date"), List.of("os_build", "varchar"),
@@ -510,6 +512,7 @@ class AnalyticsResultAccessTest
         for (JsonNode reply : List.of(unknown, missingDate)) {
             assertEquals("NEEDS_CLARIFICATION", reply.path("status").asText(), reply::toString);
             assertTrue(reply.path("generatedSql").asText("").isBlank());
+            assertFalse(reply.hasNonNull("queryFingerprint"));
             assertFalse(reply.hasNonNull("result"));
             assertFalse(reply.at("/analysis/choices/0/label").asText().isBlank());
             assertFalse(reply.at("/analysis/choices/0/question").asText().isBlank());
@@ -551,6 +554,224 @@ class AnalyticsResultAccessTest
         assertTrue(checkedSql.isEmpty());
         assertTrue(statements.isEmpty());
         assertRate(run(ask, question), 1, "2026-12-07", "2026-12-13", List.of("model", "os_build"));
+    }
+
+    @Test
+    void savingAnAggregateFollowUpCreatesOnePrivateWorkspaceQueryWithoutRerunningIt() throws Exception
+    {
+        String space = fingerprintSpace();
+        var first = run(space + "/ask", "{\"question\":\"2026-12-13 指纹解锁率是多少？\"}");
+        var answer = run(space + "/ask", followUp("按版本呢？", first));
+        var body = saveRequest(answer);
+        body.set("context", first.at("/analysis/context"));
+        String path = space + "/queries";
+        String sql = answer.path("generatedSql").asText();
+        assertTrue(sql.contains("os_build"));
+        var created = request("viewer", "POST", path, body.toString(), 201);
+        String id = created.path("id").asText();
+        assertFalse(id.isBlank());
+        assertEquals(WorkspaceJson.MAPPER.valueToTree(Map.of("id", id, "owner", "viewer",
+                "name", "指纹解锁率", "created", true)), created);
+        var replay = run(path, body.toString());
+        assertEquals(((ObjectNode) created).deepCopy().put("created", false), replay);
+        assertEquals(List.of(first.path("generatedSql").asText(), sql, sql, sql), checkedSql);
+        assertEquals(2, statements.size(), "Saving and replaying must authorize the aggregate without executing it.");
+        var conflict = request("viewer", "POST", path, body.deepCopy().put("name", "另一份查询").toString(), 409);
+        assertEquals("REQUEST_ID_CONFLICT", conflict.path("code").asText());
+
+        var saved = request("viewer", "GET", "/queries/" + id, null, 200);
+        assertEquals("viewer", saved.path("owner").asText());
+        assertEquals("sales", saved.path("tenantId").asText());
+        assertEquals("workspace", saved.path("source").asText());
+        assertEquals("指纹解锁率", saved.path("name").asText());
+        assertEquals("10", saved.path("cid").asText());
+        assertEquals("datalake", saved.path("catalog").asText());
+        assertEquals("terminal_ops", saved.path("schema").asText());
+        assertEquals("TRINO", saved.path("engine").asText());
+        assertEquals(sql, saved.path("sql").asText());
+        assertEquals(1, saved.path("versions").size());
+        assertEquals(1, saved.at("/versions/0/version").asInt());
+        assertEquals("viewer", saved.at("/versions/0/author").asText());
+        assertEquals(sql, saved.at("/versions/0/sql").asText());
+        assertFalse(saved.toString().contains("97.5"));
+        var list = request("viewer", "GET", "/queries", null, 200).path("queries");
+        assertEquals(1, list.size());
+        assertEquals(saved, list.get(0));
+        var summaries = new WorkspaceStore(db).listQuerySummaries("sales", "viewer", false);
+        assertEquals(1, summaries.size());
+        assertEquals(id, summaries.getFirst().get("id"));
+        assertEquals("workspace", summaries.getFirst().get("source"));
+        for (String actor : List.of("alice", "stranger", "other")) {
+            assertTrue(request(actor, "GET", "/queries", null, 200).path("queries").isEmpty());
+            request(actor, "GET", "/queries/" + id, null, actor.equals("other") ? 404 : 403);
+        }
+        var audit = db.withHandle(h -> h.createQuery("""
+                        SELECT detail_json FROM ws_audit_log WHERE tenant='sales' AND account='viewer'
+                        AND action='QUERY_CREATE' AND resource_kind='query' AND resource_id=:id
+                        """).bind("id", id).mapTo(String.class).one());
+        assertEquals("genie", WorkspaceJson.tryParse(audit).path("source").asText());
+        assertFalse(audit.contains("SELECT") || audit.contains("按版本") || audit.contains("97.5"));
+        assertTrue(request("alice", "GET", space, null, 200).path("messages").isEmpty());
+
+        request("viewer", "PUT", "/queries/" + id, "{\"sql\":\"SELECT 12\"}", 200);
+        var changed = request("viewer", "POST", path, body.toString(), 409);
+        assertEquals("GENIE_QUERY_CHANGED", changed.path("code").asText());
+        assertEquals("SELECT 12", request("viewer", "GET", "/queries/" + id, null, 200).path("sql").asText());
+        assertEquals(2, statements.size());
+    }
+
+    private static ObjectNode saveRequest(JsonNode answer)
+    {
+        assertEquals("SUCCEEDED", answer.path("status").asText(), answer::toString);
+        assertEquals("SCHEMA_ENGINE", answer.path("engineMode").asText());
+        String fingerprint = answer.path("queryFingerprint").asText();
+        assertTrue(fingerprint.matches("[a-f0-9]{64}"));
+        return WorkspaceJson.MAPPER.createObjectNode().put("expectedAccount", "viewer")
+                .put("expectedTenantId", "sales").put("name", "  指纹解锁率  ")
+                .put("question", answer.path("question").asText()).put("queryFingerprint", fingerprint)
+                .put("requestKey", UUID.randomUUID().toString());
+    }
+
+    @Test
+    void concurrentFirstSavesShareTheSameQueryAndAuditEntry() throws Exception
+    {
+        String space = fingerprintSpace();
+        var body = saveRequest(run(space + "/ask", "{\"question\":\"2026-12-13 指纹解锁率是多少？\"}"));
+        body.put("name", " 名" + "称".repeat(99) + " ");
+        var save = HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + app.port() + "/ws/api/v1" + space + "/queries"))
+                .header("Content-Type", "application/json")
+                .header("Cookie", WorkspaceAuth.COOKIE_NAME + "=" + viewer)
+                .POST(HttpRequest.BodyPublishers.ofString(body.toString())).build();
+        var first = http.sendAsync(save, HttpResponse.BodyHandlers.ofString());
+        var second = http.sendAsync(save, HttpResponse.BodyHandlers.ofString());
+        var replies = List.of(first.join(), second.join());
+        assertEquals(List.of(200, 201), replies.stream().map(HttpResponse::statusCode).sorted().toList());
+        var queries = request("viewer", "GET", "/queries", null, 200).path("queries");
+        assertEquals(1, queries.size());
+        assertEquals(1, queries.at("/0/versions").size());
+        for (var reply : replies) {
+            var receipt = WorkspaceJson.tryParse(reply.body());
+            assertEquals(queries.at("/0/id"), receipt.get("id"));
+            assertEquals(reply.statusCode() == 201, receipt.path("created").asBoolean());
+        }
+        var creates = db.withHandle(h -> h.createQuery("SELECT COUNT(*) FROM ws_audit_log WHERE action='QUERY_CREATE'")
+                .mapTo(Integer.class).one());
+        assertEquals(1, creates);
+        assertEquals(1, statements.size());
+    }
+
+    @Test
+    void nonTrinoSpacesCannotIssueOrReuseSavedQueryReceipts() throws Exception
+    {
+        String space = fingerprintSpace();
+        String question = "{\"question\":\"2026-12-13 指纹解锁率是多少？\"}";
+        var answer = run(space + "/ask", question);
+        var body = saveRequest(answer);
+        db.useHandle(h -> h.execute("UPDATE ws_genie_space SET engine='SPARK' WHERE id=?", answer.path("spaceId").asText()));
+        var stale = request("viewer", "POST", space + "/queries", body.toString(), 409);
+        assertEquals("GENIE_QUERY_CHANGED", stale.path("code").asText());
+        var incompatible = run(space + "/ask", question);
+        assertEquals("SUCCEEDED", incompatible.path("status").asText());
+        assertFalse(incompatible.hasNonNull("queryFingerprint"));
+        assertTrue(request("viewer", "GET", "/queries", null, 200).path("queries").isEmpty());
+        assertEquals(2, statements.size());
+    }
+
+    @Test
+    void savingRequiresTheOriginalSessionAndRejectsClientSqlOrInvalidReceipts() throws Exception
+    {
+        String space = fingerprintSpace();
+        String path = space + "/queries";
+        var body = saveRequest(run(space + "/ask", "{\"question\":\"2026-12-13 指纹解锁率是多少？\"}"));
+        for (String actor : List.of("alice", "other")) {
+            var switched = request(actor, "POST", path, body.toString(), 403);
+            assertEquals("GENIE_QUERY_IDENTITY_CHANGED", switched.path("code").asText());
+        }
+        var tenant = request("viewer", "POST", path, body.deepCopy().put("expectedTenantId", "hr").toString(), 403);
+        assertEquals("GENIE_QUERY_IDENTITY_CHANGED", tenant.path("code").asText());
+        request("stranger", "POST", path, body.deepCopy().put("expectedAccount", "stranger").toString(), 403);
+        request("other", "POST", path,
+                body.deepCopy().put("expectedAccount", "other").put("expectedTenantId", "hr").toString(), 404);
+
+        for (String field : List.of("expectedAccount", "expectedTenantId", "question", "name", "requestKey", "queryFingerprint")) {
+            request("viewer", "POST", path, body.deepCopy().without(field).toString(), 400);
+            request("viewer", "POST", path, body.deepCopy().put(field, 1).toString(), 400);
+        }
+        for (String field : List.of("sql", "generatedSql", "result", "owner", "catalog", "cid", "engine", "aiEndpointId", "aggregateOnly")) {
+            var rejected = request("viewer", "POST", path, body.deepCopy().put(field, "SELECT 123").toString(), 400);
+            assertEquals("INVALID_GENIE_QUERY", rejected.path("code").asText());
+        }
+        for (String invalid : List.of(" ", "指纹\n解锁率", "名".repeat(101))) {
+            request("viewer", "POST", path, body.deepCopy().put("name", invalid).toString(), 400);
+        }
+        for (String invalid : List.of("not-a-key", "11111111-1111-1111-8111-111111111111", "AAAAAAAA-AAAA-4AAA-8AAA-AAAAAAAAAAAA")) {
+            request("viewer", "POST", path, body.deepCopy().put("requestKey", invalid).toString(), 400);
+        }
+        for (String invalid : List.of("a".repeat(63), "A".repeat(64), "z".repeat(64))) {
+            request("viewer", "POST", path, body.deepCopy().put("queryFingerprint", invalid).toString(), 400);
+        }
+        request("viewer", "POST", path, body.deepCopy().putNull("context").toString(), 400);
+        request("viewer", "POST", path, "{\"name\":\"duplicate\"," + body.toString().substring(1), 400);
+        request("viewer", "POST", path, body + " {}", 400);
+        var injected = body.deepCopy();
+        injected.putObject("context").put("table", FINGERPRINT).put("sql", "SELECT 123");
+        var rejected = request("viewer", "POST", path, injected.toString(), 400);
+        assertEquals("INVALID_GENIE_CONTEXT", rejected.path("code").asText());
+        assertEquals(1, describedTables.size());
+        assertEquals(1, checkedSql.size());
+        assertEquals(1, statements.size());
+        assertTrue(request("viewer", "GET", "/queries", null, 200).path("queries").isEmpty());
+    }
+
+    @Test
+    void savingRebuildsTheSamePlanAndRequiresFreshSchemaAndPermissionsEvenForRetries() throws Exception
+    {
+        String space = fingerprintSpace();
+        String path = space + "/queries";
+        var first = run(space + "/ask", "{\"question\":\"2026-12-13 指纹解锁率是多少？\"}");
+        var answer = run(space + "/ask", followUp("按版本呢？", first));
+        var body = saveRequest(answer);
+        body.set("context", first.at("/analysis/context"));
+        var changedDates = body.deepCopy();
+        ((ObjectNode) changedDates.get("context")).put("from", "2026-12-12");
+        for (String changed : List.of(changedDates.toString(),
+                body.deepCopy().put("queryFingerprint", first.path("queryFingerprint").asText()).toString(),
+                body.deepCopy().put("question", "SELECT attempts FROM " + FINGERPRINT).toString())) {
+            var rejected = request("viewer", "POST", path, changed, 409);
+            assertEquals("GENIE_QUERY_CHANGED", rejected.path("code").asText());
+        }
+        var other = request("viewer", "POST", fingerprintSpace() + "/queries", body.toString(), 409);
+        assertEquals("GENIE_QUERY_CHANGED", other.path("code").asText());
+        String id = first.path("spaceId").asText();
+        db.useHandle(h -> h.execute("UPDATE ws_genie_space SET cid='11' WHERE id=?", id));
+        var moved = request("viewer", "POST", path, body.toString(), 409);
+        assertEquals("GENIE_QUERY_CHANGED", moved.path("code").asText());
+        db.useHandle(h -> h.execute("UPDATE ws_genie_space SET cid='10' WHERE id=?", id));
+        // A normal interactive DESCRIBE just cached the old field. Saving must consult the gateway again.
+        int before = describedTables.size();
+        renameSuccesses = true;
+        var schemaChanged = request("viewer", "POST", path, body.toString(), 409);
+        assertEquals("GENIE_QUERY_CHANGED", schemaChanged.path("code").asText());
+        assertEquals(before + 1, describedTables.size());
+        assertEquals(2, checkedSql.size());
+        renameSuccesses = false;
+        denyTableAccess = true;
+        request("viewer", "POST", path, body.toString(), 403);
+        assertEquals(3, checkedSql.size());
+        assertTrue(request("viewer", "GET", "/queries", null, 200).path("queries").isEmpty());
+        denyTableAccess = false;
+        request("viewer", "POST", path, body.toString(), 201);
+        denyTableAccess = true;
+        request("viewer", "POST", path, body.toString(), 403);
+        assertEquals(5, checkedSql.size());
+        assertEquals(answer.path("generatedSql").asText(), checkedSql.getLast());
+        denyTableAccess = false;
+        request("alice", "PUT", "/acl/genie/" + id, GRANT.replace("viewer", "stranger"), 200);
+        request("viewer", "POST", path, body.toString(), 403);
+        request("viewer", "POST", path, body.deepCopy().put("requestKey", UUID.randomUUID().toString()).toString(), 403);
+        assertEquals(5, checkedSql.size());
+        assertEquals(2, statements.size());
+        assertEquals(1, request("viewer", "GET", "/queries", null, 200).path("queries").size());
     }
 
     @Test
@@ -718,6 +939,7 @@ class AnalyticsResultAccessTest
                 """);
         JsonNode reply = run(path + "/ask", "{\"question\":\"统计 orders 的金额中位数\"}");
         assertEquals("FAILED", reply.path("status").asText(), reply::toString);
+        assertFalse(reply.hasNonNull("queryFingerprint"));
         assertFalse(reply.hasNonNull("result"));
         assertTrue(checkedSql.isEmpty());
         assertTrue(statements.isEmpty());
@@ -799,7 +1021,7 @@ class AnalyticsResultAccessTest
         var response = http.send(request.build(), HttpResponse.BodyHandlers.ofString());
         String context = user + " " + method + " " + path;
         assertEquals(expected, response.statusCode(), () -> context + " " + response.body());
-        if (path.endsWith("/benchmark") && expected == 200) {
+        if (path.endsWith("/benchmark") && expected == 200 || path.startsWith("/genie/spaces/") && path.endsWith("/queries") && expected < 300) {
             assertTrue(response.headers().firstValue("Cache-Control").orElse("").contains("no-store"));
         }
         assertFalse(response.body().contains("old-copy") || response.body().contains("viewer-credential"), context);
