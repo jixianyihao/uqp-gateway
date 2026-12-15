@@ -1,5 +1,7 @@
 # UQP 研发、本机联调与贡献指南
 
+核对本轮 ETL、定时任务和 Agent 分析的实现范围、测试与预留接口，请看 [Workspace 差距矩阵与验收进度](architecture/workspace-gap-progress.md)。
+
 本指南面向研发与测试人员，涵盖代码目录、Workspace 与 Console 的前端开发和构建、Docker Desktop Kubernetes 本机环境、全量测试命令以及分支与提交规范。生产部署请阅读 [生产部署手册](deploy.md)。
 
 ---
