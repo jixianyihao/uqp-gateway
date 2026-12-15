@@ -2,7 +2,7 @@
 
 UQP 面向企业内部团队提供**自助分析、数据开发与统一治理**：业务人员与分析师通过智能体（`bd-cli`）或 Workspace 复用查询与图表，数据工程师沿用同源权限开发 ETL 作业，平台与租户管理员通过 Console 管理租户、数据源与计算配额。
 
-[平台设计](docs/design.md) · [企业接入契约](docs/contracts/README.md) · [使用指南](docs/user-guide.md) · [生产部署](docs/deploy.md) · [研发联调](docs/development.md)
+[平台设计](docs/design.md) · [生产交接手册](docs/production-handoff.md) · [企业接入契约](docs/contracts/README.md) · [使用指南](docs/user-guide.md) · [生产部署](docs/deploy.md) · [研发联调](docs/development.md)
 
 ## 从一次问数到团队复用
 
@@ -31,6 +31,7 @@ UQP 面向企业内部团队提供**自助分析、数据开发与统一治理**
 | [docs/design.md](docs/design.md) | 平台整体架构、核心术语表与租户/配额模型、三层权限与表授权（含 V4 作业 ACL 与 GA 边界）、网关扩展点、Airflow 路线与故障恢复 |
 | [企业接入契约](docs/contracts/README.md) | 统一认证、组织路径、数据角色、表级读写的 OpenAPI 文件和各入口联调清单，含租户作业执行边界 |
 | [docs/user-guide.md](docs/user-guide.md) | `bd-cli` / 智能体与 Workspace 跨端分析、Console 平台/租户管理员日常操作与典型运维 SOP |
+| [docs/production-handoff.md](docs/production-handoff.md) | 面向企业内部 Agent / 运维交付团队的生产上线交接手册：架构红线、企业对接清单、分阶段发布 SOP 与 10 项上线验收闸门 |
 | [docs/deploy.md](docs/deploy.md) | 双 Chart 隔离部署、ConfigMap/Secret/Kafka/企业集成契约、Redis Sentinel 建主与冷重建、可选 Iceberg 用量归档、密钥轮换与上线 10 项清单 |
 | [docs/development.md](docs/development.md) | 代码目录、Workspace 与 Console 前端的独立开发和构建、Docker Desktop K8s 本机联调、全套单测与 E2E、分支与提交规范 |
 | [.agents/skills/uqp-query/SKILL.md](.agents/skills/uqp-query/SKILL.md) | AI 智能体通过 `bd-cli --agent` 执行只读查数、Workspace 复用与错误恢复技能说明 |
