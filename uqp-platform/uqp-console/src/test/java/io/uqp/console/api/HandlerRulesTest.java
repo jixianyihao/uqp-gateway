@@ -504,7 +504,17 @@ class HandlerRulesTest
         noSpark.put("spark_pool", null);
         noSpark.put("spark_max_concurrency", 0);
         noSpark.put("spark_max_concurrency_per_account", 0);
+        defaultRow.put("spark_max_run_time_sec", 60);
         ResourceGroupHandler.checkSubgroupCeiling(40, 0, defaultRow, noSpark);
+
+        Map<String, Object> withSpark = new HashMap<>(valid);
+        assertEquals("sparkMaxRunTimeSec", assertThrows(ApiException.class,
+                () -> ResourceGroupHandler.checkSubgroupCeiling(40, 4, defaultRow, withSpark)).field());
+        withSpark.put("spark_max_run_time_sec", 61);
+        assertEquals("sparkMaxRunTimeSec", assertThrows(ApiException.class,
+                () -> ResourceGroupHandler.checkSubgroupCeiling(40, 4, defaultRow, withSpark)).field());
+        withSpark.put("spark_max_run_time_sec", 60);
+        ResourceGroupHandler.checkSubgroupCeiling(40, 4, defaultRow, withSpark);
 
         // When spark_pool is set and sparkQuota=0, positive Spark concurrency is rejected.
         Map<String, Object> sparkWhenZero = new HashMap<>(valid);

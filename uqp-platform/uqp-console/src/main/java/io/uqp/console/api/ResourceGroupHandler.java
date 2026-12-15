@@ -509,6 +509,9 @@ public final class ResourceGroupHandler
                 continue;
             }
             Long proposed = Rows.longOrNull(row.get(col[0]));
+            if (proposed == null && "spark_max_run_time_sec".equals(col[0]) && Rows.text(row.get("spark_pool")) == null) {
+                continue;
+            }
             if (proposed == null || proposed > defCap) {
                 throw ApiException.invalid(col[1],
                         "子队列的" + col[2] + "不能高于或放开超过租户默认资源组上限（" + defCap + "）；如需提高请联系平台管理员");
