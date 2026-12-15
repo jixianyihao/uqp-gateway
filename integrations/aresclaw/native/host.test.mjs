@@ -39,6 +39,7 @@ const success = {view:{kind:'ask',status:'SUCCEEDED',generatedSql:'SELECT privat
 test('仅问数模式通过原生问题卡确认，模型和侧栏各自只收到允许的信息',async t=>{
   const {calls,events,cards,tools,ask}=await runtime(t,[clarify,success])
   assert.deepEqual(Object.keys(tools),['uqp_ask'])
+  assert.match(tools.uqp_ask.description, /专家/)
   const text=await ask({question:'指纹解锁率',reset:true})
   assert.equal(cards.length,1)
   assert.deepEqual(calls.map(c=>c.action),['ask','ask'])
@@ -82,10 +83,10 @@ test('拒绝代传 SQL、非法重置标记、跨工作区和子代理',async t=
 })
 test('服务端错误清空当前问数视图，不向模型回传后端原文',async t=>{
   const {ask,events}=await runtime(t,[{error:'confidential'}])
-  await assert.rejects(ask({question:'按版本呢'}),err=>!err.message.includes('confidential'))
+  await assert.rejects(ask({question:'按版本呢'}),err=>err.message.includes('所选专家') && !err.message.includes('confidential'))
   assert.equal(events.at(-1).data.view,null)
 })
-test('没有绑定问数空间时仅注册原生 ETL 工具',async t=>{
+test('没有绑定专家时仅注册原生 ETL 工具',async t=>{
   const {tools}=await runtime(t,[],0,'etl')
   assert.deepEqual(Object.keys(tools),['uqp_daily','uqp_report','uqp_review','uqp_save','uqp_submit'])
 })

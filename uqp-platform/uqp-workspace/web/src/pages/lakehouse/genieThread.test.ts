@@ -14,7 +14,7 @@ const reply = (status: string, context: GenieContext) =>
   ({ spaceId: 'a', question, status, analysis: { context } }) as GenieMessageItem;
 
 describe('问数对话上下文', () => {
-  it('只采用本轮、当前空间的回答', () => {
+  it('只采用本轮、当前专家的回答', () => {
     const r = reply('SUCCEEDED', base);
     expect(completeTurn(started, 2, 'a', r)).toBe(started);
     expect(() => completeTurn(started, 1, 'b', r)).toThrow();
@@ -54,7 +54,7 @@ describe('问数对话上下文', () => {
     expect(metricCards(['datalake.terminal_ops.app_weekly_old'])).toEqual([]);
     expect(starterCards(tables, ['昨天的记录数'])[0].question).toBe('昨天的记录数');
   });
-  it('按空间补齐表名，排除缺少默认库的裸表和跨库同名的歧义指标', () => {
+  it('按专家的配置补齐表名，排除缺少默认库的裸表和跨库同名的歧义指标', () => {
     const scope = { catalog: 'datalake', schema: 'terminal_ops' };
     const tables = resolvedTables({ ...scope, tables: [
       'APP_WEEKLY', 'terminal_ops.app_weekly', 'datalake.terminal_ops.app_weekly', 'raw..bad', '.ops.bad',
@@ -66,7 +66,7 @@ describe('问数对话上下文', () => {
     expect(resolvedTables({ catalog: '', schema: '', tables: ['fold_fingerprint', 'ops.device_activation'] }))
       .toEqual(['ops.device_activation']);
   });
-  it('按实际绑定表推荐四种指标，保留空间预设问题且不重复', () => {
+  it('按实际绑定表推荐四种指标，保留专家预设问题且不重复', () => {
     const tables = [base.table!, 'datalake.terminal_ops.device_activation', 'terminal_ops.APP_WEEKLY'];
     const cards = starterCards(tables, [' 先看总行数 ', '先看总行数', '']);
     expect(cards).toHaveLength(5);

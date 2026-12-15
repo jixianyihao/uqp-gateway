@@ -129,7 +129,7 @@ def open_review(args):
     ask_only = args.query is None and args.service is None
     if ask_only:
         if not configured_space() or args.job is not None or args.approval is not None:
-            raise WorkspaceError("单独问数需配置 UQP_GENIE_SPACE_ID，且不能指定作业或审批")
+            raise WorkspaceError("单独问数需将 UQP_GENIE_SPACE_ID 设为专家 ID，且不能指定作业或审批")
     elif not args.query or not args.service:
         raise WorkspaceError("ETL 模式请同时提供 --query 和 --service")
     ws = Workspace(args.base, getpass("Workspace 登录令牌 "), args.query or "", args.service or "",

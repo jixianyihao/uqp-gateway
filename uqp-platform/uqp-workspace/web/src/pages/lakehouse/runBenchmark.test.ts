@@ -13,7 +13,7 @@ const response: GenieMessageItem = { ...owner, question: entry.question, status:
 afterEach(() => vi.restoreAllMocks());
 
 describe('逐题运行', () => {
-  it('只传本人、空间、问题与条件，停止时保留正在处理的一题', async () => {
+  it('只传本人、专家、问题与条件，停止时保留正在处理的一题', async () => {
     let stop = false;
     const mock = vi.spyOn(analyticsApi, 'benchmarkGenie').mockImplementation(async () => {
       stop = true;

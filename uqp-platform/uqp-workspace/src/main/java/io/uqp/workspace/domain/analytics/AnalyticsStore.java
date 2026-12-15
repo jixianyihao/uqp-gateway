@@ -521,7 +521,7 @@ public final class AnalyticsStore
         return jdbi.withHandle(h -> {
             Map<String, Object> sp = h.createQuery("SELECT * FROM ws_genie_space WHERE id = :id AND tenant = :t")
                     .bind("id", id).bind("t", tenant).mapToMap().findOne().map(AnalyticsStore::genieSpaceRow)
-                    .orElseThrow(() -> WorkspaceApiException.notFound("智能问数空间不存在或不属于当前租户"));
+                    .orElseThrow(() -> WorkspaceApiException.notFound("专家不存在或不属于当前租户"));
             sp.put("messages", List.of());
             return sp;
         });
@@ -529,7 +529,7 @@ public final class AnalyticsStore
 
     public Map<String, Object> createGenieSpace(String tenant, String owner, JsonNode body)
     {
-        String name = requireName(body.path("name").asText(""), "问数空间名称");
+        String name = requireName(body.path("name").asText(""), "专家名称");
         String id = newId("gn");
         Instant now = Instant.now();
         jdbi.useHandle(h -> h.createUpdate("""
@@ -560,7 +560,7 @@ public final class AnalyticsStore
     {
         Instant now = Instant.now();
         jdbi.useHandle(h -> {
-            requireExists(h, "ws_genie_space", id, tenant, "智能问数空间不存在或不属于当前租户");
+            requireExists(h, "ws_genie_space", id, tenant, "专家不存在或不属于当前租户");
             h.createUpdate("""
                             UPDATE ws_genie_space SET
                               name = COALESCE(:name, name), description = COALESCE(:desc, description),
@@ -573,7 +573,7 @@ public final class AnalyticsStore
                               updated_at = :now
                             WHERE id = :id AND tenant = :t
                             """)
-                    .bind("name", body.has("name") ? requireName(body.path("name").asText(""), "问数空间名称") : null)
+                    .bind("name", body.has("name") ? requireName(body.path("name").asText(""), "专家名称") : null)
                     .bind("desc", body.has("description") ? body.path("description").asText("") : null)
                     .bind("dom", body.has("domain") ? body.path("domain").asText("") : null)
                     .bind("cert", body.has("certified") ? body.path("certified").asBoolean() : null)
@@ -595,7 +595,7 @@ public final class AnalyticsStore
 
     public void deleteGenieSpace(String tenant, String id)
     {
-        deleteById(jdbi, "ws_genie_space", tenant, id, "智能问数空间不存在或不属于当前租户");
+        deleteById(jdbi, "ws_genie_space", tenant, id, "专家不存在或不属于当前租户");
     }
 
     /* ==================== Row Mappers ==================== */

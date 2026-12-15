@@ -73,7 +73,7 @@ class Review:
                      and self.sid in (None, sid), "该入口绑定了另一个会话，请重新启动")
             _require(type(body) is dict, "参数格式无效")
             if action == "ask":
-                _require(self.questions is not None, "请先配置 UQP_GENIE_SPACE_ID 并重新启动")
+                _require(self.questions is not None, "请将 UQP_GENIE_SPACE_ID 设为专家 ID 并重新启动")
                 self.sid = sid
                 return self.questions.ask(body)
             if action in ("save_query", "cancel_save_query"):

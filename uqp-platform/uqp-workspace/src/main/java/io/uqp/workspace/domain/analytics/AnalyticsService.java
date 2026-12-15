@@ -415,7 +415,7 @@ public final class AnalyticsService
         String ssoToken = auth.requireUserSsoToken(user);
         var columns = genieColumns(user, ssoToken, clientIp, cid, engine, source, false);
         if (!plan.supportedBy(columns)) {
-            return genieAnswer(spaceId, user.account(), question, "当前表缺少指标、日期或分组所需的字段，请核对空间绑定。", "", mode,
+            return genieAnswer(spaceId, user.account(), question, "当前表缺少指标、日期或分组所需的字段，请核对专家绑定的数据表。", "", mode,
                     "FAILED", null, "GENIE_SCHEMA_MISMATCH", started, analysis);
         }
 
@@ -433,7 +433,7 @@ public final class AnalyticsService
                     sql = sql.substring(3, sql.length() - 3).replaceFirst("(?i)^sql\\s+", "").strip();
                 }
                 if (!GenieQueryPlanner.safeModelSql(sql, source)) {
-                    return genieAnswer(spaceId, user.account(), question, "模型返回的查询未通过当前空间的只读检查，未执行。", "", mode,
+                    return genieAnswer(spaceId, user.account(), question, "模型返回的查询未通过当前专家的只读检查，未执行。", "", mode,
                             "FAILED", null, "GENIE_SQL_REJECTED", started, analysis);
                 }
             }

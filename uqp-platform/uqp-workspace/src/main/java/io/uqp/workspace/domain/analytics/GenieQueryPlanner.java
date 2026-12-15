@@ -274,7 +274,7 @@ final class GenieQueryPlanner
         if (!IDENT.matcher(reference).matches() && !QUALIFIED.matcher(reference).matches()) throw invalidContext();
         var matches = sources.stream().filter(s -> s.matches(reference)).toList();
         if (matches.size() != 1) {
-            throw WorkspaceApiException.forbidden("GENIE_TABLE_FORBIDDEN", "该数据表未在当前空间唯一绑定，请重新选择");
+            throw WorkspaceApiException.forbidden("GENIE_TABLE_FORBIDDEN", "无法从当前专家绑定的数据表中唯一确定该表，请重新选择");
         }
         return matches.getFirst();
     }
@@ -411,7 +411,7 @@ final class GenieQueryPlanner
         Source source = named != null ? named : inherit ? previous.source() : null;
         if (source == null) {
             var candidates = sources.stream().filter(s -> s.supports(metric)).toList();
-            if (candidates.size() != 1) return clarify("请指定当前空间中要分析的表。", candidates.isEmpty() ? sources : candidates);
+            if (candidates.size() != 1) return clarify("请从当前专家绑定的数据表中选择要分析的表。", candidates.isEmpty() ? sources : candidates);
             source = candidates.getFirst();
         }
         if (open) return new Plan(new Context(source, "", null, List.of(), false), "", List.of());
@@ -475,7 +475,7 @@ final class GenieQueryPlanner
             }
         }
         return new Plan(new Context(null, "", null, List.of(), false),
-                choices.isEmpty() ? "当前空间没有匹配的已绑定表，请先核对空间配置。" : message, choices);
+                choices.isEmpty() ? "当前专家没有绑定匹配的数据表，请先核对专家配置。" : message, choices);
     }
 
     /** Parse the entire model response. A valid-looking SQL fragment is not permission to query a different source. */

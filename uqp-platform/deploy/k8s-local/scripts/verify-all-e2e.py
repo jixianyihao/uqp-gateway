@@ -1491,7 +1491,7 @@ def step_workspace():
         r_gn = http_req(f"{WORKSPACE}/ws/api/v1/genie/spaces", method="POST",
                         headers=alice_mut,
                         body=json.dumps({
-                            "name": "E2E 问数空间", "cid": trino_ds["cid"], "engine": "TRINO",
+                            "name": "E2E 专家", "cid": trino_ds["cid"], "engine": "TRINO",
                             "catalog": "tpch", "schema": "tiny", "tables": ["region"],
                         }))
         expect(r_gn.status == 201, f"genie space create failed: {r_gn}")

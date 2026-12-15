@@ -32,7 +32,7 @@ _METRICS = {
             "NULLIF(COUNT(DISTINCT device_key), 0), 2)", "发生崩溃或应用无响应的去重设备数 ÷ 去重活跃设备数 × 100%"),
 }
 _INVALID = "问数回执与受支持的聚合口径不一致，未展示数据"
-_IDENTITY = "请使用启动时的 Workspace 账号、租户与问数空间重新核对"
+_IDENTITY = "请核对当前 Workspace 账号、租户和所选专家是否与启动时一致"
 _EXPIRED = "保存确认已失效，请重新问数并核对回答"
 _TITLES = {
     "count": "记录数", "fingerprint_rate": "指纹解锁成功率", "activations": "最新上市产品激活量",

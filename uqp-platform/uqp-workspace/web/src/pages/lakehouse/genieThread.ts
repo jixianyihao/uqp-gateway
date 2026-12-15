@@ -30,7 +30,7 @@ export type Thread = {
 };
 
 export function completeTurn(thread: Thread, id: number, spaceId: string, response: GenieMessageItem): Thread {
-  if (response.spaceId !== spaceId) throw new Error('问数结果属于另一个空间，已忽略');
+  if (response.spaceId !== spaceId) throw new Error('问数结果来自其他专家，已忽略');
   const last = thread.turns.at(-1);
   if (last?.id !== id || last.response || last.failure) return thread;
   const next: Thread = { ...thread, turns: [...thread.turns.slice(0, -1), { ...last, response }] };

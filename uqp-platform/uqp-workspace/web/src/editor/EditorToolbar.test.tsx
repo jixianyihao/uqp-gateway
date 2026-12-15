@@ -50,9 +50,10 @@ describe('智能问数入口', () => {
     app.setState(initial, true);
   });
 
-  it.each([1280, 760, 320])('宽度 %i 时仅提供一个入口，进入空间列表保留 SQL 草稿', width => {
+  it.each([1280, 760, 320])('宽度 %i 时仅提供一个入口，进入专家列表保留 SQL 草稿', width => {
     const html = render(width, true);
     expect(html).toContain('SQL 助手');
+    if (width > 760) expect(html).toContain('选择专家，用自然语言分析数据');
     const [shown, hidden] = width > 760 ? [actions.button, actions.menu] : [actions.menu, actions.button];
     expect(shown).toHaveBeenCalledTimes(1);
     expect(hidden).not.toHaveBeenCalled();

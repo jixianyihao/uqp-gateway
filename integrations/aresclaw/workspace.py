@@ -34,7 +34,7 @@ def _require(ok, message):
 def configured_space():
     space = os.environ.get("UQP_GENIE_SPACE_ID", "")
     _require(not space or re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,39}", space),
-             "请核对本机配置的问数空间编号")
+             "请核对本机配置的专家 ID")
     return space
 
 
@@ -119,7 +119,7 @@ class Workspace:
         self._save_query_space = configured_space() if local and os.environ.get("UQP_ASK_SAVE_QUERY") == "1" else ""
         if ask_only:
             _require(local and token and self._ask_space and not query_id and not service_id,
-                     "单独问数需配置 UQP_GENIE_SPACE_ID 并使用本机 Workspace 登录")
+                     "单独问数需将 UQP_GENIE_SPACE_ID 设为专家 ID 并使用本机 Workspace 登录")
         else:
             _require(token and service_id and re.fullmatch(r"qry-[0-9a-f]{12}", query_id), "缺少有效的会话、查询或服务身份")
         self._base = base.rstrip("/")
@@ -148,7 +148,7 @@ class Workspace:
                  and payload.keys() - {"context"} == {"question", "name", "expectedAccount", "expectedTenantId",
                                                     "queryFingerprint", "requestKey"}
                  and payload.get("expectedAccount") == self._account
-                 and payload.get("expectedTenantId") == self._tenant, "请重新核对问数保存权限与当前空间")
+                 and payload.get("expectedTenantId") == self._tenant, "请重新核对问数保存权限与所选专家")
         return self._request(f"genie/spaces/{space}/queries", payload)
 
     def _request(self, path, data):

@@ -173,7 +173,7 @@ export function openAnswerQuery(space: GenieSpaceItem, message: GenieMessageItem
   const warehouse = state.warehouses.find((w) => w.cid === space.cid && w.engine === space.engine
     && (w.tags.catalog ?? '') === (space.catalog ?? ''));
   if (!warehouse || message.spaceId !== space.id || state.tenantId !== space.tenantId || state.userAccount !== message.account) {
-    toast.error('原查询的数据源或登录身份已变更，请重新打开问数空间');
+    toast.error('原查询的数据源或登录身份已变更，请重新选择专家');
     return;
   }
   state.newTab({

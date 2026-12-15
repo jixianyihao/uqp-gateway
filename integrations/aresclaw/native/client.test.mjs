@@ -84,6 +84,7 @@ function terminal(metric, table, groupBy, valueColumn, rows) {
 test('empty sidebar suggests read-only questions without publishing requests or synthetic results', () => {
   const ui = client()
   const empty = ui.render()
+  assert.match(empty, /绑定专家/)
   for (const prompt of ['昨天 OPPO 最新产品的激活量', '上周 TOP 应用使用情况', '上周 APR 稳定性', '上周折叠屏指纹解锁成功率按机型统计']) {
     assert.ok(empty.includes(prompt), prompt)
   }

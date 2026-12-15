@@ -62,7 +62,7 @@ describe('个人问数评测文件', () => {
     }
   });
 
-  it('按 UTF-8 字节限制大小，校验空间与题目身份并拒绝重复题目', async () => {
+  it('按 UTF-8 字节限制大小，校验专家与题目身份并拒绝重复题目', async () => {
     const suite = await fixture();
     const entry = suite.cases[0];
     const raw = serializeBenchmarkFile(suite);

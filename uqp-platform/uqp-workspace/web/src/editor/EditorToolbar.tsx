@@ -364,7 +364,7 @@ export const EditorToolbar: React.FC<EditorToolbarProps> = ({
         </Dropdown>
 
         {canAsk && !compact ? (
-          <Button variant="ghost" icon="nav-assistant" aria-label="智能问数" title="进入问数空间，用自然语言分析数据" onClick={openGenie}>
+          <Button variant="ghost" icon="nav-assistant" aria-label="智能问数" title="选择专家，用自然语言分析数据" onClick={openGenie}>
             <span className="db-editor-toolbar__ask-label">智能问数</span>
           </Button>
         ) : null}

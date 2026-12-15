@@ -193,6 +193,9 @@ describe('conversational answer', () => {
     vi.spyOn(store, 'useAppStore').mockImplementation(selector => selector(state));
     expect(renderToStaticMarkup(<GenieConversation space={{ ...space, tenantId: 'other' }} onBack={vi.fn()} />)).toBe('');
     const html = renderToStaticMarkup(<GenieConversation space={{ ...space, tables: ['app_weekly', 'device_activation'] }} onBack={vi.fn()} />);
+    expect(html).toContain('专家详情');
+    expect(html).toContain('复制专家 ID');
+    expect(html).toContain('绑定表不会授予访问权');
     expect(html).toContain('上周 Top 5 应用有哪些？');
     expect(html).toContain('上周 OPPO 最新上市产品的激活量');
     expect(html).not.toContain('指纹解锁率');

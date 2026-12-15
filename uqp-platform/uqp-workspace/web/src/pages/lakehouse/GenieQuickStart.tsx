@@ -32,7 +32,7 @@ export function GenieQuickStart({ spaces, space, onSelect, draft, onDraft, onAsk
       <div className="genie-quick__box">
         <div className="genie-quick__row">
           <Combobox
-            ariaLabel="分析空间"
+            ariaLabel="选择专家"
             icon="database"
             className="genie-quick__space"
             value={space.id}
@@ -41,8 +41,8 @@ export function GenieQuickStart({ spaces, space, onSelect, draft, onDraft, onAsk
               value: s.id, label: s.name,
               description: [s.domain, s.owner, s.engine, `${s.tables.length} 张表`].filter(Boolean).join(' · '),
             }))}
-            searchPlaceholder="搜索空间、领域或负责人"
-            emptyText="没有匹配的空间"
+            searchPlaceholder="搜索专家、领域或负责人"
+            emptyText="没有匹配的专家"
           />
           <span className="genie-quick__access">
             <Icon name="shield-check" /> 只读查询 · 按你的表权限执行
@@ -95,8 +95,8 @@ export function GenieQuickStart({ spaces, space, onSelect, draft, onDraft, onAsk
         </>
       )}
       {questions.length > 0 && (
-        <div className="genie-quick__questions" role="group" aria-label="常用问题">
-          <h2>常用问题</h2>
+        <div className="genie-quick__questions" role="group" aria-label="专家常用问题">
+          <h2>专家常用问题</h2>
           {questions.map(({ question }) => (
             <button type="button" key={question} onClick={() => onAsk(question)}>{question}</button>
           ))}

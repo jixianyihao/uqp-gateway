@@ -29,13 +29,13 @@ python -B integrations/aresclaw/native_app.py --base $env:UQP_WORKSPACE_URL --di
 
 ## 独立问数
 
-使用已安装的原生 Web 运行时。从 Workspace 的智能问数空间进入「问数范围 → 在 AresClaw 中问数」，复制空间 ID。确认个人账号能读取空间和绑定表。开发集群已通过 HTTPS 转发至可信本机回环地址后，在仓库根目录运行以下 PowerShell 命令。
+在 Workspace 的「智能问数」中选择专家。打开右侧「专家详情」里的「在 AresClaw 中问数」，点击「复制专家 ID」。请确认本人账号能访问该专家并读取其绑定的表。使用已安装的原生 Web 运行时，将开发集群通过 HTTPS 转发至可信本机回环地址后，在仓库根目录运行以下 PowerShell 命令。
 
 默认只读。如果需要从回答保存个人查询，请在启动前单独运行 `$env:UQP_ASK_SAVE_QUERY = "1"`。仅在可信的本地开发环境使用。退出后用 `Remove-Item Env:UQP_ASK_SAVE_QUERY -ErrorAction SilentlyContinue` 恢复该终端的默认行为。
 
 ```powershell
 $env:UQP_WORKSPACE_URL = Read-Host "Workspace 本机 HTTPS 回环地址"
-$env:UQP_GENIE_SPACE_ID = Read-Host "问数空间 ID"
+$env:UQP_GENIE_SPACE_ID = Read-Host "专家 ID"
 $dir = New-Item -ItemType Directory -Path (Join-Path $env:TEMP ("AresClaw-Ask-" + [Guid]::NewGuid().ToString("N")))
 python -B integrations/aresclaw/native_app.py --base $env:UQP_WORKSPACE_URL --directory $dir.FullName
 ```
@@ -44,7 +44,7 @@ python -B integrations/aresclaw/native_app.py --base $env:UQP_WORKSPACE_URL --di
 
 1. 问“折叠屏指纹解锁率是多少”，在问题卡选择日期。选择「返回对话」不会发送下一次查询。
 2. 等结果返回，核对右侧「问数分析」里的时间、表、公式、图表和 SQL。再问“按版本呢”。
-3. 需要从头分析时，明确要求“重新开始问数”。只允许工具提交问题和重新开始标记。空间 ID 由启动配置决定。完整条件、授权及存储见[连续问数说明](../../docs/superpowers/plans/2026-12-14-agent-analysis.md)。
+3. 需要从头分析时，明确要求“重新开始问数”。工具只能提交问题和重新开始标记。启动时用 `UQP_GENIE_SPACE_ID` 绑定专家。要更换专家，请更新该变量并重新启动。完整条件、授权及存储见[连续问数说明](../../docs/superpowers/plans/2026-12-14-agent-analysis.md)。
 
 也可以说“上周 OPPO 最新上市产品的激活量，按机型统计”“上周 Top 5 应用有哪些”，再追问“同一时间段的 APR 呢”。需要分别绑定 `device_activation` 与 `app_weekly` 并具备读取权限。应用按去重活跃设备数排名，APR 展示发生崩溃或应用无响应的设备占比。周表按周结束日筛选，不能还原一天的设备明细。口径见[连续问数说明](../../docs/superpowers/plans/2026-12-14-agent-analysis.md)。
 
@@ -53,7 +53,7 @@ python -B integrations/aresclaw/native_app.py --base $env:UQP_WORKSPACE_URL --di
 1. 按上面的开关启动，问“上周 Top 5 应用有哪些”。在侧栏核对口径、日期、表、图表和 SQL。默认选择“仅查看”不会创建查询。
 2. 在原生问答卡选择“保存为个人查询”或自定义名称。下一张卡再次显示名称和实际执行的 SQL。点“确认保存”才写入。关闭、返回或让模型口头确认都不能代替本人的操作。
 3. 核对右侧查询编号，到 Workspace 的已保存查询中按名称查找。同租户的其他普通成员不会自动获得权限，租户管理员仍可按职权查看。重新执行将再次检查本人表权限。
-4. 若回执不明确，可选择“确认重试”，沿用同一请求编号。若没有回执且未重试，请先到 Workspace 核实，避免重新保存出第二份。换账号、空间配置或相对日期解析变化时需要重新问数。
+4. 若回执不明确，可选择“确认重试”，沿用同一请求编号。若没有回执且未重试，请先到 Workspace 核实，避免重新保存出第二份。账号、专家配置或相对日期的解析结果变化时，请重新问数。
 
 保存仅支持服务端返回指纹的受控 Trino 聚合回答。关闭开关、旧版服务端未提供指纹或当前运行时不支持原生交互确认时，不能借用模型工具写入。只保存原始只读查询定义，不带结果行。工作台接口和适用范围见 [A05 保存规则](../../docs/superpowers/plans/2026-12-14-agent-analysis.md)。
 

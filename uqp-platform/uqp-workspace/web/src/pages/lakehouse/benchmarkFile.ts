@@ -137,7 +137,7 @@ export async function parseBenchmarkFile(raw: string, scope: string): Promise<Be
     throw new Error('无法解析评测文件，请选择有效的 JSON。');
   }
   const suite = project(value, true);
-  check(suite.scope === scope, '评测文件与当前账号、租户或问数空间不匹配。');
+  check(suite.scope === scope, '评测文件与当前账号、租户或所选专家不匹配。');
   for (const entry of suite.cases) {
     check(await caseId(entry.question, entry.context) === entry.id, '评测问题或上下文与标识不一致。');
   }

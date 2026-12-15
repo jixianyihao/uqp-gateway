@@ -198,7 +198,7 @@ export async function registerTools(ctx, appendPluginRecord) {
           if (!response.ok) throw new Error('无法连接本地工作台，请先核实操作状态')
           const result = await response.json()
           checkSession()
-          if (result.error) throw new Error(analytical ? '问数未完成，请核对空间与表权限' : result.error)
+          if (result.error) throw new Error(analytical ? '问数未完成，请核对所选专家和表权限' : result.error)
           if (analytical && (result.view?.kind !== 'ask' || !['SUCCEEDED', 'FAILED', 'NEEDS_CLARIFICATION'].includes(result.view.status))) {
             throw new Error('问数服务返回格式异常')
           }
@@ -306,7 +306,7 @@ export async function registerTools(ctx, appendPluginRecord) {
         } catch (error) {
           show(null)
           if (saving) throw new Error('个人查询状态未确认，请在 Workspace 的已保存查询中核对，不要重跑。')
-          if (analytical) throw new Error('本次问数未完成。请检查当前会话、问数空间及本人表权限。')
+          if (analytical) throw new Error('本次问数未完成。请检查当前会话、所选专家及本人表权限。')
           throw error
         } finally {
           busy = false
@@ -315,7 +315,7 @@ export async function registerTools(ctx, appendPluginRecord) {
     })
   }
   if (askEnabled) {
-    register('uqp_ask', '在绑定的 Workspace 空间用本人权限只读问数，支持最新产品激活量、指纹解锁率、Top 5 应用活跃设备、APR 异常设备占比和记录数。传用户的原始问题或追问，不生成 SQL。时间或维度不清时会弹出原生问题卡。结果在右侧展示，仅在用户要求重新开始时传 reset。', 'ask', {
+    register('uqp_ask', '通过 Workspace 中绑定的专家，按本人权限只读问数，支持最新产品激活量、指纹解锁率、Top 5 应用活跃设备、APR 异常设备占比和记录数。传用户的原始问题或追问，不生成 SQL。时间或维度不清时会弹出原生问题卡。结果在右侧展示，仅在用户要求重新开始时传 reset。', 'ask', {
       question: { type: 'string', minLength: 1, maxLength: 2000 },
       reset: { type: 'boolean' }
     })

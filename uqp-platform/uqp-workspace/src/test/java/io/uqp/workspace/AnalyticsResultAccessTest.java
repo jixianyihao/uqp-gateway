@@ -540,9 +540,11 @@ class AnalyticsResultAccessTest
                 "table", FINGERPRINT, "metric", "fingerprint_rate", "from", "2026-12-07", "to", "2026-12-13",
                 "groupBy", List.of("model"))));
         request("stranger", "POST", ask, question, 403);
-        request("other", "POST", ask, question, 404);
+        JsonNode missing = request("other", "POST", ask, question, 404);
+        assertEquals("专家不存在或不属于当前租户", missing.path("message").asText());
         JsonNode forbidden = request("viewer", "POST", other, question, 403);
         assertEquals("GENIE_TABLE_FORBIDDEN", forbidden.path("code").asText());
+        assertEquals("无法从当前专家绑定的数据表中唯一确定该表，请重新选择", forbidden.path("message").asText());
         assertFalse(describedTables.contains(FINGERPRINT));
         for (String invalid : List.of(
                 question.replace("2026-12-07", "2026-12-32"),

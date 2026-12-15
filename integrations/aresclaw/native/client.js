@@ -261,7 +261,7 @@ window.__ModuleLoader__.load({
         h('style', null, css),
         h('div', { className: 'label' }, 'AresClaw  /  问数'),
         h('h2', null, '终端维测分析'),
-        h('div', { className: 'sub' }, '暂无查询结果。绑定问数空间后，在对话框发送问题。仅查询本人有权读取的表。'),
+        h('div', { className: 'sub' }, '暂无查询结果。绑定专家后，在对话框发送问题。仅查询本人有权读取的表。'),
         h('ul', { className: 'choices', style: { listStyle: 'none' } }, starters.map(([title, question]) =>
           h('li', { className: 'starter', key: title },
             h('div', null, h('div', { className: 'sub' }, title), h('strong', null, question)),

@@ -27,9 +27,11 @@ function render(item: GenieSpaceItem, account = 'analyst') {
 describe('问数首页', () => {
   afterEach(() => { vi.restoreAllMocks(); });
 
-  it('仅可查看空间时能直接提问，首屏仅显示绑定指标，不触发查询', () => {
+  it('仅有专家查看权限时能直接提问，首屏仅显示绑定指标，不触发查询', () => {
     const ask = vi.spyOn(lakehouseApi, 'askGenie');
     const html = render(space);
+    expect(html).toContain('aria-label="选择专家"');
+    expect(html).toContain('专家常用问题');
     expect(html).toContain('直接提问');
     expect(html).toContain('快捷指标时间范围');
     expect(html).toContain('上周 Top 5 应用有哪些？');

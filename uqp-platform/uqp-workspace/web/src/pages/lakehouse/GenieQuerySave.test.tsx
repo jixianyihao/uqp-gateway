@@ -49,7 +49,7 @@ describe('保存问数为个人查询', () => {
     expect(fetch).not.toHaveBeenCalled();
   });
 
-  it('只有当前用户、空间、问题的受控成功回答带有效指纹时才可保存', () => {
+  it('只有当前用户、专家、问题的受控成功回答带有效指纹时才可保存', () => {
     for (const change of [
       { account: 'other' }, { spaceId: 'other' }, { question: 'other' }, { generatedSql: ' ' },
       { queryFingerprint: undefined }, { queryFingerprint: 'a'.repeat(63) }, { queryFingerprint: 'F'.repeat(64) },

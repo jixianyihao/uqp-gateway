@@ -279,7 +279,7 @@ class NativeAskTests(unittest.TestCase):
 
     def test_mode_and_space_are_explicit_before_login(self):
         for invalid in ("", "../x", "/spaces/z", "q?arg=1", "x#z", "a%2fb"):
-            with patch.dict(os.environ, UQP_GENIE_SPACE_ID=invalid), self.assertRaises(WorkspaceError):
+            with patch.dict(os.environ, UQP_GENIE_SPACE_ID=invalid), self.assertRaisesRegex(WorkspaceError, "专家 ID"):
                 self.open()
         for change in (dict(job="job-x"), dict(approval="apr-x"), dict(query="qry-aaaaaaaaaaaa"), dict(service="etl")):
             with patch.dict(vars(self.args), change), self.assertRaises(WorkspaceError):
