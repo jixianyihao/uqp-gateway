@@ -13,6 +13,10 @@
  */
 package io.trino.gateway.uqp.api;
 
+import com.fasterxml.jackson.databind.DeserializationFeature;
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.ObjectReader;
 import com.google.inject.Inject;
 import io.airlift.log.Logger;
 import io.trino.gateway.ha.router.QueryHistoryManager;
@@ -38,6 +42,7 @@ import jakarta.ws.rs.core.Context;
 import jakarta.ws.rs.core.MediaType;
 import jakarta.ws.rs.core.Response;
 
+import java.io.IOException;
 import java.net.URI;
 import java.net.URLEncoder;
 import java.net.http.HttpClient;
@@ -62,6 +67,9 @@ public class UqpPlatformResource
     private static final Logger log = Logger.get(UqpPlatformResource.class);
     private static final Set<String> METERS = Set.of("cpu", "spark");
     private static final Duration BACKEND_CANCEL_TIMEOUT = Duration.ofSeconds(5);
+    private static final ObjectReader QUERY_INFO = new ObjectMapper().reader()
+            .with(DeserializationFeature.FAIL_ON_READING_DUP_TREE_KEY)
+            .with(DeserializationFeature.FAIL_ON_TRAILING_TOKENS);
 
     private final UqpAuthService authService;
     @Nullable
@@ -306,96 +314,97 @@ public class UqpPlatformResource
             return badRequest("“p_” 开头的是提交中的占位 ID，60 秒内会自动过期，不支持后端终止");
         }
 
-        String target = "unknown";
-        boolean backendCanceled = false;
-        Integer backendStatus = null;
-        String backendError = null;
-        String encodedQueryId = URLEncoder.encode(queryId, StandardCharsets.UTF_8);
-
-        if (queryHistoryManager != null) {
-            String backendUrl = queryHistoryManager.getBackendForQueryId(queryId);
-            if (backendUrl != null && !backendUrl.isBlank()) {
-                target = "trino";
-                String baseUrl = backendUrl.replaceAll("/+$", "");
-                String url = baseUrl + "/v1/query/" + encodedQueryId;
-                HttpRequest.Builder reqBuilder = HttpRequest.newBuilder(URI.create(url))
-                        .timeout(BACKEND_CANCEL_TIMEOUT)
-                        .header("X-Trino-User", UqpForwardJwtSigner.INTERNAL_SUBJECT)
-                        .header("X-Trino-Original-User", UqpForwardJwtSigner.INTERNAL_SUBJECT)
-                        .DELETE();
-                if (forwardJwtSigner != null && forwardJwtSigner.isReady()) {
-                    reqBuilder.header("Authorization", "Bearer " + forwardJwtSigner.signForSubject(UqpForwardJwtSigner.INTERNAL_SUBJECT));
-                }
-                try {
-                    HttpResponse<Void> resp = cancelHttpClient.send(reqBuilder.build(), HttpResponse.BodyHandlers.discarding());
-                    backendStatus = resp.statusCode();
-                    if (resp.statusCode() == 200 || resp.statusCode() == 202 || resp.statusCode() == 204) {
-                        backendCanceled = true;
-                    }
-                    else if (resp.statusCode() != 404) {
-                        backendError = "Trino 返回 HTTP " + resp.statusCode();
-                    }
-                }
-                catch (InterruptedException e) {
-                    Thread.currentThread().interrupt();
-                    backendError = "调用 Trino 终止接口被中断";
-                }
-                catch (Exception e) {
-                    log.warn(e, "Trino backend cancel failed for query %s", queryId);
-                    backendError = e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName();
-                }
-            }
-        }
-
-        boolean slotReleased = false;
-        String slotReleaseError = null;
-        if (quotaManager != null && quotaManager.isEnabled()) {
-            try {
-                slotReleased = quotaManager.releaseSlot(queryId, false);
-            }
-            catch (RuntimeException e) {
-                log.warn(e, "Slot release during cancel failed for query %s", queryId);
-                slotReleaseError = describe(e);
-            }
-        }
-
-        StringBuilder msg = new StringBuilder();
-        if (backendCanceled) {
-            msg.append("已在 ").append("trino".equals(target) ? "Trino 后端" : "Adapter 执行器").append("终止查询");
-        }
-        else if (backendError != null) {
-            msg.append("后端终止未成功（").append(backendError).append("）");
-        }
-        else if ("unknown".equals(target)) {
-            msg.append("未找到对应的运行中后端实例（查询可能已结束）");
-        }
-        else {
-            msg.append("查询在后端已不存在或已结束");
-        }
-        if (slotReleaseError != null) {
-            msg.append("；释放 Redis 占位失败：").append(slotReleaseError);
-        }
-        else if (slotReleased) {
-            msg.append("，并已释放并发占位");
-        }
-        else {
-            msg.append("（无残留并发占位）");
-        }
-
         Map<String, Object> answer = new LinkedHashMap<>();
         answer.put("queryId", queryId);
-        answer.put("target", target);
-        answer.put("backendCanceled", backendCanceled);
-        answer.put("backendStatus", backendStatus);
-        if (backendError != null) {
-            answer.put("backendError", backendError);
+        answer.put("target", "unknown");
+        answer.put("backendStatus", null);
+        answer.put("backendCanceled", false);
+        answer.put("slotReleased", false);
+
+        String backendUrl;
+        try {
+            backendUrl = queryHistoryManager == null ? null : queryHistoryManager.getBackendForQueryId(queryId);
         }
-        answer.put("slotReleased", slotReleased);
-        if (slotReleaseError != null) {
-            answer.put("slotReleaseError", slotReleaseError);
+        catch (RuntimeException e) {
+            log.warn(e, "Failed to locate backend for query %s", queryId);
+            return cancelFailure(answer, Response.Status.SERVICE_UNAVAILABLE, "CANCEL_UNCONFIRMED", "查询路由暂时不可用");
         }
-        answer.put("message", msg.toString());
-        return Response.ok(answer).build();
+        if (backendUrl == null || backendUrl.isBlank()) {
+            return cancelFailure(answer, Response.Status.NOT_FOUND, "QUERY_BACKEND_NOT_FOUND", "未找到该查询对应的 Trino 后端");
+        }
+
+        answer.put("target", "trino");
+        if (forwardJwtSigner == null || !forwardJwtSigner.isReady()) {
+            return cancelFailure(answer, Response.Status.SERVICE_UNAVAILABLE, "CANCEL_UNCONFIRMED", "网关签名服务未就绪");
+        }
+        try {
+            String url = backendUrl.replaceAll("/+$", "") + "/v1/query/" + URLEncoder.encode(queryId, StandardCharsets.UTF_8);
+            HttpRequest.Builder backend = HttpRequest.newBuilder(URI.create(url))
+                    .timeout(BACKEND_CANCEL_TIMEOUT)
+                    .header("X-Trino-User", UqpForwardJwtSigner.INTERNAL_SUBJECT)
+                    .header("X-Trino-Original-User", UqpForwardJwtSigner.INTERNAL_SUBJECT)
+                    .header("Authorization", "Bearer " + forwardJwtSigner.signForSubject(UqpForwardJwtSigner.INTERNAL_SUBJECT));
+            int status = cancelHttpClient.send(backend.DELETE().build(), HttpResponse.BodyHandlers.discarding()).statusCode();
+            answer.put("backendStatus", status);
+            if (status != 200 && status != 202 && status != 204) {
+                return cancelFailure(answer, Response.Status.BAD_GATEWAY, "CANCEL_UNCONFIRMED", "Trino 终止请求返回 HTTP " + status);
+            }
+
+            // Trino 484 also returns 204 for unknown query IDs. Verify the outcome on the same coordinator.
+            HttpRequest verify = backend.uri(URI.create(url + "?pruned=true")).timeout(Duration.ofSeconds(2)).GET().build();
+            HttpResponse<byte[]> response = cancelHttpClient.send(verify, HttpResponse.BodyHandlers.limiting(HttpResponse.BodyHandlers.ofByteArray(), 4 * 1024 * 1024));
+            answer.put("verificationStatus", response.statusCode());
+            if (response.statusCode() != 200) {
+                return cancelFailure(answer, Response.Status.BAD_GATEWAY, "CANCEL_UNCONFIRMED", "Trino 状态核验返回 HTTP " + response.statusCode());
+            }
+            JsonNode info = QUERY_INFO.readTree(response.body());
+            if (info == null || !queryId.equals(info.path("queryId").textValue())) {
+                return cancelFailure(answer, Response.Status.BAD_GATEWAY, "CANCEL_UNCONFIRMED", "Trino 返回的查询标识不匹配");
+            }
+            String state = info.path("state").textValue();
+            if (!"FAILED".equals(state) && !"FINISHED".equals(state)) {
+                return cancelFailure(answer, Response.Status.BAD_GATEWAY, "CANCEL_UNCONFIRMED", "尚未确认查询已结束");
+            }
+            answer.put("backendState", state);
+            if (!"FAILED".equals(state) || !"USER_CANCELED".equals(info.path("errorCode").path("name").textValue())) {
+                return cancelFailure(answer, Response.Status.CONFLICT, "QUERY_ALREADY_FINISHED", "查询已结束，未确认由取消操作终止");
+            }
+        }
+        catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return cancelFailure(answer, Response.Status.BAD_GATEWAY, "CANCEL_UNCONFIRMED", "Trino 终止或核验请求被中断");
+        }
+        catch (IOException | RuntimeException e) {
+            log.warn("Could not confirm cancellation of query %s (%s)", queryId, e.getClass().getSimpleName());
+            return cancelFailure(answer, Response.Status.BAD_GATEWAY, "CANCEL_UNCONFIRMED", "无法确认 Trino 终止结果");
+        }
+
+        answer.put("backendCanceled", true);
+        if (quotaManager == null || !quotaManager.isEnabled()) {
+            answer.put("message", "已确认 Trino 查询取消，网关未启用并发占位");
+            return Response.ok(answer).build();
+        }
+        try {
+            boolean released = quotaManager.releaseSlot(queryId, false);
+            answer.put("slotReleased", released);
+            answer.put("message", released ? "已确认 Trino 查询取消，并已释放并发占位" : "已确认 Trino 查询取消，未找到残留并发占位");
+            return Response.ok(answer).build();
+        }
+        catch (RuntimeException e) {
+            log.warn(e, "Slot release during cancel failed for query %s", queryId);
+            answer.put("slotReleaseError", "未确认并发占位释放结果");
+            answer.put("code", "SLOT_RELEASE_UNCONFIRMED");
+            answer.put("message", "已确认 Trino 查询取消，请核对用量。如仍有占位，请在用量审计中选择“强制释放并发”。");
+            return Response.status(Response.Status.SERVICE_UNAVAILABLE).entity(answer).build();
+        }
+    }
+
+    private static Response cancelFailure(Map<String, Object> answer, Response.Status status, String code, String detail)
+    {
+        answer.put("code", code);
+        answer.put("backendError", detail);
+        answer.put("message", detail + "，本次未释放并发占位。确认查询已结束且仍有占位后，可在用量审计中选择“强制释放并发”。");
+        return Response.status(status).entity(answer).build();
     }
 
     // Window to clear: "days" 1 or 7, else "scope" 1d or 7d, else today; anything else is invalid

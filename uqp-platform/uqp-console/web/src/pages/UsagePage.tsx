@@ -632,7 +632,7 @@ const CancelQueryModal: React.FC<{
           </Field>
         </form>
       </div>
-      <p className="preview preview-pinned">将向计算引擎发送终止指令，并同步清理网关并发计数。</p>
+      <p className="preview preview-pinned">网关仅在引擎确认查询已取消后释放并发名额。结果未确认时，请先核对查询状态。</p>
       <div className="modal-footer">
         <Btn onClick={() => void sheet.requestClose()}>取消</Btn>
         <Btn type="submit" form={formId} kind="danger" disabled={busy}>

@@ -51,6 +51,7 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
@@ -63,6 +64,7 @@ class TestUqpPlatformResource
 
     private RecordingAuditPublisher audit;
     private RedisQuotaManager quota;
+    private QueryHistoryManager history;
     private UqpPlatformResource resource;
 
     @BeforeAll
@@ -88,7 +90,8 @@ class TestUqpPlatformResource
         when(store.getSnapshot()).thenReturn(snapshot);
         audit = new RecordingAuditPublisher();
         quota = mock(RedisQuotaManager.class);
-        resource = new UqpPlatformResource(new UqpAuthService(config, store, null, audit), null, quota);
+        history = mock(QueryHistoryManager.class);
+        resource = new UqpPlatformResource(new UqpAuthService(config, store, null, audit), null, quota, history, new UqpForwardJwtSigner(config));
     }
 
     @Test
@@ -221,48 +224,127 @@ class TestUqpPlatformResource
     }
 
     @Test
+    void missingBackendOrFailedLookupNeverReleasesTheSlot()
+    {
+        when(quota.isEnabled()).thenReturn(true);
+        Response missing = resource.cancelQuery(console("/uqp/v1/queries/cancel"), Map.of("queryId", "q_trino"));
+        assertError(missing, 404, "QUERY_BACKEND_NOT_FOUND");
+        assertThat(entity(missing)).containsEntry("backendCanceled", false).containsEntry("slotReleased", false);
+        assertThat(entity(missing).get("message").toString()).contains("强制释放并发");
+
+        when(history.getBackendForQueryId("q_trino")).thenThrow(new IllegalStateException("db offline"));
+        Response failed = resource.cancelQuery(console("/uqp/v1/queries/cancel"), Map.of("queryId", "q_trino"));
+        assertError(failed, 503, "CANCEL_UNCONFIRMED");
+        verify(quota, never()).releaseSlot("q_trino", false);
+    }
+
+    @Test
+    void failedOrUnconfirmedCancellationNeverReleasesTheSlot()
+            throws Exception
+    {
+        when(quota.isEnabled()).thenReturn(true);
+        for (int failure : List.of(403, 404, 500)) {
+            Response rejected = cancelWithBackend(failure, 200, canceledQuery());
+            assertError(rejected, 502, "CANCEL_UNCONFIRMED");
+            assertThat(entity(rejected)).containsEntry("backendStatus", failure)
+                    .containsEntry("backendCanceled", false).containsEntry("slotReleased", false);
+            assertThat(entity(rejected).get("message").toString()).contains("强制释放并发");
+        }
+        for (int unavailable : List.of(404, 410, 503)) {
+            Response result = cancelWithBackend(204, unavailable, canceledQuery());
+            assertError(result, 502, "CANCEL_UNCONFIRMED");
+            assertThat(entity(result)).containsEntry("backendStatus", 204).containsEntry("verificationStatus", unavailable);
+        }
+        for (String unconfirmed : List.of("invalid", "{}", canceledQuery().replace("q_trino", "other"),
+                canceledQuery().replace("FAILED", "RUNNING"), canceledQuery().replace("FAILED", "FINISHING"))) {
+            Response result = cancelWithBackend(202, 200, unconfirmed);
+            assertError(result, 502, "CANCEL_UNCONFIRMED");
+            assertThat(entity(result)).containsEntry("backendCanceled", false).containsEntry("slotReleased", false);
+        }
+        verify(quota, never()).releaseSlot("q_trino", false);
+    }
+
+    @Test
+    void otherTerminalOutcomesAreNotReportedAsCancellation()
+            throws Exception
+    {
+        when(quota.isEnabled()).thenReturn(true);
+        for (String terminal : List.of("{\"queryId\":\"q_trino\",\"state\":\"FINISHED\"}",
+                canceledQuery().replace("USER_CANCELED", "GENERIC_INTERNAL_ERROR"))) {
+            Response result = cancelWithBackend(204, 200, terminal);
+            assertError(result, 409, "QUERY_ALREADY_FINISHED");
+            assertThat(entity(result)).containsEntry("backendCanceled", false).containsEntry("slotReleased", false);
+        }
+        verify(quota, never()).releaseSlot("q_trino", false);
+    }
+
+    @Test
     void cancelQueryStopsTrinoBackendAndReleasesSlot()
             throws Exception
     {
-        UqpConfig config = UqpConfig.fromProperties(Map.of(
-                "uqp.auth.service-token.key-dir", keys.consoleKeyDir().toString(),
-                "uqp.forward-sign.key-dir", keys.signKeyDir().toString()));
-        AnalyticSnapshot snapshot = analyticSnapshot(
-                Map.of("svc_uqp_console", serviceAccount("svc_uqp_console", "CONSOLE", true), "svc_etl", serviceAccount("svc_etl", "ETL", true)),
-                Set.of(), Map.of(), Map.of(), List.of("0.0.0.0/0"));
-        UqpAnalyticConfigStore store = mock(UqpAnalyticConfigStore.class);
-        when(store.getSnapshot()).thenReturn(snapshot);
-        QueryHistoryManager history = mock(QueryHistoryManager.class);
-        UqpForwardJwtSigner signer = new UqpForwardJwtSigner(config);
-        UqpPlatformResource full = new UqpPlatformResource(
-                new UqpAuthService(config, store, null, audit),
-                store, quota, history, signer);
+        when(quota.isEnabled()).thenReturn(true);
+        when(quota.releaseSlot("q_trino", false)).thenReturn(true);
+        Response result = cancelWithBackend(204, 200, canceledQuery());
+        assertThat(result.getStatus()).isEqualTo(200);
+        assertThat(entity(result)).containsEntry("target", "trino")
+                .containsEntry("backendStatus", 204).containsEntry("verificationStatus", 200)
+                .containsEntry("backendCanceled", true).containsEntry("slotReleased", true);
+        verify(quota).releaseSlot("q_trino", false);
+        assertError(resource.cancelQuery(console("/uqp/v1/queries/cancel"), Map.of("queryId", "p_pending")), 400, "BAD_REQUEST");
+    }
 
-        HttpServer server = HttpServer.create(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0), 0);
+    @Test
+    void confirmedCancellationWithUnknownSlotStateRemainsAuditable()
+            throws Exception
+    {
+        when(quota.isEnabled()).thenReturn(true);
+        when(quota.releaseSlot("q_trino", false)).thenThrow(new IllegalStateException("timeout"));
+        Response result = cancelWithBackend(200, 200, canceledQuery());
+        assertError(result, 503, "SLOT_RELEASE_UNCONFIRMED");
+        assertThat(entity(result)).containsEntry("backendCanceled", true).containsEntry("slotReleased", false)
+                .containsKey("slotReleaseError");
+        verify(quota).releaseSlot("q_trino", false);
+    }
+
+    private static String canceledQuery()
+    {
+        return "{\"queryId\":\"q_trino\",\"state\":\"FAILED\",\"errorCode\":{\"name\":\"USER_CANCELED\"}}";
+    }
+
+    private Response cancelWithBackend(int deleteStatus, int verificationStatus, String verification)
+            throws Exception
+    {
+        HttpServer server = HttpServer.create(new InetSocketAddress(InetAddress.getByName("127.0.0.1"), 0), 0);
         AtomicInteger trinoDeletes = new AtomicInteger();
+        AtomicInteger trinoChecks = new AtomicInteger();
         server.createContext("/v1/query/q_trino", exchange -> {
-            if ("DELETE".equals(exchange.getRequestMethod())) {
-                trinoDeletes.incrementAndGet();
+            try (exchange) {
+                if (exchange.getRequestHeaders().getFirst("Authorization") == null) {
+                    exchange.sendResponseHeaders(401, -1);
+                }
+                else if ("DELETE".equals(exchange.getRequestMethod())) {
+                    trinoDeletes.incrementAndGet();
+                    exchange.sendResponseHeaders(deleteStatus, -1);
+                }
+                else if ("GET".equals(exchange.getRequestMethod()) && "pruned=true".equals(exchange.getRequestURI().getQuery())) {
+                    trinoChecks.incrementAndGet();
+                    byte[] body = verification.getBytes(StandardCharsets.UTF_8);
+                    exchange.sendResponseHeaders(verificationStatus, body.length);
+                    exchange.getResponseBody().write(body);
+                }
+                else {
+                    exchange.sendResponseHeaders(400, -1);
+                }
             }
-            exchange.sendResponseHeaders(204, -1);
-            exchange.close();
         });
         server.start();
         try {
             String baseUrl = "http://127.0.0.1:" + server.getAddress().getPort();
-            when(quota.isEnabled()).thenReturn(true);
             when(history.getBackendForQueryId("q_trino")).thenReturn(baseUrl);
-            when(quota.releaseSlot("q_trino", false)).thenReturn(true);
-
-            Response trinoResp = full.cancelQuery(console("/uqp/v1/queries/cancel"), Map.of("queryId", "q_trino"));
-            assertThat(trinoResp.getStatus()).isEqualTo(200);
-            assertThat(entity(trinoResp))
-                    .containsEntry("target", "trino")
-                    .containsEntry("backendCanceled", true)
-                    .containsEntry("slotReleased", true);
+            Response result = resource.cancelQuery(console("/uqp/v1/queries/cancel"), Map.of("queryId", "q_trino"));
             assertThat(trinoDeletes.get()).isEqualTo(1);
-
-            assertError(full.cancelQuery(console("/uqp/v1/queries/cancel"), Map.of("queryId", "p_pending")), 400, "BAD_REQUEST");
+            assertThat(trinoChecks.get()).isEqualTo(deleteStatus >= 200 && deleteStatus < 300 ? 1 : 0);
+            return result;
         }
         finally {
             server.stop(0);
