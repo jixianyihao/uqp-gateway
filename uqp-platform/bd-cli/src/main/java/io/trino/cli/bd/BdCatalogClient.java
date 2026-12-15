@@ -24,12 +24,13 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 import java.util.Optional;
+import java.util.concurrent.TimeUnit;
 import java.util.function.Supplier;
 
 import static io.trino.client.UserAgentBuilder.createUserAgent;
 
 /**
- * The gateway's datasource directory (GET /uqp/v1/catalogs, LLD 2.3), cached separately for each HTTP origin.
+ * The gateway's datasource directory (GET /uqp/v1/catalogs, LLD 2.3), scoped to the origin and credentials.
  * It maps --cid to a catalog and fills in the engine of history entries.
  */
 public final class BdCatalogClient
@@ -65,9 +66,19 @@ public final class BdCatalogClient
     public static List<Entry> fetch(TrinoUri uri)
             throws IOException
     {
-        OkHttpClient client = HttpClientFactory.toHttpClientBuilder(uri, USER_AGENT).build();
+        return fetch(uri, 10);
+    }
+
+    private static List<Entry> fetch(TrinoUri uri, int timeoutSeconds)
+            throws IOException
+    {
+        OkHttpClient client = HttpClientFactory.toHttpClientBuilder(uri, USER_AGENT)
+                .callTimeout(timeoutSeconds, TimeUnit.SECONDS)
+                .retryOnConnectionFailure(false)
+                .followRedirects(false)
+                .build();
         try {
-            HttpUrl url = HttpUrl.get(uri.getHttpUri()).newBuilder().encodedPath("/uqp/v1/catalogs").build();
+            HttpUrl url = HttpUrl.get(origin(uri.getHttpUri())).newBuilder().encodedPath("/uqp/v1/catalogs").build();
             Request request = new Request.Builder().url(url).get().build();
             try (Response response = client.newCall(request).execute()) {
                 String body = readBody(response, MAX_RESPONSE_BYTES);
@@ -75,7 +86,7 @@ public final class BdCatalogClient
                     throw new GatewayException(BdCli.gatewayRejection(response.code(), body));
                 }
                 List<Entry> entries = parse(body);
-                writeCache(uri.getHttpUri(), entries);
+                writeCache(uri, entries);
                 return entries;
             }
         }
@@ -163,22 +174,23 @@ public final class BdCatalogClient
             return value;
         }
         TrinoUri endpoint;
-        URI server;
         try {
             endpoint = uri.get();
-            server = endpoint.getHttpUri();
+            if (endpoint == null) {
+                return "c" + value;
+            }
         }
         catch (RuntimeException unavailable) {
             return "c" + value;
         }
-        List<Entry> entries = readCache(server, true);
+        List<Entry> entries = readCache(endpoint, true);
         if (find(entries, value).isEmpty()) {
             try {
                 entries = fetch(endpoint);
             }
             catch (IOException | RuntimeException unavailable) {
                 // the gateway reports an unknown catalog itself; a stale cache is still a good guess
-                entries = readCache(server, false);
+                entries = readCache(endpoint, false);
             }
         }
         if (replay && entries.stream()
@@ -193,7 +205,7 @@ public final class BdCatalogClient
     }
 
     /** The datasource behind a session catalog: "c48" is 48, others come from the cached directory. */
-    static Optional<String> cidOf(URI server, Optional<String> catalog)
+    static Optional<String> cidOf(TrinoUri server, Optional<String> catalog)
     {
         if (catalog.isEmpty() || catalog.get().isBlank()) {
             return Optional.empty();
@@ -202,15 +214,46 @@ public final class BdCatalogClient
         if (name.matches("[cC]\\d+")) {
             return Optional.of(name.substring(1));
         }
-        return readCache(server, false).stream()
-                .filter(e -> name.equalsIgnoreCase(e.catalog))
-                .map(e -> e.cid)
-                .findFirst();
+        return match(readCache(server, false), name).map(e -> e.cid);
     }
 
-    static Optional<String> engineOf(URI server, String cid)
+    static Optional<String> engineOf(TrinoUri server, String cid)
     {
         return find(readCache(server, false), cid).map(e -> e.engine);
+    }
+
+    /** A successful agent query can resolve its metadata once, independently of the statement transport. */
+    static Optional<Entry> resolve(TrinoUri server, String catalog)
+    {
+        if (server == null || server.getAccessToken().filter(token -> !token.isBlank()).isEmpty()) {
+            return Optional.empty();
+        }
+        try {
+            List<Entry> entries = readCache(server, true);
+            String name = catalog.strip();
+            if (entries.stream().noneMatch(e -> name.equalsIgnoreCase(e.catalog))) {
+                entries = fetch(server, 2);
+            }
+            return match(entries, name);
+        }
+        catch (IOException | RuntimeException unavailable) {
+            // Never resubmit a statement or substitute a stale mapping to repair a receipt.
+            return Optional.empty();
+        }
+    }
+
+    private static Optional<Entry> match(List<Entry> entries, String name)
+    {
+        Entry match = null;
+        for (Entry entry : entries) {
+            if (name.equalsIgnoreCase(entry.catalog)) {
+                if (match != null || entry.cid.isBlank() || entry.engine == null || entry.engine.isBlank()) {
+                    return Optional.empty();
+                }
+                match = entry;
+            }
+        }
+        return Optional.ofNullable(match);
     }
 
     private static Optional<Entry> find(List<Entry> entries, String cid)
@@ -218,22 +261,33 @@ public final class BdCatalogClient
         return entries.stream().filter(e -> cid.equals(e.cid)).findFirst();
     }
 
-    static Path cacheFile(URI server)
+    static String origin(URI server)
     {
         HttpUrl url = HttpUrl.get(server);
-        String origin = new HttpUrl.Builder().scheme(url.scheme()).host(url.host()).port(url.port()).build().toString();
-        String key = Hashing.sha256().hashString(origin, StandardCharsets.UTF_8).toString();
-        return BdEnv.home().resolve("catalogs-" + key + ".json");
+        return new HttpUrl.Builder().scheme(url.scheme()).host(url.host()).port(url.port()).build().toString();
     }
 
-    private static List<Entry> readCache(URI server, boolean freshOnly)
+    static Optional<Path> cacheFile(TrinoUri uri)
+    {
+        // Do not consume older origin-only directories or give unauthenticated sessions a shared cache.
+        if (uri == null) {
+            return Optional.empty();
+        }
+        return uri.getAccessToken().filter(token -> !token.isBlank()).map(token -> {
+            String scope = String.join("\0", origin(uri.getHttpUri()), uri.getUser().orElse(""), uri.getSessionUser().orElse(""), token);
+            String key = Hashing.sha256().hashString(scope, StandardCharsets.UTF_8).toString();
+            return BdEnv.home().resolve("catalogs-" + key + ".json");
+        });
+    }
+
+    private static List<Entry> readCache(TrinoUri server, boolean freshOnly)
     {
         if (server == null) {
             return List.of();
         }
         try {
-            Path file = cacheFile(server);
-            if (!Files.isRegularFile(file)) {
+            Path file = cacheFile(server).orElse(null);
+            if (file == null || !Files.isRegularFile(file)) {
                 return List.of();
             }
             JsonNode root = MAPPER.readTree(Files.readString(file, StandardCharsets.UTF_8));
@@ -248,14 +302,18 @@ public final class BdCatalogClient
         }
     }
 
-    private static void writeCache(URI server, List<Entry> entries)
+    private static void writeCache(TrinoUri server, List<Entry> entries)
     {
         try {
+            Optional<Path> file = cacheFile(server);
+            if (file.isEmpty()) {
+                return;
+            }
             BdFiles.directory(BdEnv.home());
             ObjectNode root = MAPPER.createObjectNode();
             root.put("fetchedAt", System.currentTimeMillis());
             root.set("entries", MAPPER.valueToTree(entries));
-            BdFiles.writeString(cacheFile(server), MAPPER.writeValueAsString(root));
+            BdFiles.writeString(file.get(), MAPPER.writeValueAsString(root));
         }
         catch (IOException | RuntimeException ignored) {
             // the cache only saves a request next time

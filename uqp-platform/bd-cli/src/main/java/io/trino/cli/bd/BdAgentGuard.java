@@ -11,11 +11,11 @@ import io.trino.client.Column;
 import io.trino.client.QueryError;
 import io.trino.client.QueryStatusInfo;
 import io.trino.client.StatementClient;
+import io.trino.client.uri.TrinoUri;
 
 import java.io.IOException;
 import java.io.StringWriter;
 import java.io.Writer;
-import java.net.URI;
 import java.nio.channels.FileChannel;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -54,7 +54,7 @@ public final class BdAgentGuard
     private final BdSettings settings;
     private final StatementClient client;
     private final String sql;
-    private final URI server;
+    private final TrinoUri server;
     private final Optional<String> catalog;
     private final Optional<String> schema;
     private final long startedAtMillis = System.currentTimeMillis();
@@ -73,7 +73,7 @@ public final class BdAgentGuard
     private String spillProblem;
     private boolean completed;
 
-    BdAgentGuard(BdSettings settings, StatementClient client, String sql, URI server, Optional<String> catalog, Optional<String> schema)
+    BdAgentGuard(BdSettings settings, StatementClient client, String sql, TrinoUri server, Optional<String> catalog, Optional<String> schema)
     {
         this.settings = settings;
         this.client = client;
@@ -221,9 +221,22 @@ public final class BdAgentGuard
             }
             fullResultFile = null;
         }
-        Optional<String> cid = BdCatalogClient.cidOf(server, catalog);
-        Optional<String> engine = cid.flatMap(value -> BdCatalogClient.engineOf(server, value));
+        Optional<String> cid;
+        Optional<String> engine;
         String warning = warning();
+        if (settings.agent() && BdHistoryStore.SUCCEEDED.equals(state) && catalog.isPresent() && !catalog.get().isBlank()) {
+            Optional<BdCatalogClient.Entry> metadata = BdCatalogClient.resolve(server, catalog.get());
+            cid = metadata.map(entry -> entry.cid);
+            engine = metadata.map(entry -> entry.engine);
+            if (metadata.isEmpty()) {
+                String unavailable = "查询已完成，未能确定当前目录对应的数据源和引擎。";
+                warning = warning == null ? unavailable : warning + " " + unavailable;
+            }
+        }
+        else {
+            cid = BdCatalogClient.cidOf(server, catalog);
+            engine = cid.flatMap(value -> BdCatalogClient.engineOf(server, value));
+        }
 
         if (settings.agent()) {
             Map<String, Object> summary = new LinkedHashMap<>();

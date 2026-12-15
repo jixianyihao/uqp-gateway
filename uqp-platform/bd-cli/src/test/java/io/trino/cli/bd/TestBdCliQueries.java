@@ -154,6 +154,91 @@ class TestBdCliQueries
     }
 
     @Test
+    void agentResolvesColdCatalogAndReusesTheSameMetadataForHistory()
+            throws Exception
+    {
+        for (int i = 1; i <= 2; i++) {
+            CliRun run = run("--agent", "--catalog", "memory", "--execute", "SELECT " + i);
+            assertThat(run.code).as(run.toString()).isZero();
+            JsonNode receipt = MAPPER.readTree(run.lines().getLast());
+            assertThat(receipt.get("cid").asText()).isEqualTo("10");
+            assertThat(receipt.get("engine").asText()).isEqualTo("TRINO");
+            assertThat(receipt.get("warning").isNull()).isTrue();
+            assertThat(gateway.calls("POST")).hasSize(i);
+        }
+        assertThat(gateway.calls("GET")).singleElement().satisfies(call -> {
+            assertThat(call.path()).isEqualTo("/uqp/v1/catalogs");
+            assertThat(call.headers()).containsEntry("authorization", "Bearer person-alice");
+        });
+        assertThat(history()).hasSize(2).allSatisfy(entry -> {
+            assertThat(entry.cid).isEqualTo("10");
+            assertThat(entry.engine).isEqualTo("TRINO");
+            assertThat(entry.catalog).isEqualTo("memory");
+        });
+    }
+
+    @Test
+    void agentDirectoryFollowsEffectiveCredentialsAndNeverLeaksBetweenIdentities()
+            throws Exception
+    {
+        assertThat(run("catalogs").code).isZero();
+        gateway.catalogsBody = """
+                [{"cid":"21","catalog":"memory","engine":"TRINO"}]
+                """;
+        CliRun other = run("--access-token", "other-reader", "--agent", "--catalog", "memory", "--execute", "SELECT 1");
+        assertThat(other.code).isZero();
+        assertThat(MAPPER.readTree(other.lines().getLast()).get("cid").asText()).isEqualTo("21");
+        env.remove(BdEnv.TOKEN);
+        // This stub deliberately accepts unauthenticated SQL. No directory lookup or cache reuse may follow.
+        CliRun anonymous = run("--agent", "--catalog", "memory", "--execute", "SELECT 2");
+        assertThat(anonymous.code).isZero();
+        JsonNode receipt = MAPPER.readTree(anonymous.lines().getLast());
+        assertThat(receipt.get("cid").isNull()).isTrue();
+        assertThat(receipt.get("engine").isNull()).isTrue();
+        assertThat(gateway.calls("GET")).extracting(call -> call.headers().get("authorization"))
+                .containsExactly("Bearer person-alice", "Bearer other-reader");
+        assertThat(gateway.calls("POST")).hasSize(2);
+    }
+
+    @Test
+    void ambiguousCatalogAndDirectoryTimeoutPreserveSuccessWithoutResubmission()
+            throws Exception
+    {
+        gateway.catalogsBody = """
+                [{"cid":"10","catalog":"memory","engine":"TRINO"},{"cid":"20","catalog":"MEMORY","engine":"TRINO"}]
+                """;
+        CliRun ambiguous = run("--agent", "--catalog", "memory", "--max-rows", "1", "--execute", "SELECT 1");
+        assertThat(ambiguous.code).isZero();
+        JsonNode first = MAPPER.readTree(ambiguous.lines().getLast());
+        assertThat(first.get("cid").isNull()).isTrue();
+        assertThat(first.get("engine").isNull()).isTrue();
+        assertThat(first.get("warning").asText()).contains("截断", "未能确定");
+        gateway.catalogsBody = FakeGateway.CATALOGS;
+        gateway.holdCatalogResponse = true;
+        CliRun timeout = run("--agent", "--catalog", "tpch", "--execute", "SELECT 2");
+        assertThat(timeout.code).as(timeout.toString()).isZero();
+        JsonNode receipt = MAPPER.readTree(timeout.lines().getLast());
+        assertThat(receipt.get("rowCount").asInt()).isEqualTo(gateway.rowsPerPage);
+        assertThat(receipt.get("cid").isNull()).isTrue();
+        assertThat(receipt.get("engine").isNull()).isTrue();
+        assertThat(receipt.get("warning").asText()).contains("未能确定");
+        assertThat(receipt.has("error")).isFalse();
+        assertThat(gateway.calls("GET")).hasSize(2);
+        assertThat(gateway.calls("POST")).hasSize(2);
+    }
+
+    @Test
+    void failedQueryDoesNotRequestDirectoryMetadata()
+            throws Exception
+    {
+        gateway.errorName = "SYNTAX_ERROR";
+        CliRun result = run("--agent", "--catalog", "memory", "--execute", "SELEC 1");
+        assertThat(result.code).isNotZero();
+        assertThat(gateway.calls("GET")).isEmpty();
+        assertThat(gateway.calls("POST")).hasSize(1);
+    }
+
+    @Test
     void trinoDatasourceIsReachedThroughItsOwnCatalogAndTheDirectoryIsCached()
     {
         assertThat(run("--cid", "10", "--execute", "SELECT 1").code).isZero();

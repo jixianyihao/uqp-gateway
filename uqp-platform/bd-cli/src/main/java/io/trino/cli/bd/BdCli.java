@@ -200,13 +200,13 @@ public final class BdCli
     }
 
     /** Offline bookmark metadata uses this command's configured gateway without prompting for credentials. */
-    static URI configuredCatalogServer()
+    static TrinoUri configuredCatalogServer()
     {
         try {
             ClientOptions options = clientOptions(List.of());
-            applyServerDefault(options);
+            connectionDefaults(options);
             options.password = false;
-            return options.getTrinoUri().getHttpUri();
+            return options.getTrinoUri();
         }
         catch (RuntimeException unavailable) {
             return null;
@@ -233,7 +233,7 @@ public final class BdCli
             return new BdAgentGuard(BdSettings.DISABLED, client, client.getQuery(), null, Optional.empty(), Optional.empty());
         }
         ClientSession session = current.runner.getSession();
-        return new BdAgentGuard(current.settings, client, client.getQuery(), session.getServer(), session.getCatalog(), session.getSchema());
+        return new BdAgentGuard(current.settings, client, client.getQuery(), current.uri, session.getCatalog(), session.getSchema());
     }
 
     /** Console.process: a statement threw; the guard is null when the submission itself failed. */
@@ -246,7 +246,7 @@ public final class BdCli
                 return;
             }
             ClientSession session = current.runner.getSession();
-            target = new BdAgentGuard(current.settings, null, sql, session.getServer(), session.getCatalog(), session.getSchema());
+            target = new BdAgentGuard(current.settings, null, sql, current.uri, session.getCatalog(), session.getSchema());
         }
         target.failed(exception);
     }
@@ -263,8 +263,9 @@ public final class BdCli
         if (catalog.get().matches("[cC]\\d+")) {
             return true;
         }
-        return BdCatalogClient.cidOf(session.getServer(), catalog)
-                .flatMap(cid -> BdCatalogClient.engineOf(session.getServer(), cid))
+        TrinoUri server = uri().orElse(null);
+        return BdCatalogClient.cidOf(server, catalog)
+                .flatMap(cid -> BdCatalogClient.engineOf(server, cid))
                 .map(engine -> !"TRINO".equalsIgnoreCase(engine))
                 .orElse(false);
     }

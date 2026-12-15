@@ -9,6 +9,7 @@ import io.trino.cli.Theme;
 import io.trino.cli.Trino.VersionProvider;
 import io.trino.client.ClientTypeSignature;
 import io.trino.client.Column;
+import io.trino.client.uri.TrinoUri;
 import picocli.CommandLine.Command;
 import picocli.CommandLine.Mixin;
 import picocli.CommandLine.Model.CommandSpec;
@@ -22,7 +23,6 @@ import java.io.IOException;
 import java.io.OutputStreamWriter;
 import java.io.PrintStream;
 import java.io.Writer;
-import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.time.Instant;
@@ -295,7 +295,7 @@ public class BdHistoryCommand
                 query.cid = cid.map(BdHistoryStore::normalizeCid).orElse("");
                 query.schema = schema.orElse(null);
                 if (!remote) {
-                    URI server = BdCli.configuredCatalogServer();
+                    TrinoUri server = BdCli.configuredCatalogServer();
                     if (catalog.isPresent()) {
                         query.cid = BdCatalogClient.cidOf(server, catalog).orElse(catalog.get());
                     }

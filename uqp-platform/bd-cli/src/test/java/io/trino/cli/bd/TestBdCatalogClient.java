@@ -65,8 +65,8 @@ class TestBdCatalogClient
             firstUri = uri(first);
             secondUri = uri(second);
             assertThat(BdCatalogClient.catalogFor("10", () -> firstUri)).isEqualTo("tpch");
-            assertThat(BdCatalogClient.cidOf(secondUri.getHttpUri(), Optional.of("memory"))).isEmpty();
-            assertThat(BdCatalogClient.engineOf(secondUri.getHttpUri(), "48")).isEmpty();
+            assertThat(BdCatalogClient.cidOf(secondUri, Optional.of("memory"))).isEmpty();
+            assertThat(BdCatalogClient.engineOf(secondUri, "48")).isEmpty();
 
             // A cold second gateway cannot borrow the warm first gateway's directory, even on failure.
             second.catalogsBody = "{}";
@@ -79,10 +79,10 @@ class TestBdCatalogClient
             assertThat(BdCatalogClient.catalogFor("48", () -> firstUri)).isEqualTo("c48");
             assertThat(BdCatalogClient.catalogFor("30", () -> firstUri)).isEqualTo("c30");
             assertThat(BdCatalogClient.catalogFor("10", () -> secondUri)).isEqualTo("iceberg");
-            assertThat(BdCatalogClient.cidOf(firstUri.getHttpUri(), Optional.of("memory"))).contains("10");
-            assertThat(BdCatalogClient.cidOf(secondUri.getHttpUri(), Optional.of("memory"))).isEmpty();
-            assertThat(BdCatalogClient.engineOf(firstUri.getHttpUri(), "48")).contains("MYSQL");
-            assertThat(BdCatalogClient.engineOf(secondUri.getHttpUri(), "48")).contains("DORIS");
+            assertThat(BdCatalogClient.cidOf(firstUri, Optional.of("memory"))).contains("10");
+            assertThat(BdCatalogClient.cidOf(secondUri, Optional.of("memory"))).isEmpty();
+            assertThat(BdCatalogClient.engineOf(firstUri, "48")).contains("MYSQL");
+            assertThat(BdCatalogClient.engineOf(secondUri, "48")).contains("DORIS");
             assertThat(first.calls("GET")).hasSize(1);
             assertThat(second.calls("GET")).hasSize(2);
         }
@@ -118,15 +118,15 @@ class TestBdCatalogClient
                 + ",\"entries\":" + FakeGateway.CATALOGS + "}");
         try (FakeGateway gateway = new FakeGateway()) {
             TrinoUri uri = uri(gateway);
-            assertThat(BdCatalogClient.cidOf(uri.getHttpUri(), Optional.of("memory"))).isEmpty();
-            assertThat(BdCatalogClient.engineOf(uri.getHttpUri(), "30")).isEmpty();
+            assertThat(BdCatalogClient.cidOf(uri, Optional.of("memory"))).isEmpty();
+            assertThat(BdCatalogClient.engineOf(uri, "30")).isEmpty();
             gateway.catalogsBody = "[]";
             assertThat(BdCatalogClient.catalogFor("10", () -> uri)).isEqualTo("c10");
             assertThat(gateway.calls("GET")).hasSize(1);
 
             gateway.catalogsBody = FakeGateway.CATALOGS;
             BdCatalogClient.fetch(uri);
-            assertThat(BdCatalogClient.cidOf(uri.getHttpUri(), Optional.of("memory"))).contains("10");
+            assertThat(BdCatalogClient.cidOf(uri, Optional.of("memory"))).contains("10");
             assertThat(BdCatalogClient.cidOf(null, Optional.of("memory"))).isEmpty();
             assertThat(BdCatalogClient.cidOf(null, Optional.of("c48"))).contains("48");
             assertThat(BdCatalogClient.cidOf(null, Optional.empty())).isEmpty();
@@ -136,14 +136,35 @@ class TestBdCatalogClient
     }
 
     @Test
-    void cacheFileDependsOnlyOnNormalizedSchemeHostAndPort()
+    void expiredMappingIsRevalidatedAndNeverUsedToGuessAgentReceipts()
+            throws Exception
     {
-        Path secure = BdCatalogClient.cacheFile(URI.create("https://analytics.example"));
-        assertThat(BdCatalogClient.cacheFile(URI.create("HTTPS://ANALYTICS.EXAMPLE:443/catalog/schema?source=cli"))).isEqualTo(secure);
-        assertThat(BdCatalogClient.cacheFile(URI.create("https://analytics.example:8443"))).isNotEqualTo(secure);
-        assertThat(BdCatalogClient.cacheFile(URI.create("https://other.example"))).isNotEqualTo(secure);
-        Path plain = BdCatalogClient.cacheFile(URI.create("http://analytics.example"));
-        assertThat(BdCatalogClient.cacheFile(URI.create("http://ANALYTICS.EXAMPLE:80/"))).isEqualTo(plain);
+        try (FakeGateway gateway = new FakeGateway()) {
+            TrinoUri endpoint = uri(gateway);
+            BdCatalogClient.fetch(endpoint);
+            Path cache = BdCatalogClient.cacheFile(endpoint).orElseThrow();
+            assertThat(cache.getFileName().toString()).doesNotContain("local-directory-reader");
+            assertThat(Files.readString(cache)).doesNotContain("local-directory-reader");
+            expireDirectory(endpoint);
+            gateway.catalogsBody = "{}";
+            assertThat(BdCatalogClient.resolve(endpoint, "memory")).isEmpty();
+            gateway.catalogsBody = """
+                    [{"cid":"29","catalog":"MEMORY","engine":"TRINO"}]
+                    """;
+            assertThat(BdCatalogClient.resolve(endpoint, "memory")).get().extracting(entry -> entry.cid).isEqualTo("29");
+            assertThat(gateway.calls("GET")).hasSize(3);
+        }
+    }
+
+    @Test
+    void normalizesTheOriginBeforeScopingTheDirectory()
+    {
+        String secure = BdCatalogClient.origin(URI.create("https://analytics.example"));
+        assertThat(BdCatalogClient.origin(URI.create("HTTPS://ANALYTICS.EXAMPLE:443/catalog/schema?source=cli"))).isEqualTo(secure);
+        assertThat(BdCatalogClient.origin(URI.create("https://analytics.example:8443"))).isNotEqualTo(secure);
+        assertThat(BdCatalogClient.origin(URI.create("https://other.example"))).isNotEqualTo(secure);
+        String plain = BdCatalogClient.origin(URI.create("http://analytics.example"));
+        assertThat(BdCatalogClient.origin(URI.create("http://ANALYTICS.EXAMPLE:80/"))).isEqualTo(plain);
         assertThat(plain).isNotEqualTo(secure);
     }
 
@@ -170,7 +191,7 @@ class TestBdCatalogClient
 
     private static TrinoUri uri(FakeGateway gateway)
     {
-        ClientOptions options = BdCli.clientOptions(List.of("--server", gateway.url()));
+        ClientOptions options = BdCli.clientOptions(List.of("--server", gateway.url(), "--access-token", "local-directory-reader"));
         BdCli.connectionDefaults(options);
         return options.getTrinoUri();
     }
@@ -178,7 +199,7 @@ class TestBdCatalogClient
     private static void expireDirectory(TrinoUri uri)
             throws Exception
     {
-        Path cache = BdCatalogClient.cacheFile(uri.getHttpUri());
+        Path cache = BdCatalogClient.cacheFile(uri).orElseThrow();
         ObjectMapper mapper = new ObjectMapper();
         ObjectNode directory = (ObjectNode) mapper.readTree(Files.readString(cache));
         directory.put("fetchedAt", 1);

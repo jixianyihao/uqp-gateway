@@ -49,6 +49,7 @@ final class FakeGateway
     volatile String errorName;
     volatile String errorMessage = "line 1:1: mismatched input";
     volatile String catalogsBody = CATALOGS;
+    volatile boolean holdCatalogResponse;
     volatile int workspaceStatus = 200;
     volatile String workspaceQuery = "{}";
     volatile String workspaceList = "{\"queries\":[]}";
@@ -146,6 +147,14 @@ final class FakeGateway
             exchange.close();
         }
         else if (method.equals("GET") && path.equals("/uqp/v1/catalogs")) {
+            if (holdCatalogResponse) {
+                try {
+                    deleted.await(12, TimeUnit.SECONDS);
+                }
+                catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            }
             send(exchange, 200, catalogsBody);
         }
         else {
