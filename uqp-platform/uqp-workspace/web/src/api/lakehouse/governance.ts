@@ -76,6 +76,7 @@ export interface ApprovalItem {
 }
 
 export interface EtlReviewTask {
+  businessDateOffsetDays?: number;
   index: number;
   taskKey?: string;
   dependsOn?: string[];

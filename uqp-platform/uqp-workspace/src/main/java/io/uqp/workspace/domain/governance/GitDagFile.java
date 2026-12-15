@@ -4,6 +4,7 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import io.uqp.workspace.WorkspaceApiException;
 import io.uqp.workspace.WorkspaceJson;
+import io.uqp.workspace.domain.engineering.JobBusinessDate;
 import io.uqp.workspace.domain.engineering.JobGraph;
 
 import java.nio.charset.StandardCharsets;
@@ -57,6 +58,7 @@ public final class GitDagFile
 
         if (!payload.path("tasks").isArray() || payload.path("tasks").isEmpty()) throw invalid("作业缺少已解析的任务");
         JobGraph graph = JobGraph.parse(payload.get("tasks"));
+        Integer dateOffset = JobBusinessDate.offset(payload.get("tasks"));
         var tasks = release.putArray("tasks");
         for (JsonNode task : payload.get("tasks")) {
             int index = tasks.size();
@@ -78,6 +80,7 @@ public final class GitDagFile
                 var parents = resolved.putArray("dependsOn");
                 graph.parents(index).forEach(parents::add);
             }
+            if (dateOffset != null) resolved.put("businessDateOffsetDays", dateOffset);
         }
 
         // Only Base64 and validated hex enter Python source. Airflow renders callable template
@@ -109,8 +112,14 @@ public final class GitDagFile
                     tags=["uqp", "uqp-sha256:%s"],
                 ) as dag:
                 """.formatted(digest);
-        if (graph.explicit()) return renderGraph(header, dag);
         // Historical approvals are verified by rendering their DAG again, byte for byte.
+        String taskFields = graph.explicit() ? "\"tasks\": [node], " : "";
+        if (dateOffset != null) {
+            header += DATE_BINDING;
+            String selected = graph.explicit() ? "[node]" : "_RELEASE[\"tasks\"]";
+            taskFields = "**_bind_date(context, requested, " + selected + "), ";
+        }
+        if (graph.explicit()) return renderGraph(header, dag, taskFields);
         return header + """
 
 
@@ -123,10 +132,10 @@ public final class GitDagFile
                     requested = context["dag_run"].conf or {}
                     if "payloadSha256" in requested and requested["payloadSha256"] != _RELEASE["payloadSha256"]:
                         raise ValueError("UQP release digest mismatch")
-                    return {**_RELEASE, "runId": _trigger_run_id(context, jinja_env), "sourceRunId": context["run_id"]}
+                    return {**_RELEASE, %s"runId": _trigger_run_id(context, jinja_env), "sourceRunId": context["run_id"]}
 
 
-                """ + dag + """
+                """.formatted(taskFields) + dag + """
                     TriggerDagRunOperator(
                         task_id="run_approved_etl",
                         trigger_dag_id=_RELEASE["runnerDagId"],
@@ -142,7 +151,40 @@ public final class GitDagFile
                 """;
     }
 
-    private static String renderGraph(String header, String dag)
+    // JobBusinessDate has already checked every occurrence in the approved SQL. Only a
+    // canonical date may enter the literal. Never render the surrounding SQL as Jinja.
+    private static final String DATE_BINDING = """
+
+
+            def _bind_date(context, requested, tasks):
+                from datetime import date
+                run_type = context["dag_run"].run_type
+                if getattr(run_type, "value", run_type) == "manual":
+                    value = requested.get("businessDate")
+                    if not isinstance(value, str) or len(value) != 10:
+                        raise ValueError("Missing or invalid UQP business date")
+                    day = date.fromisoformat(value)
+                    if day.isoformat() != value:
+                        raise ValueError("Expected YYYY-MM-DD")
+                else:
+                    if "businessDate" in requested:
+                        raise ValueError("Cannot override scheduled UQP business date")
+                    end = context.get("data_interval_end")
+                    if end is None or end.utcoffset() is None:
+                        raise ValueError("Missing timezone-aware UQP data interval end")
+                    local_day = pendulum.instance(end).in_timezone(_RELEASE["timezone"]).date()
+                    day = local_day + timedelta(days=tasks[0]["businessDateOffsetDays"])
+                if not 1900 <= day.year <= 9999:
+                    raise ValueError("UQP business date out of range")
+                value = day.isoformat()
+                return {"businessDate": value, "tasks": [
+                    {**task, "sql": task["sql"].replace("${business_date}", value)} for task in tasks
+                ]}
+
+
+            """;
+
+    private static String renderGraph(String header, String dag, String taskFields)
     {
         return header + """
                 _NODES = {"node_" + task["taskKey"]: task for task in _RELEASE.pop("tasks")}
@@ -158,11 +200,11 @@ public final class GitDagFile
                     if "payloadSha256" in requested and requested["payloadSha256"] != _RELEASE["payloadSha256"]:
                         raise ValueError("UQP release digest mismatch")
                     node = _NODES[context["task"].task_id]
-                    return {**_RELEASE, "tasks": [node], "runId": _trigger_run_id(context, jinja_env),
+                    return {**_RELEASE, %s"runId": _trigger_run_id(context, jinja_env),
                             "sourceRunId": context["run_id"]}
 
 
-                """ + dag + """
+                """.formatted(taskFields) + dag + """
                     operators = {}
                     for task_id in _NODES:
                         operators[task_id] = TriggerDagRunOperator(

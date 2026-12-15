@@ -1,6 +1,7 @@
 import { enc, lhRequest } from './http';
 
 export interface JobTaskDef {
+  businessDateOffsetDays?: number;
   taskKey?: string;
   dependsOn?: string[];
   name: string;
@@ -15,6 +16,9 @@ export interface JobTaskDef {
 }
 
 export interface JobItem {
+  runBusinessDateOffsetDays?: number;
+  runTimezone?: string;
+  businessDateOffsetDays?: number;
   id: string;
   tenantId: string;
   name: string;
@@ -79,6 +83,7 @@ async function projectMembers(projectId: string, members?: string[], revision?: 
 }
 
 export interface JobTaskRunResult {
+  businessDate?: string;
   taskKey?: string;
   taskName: string;
   engine?: string;
@@ -248,7 +253,8 @@ export const engineeringApi = {
   createJob: (body: Record<string, unknown>) => lhRequest<JobItem>('POST', '/ws/api/v1/jobs', body),
   updateJob: (id: string, body: Record<string, unknown>) => lhRequest<JobItem>('PUT', `/ws/api/v1/jobs/${enc(id)}`, body),
   deleteJob: (id: string) => lhRequest<void>('DELETE', `/ws/api/v1/jobs/${enc(id)}`),
-  runJob: (id: string, triggerType = 'MANUAL') => lhRequest<JobRunItem>('POST', `/ws/api/v1/jobs/${enc(id)}/run`, { triggerType }),
+  runJob: (id: string, triggerType = 'MANUAL', businessDate?: string) =>
+    lhRequest<JobRunItem>('POST', `/ws/api/v1/jobs/${enc(id)}/run`, { triggerType, businessDate }),
   listRuns: async (jobId?: string, limit = 100) => {
     const qs = jobId ? `?jobId=${enc(jobId)}&limit=${limit}` : `?limit=${limit}`;
     return (await lhRequest<{ runs?: JobRunItem[] }>('GET', `/ws/api/v1/runs${qs}`)).runs ?? [];

@@ -45,6 +45,8 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Clock;
+import java.time.LocalDate;
+import java.time.ZoneId;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
@@ -490,6 +492,67 @@ class GovernanceAndApprovalsTest
         assertEquals(403, runAfterEdit.statusCode());
         assertEquals("ETL_APPROVAL_REQUIRED", WorkspaceJson.tryParse(runAfterEdit.body()).path("code").asText());
         assertNotNull(runAfterEdit.body());
+    }
+
+    @Test
+    void releasedTemplateBindsEachBusinessDateWithoutRecheckingTheSubmitter() throws Exception
+    {
+        String source = "datalake.terminal_ops.fold_fingerprint";
+        String template = "SELECT SUM(attempts) FROM " + source + " WHERE dt = DATE '${business_date}'";
+        var created = post("/ws/api/v1/jobs", aliceCookie, Map.of(
+                "name", "指纹尝试次数日报", "scheduleCron", "5 1 * * *", "timezone", "Asia/Shanghai",
+                "tasks", List.of(Map.of("name", "日报", "engine", "TRINO", "readOnly", true, "cid", "10",
+                        "sql", template, "businessDateOffsetDays", -1))));
+        assertEquals(201, created.statusCode(), created.body());
+        String jobId = WorkspaceJson.tryParse(created.body()).path("id").asText();
+        String job = "/ws/api/v1/jobs/" + jobId;
+        JsonNode approval = submitLocalReview(jobId);
+        String review = "/ws/api/v1/approvals/" + approval.path("id").asText();
+        assertEquals(List.of(new TableCheck("Bearer " + TOKEN_PREFIX + "alice",
+                template.replace("${business_date}", "2000-01-01"))), tableChecks);
+        var snapshot = reviewResponse(get(review + "/etl-review", aliceCookie), 200);
+        assertTrue(snapshot.path("definitionMatches").asBoolean());
+        assertEquals(template, snapshot.at("/tasks/0/sql").asText());
+        assertEquals(-1, snapshot.at("/tasks/0/businessDateOffsetDays").asInt());
+        assertEquals(200, post(review + "/approve", leadCookie, Map.of("comment", "同意按业务日执行")).statusCode());
+        var activated = post(review + "/execute", aliceCookie, Map.of());
+        assertEquals(200, activated.statusCode(), activated.body());
+        assertEquals("EXECUTED", WorkspaceJson.tryParse(activated.body()).path("status").asText());
+
+        tableChecks.clear();
+        denyTableAccess = true;
+        var injected = post(job + "/run", aliceCookie, Map.of("businessDate", "2024-02-29' OR TRUE --"));
+        assertEquals(400, injected.statusCode(), injected.body());
+        assertTrue(airflowConfs.isEmpty());
+        for (String day : List.of("2024-02-29", "2024-03-01")) {
+            var response = post(job + "/run", aliceCookie, Map.of("businessDate", day));
+            assertEquals(200, response.statusCode(), response.body());
+            var run = WorkspaceJson.tryParse(response.body());
+            assertEquals("SUCCEEDED", run.path("status").asText(), run::toString);
+            assertEquals(day, run.at("/taskResults/0/businessDate").asText());
+            var conf = airflowConfs.getLast();
+            assertEquals(day, conf.path("businessDate").asText());
+            assertEquals(template.replace("${business_date}", day), conf.at("/tasks/0/sql").asText());
+            assertEquals(approval.path("payloadSha256"), conf.path("payloadSha256"));
+            assertEquals(approval.path("id"), conf.path("approvalId"));
+            assertEquals("sa-sales-etl", conf.path("servicePrincipalClientId").asText());
+            assertFalse(conf.has("bearerToken"));
+            assertFalse(conf.has("sessionCookie"));
+        }
+        var zone = ZoneId.of("Asia/Shanghai");
+        var earliest = LocalDate.now(zone).minusDays(1);
+        var automatic = post(job + "/run", aliceCookie, Map.of());
+        var latest = LocalDate.now(zone).minusDays(1);
+        assertEquals(200, automatic.statusCode(), automatic.body());
+        String autoDate = WorkspaceJson.tryParse(automatic.body()).at("/taskResults/0/businessDate").asText();
+        assertTrue(List.of(earliest.toString(), latest.toString()).contains(autoDate), autoDate);
+        assertEquals(template.replace("${business_date}", autoDate), airflowConfs.getLast().at("/tasks/0/sql").asText());
+        assertEquals(3, airflowConfs.size());
+        assertTrue(tableChecks.isEmpty(), tableChecks::toString);
+        JsonNode saved = WorkspaceJson.tryParse(get(job, aliceCookie).body());
+        assertEquals(template, saved.at("/tasks/0/sql").asText());
+        assertEquals(-1, saved.at("/tasks/0/businessDateOffsetDays").asInt());
+        assertEquals(approval.path("payloadSha256"), saved.path("approvedPayloadSha256"));
     }
 
     @Test
@@ -1114,6 +1177,63 @@ class GovernanceAndApprovalsTest
         assertGitPhase("/ws/api/v1/approvals/" + failed.path("id").asText(), "REVIEWING");
         assertEquals(2, upstream.submissions.size());
         assertEquals(upstream.submissions.getFirst(), upstream.submissions.getLast());
+    }
+
+    @Test
+    void publishedGitDateAndTimezoneSurviveRemovingDatesFromTheNextDraft() throws Exception
+    {
+        var upstream = new GitReleaseUpstream();
+        enableGitReleases(upstream);
+        // These two zones are a full day apart, regardless of the test host's local time.
+        var publishedZone = ZoneId.of("Pacific/Kiritimati");
+        String sql = "SELECT COUNT(*) FROM datalake.terminal_ops.fold_fingerprint WHERE dt = DATE '${business_date}'";
+        var created = post("/ws/api/v1/jobs", aliceCookie, Map.of(
+                "name", "指纹日批次", "timezone", publishedZone.getId(), "scheduleCron", "0 6 * * *",
+                "tasks", List.of(Map.of("name", "汇总", "cid", "10", "sql", sql, "businessDateOffsetDays", -1))));
+        assertEquals(201, created.statusCode(), created.body());
+        var draft = WorkspaceJson.tryParse(created.body());
+        assertEquals(-1, draft.path("businessDateOffsetDays").asInt());
+        assertFalse(draft.has("runBusinessDateOffsetDays"));
+        assertFalse(draft.has("runTimezone"));
+        String id = draft.path("id").asText();
+        String job = "/ws/api/v1/jobs/" + id;
+        JsonNode approval = submitGitRelease(id, "sales", 201);
+        String digest = approval.path("payloadSha256").asText();
+        mockUpstream.createContext("/api/v2/dags/", ex -> upstream.airflow(ex, approval.at("/result/dagId").asText(), digest));
+        upstream.approver = "lead";
+        upstream.loaded = true;
+        assertGitPhase("/ws/api/v1/approvals/" + approval.path("id").asText(), "PUBLISHED");
+
+        var edited = put(job, aliceCookie, Map.of("timezone", "Pacific/Honolulu",
+                "tasks", List.of(Map.of("name", "下一版", "sql", "SELECT 1"))));
+        assertEquals(200, edited.statusCode(), edited.body());
+        JsonNode saved = WorkspaceJson.tryParse(get(job, aliceCookie).body());
+        assertFalse(saved.has("businessDateOffsetDays"));
+        assertEquals("Pacific/Honolulu", saved.path("timezone").asText());
+        assertEquals(-1, saved.path("runBusinessDateOffsetDays").asInt());
+        assertEquals(publishedZone.getId(), saved.path("runTimezone").asText());
+        tableChecks.clear();
+        denyTableAccess = true;
+        String selected = "2024-02-29";
+        var manual = post(job + "/run", aliceCookie, Map.of("businessDate", selected));
+        assertEquals(200, manual.statusCode(), manual.body());
+        assertEquals(selected, WorkspaceJson.tryParse(manual.body()).at("/taskResults/0/businessDate").asText());
+        assertEquals(selected, upstream.triggers.getFirst().at("/conf/businessDate").asText());
+        var earliest = LocalDate.now(publishedZone).minusDays(1);
+        var automatic = post(job + "/run", aliceCookie, Map.of());
+        var latest = LocalDate.now(publishedZone).minusDays(1);
+        assertEquals(200, automatic.statusCode(), automatic.body());
+        String day = WorkspaceJson.tryParse(automatic.body()).at("/taskResults/0/businessDate").asText();
+        assertTrue(List.of(earliest.toString(), latest.toString()).contains(day), day);
+        assertEquals(day, upstream.triggers.getLast().at("/conf/businessDate").asText());
+        assertEquals(2, upstream.triggers.size());
+        for (JsonNode trigger : upstream.triggers) {
+            assertEquals(digest, trigger.at("/conf/payloadSha256").asText());
+            assertFalse(trigger.path("conf").has("tasks"));
+            assertFalse(trigger.toString().contains(TOKEN_PREFIX));
+        }
+        assertTrue(airflowConfs.isEmpty());
+        assertTrue(tableChecks.isEmpty());
     }
 
     @Test

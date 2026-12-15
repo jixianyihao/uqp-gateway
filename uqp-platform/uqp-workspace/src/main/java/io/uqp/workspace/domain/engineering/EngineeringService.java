@@ -18,6 +18,9 @@ import io.uqp.workspace.support.WorkspaceMetrics;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.time.DateTimeException;
+import java.time.LocalDate;
+import java.time.ZoneId;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -186,6 +189,12 @@ public final class EngineeringService
 
     public Map<String, Object> runJob(AuthenticatedUser user, String clientIp, String jobId, String triggerType, String sessionCookie)
     {
+        return runJob(user, clientIp, jobId, triggerType, sessionCookie, null);
+    }
+
+    public Map<String, Object> runJob(AuthenticatedUser user, String clientIp, String jobId, String triggerType,
+            String sessionCookie, LocalDate requestedDate)
+    {
         String normalizedTrigger = nonBlank(triggerType, "MANUAL");
         boolean airflowEnabled = airflow != null && airflow.isEnabled();
         if ((jobRunPolicy.gitEnabled() || airflowEnabled) && "SYNC_LOCAL".equalsIgnoreCase(normalizedTrigger)) {
@@ -196,13 +205,20 @@ public final class EngineeringService
         int maxRetries = job.get("maxRetries") instanceof Number n ? n.intValue() : 0;
         long timeoutMs = (job.get("timeoutSec") instanceof Number n ? n.longValue() : 300L) * 1000L;
 
+        if (requestedDate != null && job.get("approvedApprovalId") == null && !job.containsKey("businessDateOffsetDays")) {
+            throw WorkspaceApiException.badRequest("INVALID_BUSINESS_DATE", "该作业没有启用业务日期");
+        }
         JobRunPolicy.Plan plan = jobRunPolicy.authorize(user, clientIp, job);
         EtlRelease release = plan.dispatch();
         boolean dispatch = release != null;
         boolean gitRun = dispatch && release.gitManaged();
         String ssoToken = plan.ssoToken();
-        List<Map<String, Object>> resolvedTasks = plan.tasks();
-        JobGraph graph = JobGraph.parse(WorkspaceJson.MAPPER.valueToTree(resolvedTasks));
+        JsonNode templates = WorkspaceJson.MAPPER.valueToTree(plan.tasks());
+        JobGraph graph = JobGraph.parse(templates);
+        LocalDate businessDate = resolveDate(dispatch ? release.timezone() : str(job.get("timezone")), templates, requestedDate);
+        // Only a derived execution copy may change. The Git DAG binds its own approved templates.
+        List<Map<String, Object>> resolvedTasks = businessDate == null || gitRun ? plan.tasks()
+                : plan.tasks().stream().map(task -> bindDate(task, businessDate)).toList();
 
         List<Map<String, Object>> taskResults = new ArrayList<>();
         long t0Ns = System.nanoTime();
@@ -220,7 +236,7 @@ public final class EngineeringService
             task.put("airflowDagId", release.dagId());
             task.put("airflowRunId", "uqp_" + runId);
             try {
-                Airflow3Client.Run remote = approvalService.gitReleases().trigger(release, runId);
+                Airflow3Client.Run remote = approvalService.gitReleases().trigger(release, runId, businessDate);
                 String state = remote.state();
                 task.put("airflowState", state);
                 task.put("bundleVersion", remote.bundleVersion());
@@ -247,6 +263,7 @@ public final class EngineeringService
                 Map<String, Object> conf = new LinkedHashMap<>();
                 conf.put("runId", runId);
                 conf.put("jobId", jobId);
+                if (businessDate != null) conf.put("businessDate", businessDate.toString());
                 conf.put("jobName", jobName);
                 conf.put("tenant", user.tenant());
                 conf.put("account", user.account());
@@ -369,6 +386,13 @@ public final class EngineeringService
             }
         }
 
+        if (businessDate != null) {
+            taskResults.replaceAll(result -> {
+                Map<String, Object> dated = new LinkedHashMap<>(result);
+                dated.put("businessDate", businessDate.toString());
+                return dated;
+            });
+        }
         long totalDur = Math.max(0L, (System.nanoTime() - t0Ns) / 1_000_000L);
         String finalStatus = stillRunning ? "RUNNING" : (allOk ? "SUCCEEDED" : "FAILED");
         if (stillRunning) {
@@ -380,6 +404,29 @@ public final class EngineeringService
         workspaceStore.audit(user.tenant(), user.account(), "JOB_RUN", "job", jobId, clientIp,
                 Map.of("runId", runId, "status", finalStatus, "scheduler", useAirflow ? "AIRFLOW" : "DIRECT", "durationMs", totalDur));
         return store.getJobRun(user, runId);
+    }
+
+    private static LocalDate resolveDate(String timezone, JsonNode tasks, LocalDate requested)
+    {
+        Integer offset = JobBusinessDate.offset(tasks);
+        if (offset == null) {
+            if (requested != null) throw WorkspaceApiException.badRequest("INVALID_BUSINESS_DATE", "该作业没有启用业务日期");
+            return null;
+        }
+        try {
+            ZoneId zone = ZoneId.of(timezone);
+            return requested == null ? LocalDate.now(zone).plusDays(offset) : requested;
+        }
+        catch (DateTimeException invalid) {
+            throw WorkspaceApiException.badRequest("INVALID_BUSINESS_DATE", "作业时区无效，无法确定业务日期");
+        }
+    }
+
+    private static Map<String, Object> bindDate(Map<String, Object> template, LocalDate businessDate)
+    {
+        Map<String, Object> task = new LinkedHashMap<>(template);
+        task.put("sql", JobBusinessDate.bind(str(task.get("sql")), businessDate));
+        return task;
     }
 
     private void executeDirectTask(AuthenticatedUser user, String clientIp, String jobId, String jobName,

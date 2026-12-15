@@ -61,7 +61,7 @@ class GitDagFileTest
     }
 
     @Test
-    void retainsExactBytesForPreviouslyApprovedSequentialJobs()
+    void retainsExactBytesForPreviouslyApprovedSequentialAndGraphJobs()
             throws Exception
     {
         ObjectNode plan = payload();
@@ -70,6 +70,9 @@ class GitDagFileTest
         byte[] digest = MessageDigest.getInstance("SHA-256").digest(render(plan).getBytes(StandardCharsets.UTF_8));
         // Captured from the renderer before graph support, including whitespace and final newline.
         assertEquals("b3c651167d5bdaa41afe681a8971bbccf8d5b65e9c3c8e7827b5f080ccc23389", HexFormat.of().formatHex(digest));
+        ((ObjectNode) plan.at("/tasks/0")).put("taskKey", "clean").putArray("dependsOn");
+        byte[] graph = MessageDigest.getInstance("SHA-256").digest(render(plan).getBytes(StandardCharsets.UTF_8));
+        assertEquals("97742baa3467d8ed6a740a221a82e6162541ec3539760c31fa2f279aed2d3776", HexFormat.of().formatHex(graph));
     }
 
     @Test
@@ -234,6 +237,83 @@ class GitDagFileTest
                 """;
         ObjectNode expected = graphPayload().put("approvalId", "apr1").put("payloadSha256", DIGEST);
         runPython(check, WorkspaceJson.MAPPER.createArrayNode().add(render(graphPayload())).add(expected));
+    }
+
+    @Test
+    void bindsOnlyCanonicalBusinessDatesToTheSelectedApprovedTasks()
+            throws Exception
+    {
+        String check = """
+                import json, sys
+                from contextlib import nullcontext
+                from datetime import datetime, timedelta, timezone
+                from types import SimpleNamespace
+
+                def operator(task_id, **kw):
+                    task = SimpleNamespace(task_id=task_id, conf=kw["conf"], set_upstream=lambda parent: None)
+                    calls.append(task)
+                    return task
+
+                def instance(dt):
+                    def in_timezone(zone):
+                        assert zone == "Asia/Shanghai"
+                        return dt.astimezone(timezone(timedelta(hours=8)))
+                    return SimpleNamespace(in_timezone=in_timezone)
+
+                def reject(task, ctx):
+                    try:
+                        task.conf(ctx, None)
+                        raise AssertionError("Unexpected date accepted")
+                    except ValueError:
+                        pass
+
+                sys.modules["airflow.sdk"] = SimpleNamespace(DAG=lambda **kw: nullcontext(kw))
+                sys.modules["airflow.providers.standard.operators.trigger_dagrun"] = SimpleNamespace(TriggerDagRunOperator=operator)
+                sys.modules["pendulum"] = SimpleNamespace(datetime=lambda y, m, d, tz: tz, instance=instance)
+                for source, expected in json.load(sys.stdin.buffer):
+                    calls = []
+                    exec(compile(source, "dated.py", "exec"), {})
+                    assert len(calls) == (len(expected["tasks"]) if "taskKey" in expected["tasks"][0] else 1)
+                    for task in calls:
+                        selected = [t for t in expected["tasks"] if "taskKey" not in t or "node_" + t["taskKey"] == task.task_id]
+                        run = SimpleNamespace(run_type="scheduled", conf={"tasks": [], "token": "private",
+                                              "timezone": "UTC", "servicePrincipalId": "other", "businessDateOffsetDays": 0})
+                        ctx = {"task": task, "dag_run": run, "run_id": "scheduled__1"}
+                        reject(task, ctx)
+                        ctx["data_interval_end"] = datetime(2024, 2, 29, 18)
+                        reject(task, ctx)
+                        ctx["data_interval_end"] = datetime(2024, 2, 29, 18, tzinfo=timezone.utc)
+                        # UTC Feb 29 at 18:00 is Mar 1 in Shanghai. The approved offset is -1.
+                        for day in ["2024-02-29", "2026-04-01", "1900-01-01", "9999-12-31"]:
+                            if day != "2024-02-29":
+                                run.conf["businessDate"] = day
+                                reject(task, ctx)
+                                run.run_type = SimpleNamespace(value="manual")
+                                ctx["run_id"] = "manual__" + day
+                            approved = task.conf(ctx, None)
+                            rendered = [dict(t, sql=t["sql"].replace("${business_date}", day)) for t in selected]
+                            assert approved == dict(expected, tasks=rendered, businessDate=day,
+                                                    runId=approved["runId"], sourceRunId=ctx["run_id"])
+                            run.run_type = "scheduled"
+                        run.run_type = "manual"
+                        del run.conf["businessDate"]
+                        reject(task, ctx)
+                        for bad in [None, 20240101, ["2024-01-01"], "20240101", "2024-W01-1", "2024-1-01",
+                                    "2023-02-29", "1899-12-31", "10000-01-01", "2024-01-01' OR 1=1 --"]:
+                            run.conf["businessDate"] = bad
+                            reject(task, ctx)
+                        run.conf.update(businessDate="2024-01-01", payloadSha256="stale")
+                        reject(task, ctx)
+                """;
+        var cases = WorkspaceJson.MAPPER.createArrayNode();
+        for (ObjectNode plan : List.of(payload(), graphPayload())) {
+            ((ObjectNode) plan.at("/tasks/0")).put("sql", "SELECT DATE '${business_date}', DATE '${business_date}', '日期'");
+            ((ObjectNode) plan.at("/tasks/1")).put("sql", "INSERT INTO t SELECT DATE '${business_date}'");
+            for (JsonNode task : plan.path("tasks")) ((ObjectNode) task).put("queryId", "").put("businessDateOffsetDays", -1);
+            String source = render(plan);
+            cases.addArray().add(source).add(plan.put("approvalId", "apr1").put("payloadSha256", DIGEST));
+        }
+        runPython(check, cases);
     }
 
     private static void runPython(String check, JsonNode cases)

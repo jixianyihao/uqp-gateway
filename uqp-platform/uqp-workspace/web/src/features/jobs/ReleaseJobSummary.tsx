@@ -5,7 +5,17 @@ import { Tag } from '../../components';
 import { formatDateTime } from '../../lib/format';
 import { buildRouteHash } from '../../lib/router';
 import { inspectTaskGraph } from './jobGraph';
+import { businessDateError, describeBusinessDate } from './jobBusinessDate';
 import './release-job-summary.css';
+
+function releaseError(job: JobItem) {
+  const graph = inspectTaskGraph(job.tasks);
+  if (graph.kind === 'invalid') return graph.error;
+  if (job.businessDateOffsetDays !== undefined && job.businessDateOffsetDays !== job.tasks[0]?.businessDateOffsetDays) {
+    return '作业与节点的业务日期偏移不一致，请重新核对';
+  }
+  return businessDateError(job.tasks);
+}
 
 export async function loadReleaseJob(id: string, tenantId: string) {
   const job = await engineeringApi.getJob(id);
@@ -13,8 +23,8 @@ export async function loadReleaseJob(id: string, tenantId: string) {
     throw new Error('作业或发布权限已变化，请刷新作业列表后重新核对');
   }
   if (!Array.isArray(job.tasks) || !job.tasks.length) throw new Error('未获取到可供核对的作业任务');
-  const graph = inspectTaskGraph(job.tasks);
-  if (graph.kind === 'invalid') throw new Error(graph.error);
+  const error = releaseError(job);
+  if (error) throw new Error(error);
   return job;
 }
 
@@ -135,8 +145,9 @@ function ReleaseTask({ task, index, tenantId, onUnavailable }: {
 
 export function ReleaseJobSummary({ job, onUnavailable }: { job: JobItem; onUnavailable?: () => void }) {
   if (job.canEdit !== true || job.canRun !== true) return null;
-  const graph = inspectTaskGraph(job.tasks);
-  if (graph.kind === 'invalid') return <div role="alert">{graph.error}</div>;
+  const error = releaseError(job);
+  if (error) return <div role="alert">{error}</div>;
+  const offset = job.tasks[0]?.businessDateOffsetDays;
   return (
     <section className="release-review" aria-label="送审前核对">
       <div className="release-review__title">
@@ -152,8 +163,11 @@ export function ReleaseJobSummary({ job, onUnavailable }: { job: JobItem; onUnav
         </dd></div>
         <div><dt>超时设置</dt><dd>{job.timeoutSec} 秒</dd></div>
         <div><dt>最大重试</dt><dd>{job.maxRetries} 次</dd></div>
+        {offset !== undefined && (
+          <div style={{ gridColumn: '1 / -1' }}><dt>业务日期</dt><dd>{describeBusinessDate(job.timezone, offset)}</dd></div>
+        )}
       </dl>
-      <strong>{graph.kind === 'graph' ? '按依赖执行的任务' : '按顺序执行的任务'}（{job.tasks.length}）</strong>
+      <strong>{job.tasks[0]?.taskKey ? '按依赖执行的任务' : '按顺序执行的任务'}（{job.tasks.length}）</strong>
       <ol>
         {job.tasks.map((task, index) => (
           <ReleaseTask key={index} index={index} task={task} tenantId={job.tenantId} onUnavailable={onUnavailable} />

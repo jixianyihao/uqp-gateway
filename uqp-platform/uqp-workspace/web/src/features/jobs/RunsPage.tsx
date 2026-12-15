@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { engineeringApi, type AirflowLogsResp, type JobItem, type JobRunItem } from '../../api/lakehouse/engineering';
+import { engineeringApi, type AirflowLogsResp, type JobRunItem } from '../../api/lakehouse/engineering';
 import {
   Alert,
   Button,
@@ -16,6 +16,12 @@ import { formatDateTime, formatDuration } from '../../lib/format';
 import { FilterChip, KpiStrip, RunStatusTag, safeErrMsg } from '../../pages/lakehouse/shared';
 import { useAppStore } from '../../store/appStore';
 import { jobAccessLost, readRunDetail } from './jobAccess';
+import { ManualJobRun, recordedBusinessDate, type RunnableJob } from './ManualJobRun';
+
+function showBusinessDate(run: JobRunItem) {
+  const date = recordedBusinessDate(run.taskResults);
+  return date === null ? '日期异常' : date ?? '—';
+}
 
 /** SVG 作业运行时长直方图（吸收原 M4 RunHistogram 视觉范式，展示最近 30 次真实运行耗时）。 */
 const RunHistogram: React.FC<{
@@ -57,11 +63,14 @@ const RunHistogram: React.FC<{
 
 export const RunsPage: React.FC = () => {
   const jobFilter = useAppStore((s) => s.navParams.id ?? '');
+  const tenantId = useAppStore((s) => s.tenantId);
+  const userAccount = useAppStore((s) => s.userAccount);
   const setNavParam = useAppStore((s) => s.setNavParam);
   const navigate = useAppStore((s) => s.navigate);
 
   const [runs, setRuns] = useState<JobRunItem[]>([]);
-  const [jobs, setJobs] = useState<Pick<JobItem, 'id' | 'name'>[]>([]);
+  const [jobs, setJobs] = useState<RunnableJob[]>([]);
+  const byId = useMemo(() => new Map(jobs.map((job) => [job.id, job])), [jobs]);
   const [loading, setLoading] = useState(true);
   const [statusFilter, setStatusFilter] = useState<string>('');
   const [search, setSearch] = useState('');
@@ -89,7 +98,8 @@ export const RunsPage: React.FC = () => {
       const [r, j] = await Promise.all([engineeringApi.listRuns(jobFilter || undefined, 100), engineeringApi.listJobs()]);
       if (ticket !== listRequest.current) return;
       setRuns(r);
-      setJobs(j.map(({ id, name }) => ({ id, name })));
+      setJobs(j.map(({ id, tenantId, name, timezone, canRun, businessDateOffsetDays, runTimezone, runBusinessDateOffsetDays }) =>
+        ({ id, tenantId, name, timezone, canRun, businessDateOffsetDays, runTimezone, runBusinessDateOffsetDays })));
       return true;
     } catch (err) {
       if (ticket !== listRequest.current) return;
@@ -106,7 +116,7 @@ export const RunsPage: React.FC = () => {
       listRequest.current += 1;
       detailRequest.current += 1;
     };
-  }, [loadAll]);
+  }, [loadAll, tenantId, userAccount]);
 
   const openRunDetail = async (row: JobRunItem) => {
     closeDetail();
@@ -136,17 +146,18 @@ export const RunsPage: React.FC = () => {
     return runs.filter((r) => {
       if (statusFilter && r.status !== statusFilter) return false;
       if (!q) return true;
-      return r.jobName.toLowerCase().includes(q) || r.id.toLowerCase().includes(q) || r.triggeredBy.toLowerCase().includes(q);
+      return r.jobName.toLowerCase().includes(q) || r.id.toLowerCase().includes(q) ||
+        r.triggeredBy.toLowerCase().includes(q) || recordedBusinessDate(r.taskResults)?.includes(q);
     });
   }, [runs, statusFilter, search]);
 
-  const rerunJob = async (row: JobRunItem) => {
-    if (!row.canRun || rerunning) return;
+  const rerunJob = async (row: JobRunItem, businessDate?: string) => {
+    if (!row.canRun || row.tenantId !== tenantId || rerunning) return;
     closeDetail();
     const ticket = detailRequest.current;
     setRerunning(true);
     try {
-      const run = await engineeringApi.runJob(row.jobId, 'RERUN');
+      const run = await engineeringApi.runJob(row.jobId, 'RERUN', businessDate);
       if (ticket !== detailRequest.current) return;
       toast.success('已重新触发运行', `${run.jobName} · 状态 ${run.status}`);
       const pending = loadAll();
@@ -196,7 +207,7 @@ export const RunsPage: React.FC = () => {
 
         <div className="lh-filterbar">
           <div style={{ width: 260 }}>
-            <SearchInput value={search} placeholder="搜索作业名、运行 ID 或触发人…" onChange={setSearch} />
+            <SearchInput value={search} placeholder="作业名、运行 ID、业务日期或触发人…" onChange={setSearch} />
           </div>
           <div style={{ width: 220 }}>
             <Select
@@ -239,6 +250,7 @@ export const RunsPage: React.FC = () => {
                 <tr>
                   <th>运行 ID</th>
                   <th>作业名称</th>
+                  <th>业务日期</th>
                   <th>状态</th>
                   <th>触发方式</th>
                   <th>触发人</th>
@@ -257,6 +269,7 @@ export const RunsPage: React.FC = () => {
                       </button>
                     </td>
                     <td>{r.jobName}</td>
+                    <td className="db-nowrap">{showBusinessDate(r)}</td>
                     <td>
                       <RunStatusTag status={r.status} />
                     </td>
@@ -271,11 +284,15 @@ export const RunsPage: React.FC = () => {
                       <Button size="small" variant="ghost" onClick={() => void openRunDetail(r)}>
                         {r.canViewLogs && r.hasAirflowLogs ? '详情与日志' : '运行详情'}
                       </Button>
-                      {r.canRun && (
-                        <Button size="small" variant="ghost" icon="play" disabled={rerunning} onClick={() => void rerunJob(r)}>
-                          重跑
-                        </Button>
-                      )}
+                      <ManualJobRun
+                        job={byId.get(r.jobId)}
+                        run={r}
+                        variant="ghost"
+                        disabled={rerunning}
+                        onRun={(date) => void rerunJob(r, date)}
+                      >
+                        重跑
+                      </ManualJobRun>
                     </td>
                   </tr>
                 ))}
@@ -296,16 +313,21 @@ export const RunsPage: React.FC = () => {
           <div className="db-form-stack">
             <div className="row" style={{ justifyContent: 'space-between' }}>
               <RunStatusTag status={selectedRun.status} />
-              {selectedRun.canRun && (
-                <Button size="small" variant="primary" icon="play" loading={rerunning} onClick={() => void rerunJob(selectedRun)}>
-                  重新运行该作业
-                </Button>
-              )}
+              <ManualJobRun
+                job={byId.get(selectedRun.jobId)}
+                run={selectedRun}
+                variant="primary"
+                loading={rerunning}
+                onRun={(date) => void rerunJob(selectedRun, date)}
+              >
+                重新运行该作业
+              </ManualJobRun>
             </div>
             <KeyValueList
               items={[
                 { label: '运行 ID', value: selectedRun.id },
                 { label: '所属作业', value: selectedRun.jobName },
+                { label: '业务日期', value: showBusinessDate(selectedRun) },
                 { label: '触发方式', value: `${selectedRun.triggerType}（${selectedRun.triggeredBy}）` },
                 { label: '开始时间', value: formatDateTime(selectedRun.startedAt) },
                 { label: '总耗时', value: formatDuration(selectedRun.durationMs) },

@@ -70,6 +70,11 @@ final class EtlReview
                 tasks.get(i).put("dependsOn", current.get(i).get("dependsOn"));
             }
         }
+        if (matches && current.path(0).has("businessDateOffsetDays")) {
+            for (int i = 0; i < tasks.size(); i++) {
+                tasks.get(i).put("businessDateOffsetDays", current.get(i).get("businessDateOffsetDays"));
+            }
+        }
         Map<String, Object> response = new LinkedHashMap<>();
         response.put("approvalId", row.get("id"));
         response.put("createdAt", toInstant(row.get("created_at")));

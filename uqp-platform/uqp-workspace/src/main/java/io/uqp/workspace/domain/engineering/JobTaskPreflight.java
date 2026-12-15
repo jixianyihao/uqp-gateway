@@ -11,6 +11,7 @@ import io.uqp.workspace.gateway.TrinoStatementBridge;
 import io.uqp.workspace.store.WorkspaceStore;
 import io.uqp.workspace.support.RouteSupport;
 
+import java.time.LocalDate;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -76,6 +77,7 @@ public final class JobTaskPreflight
             throw WorkspaceApiException.badRequest("EMPTY_JOB_TASKS", "该作业尚未配置任何 SQL 任务节点");
         }
         JobGraph.parse(tasksNode);
+        JobBusinessDate.offset(tasksNode);
         List<Map<String, Object>> resolved = new ArrayList<>();
         int idx = 0;
         for (JsonNode t : tasksNode) {
@@ -92,7 +94,9 @@ public final class JobTaskPreflight
     /** Share the exact field precedence and defaults with review, without executing a preflight. */
     public static Map<String, Object> resolveTask(JsonNode t, int idx, Function<String, Map<String, Object>> loadQuery)
     {
-        String sql = t.path("sql").asText("").trim();
+        Integer offset = JobBusinessDate.readOffset(t);
+        String sql = t.path("sql").asText("");
+        if (offset == null) sql = sql.trim();
         String cid = t.path("cid").asText("").trim();
         String engine = nonBlank(t.path("engine").asText(""), "TRINO").toUpperCase();
         String catalog = t.path("catalog").asText("").trim();
@@ -109,7 +113,7 @@ public final class JobTaskPreflight
                 engine = nonBlank(str(q.get("engine")), engine).toUpperCase();
             }
         }
-        if (sql.isEmpty()) {
+        if (sql.isEmpty() || (offset != null && sql.isBlank())) {
             throw WorkspaceApiException.badRequest("EMPTY_TASK_SQL", "第 " + idx + " 个任务节点缺少可执行 SQL");
         }
         Map<String, Object> rt = new LinkedHashMap<>();
@@ -126,6 +130,7 @@ public final class JobTaskPreflight
             rt.put("taskKey", t.get("taskKey").textValue());
             rt.put("dependsOn", t.path("dependsOn").valueStream().map(JsonNode::textValue).toList());
         }
+        if (offset != null) rt.put("businessDateOffsetDays", offset);
         return rt;
     }
 
@@ -144,6 +149,10 @@ public final class JobTaskPreflight
             var task = resolvedTasks.get(index);
             String engine = str(task.get("engine"));
             String sql = str(task.get("sql"));
+            // Only the permission probe receives a concrete date. Approval freezes the template.
+            if (task.containsKey("businessDateOffsetDays")) {
+                sql = JobBusinessDate.bind(sql, LocalDate.of(2000, 1, 1));
+            }
             String schema = str(task.get("schema"));
             boolean readOnly = Boolean.TRUE.equals(task.get("readOnly"));
             try {

@@ -103,6 +103,19 @@ describe('ETL 送审核对', () => {
     expect(html).toContain('核对未通过');
     expect(html).not.toContain('private_rollup');
   });
+  it('只有整单一致才能确认业务日期偏移，手动排期仍保留时区', () => {
+    const tasks = [{ ...data.tasks[0], queryId: '', sql: "SELECT DATE '${business_date}'", businessDateOffsetDays: -1 }];
+    const current = { ...data, tasks, scheduleCron: '' };
+    const html = draw({ status: 'reviewed', data: current });
+    for (const text of ['手动触发', 'Asia/Shanghai', '偏移 -1 天', '手动指定日期', '${business_date}']) {
+      expect(html).toContain(text);
+    }
+    for (const patch of [{ definitionMatches: false }, { tasks: [{ ...tasks[0], businessDateOffsetDays: 1 }] }]) {
+      const invalid = draw({ status: 'reviewed', data: { ...current, ...patch } });
+      expect(invalid).toContain('核对未通过');
+      expect(invalid).not.toContain('${business_date}');
+    }
+  });
   it.each([
     { approvalId: 'else' },
     { payloadSha256: '0'.repeat(64) },

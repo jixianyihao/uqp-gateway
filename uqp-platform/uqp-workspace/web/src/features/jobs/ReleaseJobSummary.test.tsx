@@ -74,6 +74,19 @@ describe('ETL pre-submission review', () => {
     expect(render({ tasks })).not.toContain('节点 SQL');
   });
 
+  it('checks the whole date policy before showing SQL and preserves the literal for review', async () => {
+    const tasks = [{ ...job.tasks[0], sql: "SELECT DATE '${business_date}'", businessDateOffsetDays: 0 }];
+    const html = render({ tasks, businessDateOffsetDays: 0 });
+    expect(html).toContain('偏移 0 天');
+    expect(html).toContain('手动指定日期');
+    expect(html).toContain('${business_date}');
+    const mismatch = { tasks, businessDateOffsetDays: -1 };
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValueOnce(Response.json({ ...job, ...mismatch })));
+    await expect(loadReleaseJob(job.id, job.tenantId)).rejects.toThrow('业务日期');
+    expect(render(mismatch)).not.toContain('节点 SQL');
+    expect(render({ tasks: [...tasks, job.tasks[1]] })).not.toContain('节点 SQL');
+  });
+
   it('does not expose SQL if either release permission is lost', () => {
     expect(render({ canEdit: false })).toBe('');
     expect(render({ canRun: false })).toBe('');

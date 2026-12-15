@@ -28,6 +28,7 @@ import { isCurrentTenantAdmin } from '../access/tenantAccess';
 import { JobAclModal } from './JobAclModal';
 import { JobEditorModal } from './JobEditorModal';
 import { JobProjectMembersModal } from './JobProjectMembersModal';
+import { ManualJobRun } from './ManualJobRun';
 import { loadReleaseJob, ReleaseJobSummary } from './ReleaseJobSummary';
 import { jobAccessLost } from './jobAccess';
 import {
@@ -101,6 +102,7 @@ export const JobsPage: React.FC = () => {
   }, []);
 
   useEffect(() => {
+    setJobs([]);
     setReleaseDialog(null);
     setReleaseConfig(null);
     void loadJobs();
@@ -241,12 +243,12 @@ export const JobsPage: React.FC = () => {
     }
   };
 
-  const triggerRun = async (j: JobItem) => {
-    if (!j.canRun) return;
+  const triggerRun = async (j: JobItem, businessDate?: string) => {
+    if (!j.canRun || runningId !== null || j.tenantId !== tenantId) return;
     const releaseTicket = releaseRequest.current;
     setRunningId(j.id);
     try {
-      const run = await engineeringApi.runJob(j.id, 'MANUAL');
+      const run = await engineeringApi.runJob(j.id, 'MANUAL', businessDate);
       if (run.status === 'SUCCEEDED') {
         toast.success(`作业运行成功：${j.name}`, `共执行 ${run.taskResults.length} 个任务 · 耗时 ${run.durationMs} ms`);
       } else if (run.status === 'RUNNING') {
@@ -279,7 +281,7 @@ export const JobsPage: React.FC = () => {
         <div className="db-page__title-group">
           <h1 className="db-page__title">作业调度</h1>
           <p className="db-page__subtitle">
-            手动提交时会检查各任务的表权限。保存只更新 Workspace 中的计划，发布并由 Airflow 加载后才会生效。
+            开发运行和送审时检查表权限。已发布作业按租户服务主体执行，定时计划在 Airflow 加载后生效。
           </p>
         </div>
         <div className="db-page__actions" style={{ flexWrap: 'wrap' }}>
@@ -438,18 +440,13 @@ export const JobsPage: React.FC = () => {
                     <td className="db-nowrap">{j.lastRunAt ? formatDateTime(j.lastRunAt) : '-'}</td>
                     <td>{j.owner}</td>
                     <td style={{ textAlign: 'right' }} className="db-nowrap">
-                      {j.canRun && (
-                        <Button
-                          size="small"
-                          variant="primary"
-                          icon="play"
-                          loading={runningId === j.id}
-                          disabled={runningId !== null}
-                          onClick={() => void triggerRun(j)}
-                        >
-                          立即运行
-                        </Button>
-                      )}
+                      <ManualJobRun
+                        job={j}
+                        variant="primary"
+                        loading={runningId === j.id}
+                        disabled={runningId !== null}
+                        onRun={(date) => void triggerRun(j, date)}
+                      />
                       {j.canEdit && j.canRun && (
                         <Button size="small" variant="ghost" icon="shield" onClick={() => void openReleaseModal(j)}>
                           发布审批

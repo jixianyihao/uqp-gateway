@@ -4,6 +4,8 @@ import type { DatasourceEntry } from '../../api/WorkspaceBackend';
 import { Button, Field, Input, Modal, Select, Switch, Tag, Textarea, toast } from '../../components';
 import { useAppStore } from '../../store/appStore';
 import { ScheduleFields } from '../scheduling/ScheduleFields';
+import { JobBusinessDateFields } from './JobBusinessDateFields';
+import { setBusinessDate } from './jobBusinessDate';
 import { JobDependencyFields, JobDependencyMap } from './JobDependencies';
 import { inspectTaskGraph, linkSequentialTasks, nextTaskKey } from './jobGraph';
 import { editTask, isQueryReference, jobDraft, jobDraftErrors, newTask, saveJobDraft, switchTaskEngine, type JobDraft } from './jobDraft';
@@ -84,7 +86,7 @@ export function JobEditorModal({ job, onClose, onSaved, onError }: Props) {
     change({ tasks: tasks.map((task, i) => i === index ? editTask(task, patch) : task) });
   };
   const appendTask = (downstream = false) => {
-    const task = newTask(defaultDs, tasks.length + 1);
+    const task = newTask(defaultDs, tasks.length + 1, tasks[0]?.businessDateOffsetDays);
     if (graph.kind === 'graph') {
       task.taskKey = nextTaskKey(tasks);
       task.dependsOn = downstream ? [graph.nodes[selected].key] : [];
@@ -151,6 +153,8 @@ export function JobEditorModal({ job, onClose, onSaved, onError }: Props) {
         <div className="db-field__hint">
           保存只更新 Workspace 作业定义。要让计划在 Airflow 生效，需另行提交发布，审核通过后由调度器加载。
         </div>
+        <JobBusinessDateFields tasks={tasks} timezone={timezone} disabled={saving} error={errors.businessDate}
+          onChange={(offset) => change({ tasks: setBusinessDate(tasks, offset) })} />
         <div className="db-form-grid">
           <Field label="单任务最大重试次数" error={errors.maxRetries} hint="0 到 5 次，0 表示不重试">
             <Input aria-label="单任务最大重试次数" type="number" min={0} max={5} step={1} required

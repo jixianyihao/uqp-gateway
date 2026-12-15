@@ -25,7 +25,9 @@ import org.flywaydb.core.Flyway;
 import org.jdbi.v3.core.Jdbi;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.TestInfo;
 import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
 import org.junit.jupiter.api.io.TempDir;
 import org.postgresql.ds.PGSimpleDataSource;
@@ -88,7 +90,7 @@ class JobAccessTest
     private String acl;
 
     @BeforeEach
-    void start(@TempDir Path temp) throws Exception
+    void start(@TempDir Path temp, TestInfo test) throws Exception
     {
         PGSimpleDataSource data = new PGSimpleDataSource();
         data.setUrl(System.getenv("UQP_WORKSPACE_TEST_PG_URL"));
@@ -178,7 +180,8 @@ class JobAccessTest
             redis = WorkspaceApp.openRedis(System.getenv("UQP_WORKSPACE_TEST_REDIS_URI"), new GenericObjectPoolConfig<>(), 2000);
         }
         auth = new WorkspaceAuth(new byte[32], null, redis, console, url + "/sso", "", http, Clock.systemUTC());
-        var airflow = new AirflowClient(new WorkspaceConfig.AirflowConfig(url, "", "", "shared", "https://airflow.invalid"), http);
+        var airflow = test.getTags().contains("direct") ? null :
+                new AirflowClient(new WorkspaceConfig.AirflowConfig(url, "", "", "shared", "https://airflow.invalid"), http);
         var workspace = new WorkspaceStore(db);
         var access = new ResourceAclService(db);
         var store = new EngineeringStore(db);
@@ -571,6 +574,91 @@ class JobAccessTest
     }
 
     @Test
+    void invalidBusinessDateTemplatesCannotReplaceTheCurrentDefinition() throws Exception
+    {
+        JsonNode before = get("alice", job);
+        String queryId = savedQuery("SELECT 1").path("id").asText();
+        String sql = "SELECT DATE '${business_date}'";
+        Map<String, Object> dated = Map.of("sql", sql, "businessDateOffsetDays", -1);
+        for (var tasks : List.<List<Map<String, Object>>>of(
+                List.of(Map.of("sql", sql, "businessDateOffsetDays", -32)),
+                List.of(Map.of("sql", sql, "businessDateOffsetDays", 1)),
+                List.of(Map.of("sql", sql, "businessDateOffsetDays", "-1")),
+                List.of(Map.of("sql", sql, "businessDateOffsetDays", -0.5)),
+                List.of(Map.of("sql", "SELECT 1", "businessDateOffsetDays", 0)),
+                List.of(Map.of("sql", "SELECT '${business_date}'", "businessDateOffsetDays", 0)),
+                List.of(Map.of("queryId", queryId, "sql", sql, "businessDateOffsetDays", 0)),
+                List.of(dated, Map.of("sql", "SELECT 1")),
+                List.of(dated, Map.of("sql", sql, "businessDateOffsetDays", 0)))) {
+            String body = WorkspaceJson.write(Map.of("name", "业务日期无效", "tasks", tasks));
+            assertEquals("INVALID_BUSINESS_DATE", request("alice", "PUT", job, body, 400).path("code").asText(), body);
+        }
+        assertEquals(before, get("alice", job));
+        assertTrue(checkedSql.isEmpty());
+        assertNoNewRun();
+    }
+
+    @Test
+    @Tag("direct")
+    @EnabledIfEnvironmentVariable(named = "UQP_WORKSPACE_TEST_REDIS_URI", matches = "redis.+")
+    void manualBusinessDatePreservesPreflightAndBindsOnlyTheDirectExecutionCopy() throws Exception
+    {
+        List<String> executed = new CopyOnWriteArrayList<>();
+        upstream.createContext("/v1/statement", ex -> {
+            executed.add(new String(ex.getRequestBody().readAllBytes(), StandardCharsets.UTF_8));
+            reply(ex, 200, """
+                    {"id":"q-day","columns":[{"name":"ok","type":"bigint"}],"data":[[1]],"stats":{"state":"FINISHED"}}
+                    """);
+        });
+        signedRunner = auth.encodeCookie(auth.loginWithSsoToken("fixture-runner").cookie());
+        request("alice", "PUT", acl, SHARED, 200);
+        String run = job + "/run";
+        String day = "2024-02-29";
+        String override = WorkspaceJson.write(Map.of("businessDate", day));
+        assertEquals("INVALID_BUSINESS_DATE", request("runner", "POST", run, override, 400).path("code").asText());
+        assertTrue(checkedSql.isEmpty());
+        String sql = "SELECT SUM(attempts) FROM datalake.terminal_ops.fold_fingerprint WHERE dt = DATE '${business_date}'";
+        String template = WorkspaceJson.write(Map.of("tasks", List.of(
+                Map.of("name", "尝试次数", "businessDateOffsetDays", -1, "sql", sql),
+                Map.of("name", "完成", "businessDateOffsetDays", -1, "sql", "SELECT 1"))));
+        request("alice", "PUT", job, template, 200);
+        request("bob", "POST", run, override, 403);
+        for (Object invalid : List.of("", "2023-02-29", "2024-2-29", "1899-12-31", "10000-01-01",
+                "2024-02-29T00:00:00Z", "2024-02-29' OR 1=1 --", 20240229)) {
+            String bad = WorkspaceJson.write(Map.of("businessDate", invalid));
+            assertEquals("INVALID_BUSINESS_DATE", request("runner", "POST", run, bad, 400).path("code").asText(), bad);
+        }
+        assertTrue(checkedSql.isEmpty());
+        assertTrue(executed.isEmpty());
+        assertNoNewRun();
+
+        // A date cannot turn a denied source into an authorized one, or skip authorization.
+        request("alice", "PUT", job, template.replace("fold_fingerprint", "restricted"), 200);
+        request("runner", "POST", run, override, 403);
+        String bound = sql.replace("${business_date}", day);
+        String probe = sql.replace("${business_date}", "2000-01-01");
+        assertEquals(List.of(probe.replace("fold_fingerprint", "restricted")), checkedSql);
+        assertTrue(executed.isEmpty());
+        assertNoNewRun();
+
+        checkedSql.clear();
+        request("alice", "PUT", job, template, 200);
+        var result = request("runner", "POST", run, override, 200);
+        assertEquals("SUCCEEDED", result.path("status").asText(), result::toString);
+        // The preflight uses the fixed probe date. The bridge authorizes the actual bound SQL at execution.
+        assertEquals(List.of(probe, "SELECT 1", bound, "SELECT 1"), checkedSql);
+        assertEquals(List.of(bound, "SELECT 1"), executed);
+        assertTrue(airflowCalls.isEmpty());
+        JsonNode history = get("runner", "/runs/" + result.path("id").asText());
+        assertEquals(2, history.path("taskResults").size());
+        for (JsonNode task : history.path("taskResults")) {
+            assertEquals(day, task.path("businessDate").asText());
+            assertFalse(task.has("sql"));
+        }
+        assertEquals(WorkspaceJson.tryParse(template).path("tasks"), get("alice", job).path("tasks"));
+    }
+
+    @Test
     void invalidDependencyGraphCannotCreateOrOverwriteAJobOrBypassEditAccess() throws Exception
     {
         String cycle = """
@@ -594,6 +682,7 @@ class JobAccessTest
     }
 
     @Test
+    @Tag("direct")
     @EnabledIfEnvironmentVariable(named = "UQP_WORKSPACE_TEST_REDIS_URI", matches = "redis.+")
     void directGraphExecutesReadyBranchesAndSkipsOnlyDescendantsOfFailure() throws Exception
     {
@@ -611,8 +700,7 @@ class JobAccessTest
                     {"id":"q-ok","columns":[{"name":"ok","type":"bigint"}],"data":[[1]],"stats":{"state":"FINISHED"}}
                     """);
         });
-        var runner = auth.loginWithSsoToken("fixture-runner");
-        signedRunner = auth.encodeCookie(runner.cookie());
+        signedRunner = auth.encodeCookie(auth.loginWithSsoToken("fixture-runner").cookie());
         request("alice", "PUT", acl, SHARED, 200);
         String graph = """
                 {"tasks":[
@@ -630,10 +718,8 @@ class JobAccessTest
         request("writer", "POST", job + "/run", "{}", 403);
         assertTrue(checkedSql.isEmpty());
 
-        // Use the same authenticated account, Trino bridge and database, with Airflow disabled.
-        var direct = new EngineeringService(new EngineeringStore(db), new WorkspaceStore(db), auth, bridge);
-        var result = direct.runJob(runner, "127.0.0.1", job.substring("/jobs/".length()), "MANUAL");
-        assertEquals("FAILED", result.get("status"));
+        var result = request("runner", "POST", job + "/run", "{}", 200);
+        assertEquals("FAILED", result.path("status").asText());
         // Preflight still covers *all* submitted nodes, including ones the executor eventually skips.
         assertEquals(List.of("SELECT 'report'", "SELECT 'publish'", "SELECT 'aggregate'", "SELECT 'gate'",
                 "SELECT 'total'", "SELECT 'valid'", "SELECT 'source'"), checkedSql.subList(0, 7));
@@ -641,7 +727,7 @@ class JobAccessTest
         assertTrue(airflowCalls.isEmpty());
         assertEquals(WorkspaceJson.tryParse(graph).path("tasks"), get("alice", job).path("tasks"));
 
-        String path = "/runs/" + result.get("id");
+        String path = "/runs/" + result.path("id").asText();
         JsonNode run = get("bob", path);
         assertActions(run, false, false);
         assertFalse(run.toString().contains("private-gate-failure"));

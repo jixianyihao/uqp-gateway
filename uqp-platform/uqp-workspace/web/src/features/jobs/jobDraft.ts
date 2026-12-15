@@ -2,6 +2,7 @@ import { engineeringApi, type JobItem, type JobTaskDef } from '../../api/lakehou
 import type { DatasourceSelection } from '../../pages/lakehouse/shared';
 import { scheduleError } from '../scheduling/cron';
 import { inspectTaskGraph } from './jobGraph';
+import { businessDateError } from './jobBusinessDate';
 
 type EditableJob = Pick<JobItem,
   'name' | 'description' | 'scheduleCron' | 'timezone' | 'enabled' | 'maxRetries' | 'timeoutSec' | 'tags' | 'tasks' | 'updatedAt'>;
@@ -15,8 +16,9 @@ export type JobDraft = Omit<EditableJob, 'tags' | 'maxRetries' | 'timeoutSec' | 
   tasks: DraftTask[];
 };
 
-export function newTask(ds: DatasourceSelection, number: number): JobTaskDef {
+export function newTask(ds: DatasourceSelection, number: number, businessDateOffsetDays?: number): JobTaskDef {
   return {
+    ...(businessDateOffsetDays === undefined ? {} : { businessDateOffsetDays }),
     name: `步骤 ${number}`,
     sql: 'SELECT 1 AS ok',
     cid: ds.cid,
@@ -82,6 +84,7 @@ export function jobDraftErrors(draft: JobDraft, graph = inspectTaskGraph(draft.t
     schedule: scheduleError(draft.scheduleCron, draft.timezone, true),
     maxRetries: inRange(draft.maxRetries, 0, 5) ? null : '重试次数须为 0 到 5 的整数',
     timeoutSec: inRange(draft.timeoutSec, 10, 3600) ? null : '超时秒数须为 10 到 3600 的整数',
+    businessDate: businessDateError(draft.tasks),
     tasks: !draft.tasks.length ? '请至少添加一个任务节点'
       : graph.kind === 'invalid' ? graph.error
       : missingSql >= 0 ? `请填写第 ${missingSql + 1} 个任务节点的 SQL` : null,

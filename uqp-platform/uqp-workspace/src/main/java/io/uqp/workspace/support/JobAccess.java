@@ -112,7 +112,18 @@ public final class JobAccess
 
     public static Query jobs(Handle h, AuthenticatedUser user, String suffix)
     {
-        return scopedJobs(h, user, "j.* " + FLAGS, suffix);
+        // The latest editable draft can differ from the active Git release. Project only the
+        // calendar needed by the Run dialog, never the approval SQL or its query references.
+        return scopedJobs(h, user, "j.* " + FLAGS + """
+                , (SELECT CAST(jsonb_build_object(
+                        'timezone', CAST(a.payload_json AS jsonb)->'timezone',
+                        'businessDateOffsetDays', CAST(a.payload_json AS jsonb)->'tasks'->0->'businessDateOffsetDays'
+                    ) AS text)
+                   FROM ws_approval a
+                   WHERE a.id=j.approved_approval_id AND a.tenant=j.tenant AND a.git_job_id=j.id
+                     AND a.kind='ETL_RELEASE' AND a.status='EXECUTED'
+                     AND a.payload_sha256=j.approved_payload_sha256) AS run_calendar
+                """, suffix);
     }
 
     private static Query scopedJobs(Handle h, AuthenticatedUser user, String projection, String suffix)

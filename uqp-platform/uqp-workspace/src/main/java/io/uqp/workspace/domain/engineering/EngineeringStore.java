@@ -120,6 +120,7 @@ public final class EngineeringStore
     {
         if (tasks == null) return "[]";
         JobGraph.parse(tasks);
+        JobBusinessDate.offset(tasks);
         return WorkspaceJson.write(tasks);
     }
 
@@ -697,7 +698,17 @@ public final class EngineeringStore
         m.put("canDelete", r.get("manage_allowed"));
         m.put("canManageAcl", r.get("manage_allowed"));
         m.put("canBindProject", r.get("creator"));
-        m.put("tasks", Boolean.TRUE.equals(r.get("edit_allowed")) ? parseJsonOr(r.get("tasks_json"), List.of()) : List.of());
+        Object tasks = parseJsonOr(r.get("tasks_json"), List.of());
+        if (tasks instanceof JsonNode nodes && nodes.isArray() && !nodes.isEmpty()) {
+            Integer offset = JobBusinessDate.readOffset(nodes.get(0));
+            if (offset != null) m.put("businessDateOffsetDays", offset);
+        }
+        m.put("tasks", Boolean.TRUE.equals(r.get("edit_allowed")) ? tasks : List.of());
+        if (parseJsonOr(r.get("run_calendar"), null) instanceof JsonNode calendar && calendar.path("timezone").isTextual()) {
+            m.put("runTimezone", calendar.get("timezone").textValue());
+            Integer offset = JobBusinessDate.readOffset(calendar);
+            if (offset != null) m.put("runBusinessDateOffsetDays", offset);
+        }
         m.put("servicePrincipalId", r.get("service_principal_id"));
         m.put("approvedApprovalId", r.get("approved_approval_id"));
         if (r.containsKey("schedule_locked")) {
@@ -734,6 +745,8 @@ public final class EngineeringStore
             var node = summary.addObject();
             String key = task.path("taskKey").textValue();
             if (JobGraph.validKey(key)) node.put("taskKey", key);
+            var date = JobBusinessDate.tryParse(task.path("businessDate").textValue());
+            if (date != null) node.put("businessDate", date.toString());
             for (String field : List.of("taskName", "engine", "scheduler", "channel", "status",
                     "attempts", "durationMs", "rowCount", "airflowState")) {
                 if (task.path(field).isTextual() || task.path(field).isNumber()) node.set(field, task.get(field));

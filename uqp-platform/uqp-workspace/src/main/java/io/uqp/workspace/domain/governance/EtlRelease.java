@@ -13,7 +13,7 @@ import static io.uqp.workspace.support.StoreSupport.str;
 
 /** The approval ledger stores the exact plan checked at submission. Only the server may read its SQL. */
 public record EtlRelease(String approvalId, String payloadSha256, String clientId, List<Map<String, Object>> tasks,
-        String dagId, String bundle)
+        String dagId, String bundle, String timezone)
 {
     static final String VERSION = "uqp.etl.v1";
 
@@ -59,7 +59,7 @@ public record EtlRelease(String approvalId, String payloadSha256, String clientI
         if (clientId.isBlank() || !expected.equals(digest) || tasks.stream().anyMatch(task -> str(task.get("sql")).isBlank())) {
             throw WorkspaceApiException.forbidden("PAYLOAD_MISMATCH", "作业定义、调度目标或服务主体与审批版本不一致，请重新提审");
         }
-        return new EtlRelease(approvalId, digest, clientId, tasks, dagId, "");
+        return new EtlRelease(approvalId, digest, clientId, tasks, dagId, "", payload.path("timezone").asText());
     }
 
     public boolean gitManaged()

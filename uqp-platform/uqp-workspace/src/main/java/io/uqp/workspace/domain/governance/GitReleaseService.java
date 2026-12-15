@@ -13,6 +13,8 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.net.http.HttpClient;
+import java.time.LocalDate;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.Executors;
@@ -270,14 +272,23 @@ public final class GitReleaseService implements AutoCloseable
         }
         return new EtlRelease(id, digest, payload.path("servicePrincipalClientId").asText(),
                 WorkspaceJson.MAPPER.convertValue(payload.get("tasks"), new com.fasterxml.jackson.core.type.TypeReference<>() {}),
-                payload.path("dagId").asText(), t.bundle());
+                payload.path("dagId").asText(), t.bundle(), payload.path("timezone").asText());
     }
 
     public Airflow3Client.Run trigger(EtlRelease release, String runId)
     {
+        return trigger(release, runId, null);
+    }
+
+    public Airflow3Client.Run trigger(EtlRelease release, String runId, LocalDate businessDate)
+    {
         String externalId = "uqp_" + runId;
-        var accepted = airflow.triggerDagRun(release.dagId(), release.bundle(), release.payloadSha256(), externalId,
-                Map.of("approvalId", release.approvalId(), "payloadSha256", release.payloadSha256(), "runId", runId));
+        Map<String, Object> conf = new LinkedHashMap<>();
+        conf.put("approvalId", release.approvalId());
+        conf.put("payloadSha256", release.payloadSha256());
+        conf.put("runId", runId);
+        if (businessDate != null) conf.put("businessDate", businessDate.toString());
+        var accepted = airflow.triggerDagRun(release.dagId(), release.bundle(), release.payloadSha256(), externalId, conf);
         if (!List.of("queued", "running").contains(accepted.state())) return accepted;
         try {
             return airflow.getDagRun(release.dagId(), externalId);

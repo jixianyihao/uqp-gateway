@@ -4,6 +4,7 @@ import { governanceApi, type ApprovalItem, type EtlReview } from '../../api/lake
 import { Alert, Button, Spinner, Tag } from '../../components';
 import { formatDateTime } from '../../lib/format';
 import { inspectTaskGraph } from './jobGraph';
+import { businessDateError, dateEnabled, describeBusinessDate } from './jobBusinessDate';
 import './etlSubmissionReview.css';
 
 type ReadState = { status: 'loading' | 'restricted' | 'invalid' | 'failed' } | { status: 'reviewed'; data: EtlReview };
@@ -11,8 +12,9 @@ type ReadState = { status: 'loading' | 'restricted' | 'invalid' | 'failed' } | {
 export function reviewMatches(item: ApprovalItem, data: EtlReview) {
   if (!Array.isArray(data.tasks) || !data.tasks.length || data.tasks.some((task) => !task || typeof task !== 'object')) return false;
   const graph = inspectTaskGraph(data.tasks);
-  if (graph.kind === 'invalid') return false;
-  if (graph.kind === 'graph' && (!data.definitionMatches || data.tasks.some((task) => task.status !== 'MATCHED'))) {
+  if (graph.kind === 'invalid' || businessDateError(data.tasks)) return false;
+  if ((graph.kind === 'graph' || dateEnabled(data.tasks))
+      && (!data.definitionMatches || data.tasks.some((task) => task.status !== 'MATCHED'))) {
     return false;
   }
   return (
@@ -135,6 +137,7 @@ function ReviewDetails({ data }: { data: EtlReview }) {
   const matched = data.tasks.filter((t) => t.status === 'MATCHED').length;
   const current = matched === data.tasks.length && data.definitionMatches;
   const graph = current && !!data.tasks[0]?.taskKey;
+  const offset = current ? data.tasks[0]?.businessDateOffsetDays : undefined;
   return (
     <>
       <dl className="etl-facts">
@@ -162,6 +165,12 @@ function ReviewDetails({ data }: { data: EtlReview }) {
             <dd>{data.dagId}</dd>
           </div>
         )}
+        {offset !== undefined && (
+          <div style={{ gridColumn: '1 / -1' }}>
+            <dt>业务日期</dt>
+            <dd>{describeBusinessDate(data.timezone, offset)}</dd>
+          </div>
+        )}
       </dl>
       <div className="etl-review-heading">
         <strong>
@@ -171,7 +180,7 @@ function ReviewDetails({ data }: { data: EtlReview }) {
       </div>
       {!current && (
         <Alert tone="warning" title="当前作业与送审内容存在差异">
-          排期与参数来自送审记录。仅展示当前仍有权读取、且与送审内容一致的 SQL。无法核对全部内容时隐藏任务依赖。
+          排期来自送审记录。仅展示当前仍有权读取、且与送审内容一致的 SQL。无法核对全部内容时隐藏任务依赖和业务日期偏移。
         </Alert>
       )}
       {data.tasks.map((task) => (
