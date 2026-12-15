@@ -130,7 +130,8 @@ spec:
             - name: UQP_SSO_AUDIENCE
               value: "uqp-gateway"
             - name: UQP_OIDC_AUTHORIZE_URL
-              value: "http://uqp-mock-enterprise.uqp.svc.cluster.local:8091/oidc/authorize"
+              # Browser redirect through a loopback-only port forward. Token exchange stays in-cluster.
+              value: "http://127.0.0.1:28091/oidc/authorize"
             - name: UQP_OIDC_TOKEN_URL
               value: "http://uqp-mock-enterprise.uqp.svc.cluster.local:8091/oidc/token"
             - name: UQP_OIDC_CLIENT_ID

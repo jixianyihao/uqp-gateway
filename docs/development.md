@@ -106,10 +106,13 @@ cd uqp-platform/deploy/k8s-local/scripts
 ./deploy.sh                      # 依次初始化 Secret/依赖并部署最新镜像（指定版本用 --tag "$TAG"）
 ```
 
-部署完成后在两个终端开启端口转发，信任 `.generated/ca.crt` 后浏览器访问（首次体验 Console/Workspace 可用平台管理员 `person-vip` 登录，全部演示账号见 [05-mock-enterprise.yaml](../uqp-platform/deploy/k8s-local/infra/05-mock-enterprise.yaml)）：
+部署完成后信任 `.generated/ca.crt`，在独立终端分别启动下面的本机端口转发。在 Workspace 选择单点登录。浏览器通过回环地址访问模拟授权页，Workspace 在集群内兑换授权码。默认合成账号为平台管理员，参见 [05-mock-enterprise.yaml](../uqp-platform/deploy/k8s-local/infra/05-mock-enterprise.yaml)。
+
+模拟登录使用一次性授权码和 PKCE，每次登录签发一枚新的 30 分钟访问令牌。到期后请重新走单点登录。直接使用固定样本做一次性冒烟时，网关以首次验证时间限制其有效期。反复提交同一固定样本不能延长有效期。此模拟服务为单副本，重启后需重新登录。
 
 ```bash
 kubectl --context docker-desktop -n uqp port-forward svc/uqp-workspace 8444:8443   # https://localhost:8444/
+kubectl --context docker-desktop -n uqp port-forward --address 127.0.0.1 svc/uqp-mock-enterprise 28091:8091
 kubectl --context docker-desktop -n uqp port-forward svc/uqp-console   8443:8443   # https://localhost:8443/ui/
 # 幂等导入 7 个演示业务线租户（需先转发 Console 8443）：
 cd uqp-platform/deploy/k8s-local && python3 scripts/seed-realistic-tenants.py

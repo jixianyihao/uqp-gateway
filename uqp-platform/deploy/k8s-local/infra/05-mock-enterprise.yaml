@@ -10,10 +10,34 @@ data:
     import json
     import secrets
     import time
+    from collections import OrderedDict
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from threading import Lock
     from urllib.parse import parse_qs, urlencode, urlparse
 
-    OIDC_CODES = {}
+    # Single-replica development IdP. The login hint is not the bearer returned by OIDC.
+    OIDC_CODES = OrderedDict()
+    ACCESS_TOKENS = OrderedDict()
+    SESSION_LOCK = Lock()
+    TOKEN_TTL = 1800
+
+    def issue(storage, prefix, value, ttl):
+        with SESSION_LOCK:
+            now = int(time.time())
+            while storage and next(iter(storage.values()))["exp"] <= now:
+                storage.popitem(last=False)
+            if len(storage) >= 16384:
+                return None
+            key = prefix + secrets.token_urlsafe(32)
+            storage[key] = {**value, "exp": now + ttl}
+            return key
+
+    def lookup(storage, key, consume=False):
+        with SESSION_LOCK:
+            record = storage.pop(key, None) if consume else storage.get(key)
+            if record and record["exp"] > int(time.time()):
+                return record
+            return None
 
     USERS = {
         "person-alice": {"sub": "alice", "employeeId": "E1001", "deptPath": ["D0", "D_DATA", "D_BI"], "roles": ["r_analyst", "r_sales"]},
@@ -93,10 +117,15 @@ data:
                 nonce = (qs.get("nonce") or [""])[0]
                 challenge = (qs.get("code_challenge") or [""])[0]
                 user_tok = (qs.get("login_hint") or ["person-vip"])[0]
-                if user_tok not in USERS:
-                    user_tok = "person-vip"
-                code = "oidc_" + secrets.token_urlsafe(16)
-                OIDC_CODES[code] = {"challenge": challenge, "nonce": nonce, "token": user_tok, "redirect_uri": redirect_uri}
+                client = (qs.get("client_id") or [""])[0]
+                if (user_tok not in USERS or not client or not redirect_uri or not nonce or not state
+                        or not challenge or qs.get("response_type") != ["code"]
+                        or qs.get("code_challenge_method") != ["S256"]):
+                    return self._send(400, {"error": "invalid_request"})
+                code = issue(OIDC_CODES, "oidc_", {"challenge": challenge, "nonce": nonce, "token": user_tok,
+                                                   "client": client, "redirect_uri": redirect_uri}, 120)
+                if not code:
+                    return self._send(503, {"error": "temporarily_unavailable"})
                 sep = "&" if "?" in redirect_uri else "?"
                 loc = f"{redirect_uri}{sep}{urlencode({'code': code, 'state': state})}"
                 self.send_response(302)
@@ -122,8 +151,11 @@ data:
                 form = parse_qs(raw)
                 code = (form.get("code") or [""])[0]
                 verifier = (form.get("code_verifier") or [""])[0]
-                rec = OIDC_CODES.pop(code, None)
-                if not rec:
+                rec = lookup(OIDC_CODES, code, consume=True)
+                if (not rec or not verifier or not verifier.isascii()
+                        or form.get("grant_type") != ["authorization_code"]
+                        or form.get("client_id") != [rec["client"]]
+                        or form.get("redirect_uri") != [rec["redirect_uri"]]):
                     return self._send(400, {"error": "invalid_grant"})
                 if rec["challenge"]:
                     digest = hashlib.sha256(verifier.encode("ascii")).digest()
@@ -132,10 +164,21 @@ data:
                         return self._send(400, {"error": "invalid_pkce_verifier"})
                 hdr = base64.urlsafe_b64encode(b'{"alg":"none","typ":"JWT"}').decode("ascii").rstrip("=")
                 pld = base64.urlsafe_b64encode(json.dumps({"sub": USERS[rec["token"]]["sub"], "nonce": rec["nonce"]}).encode("utf-8")).decode("ascii").rstrip("=")
-                return self._send(200, {"access_token": rec["token"], "token_type": "Bearer", "id_token": f"{hdr}.{pld}."})
+                access = issue(ACCESS_TOKENS, "mock_", {"sub": USERS[rec["token"]]["sub"]}, TOKEN_TTL)
+                if not access:
+                    return self._send(503, {"error": "temporarily_unavailable"})
+                return self._send(200, {"access_token": access, "token_type": "Bearer", "expires_in": TOKEN_TTL,
+                                        "id_token": f"{hdr}.{pld}."})
             if p == "/sso/introspect":
                 form = parse_qs(raw)
                 tok = (form.get("token") or [""])[0]
+                if tok.startswith("mock_"):
+                    record = lookup(ACCESS_TOKENS, tok)
+                    if not record:
+                        return self._send(200, {"active": False})
+                    return self._send(200, {"active": True, "sub": record["sub"], "aud": "uqp-gateway",
+                                            "exp": record["exp"]})
+                # Fixed samples remain available to local direct-token smoke tests.
                 u = USERS.get(tok)
                 if not u:
                     return self._send(200, {"active": False})

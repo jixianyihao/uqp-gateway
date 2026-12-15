@@ -287,6 +287,8 @@ def test_airflow3_uses_a_private_metadata_database_and_matches_workspace():
     assert workspace["UQP_AIRFLOW_DEFAULT_DAG_ID"]["value"] == "uqp_workspace_runner"
     assert workspace["UQP_AIRFLOW_HOSTED_DAGS"]["value"] == "true"
     assert workspace["UQP_AIRFLOW_LOCAL_TRINO_ONLY"]["value"] == "true"
+    assert workspace["UQP_OIDC_AUTHORIZE_URL"]["value"] == "http://127.0.0.1:28091/oidc/authorize"
+    assert workspace["UQP_OIDC_TOKEN_URL"]["value"] == "http://uqp-mock-enterprise.uqp.svc.cluster.local:8091/oidc/token"
     assert secret_ref(workspace["UQP_ETL_RUNNER_CREDENTIALS"]) == ("uqp-airflow3-hosted", "credentials")
 
 
