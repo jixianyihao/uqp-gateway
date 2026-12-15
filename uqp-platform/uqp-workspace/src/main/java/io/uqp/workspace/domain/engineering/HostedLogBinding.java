@@ -16,9 +16,11 @@ import static io.uqp.workspace.support.StoreSupport.toInstant;
 /** Derive the status and log target from the historical approval, never from a draft or a caller's DAG. */
 record HostedLogBinding(String runId, String dag, String source, Instant start, String intervalEnd, JsonNode manualConf)
 {
+    static final String UNAVAILABLE = "HOSTED_LOG_BINDING_UNAVAILABLE";
+
     static WorkspaceApiException invalid()
     {
-        return WorkspaceApiException.notFound("该运行没有可验证的托管执行绑定");
+        return new WorkspaceApiException(404, UNAVAILABLE, "无法核验该运行对应的 Airflow 日志");
     }
 
     static void bindManual(Map<String, Object> task, String id, EtlRelease release)

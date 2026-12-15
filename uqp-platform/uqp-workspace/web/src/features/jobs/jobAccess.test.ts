@@ -153,8 +153,39 @@ describe('authorized run details', () => {
     await expect(readRunDetail(run.id, () => true, vi.fn())).rejects.toThrow('日志与运行记录不符');
   });
 
-  it('signals revoked permission between the detail and log requests without using a previously returned log', async () => {
-    const fetch = vi.fn().mockResolvedValueOnce(Response.json(run)).mockResolvedValueOnce(Response.json({}, { status: 403 }));
+  const unavailable = { code: 'HOSTED_LOG_BINDING_UNAVAILABLE' };
+
+  it('retains the authorized run when historical logs cannot be verified, without looking up a different log', async () => {
+    const fetch = vi.fn().mockResolvedValueOnce(Response.json(run)).mockResolvedValueOnce(Response.json(unavailable, { status: 404 }));
+    vi.stubGlobal('fetch', fetch);
+    const show = vi.fn();
+    expect(await readRunDetail(run.id, () => true, show)).toBe('unverified');
+    expect(show).toHaveBeenCalledWith(run);
+    expect(fetch.mock.calls.map(([path]) => path)).toEqual(['/ws/api/v1/runs/r1', '/ws/api/v1/runs/r1/airflow-logs']);
+  });
+
+  it('drops a stale unavailable response after switching rows', async () => {
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValueOnce(Response.json(run)).mockResolvedValueOnce(Response.json(unavailable, { status: 404 })));
+    const current = vi.fn().mockReturnValueOnce(true).mockReturnValue(false);
+    expect(await readRunDetail(run.id, current, vi.fn())).toBeNull();
+  });
+
+  it('does not special-case a 404 from the run details endpoint', async () => {
+    const fetch = vi.fn().mockResolvedValueOnce(Response.json(unavailable, { status: 404 }));
+    vi.stubGlobal('fetch', fetch);
+    const show = vi.fn();
+    await expect(readRunDetail(run.id, () => true, show)).rejects.toMatchObject({ status: 404 });
+    expect(show).not.toHaveBeenCalled();
+    expect(fetch).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    { status: 401, code: 'UNAUTHORIZED' },
+    { status: 403, code: 'JOB_LOG_FORBIDDEN' },
+    { status: 403, code: unavailable.code },
+    { status: 404, code: 'NOT_FOUND' },
+  ])('signals lost access between detail and log requests for %o', async ({ status, code }) => {
+    const fetch = vi.fn().mockResolvedValueOnce(Response.json(run)).mockResolvedValueOnce(Response.json({ code }, { status }));
     vi.stubGlobal('fetch', fetch);
     const error = await readRunDetail(run.id, () => true, vi.fn()).catch((err: unknown) => err);
     expect(jobAccessLost(error)).toBe(true);

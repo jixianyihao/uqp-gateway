@@ -51,7 +51,12 @@ class HostedRunSyncTest
 
     private static AuthenticatedUser owner(String tenant)
     {
-        return new AuthenticatedUser(null, new IdentitySnapshot("alice", List.of(), tenant, tenant, "",
+        return account("alice", tenant);
+    }
+
+    private static AuthenticatedUser account(String actor, String tenant)
+    {
+        return new AuthenticatedUser(null, new IdentitySnapshot(actor, List.of(), tenant, tenant, "",
                 1, 1, "", false, "", false, List.of(), List.of(), null, 60, ""));
     }
 
@@ -232,6 +237,36 @@ class HostedRunSyncTest
         }
     }
 
+    private static void assertLegacyLogAccess(Jdbi db, EngineeringStore store, EngineeringService service)
+    {
+        db.useHandle(h -> {
+            h.execute("""
+                    INSERT INTO ws_job_run (id,tenant,job_id,job_name,trigger_type,triggered_by,status,task_results_json)
+                    VALUES ('run-legacy','ops','job','日报','MANUAL','alice','SUCCEEDED',
+                            '[{"scheduler":"AIRFLOW","airflowRunId":"uqp_run-legacy","airflowDagId":"shared","airflowLog":"never-return-this"}]')
+                    """);
+            h.execute("""
+                    INSERT INTO ws_acl (id,tenant,resource_kind,resource_id,grantee_kind,grantee_id,permission,granted_by,job_log)
+                    VALUES ('legacy-view','ops','job','job','USER','viewer','VIEWER','alice',false)
+                    """);
+        });
+        var legacy = store.getJobRun(owner("ops"), "run-legacy");
+        assertEquals(true, legacy.get("canViewLogs"));
+        assertEquals(true, legacy.get("hasAirflowLogs"));
+        assertFalse(legacy.toString().contains("never-return-this"));
+        var missing = assertThrows(WorkspaceApiException.class, () -> service.getRunAirflowLogs(owner("ops"), "run-legacy"));
+        assertEquals(404, missing.status());
+        assertEquals("HOSTED_LOG_BINDING_UNAVAILABLE", missing.code());
+        var viewer = account("viewer", "ops");
+        assertEquals(false, store.getJobRun(viewer, "run-legacy").get("canViewLogs"));
+        var denied = assertThrows(WorkspaceApiException.class, () -> service.getRunAirflowLogs(viewer, "run-legacy"));
+        assertEquals(403, denied.status());
+        assertEquals("JOB_LOG_FORBIDDEN", denied.code());
+        var hidden = assertThrows(WorkspaceApiException.class, () -> service.getRunAirflowLogs(owner("other"), "run-legacy"));
+        assertEquals(404, hidden.status());
+        assertEquals("NOT_FOUND", hidden.code());
+    }
+
     @Test
     @EnabledIfEnvironmentVariable(named = "UQP_WORKSPACE_TEST_PG_URL", matches = "jdbc:postgresql:.+")
     void mirrorsOnceAndFinishesOriginalVersionAfterRepublishWithoutTriggeringOrRewritingHistory() throws Exception
@@ -249,6 +284,7 @@ class HostedRunSyncTest
             var seen = new CopyOnWriteArrayList<String>();
             var event = new AtomicReference<>(event(dag));
             var afterRead = new AtomicReference<Runnable>();
+            var afterLookup = new AtomicReference<Runnable>();
             server.createContext("/", ex -> {
                 try (ex) {
                     String route = ex.getRequestURI().getPath();
@@ -263,6 +299,10 @@ class HostedRunSyncTest
                             : event.get().toString();
                     if (route.endsWith("/logs/1")) {
                         Runnable action = afterRead.getAndSet(null);
+                        if (action != null) action.run();
+                    }
+                    if (route.endsWith("/dagRuns/uqp_run-m")) {
+                        Runnable action = afterLookup.getAndSet(null);
                         if (action != null) action.run();
                     }
                     byte[] bytes = response.getBytes(StandardCharsets.UTF_8);
@@ -305,6 +345,7 @@ class HostedRunSyncTest
                 assertEquals(true, store.getJobRun(owner("ops"), id).get("hasAirflowLogs"));
                 seen.clear();
                 assertThrows(WorkspaceApiException.class, () -> service.getRunAirflowLogs(owner("other"), id));
+                assertLegacyLogAccess(db, store, service);
                 assertTrue(seen.isEmpty());
                 event.set(event(dag).put("state", "success").put("end_date", "2026-12-07T20:00:11Z"));
                 var logs = service.getRunAirflowLogs(owner("ops"), id);
@@ -337,6 +378,12 @@ class HostedRunSyncTest
                     assertThrows(WorkspaceApiException.class, () -> service.getRunAirflowLogs(owner("ops"), "run-m"));
                     assertEquals(List.of("GET /api/v2/dags/shared/dagRuns/uqp_run-m"), seen);
                 }
+                // Losing access while validating a mismatched receipt still takes precedence over the binding error.
+                afterLookup.set(() -> db.useHandle(h -> h.execute("UPDATE ws_job SET owner='bob'")));
+                var hidden = assertThrows(WorkspaceApiException.class, () -> service.getRunAirflowLogs(owner("ops"), "run-m"));
+                assertEquals("NOT_FOUND", hidden.code());
+                assertNull(afterLookup.get());
+                db.useHandle(h -> h.execute("UPDATE ws_job SET owner='alice'"));
                 event.get().set("conf", conf);
                 afterRead.set(() -> db.useHandle(h -> h.execute("UPDATE ws_job SET owner='bob'")));
                 assertThrows(WorkspaceApiException.class, () -> service.getRunAirflowLogs(owner("ops"), "run-m"));

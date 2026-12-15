@@ -1,5 +1,5 @@
 import { WorkspaceHttpError } from '../../api/httpBackend';
-import { engineeringApi, JOB_PROJECT_ID, type JobAcl, type JobGrant, type JobProjectMembers, type JobRunItem } from '../../api/lakehouse/engineering';
+import { engineeringApi, JOB_PROJECT_ID, type AirflowLogsResp, type JobAcl, type JobGrant, type JobProjectMembers, type JobRunItem } from '../../api/lakehouse/engineering';
 
 export function projectMemberChange(projectId: string, loaded: JobProjectMembers | null, draft: string) {
   if (!loaded || projectId !== loaded.projectId || !JOB_PROJECT_ID.test(projectId)) return null;
@@ -63,15 +63,24 @@ export function prepareJobAcl(acl: JobAcl, tenantId: string): JobAcl {
   return { projectId, entries, revision: acl.revision };
 }
 
+export type RunDetailLogs = AirflowLogsResp | 'unverified' | null;
+
 /** Always recheck this run's current access before requesting its separately authorized logs. */
-export async function readRunDetail(id: string, current: () => boolean, show: (run: JobRunItem) => void) {
+export async function readRunDetail(id: string, current: () => boolean, show: (run: JobRunItem) => void): Promise<RunDetailLogs> {
   const run = await engineeringApi.getRun(id);
   if (!current()) return null;
   if (run.id !== id) throw new Error('返回的运行记录与请求不符');
   show(run);
   if (!run.canViewLogs || !run.hasAirflowLogs) return null;
-  const logs = await engineeringApi.getRunAirflowLogs(id);
+  const logs = await engineeringApi.getRunAirflowLogs(id).catch((error: unknown) => {
+    // Only the separately authorized log endpoint can signal an unverifiable historical binding.
+    if (error instanceof WorkspaceHttpError && error.status === 404 && error.code === 'HOSTED_LOG_BINDING_UNAVAILABLE') {
+      return 'unverified' as const;
+    }
+    throw error;
+  });
   if (!current()) return null;
+  if (logs === 'unverified') return logs;
   if (logs.runId !== id) throw new Error('返回的日志与运行记录不符');
   return logs;
 }

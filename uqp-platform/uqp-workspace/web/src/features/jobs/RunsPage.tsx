@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { engineeringApi, type AirflowLogsResp, type JobRunItem } from '../../api/lakehouse/engineering';
+import { engineeringApi, type JobRunItem } from '../../api/lakehouse/engineering';
 import {
   Alert,
   Button,
@@ -15,7 +15,7 @@ import {
 import { formatDateTime, formatDuration } from '../../lib/format';
 import { FilterChip, KpiStrip, RunStatusTag, safeErrMsg } from '../../pages/lakehouse/shared';
 import { useAppStore } from '../../store/appStore';
-import { jobAccessLost, readRunDetail } from './jobAccess';
+import { jobAccessLost, readRunDetail, type RunDetailLogs } from './jobAccess';
 import { ManualJobRun, recordedBusinessDate, type RunnableJob } from './ManualJobRun';
 import { JobRunComparison } from './JobRunComparison';
 import { JobQualityTrend } from './JobQualityTrend';
@@ -93,7 +93,7 @@ function RunBrowser({ tenantId, userAccount, jobFilter }: {
   const [search, setSearch] = useState('');
   const [selectedRun, setSelectedRun] = useState<JobRunItem | null>(null);
   const [timeline, setTimeline] = useState<TimelineSnapshot>();
-  const [afLogs, setAfLogs] = useState<AirflowLogsResp | null>(null);
+  const [afLogs, setAfLogs] = useState<RunDetailLogs>(null);
   const [afLogsLoading, setAfLogsLoading] = useState(false);
   const [rerunning, setRerunning] = useState(false);
   // Keep lost receipts across drawer refreshes, scoped to this account and tenant.
@@ -434,6 +434,8 @@ function RunBrowser({ tenantId, userAccount, jobFilter }: {
                 </div>
                 {afLogsLoading ? (
                   <Spinner size={18} label="正在加载脱敏日志…" />
+                ) : afLogs === 'unverified' ? (
+                  <Alert tone="info" title="无法核验这次运行对应的 Airflow 日志。你仍可查看运行详情。" />
                 ) : (afLogs?.taskInstances ?? []).length > 0 ? (
                   (afLogs?.taskInstances ?? []).map((ti) => (
                     <div key={ti.taskId} style={{ marginBottom: 10 }}>

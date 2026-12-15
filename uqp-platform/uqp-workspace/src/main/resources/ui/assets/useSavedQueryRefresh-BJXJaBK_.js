@@ -1,1 +1,0 @@
-import{r as o}from"./react-vendor-DN-S_djp.js";import{u as t}from"./index-dXCeEHpy.js";function f(r){const e=t(s=>s.refreshSavedQueries);return o.useEffect(()=>(e(),window.addEventListener("focus",e),()=>window.removeEventListener("focus",e)),[e,r]),e}export{f as u};

@@ -548,7 +548,15 @@ public final class EngineeringService
         String hostedDag = jobRunPolicy.hosted() ? dagId : null;
         var receipt = store.logTasks(user, runId, hostedDag);
         if (receipt.binding() != null) {
-            var logs = airflow.hostedLogs(receipt.binding());
+            Map<String, Object> logs;
+            try {
+                logs = airflow.hostedLogs(receipt.binding());
+            }
+            catch (WorkspaceApiException error) {
+                // A revoked grant must still close the detail view, even if the remote receipt also changed.
+                if (HostedLogBinding.UNAVAILABLE.equals(error.code())) store.logTasks(user, runId, hostedDag);
+                throw error;
+            }
             if (!receipt.binding().equals(store.logTasks(user, runId, hostedDag).binding())) {
                 throw HostedLogBinding.invalid();
             }
