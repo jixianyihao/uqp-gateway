@@ -59,8 +59,8 @@ UQP Service 默认使用 `ClusterIP`，仅向受控来源命名空间打标（�
 | Key | 必填 | 示例值 | 消费组件 |
 | --- | --- | --- | --- |
 | `UQP_DB_URL` / `UQP_DB_USER` | 是 | `jdbc:postgresql://pg.corp:5432/uqp_prod?sslmode=verify-full&sslrootcert=/etc/uqp/ca/ca.crt` / `uqp_app` | 网关、Console |
-| `UQP_SSO_INTROSPECT_URL` / `UQP_SSO_AUDIENCE` | 是 | `https://sso.corp/oauth2/introspect` / `uqp-gateway` | 网关、Console |
-| `UQP_HR_URL` / `UQP_AUTHZ_URL` | 是 | `https://hr-api.corp` / `https://authz.corp` | 网关、Console |
+| `UQP_SSO_INTROSPECT_URL` / `UQP_SSO_AUDIENCE` | 是 | `https://sso.corp/oauth2/introspect` / `uqp-gateway` | 网关、Console、Workspace |
+| `UQP_HR_URL` / `UQP_AUTHZ_URL` | 是 | `https://hr-api.corp` / `https://authz.corp` | 网关、Console。Workspace 直连 Spark 也使用 `UQP_AUTHZ_URL` |
 | `UQP_CONSOLE_ADMINS` | 是 | `100001,100002`（逗号分隔平台管理员工号） | Console |
 | `UQP_CONSOLE_SIGN_KID` / `UQP_FORWARD_SIGN_KID` | 是 | `console-k1` / `gw-k1`（对应 `<kid>.key`） | Console / 网关 |
 | `UQP_DEFAULT_TRINO_DATASOURCE` | 是 | `10`（默认 Trino 数据源 CID） | 网关 |
@@ -100,14 +100,14 @@ openssl rand -base64 32 > v1.key
 
 ### 2.3 企业身份、权限中心契约与租户 API
 
-全链路以**企业稳定主账号 ID（工号）**原样贯通，不做英文用户名假设。若企业协议非标，推荐外置**轻量适配代理**实现以下 4 个契约（零改源码），或替换网关 `TokenAuthenticator`/`AccessAuthorizer` SPI 与 Console `EnterpriseDirectory`/`SsoClient`：
+企业集成使用稳定的主账号标识。请先阅读[各入口身份和授权边界](contracts/README.md)，并将[四项 OpenAPI 契约](contracts/enterprise-identity-and-grants.openapi.yaml)交给企业适配团队。服务地址按环境设置，非标准字段和签名可在受信接入层转换。升级前请确认有效令牌内省响应始终返回与配置匹配的 `aud`。
 
 | 外部系统 | UQP 请求 | 期望响应示例 | 缓存、超时与降级 |
 | --- | --- | --- | --- |
-| **企业 SSO** | `POST <UQP_SSO_INTROSPECT_URL>`（表单 `token=...`） | `{"active":true,"sub":"100861","aud":"uqp-gateway","exp":1893456000}` | 超时 3s（Console 5s）；写 PG `uqp_token_map` 复用 `LEAST(12h, exp)`；无效回 `401` |
+| **企业 SSO** | `POST <UQP_SSO_INTROSPECT_URL>`（表单 `token=...`） | `{"active":true,"sub":"100861","aud":"uqp-gateway","exp":1893456000}` | 网关默认超时 3s，Console 5s，Workspace 4s；写 PG `uqp_token_map` 复用 `LEAST(12h, exp)`；无效回 `401` |
 | **HR 组织** | `GET <UQP_HR_URL>/employees/{account}` | `{"employeeId":"100861","deptPath":["D0","D12","D1203"]}` | 缓存 5m（瞬时失败网关复 1h 快照，Console 部门解析 fail-closed `503`）；`404` 落 `public` |
-| **权限角色** | `GET <UQP_AUTHZ_URL>/accounts/{account}/data-roles` | `{"roles":["sales_reader","bi_analyst"]}` | 缓存 60s；字符串精确匹配 |
-| **表授权** | `POST <UQP_AUTHZ_URL>/table-grants`（`{"tables":[{"permissionName":"...","schema":"...","table":"..."}]}`） | `{"grants":[{"permissionName":"...","schema":"...","table":"...","read":["sales_reader"],"write":[]}]}` | 缓存 60s（上限 200,000）；JOIN 全表通过，缺权 `TABLE_DENIED`，不可达 `503 AUTHZ_UNAVAILABLE` |
+| **权限角色** | `GET <UQP_AUTHZ_URL>/accounts/{account}/data-roles` | `{"roles":["terminal_reader","bi_analyst"]}` | 缓存 60s；字符串精确匹配 |
+| **表授权** | `POST <UQP_AUTHZ_URL>/table-grants`（`{"tables":[{"permissionName":"...","schema":"...","table":"..."}]}`） | `{"grants":[{"permissionName":"...","schema":"...","table":"...","read":["terminal_reader"],"write":[]}]}` | 缓存 60s（上限 200,000）；JOIN 全表通过，缺权 `TABLE_DENIED`，不可达 `503 AUTHZ_UNAVAILABLE` |
 
 - **自动化接入 API（平台管理员）**：`POST /api/v1/tenants`、`POST/PUT /api/v1/tenants/{id}/members`（`PERSON` > 最深 `DEPT` > `public`）、`POST /api/v1/service-accounts`、`POST /api/v1/quota-overrides`（签发租户共享或单账号临时额外并发；首次启用须 V4+，启用后不可降级放行）。
 

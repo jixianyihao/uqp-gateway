@@ -96,7 +96,7 @@ class AnalyticsResultAccessTest
             String user = path.substring(path.lastIndexOf('/') + 1);
             reply(ex, 200, Map.of("account", user, "tenant", user.equals("other") ? "hr" : "sales"));
         });
-        upstream.createContext("/sso", ex -> reply(ex, 200, Map.of("active", true, "sub", "viewer")));
+        upstream.createContext("/sso", ex -> reply(ex, 200, Map.of("active", true, "sub", "viewer", "aud", "uqp-gateway")));
         upstream.createContext("/uqp/v1/authorize", ex -> {
             var body = WorkspaceJson.tryParse(new String(ex.getRequestBody().readAllBytes(), StandardCharsets.UTF_8));
             checkedSql.add(body.path("sql").asText());
@@ -112,7 +112,7 @@ class AnalyticsResultAccessTest
         String url = "http://127.0.0.1:" + upstream.getAddress().getPort();
         var console = new ConsoleInternalClient(url, Files.writeString(dir.resolve("token"), "fixture"), http);
         redis = WorkspaceApp.openRedis(System.getenv("UQP_WORKSPACE_TEST_REDIS_URI"), new GenericObjectPoolConfig<>(), 2000);
-        auth = new WorkspaceAuth(new byte[32], null, redis, console, url + "/sso", "", http, Clock.systemUTC());
+        auth = new WorkspaceAuth(new byte[32], null, redis, console, url + "/sso", "uqp-gateway", http, Clock.systemUTC());
         viewer = auth.encodeCookie(auth.loginWithSsoToken("viewer-credential").cookie());
         bridge = test.getTags().contains("result-cache")
                 ? new TrinoStatementBridge(url, Set.of(), http, db, 50, 90, dir, redis, null, null, schema, 60)

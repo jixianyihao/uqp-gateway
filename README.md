@@ -29,6 +29,7 @@ UQP 面向企业内部团队提供**自助分析、数据开发与统一治理**
 | 手册 | 内容范围 |
 | --- | --- |
 | [docs/design.md](docs/design.md) | 平台整体架构、核心术语表与租户/配额模型、三层权限与表授权（含 V4 作业 ACL 与 GA 边界）、网关扩展点、Airflow 路线与故障恢复 |
+| [企业接入契约](docs/contracts/README.md) | 统一认证、组织路径、数据角色、表级读写的 OpenAPI 文件和各入口联调清单，含租户作业执行边界 |
 | [docs/user-guide.md](docs/user-guide.md) | `bd-cli` / 智能体与 Workspace 跨端分析、Console 平台/租户管理员日常操作与典型运维 SOP |
 | [docs/deploy.md](docs/deploy.md) | 双 Chart 隔离部署、ConfigMap/Secret/Kafka/企业集成契约、Redis Sentinel 建主与冷重建、可选 Iceberg 用量归档、密钥轮换与上线 10 项清单 |
 | [docs/development.md](docs/development.md) | 代码目录、Workspace 与 Console 前端的独立开发和构建、Docker Desktop K8s 本机联调、全套单测与 E2E、分支与提交规范 |

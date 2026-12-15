@@ -117,7 +117,7 @@ class JobAccessTest
                     "adminTenants", user.equals("lead") ? List.of("sales") : List.of(), "platformAdmin", user.equals("root"))));
         });
         upstream.createContext("/internal/v1/workspace/quota", ex -> reply(ex, 200, "{}"));
-        upstream.createContext("/sso", ex -> reply(ex, 200, "{\"active\":true,\"sub\":\"runner\"}"));
+        upstream.createContext("/sso", ex -> reply(ex, 200, "{\"active\":true,\"sub\":\"runner\",\"aud\":\"uqp-gateway\"}"));
         upstream.createContext("/uqp/v1/authorize", ex -> {
             handoff.add("trino");
             String sql = WorkspaceJson.tryParse(new String(ex.getRequestBody().readAllBytes(), StandardCharsets.UTF_8)).path("sql").asText();
@@ -179,7 +179,7 @@ class JobAccessTest
         if (System.getenv("UQP_WORKSPACE_TEST_REDIS_URI") != null) {
             redis = WorkspaceApp.openRedis(System.getenv("UQP_WORKSPACE_TEST_REDIS_URI"), new GenericObjectPoolConfig<>(), 2000);
         }
-        auth = new WorkspaceAuth(new byte[32], null, redis, console, url + "/sso", "", http, Clock.systemUTC());
+        auth = new WorkspaceAuth(new byte[32], null, redis, console, url + "/sso", "uqp-gateway", http, Clock.systemUTC());
         var airflow = test.getTags().contains("direct") ? null :
                 new AirflowClient(new WorkspaceConfig.AirflowConfig(url, "", "", "shared", "https://airflow.invalid"), http);
         var workspace = new WorkspaceStore(db);

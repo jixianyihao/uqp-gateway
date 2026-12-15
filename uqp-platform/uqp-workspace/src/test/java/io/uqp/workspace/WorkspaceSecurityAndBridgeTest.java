@@ -2,20 +2,24 @@ package io.uqp.workspace;
 
 import com.auth0.jwt.JWT;
 import com.auth0.jwt.algorithms.Algorithm;
+import com.sun.net.httpserver.HttpServer;
 import io.uqp.workspace.auth.WorkspaceAuth;
 import io.uqp.workspace.gateway.TrinoStatementBridge;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
+import java.net.InetSocketAddress;
 import java.net.http.HttpClient;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.time.Clock;
 import java.time.Instant;
 import java.time.ZoneOffset;
+import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -24,6 +28,52 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class WorkspaceSecurityAndBridgeTest
 {
+    @Test
+    void ssoIntrospectionRequiresAnExactTextualAudienceWhenConfigured() throws Exception
+    {
+        var response = new AtomicReference<byte[]>();
+        var server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/introspect", exchange -> {
+            try (exchange) {
+                exchange.getRequestBody().readAllBytes();
+                byte[] bytes = response.get();
+                exchange.sendResponseHeaders(200, bytes.length);
+                exchange.getResponseBody().write(bytes);
+            }
+        });
+        server.start();
+        try (var client = HttpClient.newHttpClient()) {
+            String url = "http://127.0.0.1:" + server.getAddress().getPort() + "/introspect";
+            record Check(String expected, String audienceJson, boolean accepted) {}
+            for (var check : List.of(
+                    new Check("uqp-gateway", null, false),
+                    new Check("uqp-gateway", "null", false),
+                    new Check("uqp-gateway", "\"\"", false),
+                    new Check("uqp-gateway", "\"another-app\"", false),
+                    new Check("uqp-gateway", "\"UQP-GATEWAY\"", false),
+                    new Check("uqp-gateway", "[]", false),
+                    new Check("uqp-gateway", "[\"other\", \"uqp-gateway-extra\"]", false),
+                    new Check("uqp-gateway", "{\"aud\":\"uqp-gateway\"}", false),
+                    new Check("42", "42", false),
+                    new Check("42", "[42]", false),
+                    new Check("true", "[true]", false),
+                    new Check("null", "[null]", false),
+                    new Check("uqp-gateway", "\"uqp-gateway\"", true),
+                    new Check("uqp-gateway", "[\"other\", \"uqp-gateway\"]", true))) {
+                var body = WorkspaceJson.MAPPER.createObjectNode().put("active", true).put("sub", "alice");
+                if (check.audienceJson() != null) body.set("aud", WorkspaceJson.MAPPER.readTree(check.audienceJson()));
+                response.set(WorkspaceJson.MAPPER.writeValueAsBytes(body));
+                var auth = new WorkspaceAuth(new byte[32], null, null, null, url, check.expected(), client, Clock.systemUTC());
+                var result = auth.introspectSso("fixture");
+                assertEquals(check.accepted(), result.active(), () -> check + " " + body);
+                assertEquals(check.accepted() ? "alice" : null, result.account(), check::toString);
+            }
+        }
+        finally {
+            server.stop(0);
+        }
+    }
+
     @Test
     void sparkCatalogMappingsAreAnExplicitAllowlist()
     {

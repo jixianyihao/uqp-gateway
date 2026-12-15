@@ -87,7 +87,7 @@ class CliSavedQueriesTest
         upstream.createContext("/uqp/v1/catalogs", ex -> reply(ex, 200, """
                 [{"cid":"10","catalog":"sales","engine":"TRINO"},{"cid":"10","catalog":"marketing","engine":"TRINO"}]
                 """));
-        upstream.createContext("/sso", ex -> reply(ex, 200, "{\"active\":true,\"sub\":\"alice\"}"));
+        upstream.createContext("/sso", ex -> reply(ex, 200, "{\"active\":true,\"sub\":\"alice\",\"aud\":\"uqp-gateway\"}"));
         upstream.createContext("/uqp/v1/authorize", ex -> {
             JsonNode payload = WorkspaceJson.tryParse(new String(ex.getRequestBody().readAllBytes(), StandardCharsets.UTF_8));
             if (!validAnalysisRequest(ex) || payload == null || payload.size() != 1 || !payload.path("sql").isTextual()) {
@@ -132,7 +132,7 @@ class CliSavedQueriesTest
         if (System.getenv("UQP_WORKSPACE_TEST_REDIS_URI") != null) {
             redis = WorkspaceApp.openRedis(System.getenv("UQP_WORKSPACE_TEST_REDIS_URI"), new GenericObjectPoolConfig<>(), 2000);
         }
-        auth = new WorkspaceAuth(new byte[32], null, redis, console, url + "/sso", "", http, Clock.systemUTC());
+        auth = new WorkspaceAuth(new byte[32], null, redis, console, url + "/sso", "uqp-gateway", http, Clock.systemUTC());
         testDirectory = dir;
     }
 

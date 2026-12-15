@@ -1,0 +1,267 @@
+openapi: 3.0.3
+info:
+  title: UQP 企业身份、组织与表级授权接口
+  version: 1.0.0
+  description: |
+    这四个接口由企业服务或适配层提供，UQP 主动调用。各操作的服务地址均为占位符。
+    登录、部门归属、租户内操作权限和数据角色分别判定。登录成功不会授予管理员权限，
+    管理员也需要数据角色才能访问受控表。这里仅处理表级读写。
+
+    交互分析、开发直跑和 ETL 提交审批按个人身份校验。企业 Airflow 调度已核验、
+    绑定租户的发布版本时使用服务主体，不再查询提交人的个人表权限。
+
+    默认客户端仅发送下述参数，不附加额外的客户端密钥或签名。
+    企业要求服务间认证时请在受信接入层或对应客户端适配。请勿记录令牌或回显令牌。
+    返回体按 UTF-8 JSON 编码。除 HR 的 404 外，非 200 响应均表示调用失败。
+paths:
+  /introspect:
+    post:
+      operationId: introspectPersonToken
+      summary: 校验个人登录令牌
+      servers:
+        - url: https://{ssoHost}
+          variables:
+            ssoHost:
+              default: sso.invalid
+      description: |
+        此路径用于说明协议。Gateway 的 uqp.auth.sso.introspection-url 和
+        Console、Workspace 的 UQP_SSO_INTROSPECT_URL 均配置完整地址，客户端不追加路径。
+        按 RFC 7662 的表单格式发送 token。无效或过期令牌仍返回 HTTP 200 和 active=false。
+        有效令牌须返回 sub 和 aud。Gateway、Console 和 Workspace 均要求 aud 包含配置的受众。
+        三个端应统一配置
+        uqp.auth.sso.audience 或 UQP_SSO_AUDIENCE，默认值为 uqp-gateway。
+        Console 最多接收 64 KiB 的响应。
+      requestBody:
+        required: true
+        content:
+          application/x-www-form-urlencoded:
+            schema:
+              type: object
+              required: [token]
+              properties:
+                token:
+                  type: string
+                  format: password
+                  writeOnly: true
+                  pattern: '\S'
+                  description: 待校验的个人令牌，使用 UTF-8 表单编码。
+      responses:
+        '200':
+          description: 令牌校验结果。
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - type: object
+                    required: [active]
+                    properties:
+                      active:
+                        type: boolean
+                        enum: [false]
+                  - type: object
+                    required: [active, sub, aud]
+                    properties:
+                      active:
+                        type: boolean
+                        enum: [true]
+                      sub:
+                        $ref: '#/components/schemas/Account'
+                      aud:
+                        description: 一个受众或包含目标受众的数组，按字符串精确匹配。
+                        oneOf:
+                          - $ref: '#/components/schemas/NonBlank'
+                          - type: array
+                            minItems: 1
+                            items:
+                              $ref: '#/components/schemas/NonBlank'
+                      exp:
+                        type: integer
+                        format: int64
+                        description: 建议返回实际过期时间，单位为 Unix 秒。Gateway 和 Workspace 使用该字段。
+              examples:
+                active:
+                  value:
+                    active: true
+                    sub: staff-001
+                    aud: [uqp-gateway]
+                inactive:
+                  value:
+                    active: false
+        default:
+          $ref: '#/components/responses/UpstreamFailure'
+  /employees/{account}:
+    get:
+      operationId: getEmployee
+      summary: 查询个人账号的部门路径
+      servers:
+        - url: https://{hrHost}
+          variables:
+            hrHost:
+              default: hr.invalid
+      description: |
+        Gateway 配置 uqp.identity.hr.url，Console 配置 UQP_HR_URL，均为 HR 服务基址。
+        部门路径供资源组匹配和管理规则使用。Console 要求 deptPath 数组，响应上限为 256 KiB。
+        服务账号的部门归属由 Gateway 从服务账号配置读取。
+      parameters:
+        - $ref: '#/components/parameters/AccountPath'
+      responses:
+        '200':
+          description: 找到员工。没有部门路径时返回空数组。
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [deptPath]
+                properties:
+                  employeeId:
+                    type: string
+                    description: Gateway 可选读取的员工标识。
+                  deptPath:
+                    type: array
+                    description: 按组织层级从上到下排列，逐级返回与租户配置匹配的非空部门标识。
+                    items:
+                      $ref: '#/components/schemas/NonBlank'
+              example:
+                employeeId: emp-001
+                deptPath: [终端事业部, 质量分析组]
+        '404':
+          description: HR 未收录该个人账号，按无员工信息处理。
+        default:
+          $ref: '#/components/responses/UpstreamFailure'
+  /accounts/{account}/data-roles:
+    get:
+      operationId: getAccountDataRoles
+      summary: 获取账号拥有的企业数据角色
+      servers:
+        - url: https://{authzHost}
+          variables:
+            authzHost:
+              default: authz.invalid
+      description: |
+        与 /table-grants 使用同一权限中心基址。Gateway 配置 uqp.authz.url，
+        Console 和 Workspace 配置 UQP_AUTHZ_URL。账号可代表个人或服务主体。
+        Console 对此响应的大小限制为 256 KiB。共享授权模块默认将角色缓存 60 秒。
+      parameters:
+        - $ref: '#/components/parameters/AccountPath'
+      responses:
+        '200':
+          description: 无数据角色时返回空 roles 数组。缺少 roles 或元素非法会导致共享授权模块拒绝本次查询。
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [roles]
+                properties:
+                  roles:
+                    $ref: '#/components/schemas/DataRoles'
+              example:
+                roles: [terminal_reader]
+        default:
+          $ref: '#/components/responses/UpstreamFailure'
+  /table-grants:
+    post:
+      operationId: getTableGrants
+      summary: 批量读取每张表的读角色和写角色
+      servers:
+        - url: https://{authzHost}
+          variables:
+            authzHost:
+              default: authz.invalid
+      description: |
+        Trino Gateway 和 Workspace 的 Spark 通过共享授权模块调用。服务基址分别为
+        uqp.authz.url 和 UQP_AUTHZ_URL。请求只包含去重后尚未命中缓存的表定位键，
+        不发送个人令牌、账号、租户、SQL 或读写标记。调用方先核对租户并解析物理目录。
+
+        UQP 将账号角色与每项操作对应的 read 或 write 角色取交集。每项交集都非空才允许执行。
+        写权限不隐含读权限。同一表既读又写时，两个方向分别判定。
+        示例中的 terminal_reader 可读取该表，不能写入。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [tables]
+              properties:
+                tables:
+                  type: array
+                  minItems: 1
+                  uniqueItems: true
+                  items:
+                    $ref: '#/components/schemas/TableKey'
+            example:
+              tables:
+                - permissionName: lake_primary
+                  schema: terminal_ops
+                  table: device_activation
+      responses:
+        '200':
+          description: |
+            按请求中的三字段精确匹配，每个键应返回一条记录，顺序不限。缺失的表按无权限处理。
+            未请求的键被忽略。重复键的角色集合冲突时该表拒绝读写。
+            缺失 read 或 write 表示对应方向无授权，显式 null 或非法角色会使本次授权失败。
+            共享授权模块默认缓存表授权 60 秒，包括缺失表对应的空授权。
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [grants]
+                properties:
+                  grants:
+                    type: array
+                    items:
+                      allOf:
+                        - $ref: '#/components/schemas/TableKey'
+                        - type: object
+                          properties:
+                            read:
+                              $ref: '#/components/schemas/DataRoles'
+                            write:
+                              $ref: '#/components/schemas/DataRoles'
+              example:
+                grants:
+                  - permissionName: lake_primary
+                    schema: terminal_ops
+                    table: device_activation
+                    read: [terminal_reader]
+                    write: [terminal_writer]
+        default:
+          $ref: '#/components/responses/UpstreamFailure'
+components:
+  parameters:
+    AccountPath:
+      in: path
+      name: account
+      required: true
+      description: 按 UTF-8 编码为单个路径段。个人账号使用登录返回的 sub。
+      schema:
+        $ref: '#/components/schemas/Account'
+  schemas:
+    Account:
+      type: string
+      description: 全局唯一账号。请使用无首尾空白的规范值，避免点路径段及正反斜杠。
+      pattern: '^(?!\.{1,2}$)(?!\s)[^/\\\r\n]*[^\s/\\]$'
+    NonBlank:
+      type: string
+      pattern: '\S'
+    DataRoles:
+      type: array
+      description: 企业数据角色标识组成的集合，按原字符串精确匹配，区分大小写。
+      items:
+        $ref: '#/components/schemas/NonBlank'
+    TableKey:
+      type: object
+      required: [permissionName, schema, table]
+      description: |
+        按三字段分别匹配。permissionName 是目录映射的全局权限名，不保证与物理 catalog 同名。
+        schema 和 table 自身可能含点号，必须按请求原值分别返回。
+      properties:
+        permissionName:
+          $ref: '#/components/schemas/NonBlank'
+        schema:
+          $ref: '#/components/schemas/NonBlank'
+        table:
+          $ref: '#/components/schemas/NonBlank'
+  responses:
+    UpstreamFailure:
+      description: 上游调用失败，客户端不依赖错误正文。权限中心调用失败不能产生新的表授权。

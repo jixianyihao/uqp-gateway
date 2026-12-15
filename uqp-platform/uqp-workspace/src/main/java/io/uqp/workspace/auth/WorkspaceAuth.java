@@ -152,15 +152,16 @@ public final class WorkspaceAuth
         if (sub.isEmpty()) {
             return new SsoIntrospection(false, null, null);
         }
-        if (ssoAudience != null && !ssoAudience.isBlank() && root.hasNonNull("aud")) {
-            JsonNode aud = root.get("aud");
+        // A configured audience is mandatory on all three login surfaces, including Workspace.
+        if (ssoAudience != null && !ssoAudience.isBlank()) {
+            JsonNode aud = root.path("aud");
             boolean ok = false;
             if (aud.isTextual()) {
                 ok = ssoAudience.equals(aud.asText());
             }
             else if (aud.isArray()) {
                 for (JsonNode n : aud) {
-                    if (ssoAudience.equals(n.asText())) {
+                    if (n.isTextual() && ssoAudience.equals(n.textValue())) {
                         ok = true;
                         break;
                     }
