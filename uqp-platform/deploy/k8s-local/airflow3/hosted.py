@@ -74,13 +74,28 @@ def _parents(tasks):
     return [[indexes[key] for key in task.get("dependsOn", [])] for task in tasks]
 
 
+def _check_deadline(deadline):
+    if time.monotonic() >= deadline:
+        raise TimeoutError("Approved manual job timeout exceeded")
+
+
 def _manual(validate_only=False):
     context = get_current_context()
     run = context["dag_run"]
     conf = run.conf or {}
     if not conf.get("runId") or run.run_id != "uqp_" + conf["runId"]:
         raise RuntimeError("Unbound manual run")
-    release = _bind(_release(conf, False), context.get("data_interval_end"), conf.get("businessDate"))
+    # Count validation and queueing between operators against the same approved run budget.
+    start = getattr(run, "start_date", None)
+    elapsed = max(0, time.time() - start.timestamp()) if start is not None else 0
+    started = time.monotonic() - elapsed
+    approved = _release(conf, False)
+    timeout = approved["timeoutSec"]
+    if type(timeout) is not int or not 10 <= timeout <= 3600:
+        raise ValueError("Invalid approved job timeout")
+    deadline = started + timeout
+    _check_deadline(deadline)
+    release = _bind(approved, context.get("data_interval_end"), conf.get("businessDate"))
     # Never execute the API caller's task array. Only the validated local snapshot is trusted.
     if validate_only:
         logging.info("Verified approved job %s with %s tasks", release["jobId"], len(release["tasks"]))
@@ -92,12 +107,18 @@ def _manual(validate_only=False):
         i = next((k for k, deps in enumerate(parents) if k not in done and done.issuperset(deps)), None)
         if i is None:
             raise ValueError("Cyclic dependency")
-        _run(release, i)
+        # A single operator runs the graph. Revalidate between SQL submissions without
+        # switching to a new version or recalculating the manual business date.
+        if done and _release(conf, False) != approved:
+            raise RuntimeError("Approved release changed during manual run")
+        _check_deadline(deadline)
+        _run(release, i, deadline=deadline)
+        _check_deadline(deadline)
         done.add(i)
 
 
-def _run(release, index):
-    result = execute(release["tasks"][index], release)
+def _run(release, index, *, deadline=None):
+    result = execute(release["tasks"][index], release, deadline=deadline)
     logging.info("Trino job=%s task=%s state=%s queryId=%s rows=%s", release["jobId"],
                  index, result["status"], result["queryId"], result["rows"])
 

@@ -78,6 +78,15 @@ class RunnerTest(unittest.TestCase):
             self.assertEqual(call.kwargs["headers"], {"Authorization": "Bearer " + fake_token()})
             self.assertIsNone(call.kwargs["body"])
 
+    def test_manual_budget_caps_socket_timeouts_and_stops_pagination(self):
+        self.client.getresponse.side_effect = [page(nextUri=NEXT), page(nextUri=NEXT.replace("/1?", "/2?"))]
+        with patch.object(runner, "time") as clock:
+            clock.monotonic.side_effect = [10, 43, 45]
+            with self.assertRaisesRegex(RuntimeError, "timeout exceeded"):
+                runner.execute(TASK, release(TASK), deadline=45)
+        self.assertEqual([c.kwargs["timeout"] for c in self.connection.call_args_list], [30, 2])
+        self.assertEqual(self.client.request.call_count, 2)
+
     def test_approved_write_with_empty_optional_target_headers(self):
         write = dict(TASK, readOnly=False, catalog="", schema="", sql="INSERT INTO warehouse.ops.daily VALUES (1)")
         self.client.getresponse.return_value = page()

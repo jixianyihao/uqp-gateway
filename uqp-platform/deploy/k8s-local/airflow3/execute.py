@@ -5,6 +5,7 @@ import json
 import os
 import re
 import ssl
+import time
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -81,7 +82,7 @@ def _origin(url):
     return (parts.hostname, parts.port or 443), parts
 
 
-def _page(origin, context, path, token, task=None):
+def _page(origin, context, path, token, task=None, *, deadline=None):
     # http.client never follows redirects or looks up proxy credentials. Even on
     # subsequent pages, only the validated gateway origin opens a connection.
     headers = {"Authorization": "Bearer " + token}
@@ -94,7 +95,9 @@ def _page(origin, context, path, token, task=None):
         })
         headers.update({header: task[key] for key, header in _TARGET.items() if task[key]})
         body = task["sql"].encode("utf-8")
-    connection = http.client.HTTPSConnection(*origin, timeout=30, context=context)
+    timeout = 30 if deadline is None else min(30, deadline - time.monotonic())
+    _require(timeout > 0, "Approved manual job timeout exceeded")
+    connection = http.client.HTTPSConnection(*origin, timeout=timeout, context=context)
     try:
         connection.request("POST" if body is not None else "GET", path, body=body, headers=headers)
         with connection.getresponse() as response:
@@ -106,13 +109,13 @@ def _page(origin, context, path, token, task=None):
     return page
 
 
-def _execute(task, release):
+def _execute(task, release, deadline):
     _validate(task, release)
     token = _identity(release)
     origin, base = _origin(os.environ["UQP_GATEWAY_ANALYTIC_URL"])
     _require(base.path in ("", "/") and not base.query, "Invalid UQP gateway address")
     context = ssl.create_default_context(cafile=os.environ["UQP_CA_CERT_FILE"])
-    page = _page(origin, context, "/v1/statement", token, task)
+    page = _page(origin, context, "/v1/statement", token, task, deadline=deadline)
     query_id = page.get("id")
     _require(isinstance(query_id, str) and re.fullmatch(r"[a-zA-Z0-9_-]+", query_id),
              "Missing Trino query ID")
@@ -133,13 +136,13 @@ def _execute(task, release):
                  and ".." not in target.path and url != previous, "Invalid Trino pagination URL")
         previous = url
         path = target.path + ("?" + target.query if target.query else "")
-        page = _page(origin, context, path, token)
+        page = _page(origin, context, path, token, deadline=deadline)
 
 
-def execute(task: dict, release: dict) -> dict:
+def execute(task: dict, release: dict, *, deadline=None) -> dict:
     """Return counts and query identity only. Keep raw exceptions out of Airflow logs."""
     try:
-        return _execute(task, release)
+        return _execute(task, release, deadline)
     except _Rejected as exc:
         message = str(exc)
     except Exception:

@@ -174,6 +174,45 @@ class WorkspaceRunnerTest(unittest.TestCase):
         self.execute.assert_called_once()
         self.assertEqual(self.execute.call_args.args[0], tasks[0])
 
+    def test_manual_rechecks_approval_and_snapshot_freshness_between_nodes(self):
+        def expire():
+            os.utime(self.hosted.SNAPSHOT, (1, 1))
+
+        for update in (lambda: self.write_snapshot(), expire,
+                       lambda: self.write_snapshot({**self.release, "timeoutSec": 300})):
+            self.write_snapshot(self.release)
+            self.execute.reset_mock()
+            self.execute.side_effect = lambda *a, **kw: update() or self.execute.return_value
+            with self.subTest(update=update), self.assertRaises(RuntimeError):
+                self.hosted._manual()
+            self.execute.assert_called_once()
+            self.assertEqual(self.execute.call_args.args[0]["taskKey"], "check")
+
+    def test_manual_uses_one_approved_deadline_including_elapsed_dag_time(self):
+        self.conf["timeoutSec"] = 3600
+        run = self.context.return_value["dag_run"]
+        clock = Mock()
+        clock.time.return_value = time.time()
+        run.start_date = datetime.fromtimestamp(clock.time.return_value - 30, timezone.utc)
+        clock.monotonic.return_value = 100
+
+        def work(task, release, *, deadline):
+            self.assertAlmostEqual(deadline, 160, places=5)
+            clock.monotonic.return_value += 31
+            return self.execute.return_value
+
+        self.execute.side_effect = work
+        with patch.object(self.hosted, "time", clock), self.assertRaises(TimeoutError):
+            self.hosted._manual()
+        self.assertEqual(self.execute.call_count, 2)
+
+    def test_expired_manual_run_submits_nothing(self):
+        self.context.return_value["dag_run"].start_date = datetime.now(timezone.utc) - timedelta(seconds=100)
+        for validate_only in (True, False):
+            with self.assertRaises(TimeoutError):
+                self.hosted._manual(validate_only=validate_only)
+        self.execute.assert_not_called()
+
     def test_manual_rejects_unbound_sql_and_each_mismatched_identity_or_version_field(self):
         overrides = [{"runId": "run-1", "tasks": [{"sql": "SELECT 999"}]}]
         overrides.extend({**self.conf, key: "other"} for key in (*self.binding, *self.principal, "runId"))
