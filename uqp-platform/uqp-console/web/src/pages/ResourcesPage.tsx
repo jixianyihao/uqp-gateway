@@ -22,9 +22,10 @@ import {
 } from '../components/Primitives';
 import { MoreMenu } from '../components/Tip';
 import { fmtConcLimit, fmtNum, KIND_LABEL, label, STRATEGY_LABEL } from '../lib/format';
-import { crumbsFor } from '../lib/nav';
+import { crumbsFor, RESOURCE_TABS, resourceTab } from '../lib/nav';
 import { go, replaceParams, tenantName, useAppStore } from '../store/appStore';
 import {
+  AdapterPoolsPanel,
   openPoolDialog,
   openProbeDialog,
   openStrategyDialog,
@@ -33,21 +34,6 @@ import {
 import ResourceGroupsPage, { openResourceGroupPanel } from './ResourceGroupsPage';
 import TrinoBackendsPage from './TrinoBackendsPage';
 import TrinoBackstopPage from './TrinoBackstopPage';
-
-const TABS = [
-  { id: 'overview', label: '资源池总览' },
-  { id: 'trino', label: 'Trino Engine' },
-  { id: 'spark', label: 'Spark Engine' },
-  { id: 'groups', label: '全平台资源组' },
-];
-
-const LEGACY_TAB: Record<string, string> = { pools: 'overview', backstop: 'trino' };
-
-function resolveTab(raw: string | null): string {
-  const key = raw || 'overview';
-  const mapped = LEGACY_TAB[key] || key;
-  return TABS.some((t) => t.id === mapped) ? mapped : 'overview';
-}
 
 interface BackendItem {
   name: string;
@@ -793,7 +779,7 @@ const ResourcesPage: React.FC = () => {
   const platformAdmin = useAppStore((s) => s.platformAdmin);
   const params = useAppStore((s) => s.params);
 
-  const resolvedTab = resolveTab(params.get('tab'));
+  const resolvedTab = resourceTab(params.get('tab'));
 
   const [activeTab, setActiveTab] = useState(resolvedTab);
   const [mountedTabs, setMountedTabs] = useState<Record<string, boolean>>({ [resolvedTab]: true });
@@ -887,7 +873,7 @@ const ResourcesPage: React.FC = () => {
       </div>
 
       <div className={platformAdmin ? 'tabs-rail-mirrored' : undefined}>
-        <Tabs items={TABS} active={activeTab} onSelect={selectTab} label="资源池分类" />
+        <Tabs items={RESOURCE_TABS} active={activeTab} onSelect={selectTab} label="资源池分类" />
       </div>
 
       <div className="tab-panel embedded-page" role="tabpanel" hidden={activeTab !== 'overview'}>
@@ -916,6 +902,10 @@ const ResourcesPage: React.FC = () => {
 
       <div className="tab-panel embedded-page" role="tabpanel" hidden={activeTab !== 'spark'}>
         {mountedTabs.spark ? <SparkPoolsPanel onChanged={refreshAll} /> : null}
+      </div>
+
+      <div className="tab-panel embedded-page" role="tabpanel" hidden={activeTab !== 'adapters'}>
+        {mountedTabs.adapters ? <AdapterPoolsPanel kind="DB" onChanged={refreshAll} /> : null}
       </div>
 
       <div className="tab-panel embedded-page" role="tabpanel" hidden={activeTab !== 'groups'}>

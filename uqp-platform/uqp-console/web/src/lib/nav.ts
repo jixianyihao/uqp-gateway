@@ -17,6 +17,19 @@ export interface NavGroup {
   items: NavItem[];
 }
 
+export const RESOURCE_TABS = [
+  { id: 'overview', label: '资源池总览' },
+  { id: 'trino', label: 'Trino Engine' },
+  { id: 'spark', label: 'Spark Engine' },
+  { id: 'adapters', label: 'DB Proxy' },
+  { id: 'groups', label: '全平台资源组' },
+];
+
+export function resourceTab(raw: string | null): string {
+  if (raw === 'backstop') return 'trino';
+  return RESOURCE_TABS.find(({ id }) => id === raw)?.id ?? 'overview';
+}
+
 export const PLATFORM_NAV: NavGroup[] = [
   { items: [{ key: 'overview', text: '概览' }] },
   {
@@ -26,13 +39,7 @@ export const PLATFORM_NAV: NavGroup[] = [
       {
         key: 'resources',
         text: '资源池管理',
-        children: [
-          { text: '资源池总览' },
-          { text: 'Trino Engine', tab: 'trino' },
-          { text: 'Spark Engine', tab: 'spark' },
-          { text: 'DB Proxy', tab: 'adapters' },
-          { text: '全平台资源组', tab: 'groups' },
-        ],
+        children: RESOURCE_TABS.map(({ id, label }) => ({ text: label, tab: id === 'overview' ? undefined : id })),
       },
       { key: 'trino-routing', text: '路由与分组' },
     ],
@@ -166,12 +173,10 @@ export function navTargetFor(name: string, tab: string, platformAdmin: boolean):
       return { key: 'system', tab: 'networks' };
     case 'overrides':
       return { key: platformAdmin ? 'tenants' : 'my-resources', tab: '' };
-    case 'resources':
-      if (tab === 'backstop') return { key: 'resources', tab: 'trino' };
-      if (tab === 'trino' || tab === 'spark' || tab === 'adapters' || tab === 'groups') {
-        return { key: 'resources', tab };
-      }
-      return { key: 'resources', tab: '' };
+    case 'resources': {
+      const current = resourceTab(tab);
+      return { key: 'resources', tab: current === 'overview' ? '' : current };
+    }
     case 'accounts':
       if (tab === 'hr' || (platformAdmin && tab === 'revocations')) {
         return { key: 'accounts', tab };

@@ -1,8 +1,19 @@
 import { describe, expect, it } from 'vitest';
-import { PLATFORM_NAV, PLATFORM_PAGES, TENANT_NAV, TITLES } from './nav';
+import { navTargetFor, PLATFORM_NAV, PLATFORM_PAGES, resourceTab, TENANT_NAV, TITLES } from './nav';
 import { hashFor, navHref, oidcLoginUrl, parseHash } from './url';
 
 describe('Console 导航', () => {
+  it.each([
+    ['adapters', 'adapters'],
+    ['backstop', 'trino'],
+    ['pools', 'overview'],
+    ['unknown', 'overview'],
+  ])('资源池页签与选中的菜单一致 %s', (tab, expected) => {
+    const route = parseHash(navHref('resources', tab));
+    expect(resourceTab(route.params.get('tab'))).toBe(expected);
+    expect(navTargetFor(route.name, tab, true).tab || 'overview').toBe(expected);
+  });
+
   it.each([
     ['', 'overview'],
     ['#/overrides', 'overrides'],
