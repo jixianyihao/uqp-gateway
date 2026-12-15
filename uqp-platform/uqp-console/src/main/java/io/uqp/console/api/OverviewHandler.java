@@ -244,10 +244,18 @@ public final class OverviewHandler
         }
     }
 
-    /** Counts of the whole platform (tenants null), or of the given tenants' accounts and raises. */
+    /** A null scope means the whole platform. An empty scope has no visible tenants. */
     private static Map<String, Object> counts(Handle h, Set<String> tenants)
     {
         String accounts = tenants == null ? "" : " AND sa.tenant IN (<t>)";
+        // Match DataSourceHandler.list: shared sources or a grant to any selected tenant, once per source.
+        String sources = "";
+        if (tenants != null) {
+            sources = tenants.isEmpty() ? "WHERE FALSE" : """
+                    WHERE NOT EXISTS (SELECT 1 FROM uqp_datasource_tenant_grant g WHERE g.cid = d.cid)
+                       OR EXISTS (SELECT 1 FROM uqp_datasource_tenant_grant g WHERE g.cid = d.cid AND g.tenant IN (<t>))
+                    """;
+        }
         String raises = tenants == null ? "" : " AND COALESCE(o.grant_tenant, g.tenant) IN (<t>)";
         String approvals = tenants == null ? "" : " AND a.tenant IN (<t>)";
         var query = h.createQuery("""
@@ -255,12 +263,12 @@ public final class OverviewHandler
                   (SELECT COUNT(*) FROM uqp_service_account sa WHERE sa.workload <> 'CONSOLE'%s) AS service_accounts,
                   (SELECT COUNT(*) FROM uqp_sa_token t JOIN uqp_service_account sa ON sa.account = t.account
                     WHERE t.revoked_at IS NULL AND t.expires_at > (CURRENT_TIMESTAMP(3) AT TIME ZONE 'UTC')%s) AS active_tokens,
-                  (SELECT COUNT(*) FROM uqp_datasource) AS data_sources,
+                  (SELECT COUNT(*) FROM uqp_datasource d %s) AS data_sources,
                   (SELECT COUNT(*) FROM uqp_quota_override o LEFT JOIN uqp_resource_group g ON g.name = o.resource_group
                     WHERE o.expires_at > (CURRENT_TIMESTAMP(3) AT TIME ZONE 'UTC')%s) AS active_overrides,
                   (SELECT COUNT(*) FROM uqp_approval_request a WHERE a.status = 'PENDING'%s) AS pending_approvals,
                   (SELECT COUNT(*) FROM uqp_approval_request a WHERE a.status = 'DELIVERY_PENDING'%s) AS delivery_pending_approvals
-                """.formatted(accounts, accounts, raises, approvals, approvals));
+                """.formatted(accounts, accounts, sources, raises, approvals, approvals));
         if (tenants != null) {
             query.bindList("t", tenants.isEmpty() ? List.of("") : List.copyOf(tenants));
         }

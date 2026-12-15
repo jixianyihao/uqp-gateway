@@ -1132,6 +1132,51 @@ class TenancyPostgresTest
         Answer root = root("GET", "/api/v1/overview", null);
         assertEquals(List.of("public", "bi"), names(root.json().path("tenants"), "id"));
         assertTrue(root.json().path("sparkPools").size() >= 1);
+        assertEquals(count("SELECT COUNT(*) FROM uqp_datasource"), root.json().at("/counts/dataSources").asInt(-1));
+    }
+
+    @Test
+    @Order(28)
+    void overviewCountsSharedAndGrantedDataSourcesOnceWithinTheSelectedTenants()
+            throws Exception
+    {
+        jdbi.useTransaction(h -> {
+            for (String tenant : List.of("ov_a", "ov_b", "ov_other")) {
+                h.execute("INSERT INTO uqp_tenant (id, name, updated_by, updated_at) VALUES (?, ?, 'root', CURRENT_TIMESTAMP)", tenant, tenant);
+            }
+            h.execute("""
+                    INSERT INTO uqp_tenant_admin (tenant, account)
+                    VALUES ('ov_a', 'ov_admin'), ('ov_b', 'ov_admin'), ('ov_other', 'ov_other_admin')
+                    """);
+            for (String cid : List.of("ov_shared", "ov_only_a", "ov_only_b", "ov_both", "ov_hidden")) {
+                h.execute("INSERT INTO uqp_datasource (cid, name, engine) VALUES (?, ?, 'MYSQL')", cid, cid);
+            }
+            h.execute("""
+                    INSERT INTO uqp_datasource_tenant_grant (cid, tenant)
+                    VALUES ('ov_only_a', 'ov_a'), ('ov_only_b', 'ov_b'), ('ov_both', 'ov_a'), ('ov_both', 'ov_b'),
+                           ('ov_hidden', 'ov_other')
+                    """);
+        });
+
+        Answer list = call("ov_admin", "GET", "/api/v1/datasources", null);
+        ok(list);
+        List<String> visible = names(list.json().path("datasources"), "cid");
+        assertTrue(visible.containsAll(List.of("ov_shared", "ov_only_a", "ov_only_b", "ov_both")));
+        assertFalse(visible.contains("ov_hidden"));
+        assertEquals(visible.size(), overviewSourceCount("ov_admin", ""));
+        assertEquals(visible.size() - 1, overviewSourceCount("ov_admin", "?tenant=ov_a"));
+        assertEquals(visible.size() - 1, overviewSourceCount(ROOT, "?tenant=ov_b"));
+        assertEquals(visible.size() - 2, overviewSourceCount("ov_other_admin", ""));
+        assertEquals(0, overviewSourceCount(ROOT, "?tenant=ov_missing"));
+        refused(call("ov_admin", "GET", "/api/v1/overview?tenant=ov_other", null), 403, "NOT_YOUR_TENANT");
+    }
+
+    private static int overviewSourceCount(String user, String query)
+            throws Exception
+    {
+        Answer overview = call(user, "GET", "/api/v1/overview" + query, null);
+        ok(overview);
+        return overview.json().at("/counts/dataSources").asInt(-1);
     }
 
     // ------------------------------------------------------------------ Trino backstop
