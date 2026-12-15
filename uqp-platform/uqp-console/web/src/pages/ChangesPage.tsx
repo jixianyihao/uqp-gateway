@@ -31,6 +31,7 @@ import {
   fmtMs,
   fmtNum,
   fmtOperator,
+  fmtQueryCancellation,
   fmtQuota,
   fmtSec,
   ISO_DIM_LABEL,
@@ -50,6 +51,7 @@ import {
   VIP_LABEL,
   WORKLOAD_LABEL,
 } from '../lib/format';
+import { SPARK_OVERRIDE_NOTE } from '../lib/help';
 import { crumbsFor } from '../lib/nav';
 import { enc, query } from '../lib/url';
 import {
@@ -303,13 +305,15 @@ const fieldName = (k: string, type?: string | null): string => {
 
 const wl = (w: unknown): string => (w === '*' ? '其余' : label(WORKLOAD_LABEL, w));
 
-/** 用量清零和强制释放并发的结果；旧的 I/O 错误也可能发生在网关收到请求之后。 */
+/** 用量清零、强制释放并发和终止查询的结果。 */
 function resultText(r: unknown): string {
   if (!isObj(r)) return r === null || r === undefined || r === '' ? '—' : String(r);
+  const body = isObj(r.body) ? r.body : r;
+  const cancellation = fmtQueryCancellation(body);
+  if (cancellation) return cancellation;
   if (r.state === 'UNCONFIRMED' || ((r.status === null || r.status === undefined) && r.error)) {
     return '结果未确认';
   }
-  const body = isObj(r.body) ? r.body : r;
   if (body.clearedMs !== null && body.clearedMs !== undefined) return `清零 ${fmtMs(body.clearedMs)}`;
   if (body.released === true) return '已释放';
   if (body.released === false) return '无并发记录（可能已释放）';
@@ -611,6 +615,10 @@ interface ApprovalItem {
   deliveredBy?: string | null;
 }
 
+function isSparkOverride(a: ApprovalItem): boolean {
+  return a.kind === 'TENANT_EXTRA_CONCURRENCY' && a.payload?.engine === 'spark';
+}
+
 function summarizeApprovalPayload(kind: string, payload: unknown): string {
   const p = isObj(payload) ? payload : {};
   switch (kind) {
@@ -813,7 +821,7 @@ const ReviewApprovalModal: React.FC<{
     approval.kind === 'RESOURCE_SCALE' ||
     (approval.kind === 'RESOURCE_ISOLATION' &&
       (!targetMode || String(targetMode).toUpperCase() === 'DEDICATED'));
-  const approveText = needsDelivery ? '批准（转待交付）' : '批准并生效';
+  const approveText = isSparkOverride(approval) ? '批准并登记' : needsDelivery ? '批准（转待交付）' : '批准并生效';
 
   const [note, setNote] = useState('');
   const [error, setError] = useState<string | null>(null);
@@ -826,6 +834,7 @@ const ReviewApprovalModal: React.FC<{
       danger={!isApprove}
       doneText={(r) => {
         if (!isApprove) return '已驳回';
+        if (isSparkOverride(approval)) return `已批准。${SPARK_OVERRIDE_NOTE}`;
         const execNote = isObj(r) && typeof r.executionNote === 'string' ? r.executionNote : '';
         return execNote || (needsDelivery ? '已批准，转为待交付' : '已批准并生效');
       }}
@@ -857,6 +866,7 @@ const ReviewApprovalModal: React.FC<{
         return r;
       }}
     >
+      {isApprove && isSparkOverride(approval) ? <p className="field-hint">{SPARK_OVERRIDE_NOTE}</p> : null}
       <Field
         name="note"
         label={isApprove ? '审批意见' : '驳回原因'}
@@ -946,6 +956,7 @@ export function ApprovalsTable(props: {
       render: (a) => (
         <>
           {summarizeApprovalPayload(a.kind, a.payload)}
+          {isSparkOverride(a) ? <Sub>{SPARK_OVERRIDE_NOTE}</Sub> : null}
           {a.reason ? <Sub>{`原因：${a.reason}`}</Sub> : null}
         </>
       ),
@@ -964,7 +975,9 @@ export function ApprovalsTable(props: {
       label: '状态',
       render: (a) => (
         <>
-          {renderApprovalStatus(a.status)}
+          {a.status === 'APPROVED' && isSparkOverride(a)
+            ? <Status kind="ok">已登记</Status>
+            : renderApprovalStatus(a.status)}
           {a.reviewNote ? (
             <Sub>{`${a.reviewer ? `${a.reviewer}：` : ''}${a.reviewNote}`}</Sub>
           ) : null}
@@ -1227,7 +1240,7 @@ export default function ChangesPage(): React.ReactElement {
                 <option value="">全部状态</option>
                 <option value="PENDING">待审批</option>
                 <option value="DELIVERY_PENDING">已批准·待交付</option>
-                <option value="APPROVED">已生效</option>
+                <option value="APPROVED">已批准（含已登记）</option>
                 <option value="REJECTED">已驳回</option>
                 <option value="CANCELED">已撤回</option>
               </select>

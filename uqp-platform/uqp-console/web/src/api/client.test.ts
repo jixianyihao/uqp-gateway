@@ -14,6 +14,27 @@ afterEach(() => {
   useAppStore.setState(useAppStore.getInitialState(), true);
 });
 
+describe('终止 Trino 查询', () => {
+  it.each([
+    ['NETWORK', new TypeError('offline')],
+    ['TIMEOUT', Object.assign(new Error('timeout'), { name: 'AbortError' })],
+  ] as const)('%s 时先核对查询和占位', async (code, error) => {
+    const fetcher = vi.fn().mockRejectedValue(error);
+    vi.stubGlobal('fetch', fetcher);
+    await expect(api.post('/api/v1/queries/cancel', { queryId: 'q1' })).rejects.toMatchObject({
+      code, message: expect.stringMatching(/终止结果未确认.*操作记录.*Trino 查询状态和并发占位/),
+    });
+    expect(fetcher).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([200, 502])('HTTP %s 缺少有效回执时不能确认终止结果', async (status) => {
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response('<html/>', { status })));
+    await expect(api.post('/api/v1/queries/cancel', { queryId: 'q1' })).rejects.toMatchObject({
+      code: 'CANCEL_UNCONFIRMED',
+    });
+  });
+});
+
 describe('Console 会话', () => {
   it('读取 Console 登录配置，使用同源会话和请求标识完成登录与退出', async () => {
     const config = { oidcEnabled: true, allowTokenLogin: true };

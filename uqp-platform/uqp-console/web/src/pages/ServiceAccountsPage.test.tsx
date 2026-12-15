@@ -4,7 +4,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { api } from '../api/client';
 import { Btn } from '../components/Primitives';
 import { confirmAction } from '../store/appStore';
-import { ManageAccountSheet } from './ServiceAccountsPage';
+import { ManageAccountSheet, updateServiceAccount } from './ServiceAccountsPage';
 
 vi.mock('../api/client', () => ({ api: { get: vi.fn(), post: vi.fn(), put: vi.fn() } }));
 vi.mock('../store/appStore', async (original) => ({
@@ -33,6 +33,18 @@ function renderSheet(workload: string, status = 'ACTIVE', account = 'svc_old') {
 }
 
 beforeEach(() => vi.clearAllMocks());
+
+it.each([
+  ['svc_job', 'dept_a'],
+  ['svc_uqp_console', 'public'],
+])('编辑 %s 时提交打开面板时的租户归属', async (account, tenant) => {
+  await updateServiceAccount({ account, tenant }, { ownerId: 'new-owner' });
+  expect(api.put).toHaveBeenCalledExactlyOnceWith('/api/v1/service-accounts', {
+    account,
+    tenant,
+    ownerId: 'new-owner',
+  });
+});
 
 describe('历史服务账号', () => {
   it.each(['ACTIVE', 'DISABLED', 'INACTIVE'])('%s 保留账号与已有 Token 查看入口，不展示编辑表单和签发入口', (status) => {

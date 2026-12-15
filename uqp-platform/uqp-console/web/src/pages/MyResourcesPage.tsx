@@ -37,6 +37,7 @@ import {
   fmtSec,
   joinList,
 } from '../lib/format';
+import { SPARK_CONNECT_LIMIT, SPARK_OVERRIDE_NOTE } from '../lib/help';
 import { CORE_ISO_DIMS, computeIsolationRows } from '../lib/isolation';
 import { crumbsFor } from '../lib/nav';
 import { query } from '../lib/url';
@@ -56,7 +57,7 @@ import ResourceGroupsPage, { EngineConcStack } from './ResourceGroupsPage';
 
 const KIND_OPTIONS: SelectOption[] = [
   { value: 'TENANT_QUOTA', label: '租户常驻配额 / 默认资源组上限调整' },
-  { value: 'TENANT_EXTRA_CONCURRENCY', label: '临时额外并发（突破租户配额）' },
+  { value: 'TENANT_EXTRA_CONCURRENCY', label: '临时额外并发（Spark 仅登记）' },
   { value: 'RESOURCE_ISOLATION', label: '资源隔离等级调整（共享 / 独占）' },
   { value: 'RESOURCE_SCALE', label: '引擎 / 资源池扩容申请' },
 ];
@@ -421,7 +422,7 @@ const ApprovalPanelForm: React.FC<{
               suffix="个"
             />
           </Field>
-          <Field name="sparkQuota" label="目标 Spark 配额" htmlFor={sparkQuotaId} error={errors.sparkQuota}>
+          <Field name="sparkQuota" label="目标 Spark 常驻配额" htmlFor={sparkQuotaId} hint={SPARK_CONNECT_LIMIT} error={errors.sparkQuota}>
             <NumberInput
               id={sparkQuotaId}
               value={sparkQuotaText}
@@ -465,9 +466,10 @@ const ApprovalPanelForm: React.FC<{
               onChange={(e) => setExtraEngine(e.target.value)}
             >
               <option value="trino">Trino</option>
-              <option value="spark">Spark</option>
+              <option value="spark">Spark（仅登记）</option>
             </select>
           </Field>
+          {extraEngine === 'spark' ? <p className="field-hint">{SPARK_OVERRIDE_NOTE}{SPARK_CONNECT_LIMIT}</p> : null}
           <Field
             name="extraConcurrency"
             label="申请额外并发数"
@@ -568,6 +570,7 @@ const ApprovalPanelForm: React.FC<{
               <option value="SPARK">Spark Engine</option>
             </select>
           </Field>
+          {scaleEngine === 'SPARK' ? <p className="field-hint">资源池扩容申请不会自动调整 Workspace 的 Spark Connect 并发上限。</p> : null}
           <Field
             name="targetName"
             label="目标引擎 / 资源池名称"

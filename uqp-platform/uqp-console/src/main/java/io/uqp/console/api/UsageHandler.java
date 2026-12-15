@@ -183,6 +183,10 @@ public final class UsageHandler
         }
         catch (IOException | RuntimeException e) {
             log.warn("No confirmed gateway response for {} (reset log {})", action, intent.resetLogId(), e);
+            if ("QUERY_CANCEL".equals(action)) {
+                throw new ApiException(502, "GATEWAY_ERROR", "终止结果未确认。请在“全部租户”下查看操作记录 #" + intent.resetLogId()
+                        + "，核对 Trino 查询状态和并发占位后再决定是否重新提交。");
+            }
             throw new ApiException(502, "GATEWAY_ERROR", what + "结果未确认。请查看清零记录 #" + intent.resetLogId()
                     + " 并核对当前用量或占位，再决定是否重新提交");
         }
@@ -225,8 +229,7 @@ public final class UsageHandler
         Object body = Json.parseOrText(result.body());
         outcome.put("status", result.status());
         outcome.put("body", body);
-        if ("USAGE_RESET".equals(action) && result.status() == 503 && body instanceof JsonNode json
-                && "RESET_UNCONFIRMED".equals(json.path("code").textValue())) {
+        if (unconfirmed(action, result.status(), body)) {
             outcome.putAll(UNCONFIRMED);
         }
         jdbi.useTransaction(h -> {
@@ -239,6 +242,20 @@ public final class UsageHandler
                 throw new IllegalStateException("An audit row is missing for reset log " + intent.resetLogId());
             }
         });
+    }
+
+    private static boolean unconfirmed(String action, int status, Object body)
+    {
+        String code = body instanceof JsonNode json ? json.path("code").asText("") : "";
+        if (!"QUERY_CANCEL".equals(action)) {
+            return "USAGE_RESET".equals(action) && status == 503 && "RESET_UNCONFIRMED".equals(code);
+        }
+        if (status >= 200 && status < 300) {
+            return !(body instanceof JsonNode json && json.path("backendCanceled").isBoolean() && json.path("backendCanceled").booleanValue());
+        }
+        return (status >= 500 && code.isBlank())
+                || ((status == 502 || status == 503) && "CANCEL_UNCONFIRMED".equals(code))
+                || (status == 503 && "SLOT_RELEASE_UNCONFIRMED".equals(code));
     }
 
     /** {@code rg[/account]} for a reset, the query id for a release. */

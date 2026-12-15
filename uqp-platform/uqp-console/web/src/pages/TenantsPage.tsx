@@ -663,7 +663,7 @@ const TenantFormBody: React.FC<{
       </div>
 
       <FormSection title="资源隔离策略" />
-      <p className="more-hint">Trino 查询通过查询网关提交。Spark 由 Workspace 单独提交，按租户分配资源池。</p>
+      <p className="more-hint">Trino 查询通过查询网关提交。Spark 资源池清单限定资源组可登记的池，不会切换 Workspace 的 Spark Connect 连接。</p>
       <div className="iso-grid">
         {CORE_ISO_DIMS.map((dim) => {
           const selectId = `iso-${dim.key}`;

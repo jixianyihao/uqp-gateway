@@ -279,7 +279,7 @@ export const LimitsView: React.FC<{ rg: any }> = ({ rg }) => {
                 ]}
               />,
             ],
-            ['单个 Spark 查询', `最长运行 ${isNil(rg.sparkMaxRunTimeSec) ? '按平台上限' : fmtSec(rg.sparkMaxRunTimeSec)}`],
+            ['Spark 登记时限', isNil(rg.sparkMaxRunTimeSec) ? '未单独登记' : fmtSec(rg.sparkMaxRunTimeSec)],
             ['Trino 路由组', rg.trinoGroup || <Status kind="error">未选，Trino 查询会被拒绝</Status>],
             ['Spark Engine', rg.sparkPool || '未指定计算池'],
           ]}
@@ -1009,7 +1009,7 @@ const ResourceGroupForm: React.FC<{
               </Field>
             </div>
             <p className="gcp-engine-desc">
-              Workspace 独立提交 Spark 任务，实际并发受租户配额和 Workspace 配置限制。这里登记资源组的计算池与配额。
+              资源组的 Spark 池、并发和时限仅作登记。Workspace 独立配置 Spark Connect 连接，实际并发受租户常驻配额和 Workspace 上限限制。
             </p>
             {!sparkPool ? (
               <div className="gcp-disabled-note">
@@ -1069,13 +1069,13 @@ const ResourceGroupForm: React.FC<{
                   onToggle={(e) => setSparkAdvOpen((e.currentTarget as HTMLDetailsElement).open)}
                 >
                   <summary>
-                    <span>单查询保护（可选覆盖）</span>
+                    <span>单查询时限登记（可选）</span>
                     {sparkAdvCount > 0 ? <span className="gcp-advanced-badge">已配置 1 项</span> : null}
                   </summary>
                   <div className="gcp-advanced-body">
                     <Field
                       name="sparkMaxRunTimeSec"
-                      label="Spark 最长运行"
+                      label="Spark 登记时限"
                       htmlFor={sparkRunId}
                       error={errors.sparkMaxRunTimeSec}
                     >
@@ -1087,7 +1087,7 @@ const ResourceGroupForm: React.FC<{
                           clearErr('sparkMaxRunTimeSec');
                         }}
                         units={['s', 'm', 'h']}
-                        placeholder="按平台上限"
+                        placeholder="未单独登记"
                       />
                     </Field>
                   </div>

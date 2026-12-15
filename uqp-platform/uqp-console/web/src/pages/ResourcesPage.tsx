@@ -264,7 +264,7 @@ function buildLedgerRows(d: PoolsData, selectTab: (id: string) => void, refreshA
           onOpen={() => openPoolDialog(p, refreshAll)}
           ariaLabel={`编辑 Spark Engine ${p.name}`}
           tags={[renderTypeBadge('spark')]}
-          sub={`并发上限 ${fmtConcLimit(p.maxConcurrency)}`}
+          sub={`登记并发上限 ${fmtConcLimit(p.maxConcurrency)}`}
         />
       ),
       colOwner: ded ? <Pill kind="ded">{`独占 · ${tenants[0].name}`}</Pill> : <Pill kind="muted">共享</Pill>,
@@ -553,7 +553,7 @@ const PoolMapCard: React.FC<{ data: PoolsData; refreshAll: () => void }> = ({ da
         key: `spark:${p.name}`,
         title: p.name,
         badge: renderTypeBadge('spark'),
-        subText: `并发上限配置 ${fmtConcLimit(p.maxConcurrency)}`,
+        subText: `登记并发上限 ${fmtConcLimit(p.maxConcurrency)}`,
         tenants,
         groups,
         foot: '由 Workspace 单独提交，作业调度由 Airflow 托管',

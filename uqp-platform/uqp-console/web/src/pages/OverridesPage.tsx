@@ -45,6 +45,7 @@ import {
   label,
   overrideAudience,
 } from '../lib/format';
+import { SPARK_CONNECT_LIMIT, SPARK_OVERRIDE_NOTE } from '../lib/help';
 import { crumbsFor } from '../lib/nav';
 import { enc, hashFor, query } from '../lib/url';
 import {
@@ -233,6 +234,13 @@ function includesRetiredLimits(o: any): boolean {
 function hasCurrentLimits(o: any): boolean {
   return isTenantConcurrency(o) || ALL_DISPLAY_FIELDS.some((f) => !isNil(o[f.key]));
 }
+
+function hasSparkRegistration(o: any): boolean {
+  return isTenantConcurrency(o)
+    ? o.engine === 'spark'
+    : !isNil(o.sparkMaxConcurrency) || !isNil(o.sparkMaxConcurrencyPerAccount);
+}
+
 function changesCell(o: any, groupsByName: Record<string, any>): React.ReactNode {
   if (isTenantConcurrency(o)) return `增加 ${fmtNum(o.extraConcurrency)} 个${o.account ? '专属' : '共享'}并发`;
   const g = isActive(o) ? groupsByName[o.resourceGroup] : null;
@@ -265,17 +273,19 @@ async function endEarly(o: any, reload: () => void): Promise<void> {
   const who = overrideTarget(o);
   const ok = await confirmAction({
     title: '提前结束这条临时提额？',
-    message: isTenantConcurrency(o)
-      ? `${who} 的额外并发将减少 ${fmtNum(o.extraConcurrency)} 个。已运行的查询继续执行。`
-      : includesRetiredLimits(o)
-        ? `${who} 的这条提额还包含历史配置，提前结束将同时恢复整条记录中的上限。`
-        : `${who} 的上限将恢复原值。若已超过原用量上限，新查询可能被拒绝。`,
+    message: hasSparkRegistration(o)
+      ? `将提前结束 ${who} 的整条提额记录。${isTenantConcurrency(o) ? '' : '若含 Trino 提额，对应上限也会恢复。'}${SPARK_OVERRIDE_NOTE}`
+      : isTenantConcurrency(o)
+        ? `${who} 的额外并发将减少 ${fmtNum(o.extraConcurrency)} 个。已运行的查询继续执行。`
+        : includesRetiredLimits(o)
+          ? `${who} 的这条提额还包含历史配置，提前结束将同时恢复整条记录中的上限。`
+          : `${who} 的上限将恢复原值。若已超过原用量上限，新查询可能被拒绝。`,
     confirmText: '提前结束',
   });
   if (!ok) return;
   try {
     await api.del(`/api/v1/quota-overrides/${enc(o.id)}`);
-    toast(effect('已结束'));
+    toast(hasSparkRegistration(o) ? '已结束提额记录，Workspace 的 Spark 并发上限未变' : effect('已结束'));
     reload();
   } catch (e) {
     reportError(e);
@@ -321,7 +331,15 @@ export function OverridesTable(props: {
             ),
         },
         { label: '适用对象', render: (o) => overrideAudience(o) },
-        { label: '调整', render: (o) => changesCell(o, byName) },
+        {
+          label: '调整',
+          render: (o) => (
+            <>
+              {changesCell(o, byName)}
+              {hasSparkRegistration(o) ? <Sub>{SPARK_OVERRIDE_NOTE}</Sub> : null}
+            </>
+          ),
+        },
         {
           label: '时间',
           render: (o) =>
@@ -469,6 +487,7 @@ const OverrideCreateForm: React.FC<{
   const hasZero = !isTenantScope && visibleFields.some((f) => readFieldValue(f) === 0);
 
   let warnText = '';
+  let sparkWarning = false;
   if (!isTenantScope && curGroup && tenantCeilings[curGroup.tenant]) {
     const ceil = tenantCeilings[curGroup.tenant];
     const trinoQuota = Number(ceil.trinoQuota || 0);
@@ -482,7 +501,8 @@ const OverrideCreateForm: React.FC<{
     if (trinoQuota > 0 && maxTrino > trinoQuota) {
       warnText = `所填 Trino 并发（${maxTrino}）超过租户当前 Trino 总配额上限（${trinoQuota}）。组内临时提额不能突破租户配额，请发起「租户级额外并发」审批。`;
     } else if (sparkQuota > 0 && maxSpark > sparkQuota) {
-      warnText = `所填 Spark 并发（${maxSpark}）超过租户当前 Spark 总配额上限（${sparkQuota}）。组内临时提额不能突破租户配额，请发起「租户级额外并发」审批。`;
+      sparkWarning = true;
+      warnText = `所填 Spark 并发（${maxSpark}）超过租户常驻配额（${sparkQuota}）。如需提高实际并发，请申请调整租户常驻配额，并核对 Workspace 上限。`;
     }
   }
 
@@ -491,7 +511,8 @@ const OverrideCreateForm: React.FC<{
       sheet={sheet}
       kind="panel"
       doneText={(r) => {
-        const until = (r as { until?: Date } | null)?.until;
+        const { until, spark } = (r as { until?: Date; spark?: boolean } | null) ?? {};
+        if (spark) return `已保存提额记录${until ? `，${fmtClock(until)} 到期` : ''}。${SPARK_OVERRIDE_NOTE}`;
         return until ? `${effect('已保存')}，${fmtClock(until)} 自动恢复` : effect('已保存');
       }}
       onValidate={() => {
@@ -591,7 +612,7 @@ const OverrideCreateForm: React.FC<{
         }
         await api.post('/api/v1/quota-overrides', body);
         opts.onSaved?.();
-        return { until: new Date(Date.now() + ttlSeconds * 1000) };
+        return { until: new Date(Date.now() + ttlSeconds * 1000), spark: hasSparkRegistration(body) };
       }}
     >
       <Field name="scope" label="提额范围">
@@ -656,7 +677,7 @@ const OverrideCreateForm: React.FC<{
             >
               <option value="">请选择</option>
               <option value="trino">Trino</option>
-              <option value="spark">Spark</option>
+              <option value="spark">Spark（仅登记）</option>
             </select>
           </Field>
         </>
@@ -664,7 +685,7 @@ const OverrideCreateForm: React.FC<{
 
       {(isTenantScope ? engine === 'spark' : sparkEnabled) ? (
         <p className="field-hint">
-          Spark 任务由 Workspace 独立提交。此处登记的临时提额不会直接改变 Workspace 的运行并发。
+          {SPARK_OVERRIDE_NOTE}{SPARK_CONNECT_LIMIT}
         </p>
       ) : null}
 
@@ -674,7 +695,9 @@ const OverrideCreateForm: React.FC<{
           label="账号"
           htmlFor={accountId}
           required={scope === 'account'}
-          hint={isTenantScope ? '选填。留空时全租户共享新增并发，填写后仅该账号能使用。' : undefined}
+          hint={!isTenantScope ? undefined : engine === 'spark'
+            ? '选填。留空时登记为全租户共享，填写后登记到该账号。'
+            : '选填。留空时全租户共享新增并发，填写后仅该账号能使用。'}
           error={errors.account}
         >
           <input
@@ -827,7 +850,7 @@ const OverrideCreateForm: React.FC<{
                 <strong>超过租户配额上限</strong>
                 <div style={{ marginTop: '2px' }}>{warnText}</div>
               </div>
-              {platformAdmin ? null : (
+              {platformAdmin || sparkWarning ? null : (
                 <Btn
                   kind="danger"
                   className="btn-sm"
@@ -1021,11 +1044,7 @@ export default function OverridesPage(): React.ReactElement {
   return (
     <PageLayout
       title="临时提额"
-      desc={
-        platformAdmin
-          ? '临时调整资源组上限，或为租户增加指定引擎的并发数，到期自动恢复。'
-          : '临时调整资源组并发与用量上限，到期自动恢复。'
-      }
+      desc={`Trino 提额到期自动恢复。${SPARK_OVERRIDE_NOTE}`}
       crumbs={crumbsFor('overrides')}
       actions={
         <>

@@ -88,6 +88,8 @@ function messageFor(path: string, status: number, code: string, data: Record<str
   return msg || CODE_MESSAGES[code] || CODE_MESSAGES[codeForStatus(status)];
 }
 
+const CANCEL_UNKNOWN = '终止结果未确认。请在“全部租户”下查看操作记录，核对 Trino 查询状态和并发占位后再决定是否重新提交。';
+
 export async function request<T = Record<string, unknown>>(
   method: 'GET' | 'POST' | 'PUT' | 'DELETE',
   path: string,
@@ -95,6 +97,7 @@ export async function request<T = Record<string, unknown>>(
   opts: { auth?: boolean; timeout?: number } = {},
 ): Promise<T> {
   const { auth = true, timeout = 30000 } = opts;
+  const cancelQuery = method === 'POST' && path === '/api/v1/queries/cancel';
   const account = useAppStore.getState().account;
   const headers: Record<string, string> = { Accept: 'application/json', 'X-Requested-With': 'UQP-Console' };
   const init: RequestInit = { method, headers, credentials: 'same-origin', cache: 'no-store' };
@@ -112,6 +115,7 @@ export async function request<T = Record<string, unknown>>(
     text = await res.text();
   } catch (e) {
     const code = e instanceof Error && e.name === 'AbortError' ? 'TIMEOUT' : 'NETWORK';
+    if (cancelQuery) throw new ApiError(0, code, CANCEL_UNKNOWN);
     if (method === 'POST' && (path === '/api/v1/usage/reset' || path === '/api/v1/slots/release')) {
       throw new ApiError(0, code, '操作结果未确认，请查看操作记录并核对当前用量或并发状态后再决定是否重新提交。');
     }
@@ -126,6 +130,9 @@ export async function request<T = Record<string, unknown>>(
     } catch {
       data = null;
     }
+  }
+  if (cancelQuery && ((res.ok && data?.backendCanceled !== true) || (res.status >= 500 && !data?.code))) {
+    throw new ApiError(res.status, 'CANCEL_UNCONFIRMED', CANCEL_UNKNOWN, null, data);
   }
   if (res.ok) return (data ?? {}) as T;
 

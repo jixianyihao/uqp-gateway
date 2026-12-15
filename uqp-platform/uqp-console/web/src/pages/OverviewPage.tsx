@@ -48,8 +48,8 @@ import { openResetDialog } from './UsagePage';
 const REFRESH_MS = 15000;
 
 const CPU_WINDOWS = [
-  { limit: 'cpu1dSec', used: 'cpu1dMs', when: '今天' },
-  { limit: 'cpu7dSec', used: 'cpu7dMs', when: '近 7 天' },
+  { limit: 'cpu1dSec', used: 'cpu1dMs', when: '今天', scope: '1d' },
+  { limit: 'cpu7dSec', used: 'cpu7dMs', when: '近 7 天', scope: '7d' },
 ] as const;
 
 interface OverviewGroupUsage {
@@ -214,7 +214,7 @@ function renderTenantWater(t: OverviewTenant, defRg?: OverviewGroup): React.Reac
   );
 }
 
-function buildAttentionItems(
+export function buildAttentionItems(
   groups: OverviewGroup[],
   tenants: OverviewTenant[],
   scopedFullTenants: FullTenant[],
@@ -249,14 +249,14 @@ function buildAttentionItems(
         action: { label: '查看用量', onClick: () => go('usage', { rg: g.name }) },
       });
     }
-    for (const { limit, used, when } of CPU_WINDOWS) {
+    for (const { limit, used, when, scope } of CPU_WINDOWS) {
       if (gaugeLevel(U[used], secToMs(E[limit])) === 'over') {
         items.push({
           level: 'error',
           text: `${g.name} ${when} Trino CPU 已到上限`,
           action: {
             label: '用量清零',
-            onClick: () => openResetDialog({ resourceGroup: g.name, tenant: g.tenant, onDone: reload }),
+            onClick: () => openResetDialog({ resourceGroup: g.name, tenant: g.tenant, scope, onDone: reload }),
           },
         });
       }

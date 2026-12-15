@@ -1,6 +1,9 @@
 // 概念说明：每个概念只在这里写一次，页面上用“?”按钮引用（components/Tip.tsx）。
 import { useAppStore } from '../store/appStore';
 
+export const SPARK_CONNECT_LIMIT = '交互式 Spark 并发上限取租户常驻配额和 Workspace 配置上限中的较小值。';
+export const SPARK_OVERRIDE_NOTE = 'Spark 临时提额仅作登记，不改变 Workspace 的实际并发上限。';
+
 const zone = (): string => {
   const off = useAppStore.getState().dayOffset;
   return off === '+08:00' ? '东八区' : `UTC${off}`;
@@ -18,7 +21,7 @@ export const HELP: Record<string, string | (() => string)> = {
 
   // 资源组、用量
   concurrency:
-    '查询网关只接收 Trino 查询，按资源组控制并发。Workspace 单独向 Spark Connect 提交交互式 SQL，并发取租户 Spark 配额和工作台上限中的较小值。',
+    `查询网关只接收 Trino 查询，按资源组控制并发。${SPARK_CONNECT_LIMIT}`,
   usageLimits: () => `今日和近 7 天的用量仅统计 Trino 累计 CPU 时长，按${zone()}自然日切分。Spark Connect 当前并发占位可在 Workspace 作业页查看。`,
   queryLimits: 'Trino 查询超出上限后终止。运行时长留空时沿用租户或平台上限，其余留空表示不限。',
   sparkPool: '这里显示 Spark Engine 的登记容量。Workspace 单独设置 Spark Connect 并发上限。Airflow 3.4.1 托管的 Spark 批处理通过企业执行器按需申请 Kubernetes 资源。',

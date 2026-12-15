@@ -674,6 +674,13 @@ function openIssueDialog(acc: ServiceAccount, onIssued: () => void): void {
 
 /* ---------------- 编辑面板（基本信息 / Token） ---------------- */
 
+type AccountChanges = Pick<ServiceAccount, 'ownerType' | 'ownerId' | 'deptId' | 'deptPath' | 'workload' | 'status'>;
+
+export function updateServiceAccount(acc: Pick<ServiceAccount, 'account' | 'tenant'>, changes: AccountChanges) {
+  // 带上打开面板时的归属，账号已迁移时由服务端拒绝旧表单。
+  return api.put('/api/v1/service-accounts', { ...changes, account: acc.account, tenant: acc.tenant });
+}
+
 function renderTokenState(stateVal: string): React.ReactNode {
   if (stateVal === 'ACTIVE') return <Status kind="ok">有效</Status>;
   if (stateVal === 'EXPIRED') return <Status kind="off">已过期</Status>;
@@ -748,7 +755,7 @@ export const ManageAccountSheet: React.FC<{
     if (!ok) return;
     setBasicBusy(true);
     try {
-      await api.put('/api/v1/service-accounts', { account: acc.account, tenant: acc.tenant, status: 'DISABLED' });
+      await updateServiceAccount(acc, { status: 'DISABLED' });
       sheet.close();
       toast(effect('已停用'));
       reload();
@@ -783,8 +790,7 @@ export const ManageAccountSheet: React.FC<{
 
     setBasicBusy(true);
     try {
-      const body: Record<string, unknown> = {
-        account: acc.account,
+      const body: AccountChanges = {
         ownerType,
         ownerId: ownerId.trim(),
         deptId: deptId.trim(),
@@ -794,7 +800,7 @@ export const ManageAccountSheet: React.FC<{
         body.workload = workload;
         body.status = statusVal;
       }
-      await api.put('/api/v1/service-accounts', body);
+      await updateServiceAccount(acc, body);
       sheet.markClean();
       sheet.close();
       toast(effect('已保存'));

@@ -95,7 +95,7 @@ export const GLOSSARY: readonly GlossaryItem[] = [
   { term: 'Trino 路由策略', code: 'uqp_trino_routing_policy', def: '控制 Trino 动态路由模式的平台策略：关闭（OFF）、影子对比（SHADOW）、灰度切流（CANARY）、全量启用（ACTIVE）', where: '路由与分组 → 路由策略', who: '平台管理员' },
   { term: 'Trino Engine 保护上限', code: 'uqp_trino_backstop', def: '写入单个 Trino Engine 自身兜底队列的总并发、排队与内存上限（底层通过 Trino 原生资源组实现）', where: '资源池管理 → Trino Engine', who: '平台管理员' },
   { term: '临时提额', code: 'uqp_quota_override（resource_group 非空）', def: '针对资源组（或组内单账号）临时提高并发或用量上限的有时效覆盖', where: '租户管理 / 我的资源', who: '平台管理员 / 租户管理员（仅自定义资源组）' },
-  { term: '临时额外并发', code: 'uqp_quota_override（tenant 级）', def: '经审批签发的租户级临时额外 Trino/Spark 并发名额（可全租户共享或指定单账号）', where: '审批与变更 / 我的资源', who: '租户管理员申请，平台管理员审批' },
+  { term: '临时额外并发', code: 'uqp_quota_override（tenant 级）', def: '租户可为全体成员或单账号申请额外 Trino 并发名额。Spark 临时提额仅作登记', where: '审批与变更 / 我的资源', who: '租户管理员申请，平台管理员审批' },
   { term: '租户配额调整', code: 'uqp_approval_request (kind=TENANT_QUOTA)', def: '申请调整租户 Trino/Spark 并发总配额、VIP 等级或默认资源组上限的审批单', where: '审批与变更 / 我的资源', who: '租户管理员申请，平台管理员审批' },
   { term: '查询安全红线', code: 'uqp_query_ceiling + uqp_tenant_query_ceiling', def: 'Trino 单次查询最长运行时间。租户可使用全局默认值或单独设置上限', where: '查询安全红线', who: '仅平台管理员' },
   { term: 'Trino 数据目录', code: 'Catalog', def: 'Trino 通过 Catalog 访问 Iceberg 湖表或外部数据库。业务表使用 catalog.schema.table 定位', where: '数据源管理', who: 'Trino 运维人员 / 平台管理员' },
@@ -192,8 +192,8 @@ export const RAISE_KINDS: readonly RaiseKindRow[] = [
   {
     kind: 'TENANT_EXTRA_CONCURRENCY',
     name: '临时额外并发',
-    autoApply: '自动生效',
-    afterApprove: '自动签发租户级临时额外并发记录（uqp_quota_override）→ 状态变为已生效（APPROVED）',
+    autoApply: 'Trino 自动生效，Spark 仅登记',
+    afterApprove: '审批后写入临时提额记录。Workspace 的 Spark Connect 并发仍取租户常驻配额和工作台配置上限中的较小值。',
   },
   {
     kind: 'RESOURCE_ISOLATION',
@@ -204,8 +204,8 @@ export const RAISE_KINDS: readonly RaiseKindRow[] = [
   {
     kind: 'RESOURCE_SCALE',
     name: '资源池扩容',
-    autoApply: '仅已登记 Spark Engine 自动改上限',
-    afterApprove: '已登记的 Spark Engine 在审批后自动更新登记上限。其他扩容进入待交付（DELIVERY_PENDING）。引擎提供方调整容量后，平台管理员核对登记并验证接入。Workspace 的 Spark Connect 并发上限需独立配置。',
+    autoApply: '可自动更新 Spark 登记上限',
+    afterApprove: '仅当申请指定并发上限且目标 Spark Engine 已登记时，审批后自动更新登记值。其他扩容进入待交付（DELIVERY_PENDING）。Workspace 的 Spark Connect 并发上限需独立配置。',
   },
 ];
 
@@ -221,15 +221,15 @@ export const RAISE_WAYS: readonly RaiseWayRow[] = [
   {
     way: '临时提额',
     initiator: '平台管理员 / 租户管理员',
-    approval: '不需要（直接生效；租户管理员仅可对自定义资源组操作，改默认组报 403 DEFAULT_RG_PROTECTED，且不突破租户与默认组上限）',
-    scope: '单个资源组（或组内单个账号）的并发 / 用量上限',
+    approval: '不需要。租户管理员仅可调整自定义资源组，且不能突破租户与默认组上限。',
+    scope: '资源组或组内账号的 Trino 并发与用量上限。Spark 临时提额仅作登记。',
     where: '租户管理 / 我的资源 → 临时提额',
   },
   {
     way: '临时额外并发',
     initiator: '租户管理员发起（平台管理员亦可直接签发）',
     approval: '需要平台管理员审批',
-    scope: '整个租户的 Trino 或 Spark 并发配额（可全租户共享或指定单账号，带有效时长）',
+    scope: 'Trino 提额可全租户共享或指定单账号。Spark 临时提额仅作登记。',
     where: '我的资源发起 → 审批与变更批准',
   },
   {

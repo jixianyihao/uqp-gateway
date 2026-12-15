@@ -30,6 +30,7 @@ import {
 } from '../components/Primitives';
 import { MoreMenu, Tip } from '../components/Tip';
 import { fmtNum, fmtSec } from '../lib/format';
+import { SPARK_CONNECT_LIMIT } from '../lib/help';
 import { crumbsFor } from '../lib/nav';
 import { enc, navHref } from '../lib/url';
 import {
@@ -84,7 +85,7 @@ const PoolsTable: React.FC<{ list: any[]; reload: () => void }> = ({ list, reloa
           render: (p) => <NameCell name={p.name} onOpen={() => open(p)} ariaLabel={`编辑 Spark Engine ${p.name}`} />,
         },
         {
-          label: '并发上限',
+          label: '登记并发上限',
           tip: 'sparkPool',
           num: true,
           render: (p) => <PoolLimitText value={p.maxConcurrency} />,
@@ -123,6 +124,7 @@ const PoolDialogForm: React.FC<{ sheet: SheetContext; pool: any | null; reload: 
     <FormSheet
       sheet={sheet}
       kind="modal"
+      doneText="已保存 Spark 资源池登记，Workspace 配置未变"
       onValidate={() => {
         const next: Record<string, string | null> = {};
         if (!pool) {
@@ -180,11 +182,11 @@ const PoolDialogForm: React.FC<{ sheet: SheetContext; pool: any | null; reload: 
       ) : null}
       <Field
         name="maxConcurrency"
-        label="并发上限"
+        label="登记并发上限"
         htmlFor={concId}
         tipKey="sparkPool"
         required
-        hint="0 = 不限"
+        hint={`0 表示登记为不限。保存后不会调整 Workspace 的并发上限。${SPARK_CONNECT_LIMIT}`}
         error={errors.maxConcurrency}
       >
         <NumberInput
@@ -218,7 +220,7 @@ async function removePool(p: any, reload: () => void): Promise<void> {
   if (!ok) return;
   try {
     await api.del(`/api/v1/spark-pools/${enc(p.name)}`);
-    toast(effect('已删除'));
+    toast('已删除 Spark 资源池登记');
     reload();
   } catch (e) {
     reportError(e, { IN_USE: '该 Spark Engine 仍被引用，请先解除关联后再删除。' });
@@ -705,7 +707,7 @@ export function SparkPoolsPanel(props: { onChanged?: () => void }): React.ReactE
           </>
         }
       >
-        <p className="tab-intro">Spark 任务由 Workspace 单独提交。此处管理资源池登记和并发上限，连通探测使用 Spark Connect 地址。</p>
+        <p className="tab-intro">资源池登记和地址探测不会切换 Workspace 的 Spark Connect 连接。{SPARK_CONNECT_LIMIT}</p>
         {err ? (
           <ErrorBlock err={err} retry={() => void reload(false)} what="Spark Engine" />
         ) : pools === null ? (

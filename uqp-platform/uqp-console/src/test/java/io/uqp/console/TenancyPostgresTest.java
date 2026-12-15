@@ -784,6 +784,10 @@ class TenancyPostgresTest
         refused(li("POST", "/api/v1/service-accounts/svc_bi_etl/move", bi("tenant", "ads")), 403, "PLATFORM_ADMIN_ONLY");
         ok(root("POST", "/api/v1/service-accounts/svc_bi_etl/move", bi("tenant", "ads")));
         assertEquals("ads", text("SELECT tenant FROM uqp_service_account WHERE account = 'svc_bi_etl'"));
+        Answer stale = root("PUT", "/api/v1/service-accounts", bi("account", "svc_bi_etl", "tenant", "bi", "status", "DISABLED"));
+        refused(stale, 400, "VALIDATION_FAILED");
+        assertEquals("tenant", stale.field());
+        assertEquals("ACTIVE", text("SELECT status FROM uqp_service_account WHERE account = 'svc_bi_etl'"));
         assertEquals(1, count("SELECT COUNT(*) FROM uqp_sa_token WHERE account = 'svc_bi_etl'"), "its tokens stay");
         refused(li("GET", "/api/v1/serving-grants", null), 403, "PLATFORM_ADMIN_ONLY");
         refused(root("POST", "/api/v1/service-accounts/svc_uqp_console/move", bi("tenant", "bi")), 403, "PROTECTED");
@@ -898,17 +902,27 @@ class TenancyPostgresTest
     }
 
     @Test
-    void onlyAnUnconfirmedGatewayResetKeepsBothAuditResultsUnconfirmed()
+    void gatewayResetAndCancellationPreserveUnconfirmedOutcomesInBothAuditLogs()
             throws Exception
     {
         String unknown = "{ \"code\": \"RESET_UNCONFIRMED\", \"message\": \"check usage before resubmitting\" }";
+        String cancelUnknown = "{\"code\":\"CANCEL_UNCONFIRMED\",\"backendCanceled\":false,\"slotReleased\":false}";
+        String releaseUnknown = "{\"code\":\"SLOT_RELEASE_UNCONFIRMED\",\"backendCanceled\":true,\"slotReleased\":false}";
         record Scenario(String marker, String path, int status, String body, boolean unconfirmed) {}
         for (Scenario scenario : List.of(
                 new Scenario("reset-audit-unknown", "usage/reset", 503, unknown, true),
                 new Scenario("reset-audit-success", "usage/reset", 200, "{ \"clearedMs\": 9007199254740993 }", false),
                 new Scenario("reset-audit-rejected", "usage/reset", 503, "{ \"code\": \"RESET_INVALID_DATA\" }", false),
                 new Scenario("reset-audit-other-status", "usage/reset", 400, unknown, false),
-                new Scenario("release-audit-other-action", "slots/release", 503, unknown, false))) {
+                new Scenario("release-audit-other-action", "slots/release", 503, unknown, false),
+                new Scenario("cancel-audit-unknown", "queries/cancel", 502, cancelUnknown, true),
+                new Scenario("cancel-audit-unavailable", "queries/cancel", 503, cancelUnknown, true),
+                new Scenario("cancel-audit-partial", "queries/cancel", 503, releaseUnknown, true),
+                new Scenario("cancel-audit-incomplete", "queries/cancel", 200, "{}", true),
+                new Scenario("cancel-audit-no-code", "queries/cancel", 502, "{}", true),
+                new Scenario("cancel-audit-ended", "queries/cancel", 409, "{\"code\":\"QUERY_ALREADY_FINISHED\"}", false),
+                new Scenario("cancel-audit-done", "queries/cancel", 200, "{\"backendCanceled\":true,\"slotReleased\":false}", false),
+                new Scenario("cancel-audit-other-action", "usage/reset", 503, cancelUnknown, false))) {
             String gatewayPath = "/uqp/v1/" + scenario.path();
             List<String> received = new CopyOnWriteArrayList<>();
             fakes.createContext(gatewayPath, ex -> {

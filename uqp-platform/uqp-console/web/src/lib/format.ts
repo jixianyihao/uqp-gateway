@@ -132,6 +132,20 @@ export const OWNER_TYPE_LABEL: Record<string, string> = {
   PLATFORM: '平台',
 };
 
+/** 终止查询和释放并发占位各有独立的确认结果。 */
+export function fmtQueryCancellation(body: Record<string, unknown>): string | null {
+  if (body.code === 'SLOT_RELEASE_UNCONFIRMED' && body.backendCanceled === true) {
+    return 'Trino 查询已取消，并发占位释放结果未确认';
+  }
+  if (body.code === 'CANCEL_UNCONFIRMED') {
+    return body.backendError ? `终止结果未确认（${String(body.backendError)}）` : '终止结果未确认';
+  }
+  if (body.code === 'QUERY_ALREADY_FINISHED') return '查询已结束，未确认由取消操作终止';
+  if (typeof body.backendCanceled !== 'boolean') return null;
+  if (typeof body.message === 'string' && body.message) return body.message;
+  return body.backendCanceled ? 'Trino 查询已取消' : '终止结果未确认';
+}
+
 /** 取枚举值的中文名；不认识的值原样显示。 */
 export function label(map: Record<string, string>, v: unknown): string {
   if (v === null || v === undefined || v === '') return '—';

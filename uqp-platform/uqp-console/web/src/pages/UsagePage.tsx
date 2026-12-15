@@ -30,6 +30,7 @@ import {
   fmtMs,
   fmtNum,
   fmtOperator,
+  fmtQueryCancellation,
   fmtTimeOfDay,
   METER_LABEL,
 } from '../lib/format';
@@ -66,6 +67,28 @@ interface ResourceGroupItem {
   accountCpu1dSec?: number | null;
   accountCpu7dSec?: number | null;
   [key: string]: unknown;
+}
+
+export function resolveUsageSelection(groups: readonly ResourceGroupItem[], params: URLSearchParams) {
+  const wanted = params.get('rg');
+  const match = groups.find((g) => g.name === wanted);
+  // 后退可能恢复另一租户的资源组。首次请求就要隔离账号，不能等地址栏更新。
+  const stale = Boolean(wanted && !match);
+  return {
+    group: match ?? groups.find((g) => g.isDefault) ?? groups[0] ?? null,
+    account: stale ? '' : (params.get('account') || '').trim(),
+    stale,
+  };
+}
+
+export function accountAfterGroupChange(
+  groups: readonly ResourceGroupItem[],
+  from: string,
+  to: string,
+  account: string,
+): string {
+  const owner = groups.find((g) => g.name === from)?.tenant;
+  return owner && owner === groups.find((g) => g.name === to)?.tenant ? account : '';
 }
 
 interface OverrideItem {
@@ -152,7 +175,7 @@ export interface ResetDialogOptions {
   tenant?: string;
   account?: string;
   scope?: string;
-  groups?: string[];
+  groups?: ResourceGroupItem[];
   accounts?: string[];
   onDone?: () => void;
 }
@@ -168,8 +191,8 @@ const ResetUsageModal: React.FC<{
   const reasonId = useId();
   const listId = useId();
 
-  const [groups, setGroups] = useState<string[] | null>(opts.groups ? [...opts.groups] : null);
-  const [resourceGroup, setResourceGroup] = useState<string>(initialRg || opts.groups?.[0] || '');
+  const [groups, setGroups] = useState<ResourceGroupItem[] | null>(opts.groups ?? null);
+  const [resourceGroup, setResourceGroup] = useState<string>(initialRg || opts.groups?.[0]?.name || '');
   const [target, setTarget] = useState<'group' | 'account'>(opts.account ? 'account' : 'group');
   const [account, setAccount] = useState<string>(opts.account || '');
   const meter = 'cpu';
@@ -186,21 +209,18 @@ const ResetUsageModal: React.FC<{
       try {
         const tq = opts.tenant ? { tenant: opts.tenant } : tenantQuery();
         const d = (await api.get(`/api/v1/resource-groups${query(tq)}`)) as {
-          resourceGroups?: Array<{ name: string }>;
+          resourceGroups?: ResourceGroupItem[];
         };
         if (!alive) return;
-        const names = (d.resourceGroups || []).map((g) => g.name);
-        setGroups(names);
-        setResourceGroup((cur) => cur || names[0] || '');
+        setGroups(d.resourceGroups || []);
+        setResourceGroup((cur) => cur || d.resourceGroups?.[0]?.name || '');
       } catch (e) {
         if (!alive) return;
         if (e instanceof ApiError && e.handled) {
           sheet.close();
           return;
         }
-        const fallback = initialRg ? [initialRg] : [];
-        setGroups(fallback);
-        setResourceGroup((cur) => cur || fallback[0] || '');
+        setGroups(initialRg ? [{ name: initialRg, tenant: opts.tenant || '' }] : []);
       }
     })();
     return () => {
@@ -216,8 +236,8 @@ const ResetUsageModal: React.FC<{
     );
   }
 
-  const selectOptions =
-    resourceGroup && !groups.includes(resourceGroup) ? [...groups, resourceGroup] : groups;
+  const selectOptions = groups.map((g) => g.name);
+  if (resourceGroup && !selectOptions.includes(resourceGroup)) selectOptions.push(resourceGroup);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -290,6 +310,8 @@ const ResetUsageModal: React.FC<{
               disabled={selectOptions.length === 0}
               value={resourceGroup}
               onChange={(e) => {
+                // 换租户时保留「指定账号」范围，必须重新填写账号才能提交。
+                setAccount(accountAfterGroupChange(groups, resourceGroup, e.target.value, account));
                 setResourceGroup(e.target.value);
                 if (errors.resourceGroup) setErrors((p) => ({ ...p, resourceGroup: null }));
               }}
@@ -773,17 +795,17 @@ function describeAction(e: ResetLogEntry): React.ReactNode {
   return `清零 ${rg} ${who}${when}的 ${meter} 用量`;
 }
 
-/** 旧的 I/O 错误和新记录的 UNCONFIRMED 均没有可核实的网关响应。 */
 function describeResult(e: ResetLogEntry): React.ReactNode {
   let r = asObject(e.result);
   if (!r) return isNil(e.result) || e.result === '' ? '—' : String(e.result);
+  const inner = asObject(r.body);
+  const cancellation = fmtQueryCancellation(inner ?? r);
+  if (cancellation) return cancellation;
   if (r.state === 'UNCONFIRMED' || (isNil(r.status) && r.error)) {
     return <Status kind="warn">结果未确认</Status>;
   }
-  const inner = asObject(r.body);
   if (inner) r = { ...inner, status: r.status };
   if (!isNil(r.clearedMs)) return `清零 ${fmtMs(r.clearedMs)}`;
-  if (r.message && r.backendCanceled !== undefined) return String(r.message);
   if (r.released === true) return '已释放';
   if (r.released === false) return '无并发记录（可能已自动释放）';
   const code = Number(r.status || 0);
@@ -881,8 +903,7 @@ export default function UsagePage(): React.ReactElement {
   const [logEntries, setLogEntries] = useState<ResetLogEntry[] | null>(null);
   const [logErr, setLogErr] = useState<unknown>(null);
 
-  const wantedRg = params.get('rg');
-  const accountParam = (params.get('account') || '').trim();
+  const { group, account: accountParam, stale } = resolveUsageSelection(groups, params);
   const [acctDraft, setAcctDraft] = useState<string>(accountParam);
 
   useEffect(() => {
@@ -893,12 +914,16 @@ export default function UsagePage(): React.ReactElement {
   }, []);
 
   useEffect(() => {
-    setAcctDraft((params.get('account') || '').trim());
+    setAcctDraft(accountParam);
     setActiveTab(params.get('tab') === 'log' ? 'log' : 'usage');
     if (params.get('focus') !== 'account') {
       focusedRef.current = false;
     }
-  }, [params]);
+  }, [params, accountParam]);
+
+  useEffect(() => {
+    if (!initLoading && !initErr && stale) replaceParams({ rg: null, account: null, focus: null });
+  }, [initLoading, initErr, stale]);
 
   const loadMeta = useCallback(async () => {
     const seq = ++metaSeqRef.current;
@@ -931,11 +956,6 @@ export default function UsagePage(): React.ReactElement {
     void loadMeta();
   }, [loadMeta]);
 
-  const group = useMemo(() => {
-    if (!groups.length) return null;
-    return groups.find((g) => g.name === wantedRg) || groups.find((g) => g.isDefault) || groups[0];
-  }, [groups, wantedRg]);
-
   const rgName = group?.name || '';
 
   useEffect(() => {
@@ -948,11 +968,11 @@ export default function UsagePage(): React.ReactElement {
   }, [rgName, accountParam]);
 
   useEffect(() => {
-    if (!initLoading && group && params.get('focus') === 'account' && !focusedRef.current) {
+    if (!initLoading && !stale && group && params.get('focus') === 'account' && !focusedRef.current) {
       focusedRef.current = true;
       acctInputRef.current?.focus();
     }
-  }, [initLoading, group, params]);
+  }, [initLoading, stale, group, params]);
 
   const loadView = useCallback(async () => {
     if (!group) return;
@@ -1088,7 +1108,7 @@ export default function UsagePage(): React.ReactElement {
                 openResetDialog({
                   rg: rgName,
                   account: accountParam,
-                  groups: groups.map((g) => g.name),
+                  groups,
                   accounts,
                   onDone: refreshAll,
                 })
@@ -1359,7 +1379,10 @@ export default function UsagePage(): React.ReactElement {
                         className="input"
                         aria-label="资源组"
                         value={rgName}
-                        onChange={(e) => go('usage', { rg: e.target.value, account: acctDraft.trim() })}
+                        onChange={(e) => {
+                          const rg = e.target.value;
+                          go('usage', { rg, account: accountAfterGroupChange(groups, rgName, rg, acctDraft.trim()) });
+                        }}
                       >
                         {groups.map((g) => (
                           <option key={g.name} value={g.name}>
