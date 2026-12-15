@@ -167,14 +167,14 @@ Workspace 按本次请求解析出的租户判断管理资格。[身份快照](.
 遵循企业统一身份认证原则，工作台**不维护任何独立本地密码体系**，通过 [V5 迁移](../uqp-platform/uqp-workspace/src/main/resources/db/migration/V5__principals_and_approvals.sql) 仅新增两张极简核心表（[PrincipalStore](../uqp-platform/uqp-workspace/src/main/java/io/uqp/workspace/domain/governance/PrincipalStore.java)、[ApprovalStore](../uqp-platform/uqp-workspace/src/main/java/io/uqp/workspace/domain/governance/ApprovalStore.java)、[ApprovalService](../uqp-platform/uqp-workspace/src/main/java/io/uqp/workspace/domain/governance/ApprovalService.java)）：
 
 1. **`ws_principal`（统一 OAuth2.0 账号主体台账）**：个人用户（`USER`）随企业 OAuth2.0 / OIDC 登录（解析 `id_token` + `/userinfo` + HR `deptPath`）自动同步 `iss`/`sub`/`email`；服务主体（`SERVICE_PRINCIPAL`）通过内部只读接口 `GET /internal/v1/workspace/service-accounts` 自动同步自 Console 权威表 `uqp_service_account`，支持管理员登记企业 OAuth2 `client_id`、离职一键交接责任人（`owner_principal_id`）及状态管控；`ws_audit_log` 同步落账 `principal_id`/`oauth_sub`/`approval_id`。
-2. **`ws_approval`（四类数据操作统一审批门禁）**：防篡改规范化载荷 `payload_sha256`、职责分离（`enforceSoD` 禁自申自批）、有效期限（默认 24h）、原子一次性执行核销（`APPROVED → EXECUTING → EXECUTED`）及可选企业 OA Webhook HMAC-SHA256 双向回调（`POST /ws/api/v1/approvals/oa-callback`）：
+2. **`ws_approval`（四类数据操作统一审批门禁）**　使用规范化载荷摘要 `payload_sha256` 校验内容，支持职责分离（`enforceSoD` 禁自申自批）、有效期限（默认 24h）和原子一次性执行核销（`APPROVED → EXECUTING → EXECUTED`）。可选接入[企业审批系统](contracts/README.md#enterprise-approvals)，使用 HMAC-SHA256 对通知和回调双向验签（`POST /ws/api/v1/approvals/oa-callback`）。
 
 | 审批类型（`kind`） | 触发条件与免批范围 | 批准与执行闭环 |
 | --- | --- | --- |
 | `TABLE_DDL` | 生产库 DDL / Iceberg 演进与回滚直接运行返 `403 DDL_APPROVAL_REQUIRED`；沙箱前缀（`sandbox`/`tmp`/`temp`/`dev`）直通 | 审批通过后在 `#/approvals` 一键凭票经 Trino/Spark 执行并写回审计 |
 | `DATA_INGESTION` | 小文件入湖（CSV/TSV/JSONL ≤ 5,000 行，`CREATE`/`APPEND`/`OVERWRITE`）与批处理管道上线 | 小文件获批后执行真实 `CREATE`/`INSERT` 并记录写入行数；管道须绑定有效 `SERVICE_PRINCIPAL` 并核验载荷摘要后方可触发 |
 | `DATA_EXPORT` | `GET /ws/api/v1/statements/{id}/download` 超过免批行数阈值（默认 1,000 行）返 `403 EXPORT_APPROVAL_REQUIRED` | 获批后凭一次性 `?approvalId=...` 核销下载并记录审计 |
-| `ETL_RELEASE` | 原有模式按治理配置对生产写表审批。启用 Git 发布后，作业运行入口只接受已发布版本 | 提审需要作业编辑权、运行权、表权限及同租户有效服务主体。Git 单由指定审核人完成合并，Workspace 与 OA 均无法代批 |
+| `ETL_RELEASE` | 原有模式按治理配置对生产写表审批。启用 Git 发布后，作业运行入口只接受已发布版本 | 提审需要作业编辑权、运行权、表权限及同租户有效服务主体。Git 单由指定审核人完成合并，Workspace 与企业审批系统均无法代批 |
 
 ### 3.4 当前 GA 能力边界（G01–G05）
 
