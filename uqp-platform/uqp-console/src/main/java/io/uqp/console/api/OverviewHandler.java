@@ -37,9 +37,8 @@ import java.util.stream.Collectors;
 import static io.uqp.console.http.Router.Access.ADMIN;
 
 /**
- * 概览: each tenant's running queries on Trino and on Spark next to its quotas; every resource group with its limits,
- * the limits in force after whole-group temporary raises, and current usage from the gateway (one call per tenant and
- * per group, all at once); Spark pool load (platform admins); a few counts. A tenant admin sees his tenants only.
+ * 概览: Trino gateway usage by tenant and resource group, effective limits, and registered Spark capacity.
+ * Workspace submits Spark jobs separately. Gateway counters cannot measure those jobs.
  */
 public final class OverviewHandler
 {
@@ -148,17 +147,10 @@ public final class OverviewHandler
             for (ResourceGroup g : groups) {
                 groupUsage.put(g.name(), calls.submit(() -> boundedGatewayGet("/uqp/v1/usage?rg=" + GatewayClient.encode(g.name()))));
             }
-            Map<String, Future<GatewayClient.Result>> poolUsage = new LinkedHashMap<>();
-            for (Map<String, Object> pool : data.sparkPools()) {
-                String name = pool.get("name").toString();
-                poolUsage.put(name, calls.submit(() -> boundedGatewayGet("/uqp/v1/usage?sparkPool=" + GatewayClient.encode(name))));
-            }
-
             for (Tenant t : data.tenants()) {
                 Answer answer = await(tenantUsage.get(t.id()));
-                JsonNode json = answer.json();
-                boolean known = json != null && json.has("trinoConcurrency") && json.has("sparkConcurrency");
-                if (answer.error() != null || !known) {
+                Long running = counter(answer.json(), "trinoConcurrency");
+                if (running == null) {
                     hadUsageError = true;
                 }
                 Map<String, Object> row = new LinkedHashMap<>();
@@ -168,15 +160,20 @@ public final class OverviewHandler
                 row.put("isolation", t.isolation());
                 row.put("trinoQuota", t.trinoQuota());
                 row.put("sparkQuota", t.sparkQuota());
-                row.put("trinoConcurrency", known ? json.get("trinoConcurrency").asLong() : null);
-                row.put("sparkConcurrency", known ? json.get("sparkConcurrency").asLong() : null);
-                row.put("usageError", known ? null : answer.error() != null ? answer.error() : "网关还没有按租户计数，暂时看不到在跑数");
+                row.put("trinoConcurrency", running);
+                row.put("sparkConcurrency", null);
+                row.put("usageError", running != null ? null : answer.error() != null ? answer.error() : "网关未返回有效的租户 Trino 并发数");
                 tenantRows.add(row);
             }
             for (ResourceGroup g : groups) {
                 ResourceGroupMatcher.Applied applied = ResourceGroupMatcher.applyOverrides(g, data.overrides(), null, now);
                 Answer answer = await(groupUsage.get(g.name()));
-                if (answer.error() != null) {
+                Map<String, Object> usage = answer.json() == null ? null : usage(answer.json());
+                String usageError = answer.error();
+                if (usage != null && (usage.get("trinoConcurrency") == null || usage.get("cpu1dMs") == null || usage.get("cpu7dMs") == null)) {
+                    usageError = "网关返回的资源组 Trino 用量不完整";
+                }
+                if (usageError != null) {
                     hadUsageError = true;
                 }
                 Map<String, Object> row = new LinkedHashMap<>();
@@ -187,24 +184,18 @@ public final class OverviewHandler
                 row.put("limits", Governance.limitsJson(g));
                 row.put("effectiveLimits", Governance.limitsJson(applied.effective()));
                 row.put("activeOverrideIds", applied.overrideIds());
-                row.put("usage", answer.json() == null ? null : usage(answer.json()));
-                row.put("usageError", answer.error());
+                row.put("usage", usage);
+                row.put("usageError", usageError);
                 groupRows.add(row);
             }
-            for (Map<String, Object> pool : data.sparkPools()) {
-                String name = pool.get("name").toString();
-                Answer answer = await(poolUsage.get(name));
-                if (answer.error() != null) {
-                    hadUsageError = true;
-                }
-                int max = Rows.intOr(pool.get("max_concurrency"), 0);
-                Map<String, Object> row = new LinkedHashMap<>();
-                row.put("name", name);
-                row.put("maxConcurrency", max > 0 ? max : null);
-                row.put("concurrency", answer.json() == null || !answer.json().has("sparkPoolConcurrency")
-                        ? null : answer.json().get("sparkPoolConcurrency").asLong());
-                poolRows.add(row);
-            }
+        }
+        for (Map<String, Object> pool : data.sparkPools()) {
+            int max = Rows.intOr(pool.get("max_concurrency"), 0);
+            Map<String, Object> row = new LinkedHashMap<>();
+            row.put("name", pool.get("name"));
+            row.put("maxConcurrency", max > 0 ? max : null);
+            row.put("concurrency", null);
+            poolRows.add(row);
         }
 
         Map<String, Object> out = new LinkedHashMap<>();
@@ -283,17 +274,24 @@ public final class OverviewHandler
         return counts;
     }
 
+    private static Long counter(JsonNode json, String field)
+    {
+        JsonNode value = json == null ? null : json.get(field);
+        return value != null && value.isIntegralNumber() && value.canConvertToLong() && value.longValue() >= 0 ? value.longValue() : null;
+    }
+
     private static Map<String, Object> usage(JsonNode json)
     {
         Map<String, Object> m = new LinkedHashMap<>();
-        m.put("concurrency", json.path("groupConcurrency").asLong(0));
-        m.put("trinoConcurrency", json.path("trinoGroupConcurrency").asLong(0));
-        m.put("sparkConcurrency", json.path("sparkGroupConcurrency").asLong(0));
-        m.put("dbConcurrency", json.path("dbGroupConcurrency").asLong(0));
-        m.put("cpu1dMs", json.path("cpu1dMs").asLong(0));
-        m.put("cpu7dMs", json.path("cpu7dMs").asLong(0));
-        m.put("spark1dMs", json.path("spark1dMs").asLong(0));
-        m.put("spark7dMs", json.path("spark7dMs").asLong(0));
+        m.put("trinoConcurrency", counter(json, "trinoGroupConcurrency"));
+        m.put("cpu1dMs", counter(json, "cpu1dMs"));
+        m.put("cpu7dMs", counter(json, "cpu7dMs"));
+        // Keep the response shape for older clients. The old total included unrelated proxy traffic.
+        m.put("concurrency", null);
+        m.put("sparkConcurrency", null);
+        m.put("dbConcurrency", null);
+        m.put("spark1dMs", null);
+        m.put("spark7dMs", null);
         return m;
     }
 

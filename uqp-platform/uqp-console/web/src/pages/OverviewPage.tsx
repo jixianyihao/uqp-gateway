@@ -38,7 +38,7 @@ import {
   TARGET_LABEL,
   VIP_LABEL,
 } from '../lib/format';
-import { summarizeIsolationPills, type AdapterLike, type DedicatedGatewayInfo } from '../lib/isolation';
+import { summarizeIsolationPills, type DedicatedGatewayInfo } from '../lib/isolation';
 import { crumbsFor } from '../lib/nav';
 import { hashFor, query } from '../lib/url';
 import { go, showTenantColumn, tenantName, tenantQuery, useAppStore } from '../store/appStore';
@@ -47,28 +47,21 @@ import { openResetDialog } from './UsagePage';
 
 const REFRESH_MS = 15000;
 
-const METERS = [
-  { key: 'cpu', label: 'Trino CPU', d1: 'cpu1dSec', d7: 'cpu7dSec', u1: 'cpu1dMs', u7: 'cpu7dMs' },
-  { key: 'spark', label: 'Spark', d1: 'spark1dSec', d7: 'spark7dSec', u1: 'spark1dMs', u7: 'spark7dMs' },
+const CPU_WINDOWS = [
+  { limit: 'cpu1dSec', used: 'cpu1dMs', when: '今天' },
+  { limit: 'cpu7dSec', used: 'cpu7dMs', when: '近 7 天' },
 ] as const;
 
 interface OverviewGroupUsage {
-  concurrency?: number | null;
   trinoConcurrency?: number | null;
-  sparkConcurrency?: number | null;
-  dbConcurrency?: number | null;
   cpu1dMs?: number | null;
   cpu7dMs?: number | null;
-  spark1dMs?: number | null;
-  spark7dMs?: number | null;
-  [key: string]: number | null | undefined;
 }
 
 interface OverviewGroup {
   name: string;
   tenant: string;
   isDefault?: boolean;
-  sparkPool?: string | null;
   limits?: Record<string, number | null | undefined>;
   effectiveLimits?: Record<string, number | null | undefined>;
   usage?: OverviewGroupUsage | null;
@@ -82,14 +75,12 @@ interface OverviewTenant {
   isolation?: Record<string, string>;
   trinoConcurrency?: number | null;
   trinoQuota?: number | null;
-  sparkConcurrency?: number | null;
   sparkQuota?: number | null;
   usageError?: string | null;
 }
 
 interface OverviewPool {
   name: string;
-  concurrency?: number | null;
   maxConcurrency?: number | null;
 }
 
@@ -132,8 +123,7 @@ interface FullTenant {
   isolation?: Record<string, string>;
   trinoGroups?: string[];
   sparkPools?: string[];
-  dedicatedAdapters?: AdapterLike[];
-  dedicatedGateways?: Partial<Record<'analytic' | 'serving', DedicatedGatewayInfo>>;
+  dedicatedGateways?: { analytic?: DedicatedGatewayInfo };
 }
 
 interface ChangeEntry {
@@ -149,6 +139,7 @@ interface LoadedData {
   ov: OverviewRes;
   overrides: OverrideRecord[];
   fullTenants: FullTenant[];
+  hasGlobalTenantList: boolean;
   recentChanges: ChangeEntry[];
 }
 
@@ -162,9 +153,13 @@ function renderIsoPills(
   full?: FullTenant,
   allTenants?: FullTenant[],
 ): React.ReactNode {
-  const tenantObj = full
-    ? { ...full, isolation: full.isolation || t.isolation }
-    : { id: t.id, isolation: t.isolation };
+  const tenantObj = {
+    id: t.id,
+    isolation: full?.isolation ?? t.isolation,
+    trinoGroups: full?.trinoGroups,
+    sparkPools: full?.sparkPools,
+    dedicatedGateways: full?.dedicatedGateways,
+  };
   const summary = summarizeIsolationPills(tenantObj, {
     allTenants: allTenants && allTenants.length ? allTenants : undefined,
   });
@@ -188,23 +183,17 @@ function renderTenantWater(t: OverviewTenant, defRg?: OverviewGroup): React.Reac
   const trLvl: 'primary' | 'warn' | 'err' =
     trRun !== null && trLim > 0 && trRun >= trLim ? 'err' : trPct >= 80 ? 'warn' : 'primary';
 
-  const spRun = isNil(t.sparkConcurrency) ? null : Number(t.sparkConcurrency);
-  const spLim = Number(t.sparkQuota || 0);
-  const spPct = spRun !== null && spLim > 0 ? Math.round((spRun / spLim) * 100) : 0;
-  const spLvl: 'ok' | 'warn' | 'err' =
-    spRun !== null && spLim > 0 && spRun >= spLim ? 'err' : spPct >= 80 ? 'warn' : 'ok';
-
   let cpuBar: React.ReactNode = null;
-  if (defRg && defRg.usage) {
+  if (defRg?.usage && !isNil(defRg.usage.cpu1dMs)) {
     const E = defRg.effectiveLimits || defRg.limits || {};
-    const usedMs = Number(defRg.usage.cpu1dMs || 0);
+    const usedMs = Number(defRg.usage.cpu1dMs);
     const limMs = secToMs(E.cpu1dSec);
     const pct = limMs && limMs > 0 ? Math.round((usedMs / limMs) * 100) : 0;
-    const lvl: 'ok' | 'warn' | 'err' = limMs && usedMs >= limMs ? 'err' : pct >= 80 ? 'warn' : 'ok';
+    const lvl: 'ok' | 'warn' | 'err' = limMs !== null && usedMs >= limMs ? 'err' : pct >= 80 ? 'warn' : 'ok';
     cpuBar = (
       <MiniBar
-        label="今日 Trino CPU"
-        valueText={`${fmtMs(usedMs)} / ${limMs ? fmtMs(limMs) : '不限'}`}
+        label="默认组今日 Trino CPU"
+        valueText={`${fmtMs(usedMs)} / ${limMs !== null ? fmtMs(limMs) : '不限'}`}
         pct={pct}
         level={lvl}
       />
@@ -219,12 +208,7 @@ function renderTenantWater(t: OverviewTenant, defRg?: OverviewGroup): React.Reac
         pct={trPct}
         level={trLvl}
       />
-      <MiniBar
-        label="Spark 并发"
-        valueText={`${spRun === null ? '—' : fmtNum(spRun)} / ${fmtQuota(t.sparkQuota)}`}
-        pct={spPct}
-        level={spLvl}
-      />
+      <div className="muted">Spark 配额 {fmtQuota(t.sparkQuota)}</div>
       {cpuBar}
     </div>
   );
@@ -233,7 +217,6 @@ function renderTenantWater(t: OverviewTenant, defRg?: OverviewGroup): React.Reac
 function buildAttentionItems(
   groups: OverviewGroup[],
   tenants: OverviewTenant[],
-  pools: OverviewPool[],
   scopedFullTenants: FullTenant[],
   platformAdmin: boolean,
   reload: () => void,
@@ -259,57 +242,29 @@ function buildAttentionItems(
     const E = g.effectiveLimits || g.limits || {};
     const U = g.usage;
     if (!U) continue;
-    if (gaugeLevel(U.trinoConcurrency ?? U.concurrency, concLimit(E.trinoMaxConcurrency ?? E.maxConcurrency)) === 'over') {
+    if (gaugeLevel(U.trinoConcurrency, concLimit(E.trinoMaxConcurrency ?? E.maxConcurrency)) === 'over') {
       items.push({
         level: 'error',
         text: `${g.name} Trino 并发已到上限`,
         action: { label: '查看用量', onClick: () => go('usage', { rg: g.name }) },
       });
     }
-    if (g.sparkPool && gaugeLevel(U.sparkConcurrency, concLimit(E.sparkMaxConcurrency ?? E.maxConcurrency)) === 'over') {
-      items.push({
-        level: 'error',
-        text: `${g.name} Spark 并发已到上限`,
-        action: { label: '查看用量', onClick: () => go('usage', { rg: g.name }) },
-      });
-    }
-    if (gaugeLevel(U.dbConcurrency, concLimit(E.dbMaxConcurrency ?? E.maxConcurrency)) === 'over') {
-      items.push({
-        level: 'error',
-        text: `${g.name} DB 并发已到上限`,
-        action: { label: '查看用量', onClick: () => go('usage', { rg: g.name }) },
-      });
-    }
-    for (const m of METERS) {
-      const checks: Array<[string, string, string]> = [
-        [m.d1, m.u1, '今天'],
-        [m.d7, m.u7, '近 7 天'],
-      ];
-      for (const [lf, uf, when] of checks) {
-        if (gaugeLevel(U[uf], secToMs(E[lf])) === 'over') {
-          items.push({
-            level: 'error',
-            text: `${g.name} ${when} ${m.label} 已到上限`,
-            action: {
-              label: '用量清零',
-              onClick: () => openResetDialog({ resourceGroup: g.name, tenant: g.tenant, onDone: reload }),
-            },
-          });
-        }
+    for (const { limit, used, when } of CPU_WINDOWS) {
+      if (gaugeLevel(U[used], secToMs(E[limit])) === 'over') {
+        items.push({
+          level: 'error',
+          text: `${g.name} ${when} Trino CPU 已到上限`,
+          action: {
+            label: '用量清零',
+            onClick: () => openResetDialog({ resourceGroup: g.name, tenant: g.tenant, onDone: reload }),
+          },
+        });
       }
     }
   }
   for (const t of tenants) {
     if (gaugeLevel(t.trinoConcurrency, Number(t.trinoQuota)) === 'over') {
       items.push({ level: 'error', text: `${t.name} Trino 并发已到配额` });
-    }
-    if (gaugeLevel(t.sparkConcurrency, Number(t.sparkQuota)) === 'over') {
-      items.push({ level: 'error', text: `${t.name} Spark 并发已到配额` });
-    }
-  }
-  for (const p of pools) {
-    if (gaugeLevel(p.concurrency, concLimit(p.maxConcurrency)) === 'over') {
-      items.push({ level: 'error', text: `Spark Engine ${p.name} 已满` });
     }
   }
   return items;
@@ -339,71 +294,28 @@ function renderGroupRow(
   const trBase = concLimit(L.trinoMaxConcurrency ?? L.maxConcurrency);
   const trPerAcct = concLimit(E.trinoMaxConcurrencyPerAccount ?? E.maxConcurrencyPerAccount);
 
-  const spLimit = concLimit(E.sparkMaxConcurrency ?? E.maxConcurrency);
-  const spBase = concLimit(L.sparkMaxConcurrency ?? L.maxConcurrency);
-  const spPerAcct = concLimit(E.sparkMaxConcurrencyPerAccount ?? E.maxConcurrencyPerAccount);
-
-  const dbLimit = concLimit(E.dbMaxConcurrency ?? E.maxConcurrency);
-  const dbBase = concLimit(L.dbMaxConcurrency ?? L.maxConcurrency);
-  const dbPerAcct = concLimit(E.dbMaxConcurrencyPerAccount ?? E.maxConcurrencyPerAccount);
-
   const concGauge = (
     <div className="ov-conc-stack">
       <Gauge
         key="trino"
         title="Trino"
-        used={U ? (U.trinoConcurrency ?? U.concurrency ?? null) : null}
+        used={U?.trinoConcurrency ?? null}
         limit={trLimit}
         base={trBase}
         fmt={fmtCount}
         raise={trLimit !== trBase ? { until: untilFor('trinoMaxConcurrency', 'maxConcurrency'), original: trBase } : null}
         note={trPerAcct === null ? '每账号不限' : `每账号最多 ${fmtNum(trPerAcct)} 个`}
       />
-      {g.sparkPool ? (
-        <Gauge
-          key="spark"
-          title="Spark"
-          used={U ? (U.sparkConcurrency ?? null) : null}
-          limit={spLimit}
-          base={spBase}
-          fmt={fmtCount}
-          raise={spLimit !== spBase ? { until: untilFor('sparkMaxConcurrency', 'maxConcurrency'), original: spBase } : null}
-          note={spPerAcct === null ? '每账号不限' : `每账号最多 ${fmtNum(spPerAcct)} 个`}
-        />
-      ) : (
-        <div key="spark-disabled" className="ov-engine-disabled">
-          <span className="conc-dot is-muted" aria-hidden="true" />
-          <span>Spark 已禁用</span>
-        </div>
-      )}
-      <Gauge
-        key="db"
-        title="DB"
-        used={U ? (U.dbConcurrency ?? null) : null}
-        limit={dbLimit}
-        base={dbBase}
-        fmt={fmtCount}
-        raise={dbLimit !== dbBase ? { until: untilFor('dbMaxConcurrency', 'maxConcurrency'), original: dbBase } : null}
-        note={dbPerAcct === null ? '每账号不限' : `每账号最多 ${fmtNum(dbPerAcct)} 个`}
-      />
     </div>
   );
 
-  const showSparkUsage = Boolean(
-    g.sparkPool ||
-      !isNil(E.spark1dSec) ||
-      !isNil(E.spark7dSec) ||
-      (U && (Number(U.spark1dMs) > 0 || Number(U.spark7dMs) > 0)),
-  );
-  const shown = showSparkUsage ? [...METERS] : [METERS[0]];
-
-  const usageGauge = (m: (typeof METERS)[number], limitField: string, usedField: string) => {
+  const usageGauge = ({ limit: limitField, used: usedField }: (typeof CPU_WINDOWS)[number]) => {
     const limit = secToMs(E[limitField]);
     const base = secToMs(L[limitField]);
     return (
       <Gauge
-        key={`${m.key}-${limitField}`}
-        title={m.label}
+        key={limitField}
+        title="Trino CPU"
         used={U ? U[usedField] : null}
         limit={limit}
         base={base}
@@ -463,12 +375,8 @@ function renderGroupRow(
           </p>
         ) : null
       }
-      labels={['并发', '今天用量', '近 7 天用量']}
-      cells={[
-        concGauge,
-        <>{shown.map((m) => usageGauge(m, m.d1, m.u1))}</>,
-        <>{shown.map((m) => usageGauge(m, m.d7, m.u7))}</>,
-      ]}
+      labels={['Trino 并发', '今天 CPU', '近 7 天 CPU']}
+      cells={[concGauge, ...CPU_WINDOWS.map(usageGauge)]}
     />
   );
 }
@@ -535,7 +443,9 @@ const OverviewPage: React.FC = () => {
       setData({
         ov,
         overrides: ((ovrRes && ovrRes.overrides) || []) as OverrideRecord[],
-        fullTenants: ((tsRes && tsRes.tenants) || []) as FullTenant[],
+        fullTenants: Array.isArray(tsRes?.tenants) ? tsRes.tenants : [],
+        // 未筛选的 /tenants 只向平台管理员返回全量租户。局部可见时不能据此断言计算池独占。
+        hasGlobalTenantList: tsRes?.canEdit === true && Array.isArray(tsRes.tenants),
         recentChanges: ((chRes && chRes.entries) || []) as ChangeEntry[],
       });
       setUpdatedText(`更新于 ${fmtTimeOfDay(ov.at)}`);
@@ -596,14 +506,16 @@ const OverviewPage: React.FC = () => {
   } else if (!data) {
     body = <LoadingBlock />;
   } else {
-    const { ov, overrides, fullTenants, recentChanges } = data;
+    const { ov, overrides, fullTenants, hasGlobalTenantList, recentChanges } = data;
+    const allTenants = platformAdmin && hasGlobalTenantList ? fullTenants : undefined;
     const groups = ov.groups || [];
     const tenantsRaw = ov.tenants || [];
     const tenants = platformAdmin ? tenantsRaw : tenantsRaw.filter((t) => t.id !== 'public');
     const fullMap: Record<string, FullTenant> = Object.fromEntries(fullTenants.map((t) => [t.id, t]));
     const scopedFullTenants = tenant ? fullTenants.filter((t) => t.id === tenant) : fullTenants;
     const activeTenant = (tenant ? tenants.find((t) => t.id === tenant) : null) || tenants[0] || null;
-    const pools = platformAdmin ? ov.sparkPools || [] : [];
+    const pools = platformAdmin && !tenant ? ov.sparkPools || [] : [];
+    const poolCount = tenant ? fullMap[tenant]?.sparkPools?.length : ov.sparkPools?.length;
     const c = ov.counts || {};
     const pending = Number(ov.pendingApprovals ?? c.pendingApprovals ?? 0);
     const deliveryPending = Number(ov.deliveryPendingApprovals ?? c.deliveryPendingApprovals ?? 0);
@@ -612,10 +524,13 @@ const OverviewPage: React.FC = () => {
 
     const bizTenants = tenants.filter((t) => t.id !== 'public' && !(fullMap[t.id] && fullMap[t.id].builtIn));
     const vipCount = bizTenants.filter((t) => t.vipTier && t.vipTier !== 'NONE').length;
-    const trinoRunning = tenants.reduce((s, t) => s + Number(t.trinoConcurrency || 0), 0);
-    const trinoQuotaSum = tenants.reduce((s, t) => s + Number(t.trinoQuota || 0), 0);
-    const sparkRunning = tenants.reduce((s, t) => s + Number(t.sparkConcurrency || 0), 0);
-    const sparkQuotaSum = tenants.reduce((s, t) => s + Number(t.sparkQuota || 0), 0);
+    const sumIfKnown = (field: 'trinoConcurrency' | 'trinoQuota' | 'sparkQuota') =>
+      tenants.length && tenants.every((t) => !isNil(t[field]))
+        ? tenants.reduce((sum, t) => sum + Number(t[field]), 0)
+        : null;
+    const trinoRunning = sumIfKnown('trinoConcurrency');
+    const trinoQuotaSum = sumIfKnown('trinoQuota');
+    const sparkQuota = fmtQuota(sumIfKnown('sparkQuota'));
 
     const kpis: KpiItem[] = platformAdmin
       ? [
@@ -627,16 +542,16 @@ const OverviewPage: React.FC = () => {
             onClick: () => go('tenants'),
           },
           {
-            label: '全平台实时并发',
-            value: `Trino ${fmtNum(trinoRunning)}/${fmtNum(trinoQuotaSum)}`,
-            sub: `Spark ${fmtNum(sparkRunning)}/${fmtNum(sparkQuotaSum)} · 资源组 ${fmtNum(groups.length)} 个`,
+            label: 'Trino 并发 / 配额',
+            value: `${fmtNum(trinoRunning)} / ${fmtNum(trinoQuotaSum)}`,
+            sub: `Spark 配额 ${sparkQuota} · 资源组 ${fmtNum(groups.length)} 个`,
             accent: '#059669',
             onClick: () => go('usage'),
           },
           {
             label: '路由与资源',
             value: label(ROUTING_MODE_LABEL, routingMode),
-            sub: `Spark Engine ${fmtNum(pools.length)} 个 · 数据源 ${fmtNum(c.dataSources ?? 0)} 个`,
+            sub: `Spark 计算池 ${fmtCount(poolCount)} · 数据源登记（含历史）${fmtCount(c.dataSources)}`,
             accent: '#7C3AED',
             onClick: () => go('trino-routing'),
           },
@@ -676,9 +591,9 @@ const OverviewPage: React.FC = () => {
             onClick: () => go('usage'),
           },
           {
-            label: 'Spark 并发 / 配额',
-            value: `${fmtNum(sparkRunning)} / ${fmtNum(sparkQuotaSum)}`,
-            sub: `生效中提额 ${fmtNum(c.activeOverrides ?? 0)} 条`,
+            label: 'Spark 租户配额',
+            value: sparkQuota,
+            sub: 'Workspace 独立提交，实际用量尚未接入',
             accent: '#7C3AED',
             onClick: () => go('my-resources'),
           },
@@ -699,14 +614,14 @@ const OverviewPage: React.FC = () => {
           },
         ];
 
-    const missing = groups.some((g) => !g.usage) || tenants.some((t) => isNil(t.trinoConcurrency));
+    const missing = groups.some((g) => !g.usage || g.usageError) || tenants.some((t) => isNil(t.trinoConcurrency));
     const reasons = [
       ...new Set(
         [...groups.map((g) => g.usageError), ...tenants.map((t) => t.usageError)].filter((x): x is string => Boolean(x)),
       ),
     ];
 
-    const notices = buildAttentionItems(groups, tenants, pools, scopedFullTenants, platformAdmin, reload);
+    const notices = buildAttentionItems(groups, tenants, scopedFullTenants, platformAdmin, reload);
     if (pending > 0 || deliveryPending > 0) {
       const msg =
         pending > 0 && deliveryPending > 0
@@ -763,10 +678,10 @@ const OverviewPage: React.FC = () => {
       {
         label: '隔离状态',
         priority: 2,
-        render: (t) => renderIsoPills(t, fullMap[t.id], platformAdmin ? fullTenants : undefined),
+        render: (t) => renderIsoPills(t, fullMap[t.id], allTenants),
       },
       {
-        label: '并发与今日用量',
+        label: '并发、配额与今日用量',
         render: (t) => renderTenantWater(t, defRgByTenant.get(t.id)),
       },
       {
@@ -815,6 +730,9 @@ const OverviewPage: React.FC = () => {
           </Notice>
         ) : null}
         <KpiRow items={kpis} />
+        {platformAdmin ? (
+          <p className="muted">Spark 任务由 Workspace 独立提交。此处展示计算池与配额，实际用量尚未接入。</p>
+        ) : null}
         <Card
           title="告警与待办"
           actions={
@@ -829,7 +747,7 @@ const OverviewPage: React.FC = () => {
             <Attention items={notices} />
           ) : (
             <div className="pill-row">
-              <Pill kind="ok">运行正常，暂无告警与待办</Pill>
+              <Pill kind="ok">暂无告警与待办</Pill>
             </div>
           )}
         </Card>
@@ -874,15 +792,15 @@ const OverviewPage: React.FC = () => {
             />
           </Card>
         ) : null}
-        <Card title="资源组实时水位" tipKey="concurrency" actions={<Legend />}>
+        <Card title="Trino 资源组实时水位" tipKey="concurrency" actions={<Legend />}>
           {groups.length ? (
             <Board
-              caption="资源组水位"
+              caption="Trino 资源组水位"
               firstLabel="资源组"
               columns={[
-                { label: '并发', tip: 'concurrency' },
-                { label: '今天用量', tip: 'usageLimits' },
-                { label: '近 7 天用量' },
+                { label: 'Trino 并发', tip: 'concurrency' },
+                { label: '今天 CPU', tip: 'usageLimits' },
+                { label: '近 7 天 CPU' },
               ]}
             >
               {groups.map((g) => renderGroupRow(g, overrides, platformAdmin, reload))}
@@ -906,7 +824,7 @@ const OverviewPage: React.FC = () => {
         </Card>
         {pools.length ? (
           <Card
-            title="Spark Engine 实时并发"
+            title="Spark Engine 资源池"
             tipKey="sparkPool"
             actions={
               <Btn kind="text" onClick={() => go('resources', { tab: 'spark' })}>
@@ -918,12 +836,9 @@ const OverviewPage: React.FC = () => {
               {pools.map((p) => (
                 <div key={p.name} className="pool-grid-item">
                   <div className="pool-grid-name">{p.name}</div>
-                  <Gauge
-                    title="全池"
-                    used={p.concurrency}
-                    limit={concLimit(p.maxConcurrency)}
-                    fmt={fmtCount}
-                  />
+                  <span className="muted">
+                    {isNil(p.maxConcurrency) ? '未设置并发上限' : `登记并发上限 ${fmtNum(p.maxConcurrency)}`}
+                  </span>
                 </div>
               ))}
             </div>

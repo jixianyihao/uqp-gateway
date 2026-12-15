@@ -506,8 +506,8 @@ const TrinoRoutingPage: React.FC = () => {
 
   const rulesCard = (
     <Card
-      title="分组规则（Trino / Spark / 直连 DB 通用）"
-      sub="决定 Trino、Spark 与直连 DB 查询归属哪个资源组"
+      title="Trino 查询分组规则"
+      sub="决定查询网关将 Trino 查询分配到哪个资源组"
       tipKey="rules"
     >
       <RulesPage embedded />
@@ -517,7 +517,7 @@ const TrinoRoutingPage: React.FC = () => {
   return (
     <PageLayout
       title="路由与分组"
-      desc="先按通用分组规则为查询匹配资源组（Trino / Spark / 直连 DB 通用），Trino 查询可再叠加动态路由策略与对比试算。"
+      desc="网关为 Trino 查询匹配资源组后，再按路由策略选择集群。Spark 由 Workspace 单独提交。"
       crumbs={crumbsFor('trino-routing')}
       actions={
         showEditBtn && policy ? (

@@ -57,22 +57,15 @@ import {
   type SheetContext,
 } from '../store/appStore';
 
-/** 用量上限的四行：全组字段和每个账号字段。 */
+/** 全组与账号的 Trino CPU 时长上限。 */
 export const USAGE_LIMITS = [
   { label: '今日 Trino CPU 时长', group: 'cpu1dSec', account: 'accountCpu1dSec' },
   { label: '近 7 天 Trino CPU 时长', group: 'cpu7dSec', account: 'accountCpu7dSec' },
-  { label: '今日 Spark 占池时长', group: 'spark1dSec', account: 'accountSpark1dSec' },
-  { label: '近 7 天 Spark 占池时长', group: 'spark7dSec', account: 'accountSpark7dSec' },
 ] as const;
 
 const TRINO_USAGE_LIMITS = [
   { label: '今日 CPU 时长', fullLabel: '今日 Trino CPU 时长', group: 'cpu1dSec', account: 'accountCpu1dSec' },
   { label: '近 7 天 CPU 时长', fullLabel: '近 7 天 Trino CPU 时长', group: 'cpu7dSec', account: 'accountCpu7dSec' },
-] as const;
-
-const SPARK_USAGE_LIMITS = [
-  { label: '今日占池时长', fullLabel: '今日 Spark 占池时长', group: 'spark1dSec', account: 'accountSpark1dSec' },
-  { label: '近 7 天占池时长', fullLabel: '近 7 天 Spark 占池时长', group: 'spark7dSec', account: 'accountSpark7dSec' },
 ] as const;
 
 const TRINO_ADV_FIELDS = [
@@ -141,14 +134,12 @@ function fmtSummaryConc(text: string): string {
   return s;
 }
 
-/** 表格与摘要中统一使用的分引擎并发紧凑视图（Trino / Spark / DB，显示 全组 / 单账号）。 */
+/** 显示两类引擎登记的全组与单账号并发上限。 */
 export const EngineConcStack: React.FC<{ rg: any }> = ({ rg }) => {
   const trinoG = rg.trinoMaxConcurrency ?? rg.maxConcurrency;
   const trinoA = rg.trinoMaxConcurrencyPerAccount ?? rg.maxConcurrencyPerAccount;
   const sparkG = rg.sparkMaxConcurrency ?? rg.maxConcurrency;
   const sparkA = rg.sparkMaxConcurrencyPerAccount ?? rg.maxConcurrencyPerAccount;
-  const dbG = rg.dbMaxConcurrency ?? rg.maxConcurrency;
-  const dbA = rg.dbMaxConcurrencyPerAccount ?? rg.maxConcurrencyPerAccount;
 
   return (
     <div className="conc-stack" title="全组并发 / 每个账号并发">
@@ -175,18 +166,9 @@ export const EngineConcStack: React.FC<{ rg: any }> = ({ rg }) => {
         <div className="conc-line">
           <span className="conc-dot is-muted" aria-hidden="true" />
           <span className="conc-engine">Spark</span>
-          <span className="muted">禁用</span>
+          <span className="muted">未指定</span>
         </div>
       )}
-      <div className="conc-line">
-        <span className="conc-dot is-db" aria-hidden="true" />
-        <span className="conc-engine">DB</span>
-        <span className="conc-val">
-          {fmtShortConc(dbG)}
-          <span className="conc-sep">/</span>
-          {fmtShortConc(dbA)}
-        </span>
-      </div>
     </div>
   );
 };
@@ -224,7 +206,7 @@ function routeCell(g: any): React.ReactNode {
       {g.sparkPool ? (
         <div className="nowrap">{`Spark Engine ${g.sparkPool}`}</div>
       ) : (
-        <div className="muted">不可使用 Spark</div>
+        <div className="muted">未指定 Spark 计算池</div>
       )}
     </>
   );
@@ -260,14 +242,9 @@ export const LimitsView: React.FC<{ rg: any }> = ({ rg }) => {
       account: fmtConcLimit(rg.trinoMaxConcurrencyPerAccount ?? rg.maxConcurrencyPerAccount),
     },
     {
-      name: 'Spark Engine 并发',
-      group: hasSpark ? fmtConcLimit(rg.sparkMaxConcurrency ?? rg.maxConcurrency) : '未启用',
-      account: hasSpark ? fmtConcLimit(rg.sparkMaxConcurrencyPerAccount ?? rg.maxConcurrencyPerAccount) : '未启用',
-    },
-    {
-      name: 'DB Proxy 并发',
-      group: fmtConcLimit(rg.dbMaxConcurrency ?? rg.maxConcurrency),
-      account: fmtConcLimit(rg.dbMaxConcurrencyPerAccount ?? rg.maxConcurrencyPerAccount),
+      name: 'Spark Engine 登记并发',
+      group: hasSpark ? fmtConcLimit(rg.sparkMaxConcurrency ?? rg.maxConcurrency) : '未指定',
+      account: hasSpark ? fmtConcLimit(rg.sparkMaxConcurrencyPerAccount ?? rg.maxConcurrencyPerAccount) : '未指定',
     },
     ...USAGE_LIMITS.map((r) => ({
       name: r.label,
@@ -278,7 +255,7 @@ export const LimitsView: React.FC<{ rg: any }> = ({ rg }) => {
   return (
     <div>
       <DataTable
-        caption="生效上限"
+        caption="资源组上限"
         rows={rows}
         rowKey={(r) => r.name}
         columns={[
@@ -304,7 +281,7 @@ export const LimitsView: React.FC<{ rg: any }> = ({ rg }) => {
             ],
             ['单个 Spark 查询', `最长运行 ${isNil(rg.sparkMaxRunTimeSec) ? '按平台上限' : fmtSec(rg.sparkMaxRunTimeSec)}`],
             ['Trino 路由组', rg.trinoGroup || <Status kind="error">未选，Trino 查询会被拒绝</Status>],
-            ['Spark Engine', rg.sparkPool || '未指定（不可使用 Spark）'],
+            ['Spark Engine', rg.sparkPool || '未指定计算池'],
           ]}
         />
       </div>
@@ -344,8 +321,6 @@ const ResourceGroupForm: React.FC<{
   const trinoConcAcctId = useId();
   const sparkConcId = useId();
   const sparkConcAcctId = useId();
-  const dbConcId = useId();
-  const dbConcAcctId = useId();
   const trinoRunId = useId();
   const trinoCpuId = useId();
   const trinoScanId = useId();
@@ -372,12 +347,6 @@ const ResourceGroupForm: React.FC<{
   );
   const [sparkMaxConcAcctText, setSparkMaxConcAcctText] = useState<string>(() =>
     initConc(rg?.sparkMaxConcurrencyPerAccount, rg?.maxConcurrencyPerAccount, 3),
-  );
-  const [dbMaxConcText, setDbMaxConcText] = useState<string>(() =>
-    initConc(rg?.dbMaxConcurrency, rg?.maxConcurrency, 10),
-  );
-  const [dbMaxConcAcctText, setDbMaxConcAcctText] = useState<string>(() =>
-    initConc(rg?.dbMaxConcurrencyPerAccount, rg?.maxConcurrencyPerAccount, 3),
   );
 
   const [usageDurs, setUsageDurs] = useState<Record<string, DurationState>>(() => {
@@ -435,18 +404,13 @@ const ResourceGroupForm: React.FC<{
     trinoGroup,
   );
   const sparkOpts = withCurrentOption(
-    [{ value: '', label: '不指定（不可使用 Spark）' }, ...targetOptions(activeTenant, 'spark')],
+    [{ value: '', label: '不指定计算池' }, ...targetOptions(activeTenant, 'spark')],
     sparkPool,
   );
 
   const hasZeroTrinoUsage = TRINO_USAGE_LIMITS.some(
     (r) => readDurationSeconds(usageDurs[r.group]) === 0 || readDurationSeconds(usageDurs[r.account]) === 0,
   );
-  const hasZeroSparkUsage =
-    Boolean(sparkPool) &&
-    SPARK_USAGE_LIMITS.some(
-      (r) => readDurationSeconds(usageDurs[r.group]) === 0 || readDurationSeconds(usageDurs[r.account]) === 0,
-    );
 
   const trinoAdvCount = [
     trinoRunDur.text.trim(),
@@ -525,21 +489,12 @@ const ResourceGroupForm: React.FC<{
             sparkMaxConcAcctText,
           );
         }
-        validateConcPair('dbMaxConcurrency', dbMaxConcText, 'dbMaxConcurrencyPerAccount', dbMaxConcAcctText);
 
         for (const row of TRINO_USAGE_LIMITS) {
           const ge = checkDuration(usageDurs[row.group], { min: 0 });
           if (ge) next[row.group] = ge;
           const ae = checkDuration(usageDurs[row.account], { min: 0 });
           if (ae) next[row.account] = ae;
-        }
-        if (sparkPool) {
-          for (const row of SPARK_USAGE_LIMITS) {
-            const ge = checkDuration(usageDurs[row.group], { min: 0 });
-            if (ge) next[row.group] = ge;
-            const ae = checkDuration(usageDurs[row.account], { min: 0 });
-            if (ae) next[row.account] = ae;
-          }
         }
 
         if (!trinoGroup) next.trinoGroup = '请选择。';
@@ -584,8 +539,6 @@ const ResourceGroupForm: React.FC<{
           'sparkPool',
           'trinoMaxConcurrency',
           'trinoMaxConcurrencyPerAccount',
-          'dbMaxConcurrency',
-          'dbMaxConcurrencyPerAccount',
           ...TRINO_ADV_FIELDS,
           ...TRINO_USAGE_LIMITS.flatMap((r) => [r.group, r.account]),
         ]);
@@ -593,10 +546,6 @@ const ResourceGroupForm: React.FC<{
           rendered.add('sparkMaxConcurrency');
           rendered.add('sparkMaxConcurrencyPerAccount');
           rendered.add('sparkMaxRunTimeSec');
-          for (const r of SPARK_USAGE_LIMITS) {
-            rendered.add(r.group);
-            rendered.add(r.account);
-          }
         }
         if (isNew) {
           rendered.add('name');
@@ -630,41 +579,39 @@ const ResourceGroupForm: React.FC<{
           rg?.trinoMaxConcurrencyPerAccount,
           rg?.maxConcurrencyPerAccount,
         );
-        const sparkConc = sparkPool
-          ? concVal(sparkMaxConcText, rg?.sparkMaxConcurrency, rg?.maxConcurrency)
-          : rg && isNil(rg.sparkMaxConcurrency) && !rg.sparkPool
-            ? null
-            : 0;
-        const sparkConcAcct = sparkPool
-          ? concVal(sparkMaxConcAcctText, rg?.sparkMaxConcurrencyPerAccount, rg?.maxConcurrencyPerAccount)
-          : rg && isNil(rg.sparkMaxConcurrencyPerAccount) && !rg.sparkPool
-            ? null
-            : 0;
-        const dbConc = concVal(dbMaxConcText, rg?.dbMaxConcurrency, rg?.maxConcurrency);
-        const dbConcAcct = concVal(
-          dbMaxConcAcctText,
-          rg?.dbMaxConcurrencyPerAccount,
-          rg?.maxConcurrencyPerAccount,
-        );
-
         const body: Record<string, unknown> = {
           name: rg ? rg.name : name.trim(),
           // 默认资源组不显示这个勾选框，照旧发 true。
           isDefault: rg && rg.isDefault ? true : Boolean(isDefault),
           ...(rg ? {} : { tenant: tenantId }),
-          maxConcurrency: trinoConc,
-          maxConcurrencyPerAccount: trinoConcAcct,
           trinoMaxConcurrency: trinoConc,
           trinoMaxConcurrencyPerAccount: trinoConcAcct,
-          sparkMaxConcurrency: sparkConc,
-          sparkMaxConcurrencyPerAccount: sparkConcAcct,
-          dbMaxConcurrency: dbConc,
-          dbMaxConcurrencyPerAccount: dbConcAcct,
+          // 旧字段在 PUT 时由后端从当前记录合并。新增时限制未启用的旧通道，避免继承不限额设置。
+          ...(isNew
+            ? {
+                dbMaxConcurrency: 1,
+                dbMaxConcurrencyPerAccount: 1,
+                spark1dSec: 0,
+                spark7dSec: 0,
+                accountSpark1dSec: 0,
+                accountSpark7dSec: 0,
+              }
+            : {}),
+          ...(sparkPool
+            ? {
+                sparkMaxConcurrency: concVal(sparkMaxConcText, rg?.sparkMaxConcurrency, rg?.maxConcurrency),
+                sparkMaxConcurrencyPerAccount: concVal(
+                  sparkMaxConcAcctText,
+                  rg?.sparkMaxConcurrencyPerAccount,
+                  rg?.maxConcurrencyPerAccount,
+                ),
+                sparkMaxRunTimeSec: readDurationSeconds(sparkRunDur),
+              }
+            : {}),
           trinoMaxRunTimeSec: readDurationSeconds(trinoRunDur),
           trinoMaxCpuTimeSec: readDurationSeconds(trinoCpuDur),
           trinoMaxScanBytes: readByteValue(trinoScanBytes),
           trinoMaxMemoryBytes: readByteValue(trinoMemBytes),
-          sparkMaxRunTimeSec: readDurationSeconds(sparkRunDur),
           trinoGroup: trinoGroup || null,
           sparkPool: sparkPool || null,
         };
@@ -1027,16 +974,16 @@ const ResourceGroupForm: React.FC<{
             <span className="gcp-engine-summary">
               {sparkPool
                 ? `${sparkPool} · 并发 ${fmtSummaryConc(sparkMaxConcText)} / 单账号 ${fmtSummaryConc(sparkMaxConcAcctText)}`
-                : '未启用'}
+                : '未指定计算池'}
             </span>
           </div>
           <div className="gcp-engine-body">
             <div className="gcp-engine-block">
               <Field
                 name="sparkPool"
-                label="Spark Engine"
+                label="Spark 计算池"
                 htmlFor={sparkPoolId}
-                hint="仅列出租户允许清单内的 Spark Engine"
+                hint="仅可选择本租户允许的 Spark Engine"
                 error={errors.sparkPool}
               >
                 <select
@@ -1049,10 +996,6 @@ const ResourceGroupForm: React.FC<{
                       'sparkPool',
                       'sparkMaxConcurrency',
                       'sparkMaxConcurrencyPerAccount',
-                      'spark1dSec',
-                      'accountSpark1dSec',
-                      'spark7dSec',
-                      'accountSpark7dSec',
                       'sparkMaxRunTimeSec',
                     );
                   }}
@@ -1065,10 +1008,12 @@ const ResourceGroupForm: React.FC<{
                 </select>
               </Field>
             </div>
-
+            <p className="gcp-engine-desc">
+              Workspace 独立提交 Spark 任务，实际并发受租户配额和 Workspace 配置限制。这里登记资源组的计算池与配额。
+            </p>
             {!sparkPool ? (
               <div className="gcp-disabled-note">
-                未指定 Spark Engine 时，此资源组无法提交 Spark 查询，无需配置 Spark 并发与时长上限。
+                当前资源组尚未指定 Spark 计算池。
               </div>
             ) : (
               <>
@@ -1118,66 +1063,6 @@ const ResourceGroupForm: React.FC<{
                   </div>
                 </div>
 
-                <div className="gcp-engine-block">
-                  <div className="gcp-subhead">
-                    <span>累计占池时长上限</span>
-                    <Tip helpKey="usageLimits" label="用量上限说明" />
-                  </div>
-                  <div className="gcp-usage-grid">
-                    <span className="gcp-usage-colhead" aria-hidden="true" />
-                    <span className="gcp-usage-colhead" aria-hidden="true">
-                      全组
-                    </span>
-                    <span className="gcp-usage-colhead" aria-hidden="true">
-                      每个账号
-                    </span>
-                    {SPARK_USAGE_LIMITS.map((row) => (
-                      <React.Fragment key={row.group}>
-                        <span className="gcp-usage-rowlabel" aria-hidden="true">
-                          {row.label}
-                        </span>
-                        <Field
-                          name={row.group}
-                          label="全组"
-                          labelPrefix={row.fullLabel}
-                          labelClass="gf-cell-label"
-                          error={errors[row.group]}
-                        >
-                          <DurationInput
-                            state={usageDurs[row.group]}
-                            onChange={(st) => {
-                              setUsageDurs((prev) => ({ ...prev, [row.group]: st }));
-                              clearErr(row.group);
-                            }}
-                            units={['s', 'm', 'h']}
-                          />
-                        </Field>
-                        <Field
-                          name={row.account}
-                          label="每个账号"
-                          labelPrefix={row.fullLabel}
-                          labelClass="gf-cell-label"
-                          error={errors[row.account]}
-                        >
-                          <DurationInput
-                            state={usageDurs[row.account]}
-                            onChange={(st) => {
-                              setUsageDurs((prev) => ({ ...prev, [row.account]: st }));
-                              clearErr(row.account);
-                            }}
-                            units={['s', 'm', 'h']}
-                          />
-                        </Field>
-                      </React.Fragment>
-                    ))}
-                  </div>
-                  {hasZeroSparkUsage ? (
-                    <p className="field-hint" aria-live="polite">
-                      填 0 的项会拒绝新的 Spark 查询
-                    </p>
-                  ) : null}
-                </div>
-
                 <details
                   className="gcp-advanced"
                   open={sparkAdvOpen}
@@ -1209,65 +1094,6 @@ const ResourceGroupForm: React.FC<{
                 </details>
               </>
             )}
-          </div>
-        </section>
-
-        {/* Card 3: DB Proxy */}
-        <section className="gcp-engine-card is-db" aria-label="DB Proxy 配置">
-          <div className="gcp-engine-head">
-            <div className="gcp-engine-title-wrap">
-              <h3 className="gcp-engine-title">DB Proxy（旧版配置）</h3>
-              <span className="gcp-engine-tag is-db">直连库</span>
-            </div>
-            <span className="gcp-engine-summary">
-              {`并发 ${fmtSummaryConc(dbMaxConcText)} / 单账号 ${fmtSummaryConc(dbMaxConcAcctText)}`}
-            </span>
-          </div>
-          <div className="gcp-engine-body">
-            <p className="gcp-engine-desc">
-              该项保留旧版数据库代理的并发设置。当前通过 Trino Catalog 查询外部业务库，适用 Trino 限额。
-            </p>
-            <div className="gcp-engine-block">
-              <div className="gcp-subhead">
-                <span>并发配额</span>
-              </div>
-              <div className="gcp-grid-2">
-                <Field
-                  name="dbMaxConcurrency"
-                  label="全组并发"
-                  htmlFor={dbConcId}
-                  hint="留空表示不限"
-                  error={errors.dbMaxConcurrency}
-                >
-                  <NumberInput
-                    id={dbConcId}
-                    value={dbMaxConcText}
-                    onChange={(v) => {
-                      setDbMaxConcText(v);
-                      clearErr('dbMaxConcurrency', 'dbMaxConcurrencyPerAccount');
-                    }}
-                    suffix="个"
-                  />
-                </Field>
-                <Field
-                  name="dbMaxConcurrencyPerAccount"
-                  label="每个账号并发"
-                  htmlFor={dbConcAcctId}
-                  hint="留空表示不限；不能大于全组并发"
-                  error={errors.dbMaxConcurrencyPerAccount}
-                >
-                  <NumberInput
-                    id={dbConcAcctId}
-                    value={dbMaxConcAcctText}
-                    onChange={(v) => {
-                      setDbMaxConcAcctText(v);
-                      clearErr('dbMaxConcurrencyPerAccount');
-                    }}
-                    suffix="个"
-                  />
-                </Field>
-              </div>
-            </div>
           </div>
         </section>
       </div>
@@ -1552,7 +1378,6 @@ export default function ResourceGroupsPage(props?: {
           showTenant ? { label: '租户', priority: 3, render: (g) => tenantName(g.tenant) } : null,
           { label: '并发', tip: 'concurrency', render: concCell },
           { label: 'Trino 累计 CPU 时长上限', priority: 2, render: (g) => meterCell(g, 'cpu1dSec', 'cpu7dSec') },
-          { label: 'Spark 累计占池时长上限', priority: 2, render: (g) => meterCell(g, 'spark1dSec', 'spark7dSec') },
           { label: '目标计算引擎', priority: 3, render: routeCell },
         ]}
         actions={(g) => {

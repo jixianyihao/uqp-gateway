@@ -37,12 +37,7 @@ import {
   fmtSec,
   joinList,
 } from '../lib/format';
-import {
-  CORE_ISO_DIMS,
-  SERVING_ISO_DIMS,
-  computeIsolationRows,
-  computeServingIsolationRows,
-} from '../lib/isolation';
+import { CORE_ISO_DIMS, computeIsolationRows } from '../lib/isolation';
 import { crumbsFor } from '../lib/nav';
 import { query } from '../lib/url';
 import {
@@ -86,11 +81,6 @@ const CORE_ISO_DIM_OPTIONS: SelectOption[] = CORE_ISO_DIMS.map((d) => ({
   label: d.label,
 }));
 
-const SERVING_ISO_DIM_OPTIONS: SelectOption[] = SERVING_ISO_DIMS.map((d) => ({
-  value: d.key,
-  label: d.label,
-}));
-
 const APPROVAL_ISO_MODE_OPTIONS: SelectOption[] = [
   { value: 'DEDICATED', label: '独占' },
   { value: 'SHARED', label: '共享' },
@@ -130,27 +120,18 @@ function fmtShortConcNum(v: unknown): string {
 function fmtDefaultGroupConcSummary(rg: any): string {
   const trG = fmtShortConcNum(rg.trinoMaxConcurrency ?? rg.maxConcurrency);
   const trA = fmtShortConcNum(rg.trinoMaxConcurrencyPerAccount ?? rg.maxConcurrencyPerAccount);
-  const spPart = rg.sparkPool
-    ? `Spark ${fmtShortConcNum(rg.sparkMaxConcurrency ?? rg.maxConcurrency)}/${fmtShortConcNum(
-        rg.sparkMaxConcurrencyPerAccount ?? rg.maxConcurrencyPerAccount,
-      )}`
-    : 'Spark 禁用';
-  const dbG = fmtShortConcNum(rg.dbMaxConcurrency ?? rg.maxConcurrency);
-  const dbA = fmtShortConcNum(rg.dbMaxConcurrencyPerAccount ?? rg.maxConcurrencyPerAccount);
-  return `Trino ${trG}/${trA} · ${spPart} · DB ${dbG}/${dbA}`;
+  return `Trino 并发 ${trG}/${trA} · Spark 资源池 ${rg.sparkPool || '未指定'}`;
 }
 
 /* ---------------- 只读隔离状态 & 总配额卡片 ---------------- */
 
 const ReadonlyIsoCard: React.FC<{ tenant: any; onSubmitted: () => void }> = ({ tenant: t, onSubmitted }) => {
   const rows = computeIsolationRows(t);
-  const servingRows = computeServingIsolationRows(t);
-  const hasDedicatedServing = servingRows.some((r) => r.status !== 'shared');
 
   return (
     <Card
       title={`资源隔离状态 · ${t.name}`}
-      sub={t.id}
+      sub={`${t.id} · Trino 查询通过查询网关提交。Spark 由 Workspace 单独提交，不经过查询网关。`}
       flush
       actions={
         <>
@@ -170,25 +151,6 @@ const ReadonlyIsoCard: React.FC<{ tenant: any; onSubmitted: () => void }> = ({ t
           { label: '目标资源与交付状态', render: (r) => <span className="break">{r.targetText}</span> },
         ]}
       />
-      {hasDedicatedServing ? (
-        <div style={{ padding: '12px 16px' }}>
-          <details className="adv-details">
-            <summary>旧版在线入口隔离记录</summary>
-            <div className="adv-body">
-              <DataTable
-                caption="独立在线入口隔离状态"
-                rows={servingRows}
-                rowKey={(r) => r.key}
-                columns={[
-                  { label: '资源维度', render: (r) => <span className="strong">{r.label}</span> },
-                  { label: '隔离状态', render: (r) => <Pill kind={r.pillKind}>{r.statusLabel}</Pill> },
-                  { label: '目标资源与交付状态', render: (r) => <span className="break">{r.targetText}</span> },
-                ]}
-              />
-            </div>
-          </details>
-        </div>
-      ) : null}
     </Card>
   );
 };
@@ -217,7 +179,7 @@ const ReadonlyQuotaCard: React.FC<{ tenant: any; rgList: any[]; onSubmitted: () 
             ['Trino 并发总配额', <span className="strong">{fmtQuota(t.trinoQuota)}</span>],
             ['Spark 并发总配额', <span className="strong">{fmtQuota(t.sparkQuota)}</span>],
             ['允许 Trino 路由组', joinList(t.trinoGroups, '无')],
-            ['允许 Spark Engine', joinList(t.sparkPools, '无')],
+            ['允许 Spark 资源池', joinList(t.sparkPools, '无')],
           ]}
         />
         {defRg ? (
@@ -225,24 +187,22 @@ const ReadonlyQuotaCard: React.FC<{ tenant: any; rgList: any[]; onSubmitted: () 
             pairs={[
               ['默认资源组', <span className="mono strong">{defRg.name}</span>],
               [
-                '分引擎并发（全组 / 单账号）',
+                '并发配置（全组 / 单账号）',
                 <EngineConcStack key="conc" rg={defRg} />,
               ],
               [
                 'Trino 累计 CPU 时长上限（今日 / 近 7 天）',
                 `${fmtLimitSec(defRg.cpu1dSec)} / ${fmtLimitSec(defRg.cpu7dSec)}`,
               ],
+              ['Trino 路由组', defRg.trinoGroup || '未配置'],
+              ['Spark 资源池', defRg.sparkPool || '未指定'],
               [
-                'Spark 累计占池时长上限（今日 / 近 7 天）',
-                `${fmtLimitSec(defRg.spark1dSec)} / ${fmtLimitSec(defRg.spark7dSec)}`,
-              ],
-              [
-                '单查询上限',
-                `Trino ${isNil(defRg.trinoMaxRunTimeSec) ? '按平台' : fmtSec(defRg.trinoMaxRunTimeSec)} · 扫描 ${
+                'Trino 单查询上限',
+                `执行 ${isNil(defRg.trinoMaxRunTimeSec) ? '按平台' : fmtSec(defRg.trinoMaxRunTimeSec)} · 扫描 ${
                   isNil(defRg.trinoMaxScanBytes) ? '不限' : fmtBytes(defRg.trinoMaxScanBytes)
                 } · 内存 ${
                   isNil(defRg.trinoMaxMemoryBytes) ? '不限' : fmtBytes(defRg.trinoMaxMemoryBytes)
-                } · Spark ${isNil(defRg.sparkMaxRunTimeSec) ? '按平台' : fmtSec(defRg.sparkMaxRunTimeSec)}`,
+                }`,
               ],
             ]}
           />
@@ -296,7 +256,6 @@ const ApprovalPanelForm: React.FC<{
   const [extraAccount, setExtraAccount] = useState('');
 
   const [dimension, setDimension] = useState('trino');
-  const [showServingDims, setShowServingDims] = useState(false);
   const [targetMode, setTargetMode] = useState('DEDICATED');
 
   const [scaleEngine, setScaleEngine] = useState('TRINO');
@@ -572,13 +531,11 @@ const ApprovalPanelForm: React.FC<{
               value={dimension}
               onChange={(e) => setDimension(e.target.value)}
             >
-              {(showServingDims ? [...CORE_ISO_DIM_OPTIONS, ...SERVING_ISO_DIM_OPTIONS] : CORE_ISO_DIM_OPTIONS).map(
-                (o) => (
-                  <option key={o.value} value={o.value}>
-                    {o.label}
-                  </option>
-                ),
-              )}
+              {CORE_ISO_DIM_OPTIONS.map((o) => (
+                <option key={o.value} value={o.value}>
+                  {o.label}
+                </option>
+              ))}
             </select>
           </Field>
           <Field name="targetMode" label="目标隔离模式" htmlFor={modeId} error={errors.targetMode}>
@@ -595,23 +552,6 @@ const ApprovalPanelForm: React.FC<{
               ))}
             </select>
           </Field>
-          <details className="more">
-            <summary>旧版在线入口隔离配置</summary>
-            <label className="check-item" style={{ marginTop: '4px' }}>
-              <input
-                type="checkbox"
-                checked={showServingDims}
-                onChange={(e) => {
-                  const checked = e.target.checked;
-                  setShowServingDims(checked);
-                  if (!checked && SERVING_ISO_DIM_OPTIONS.some((o) => o.value === dimension)) {
-                    setDimension('trino');
-                  }
-                }}
-              />
-              <span>包含独立在线入口维度（在线网关 / 在线 DB Proxy）</span>
-            </label>
-          </details>
         </>
       ) : null}
 
@@ -626,7 +566,6 @@ const ApprovalPanelForm: React.FC<{
             >
               <option value="TRINO">Trino Engine</option>
               <option value="SPARK">Spark Engine</option>
-              <option value="DB_ADAPTER">DB Proxy</option>
             </select>
           </Field>
           <Field
@@ -841,7 +780,7 @@ export default function MyResourcesPage(): React.ReactElement {
                 value: fmtQuota(multiTenant ? totalSparkQuota : current.sparkQuota),
                 sub: multiTenant
                   ? `管理 ${data.tenants.length} 个租户（合计）`
-                  : `允许 Spark Engine ${joinList(current.sparkPools, '无')}`,
+                  : `允许 Spark 资源池 ${joinList(current.sparkPools, '无')}`,
               },
               {
                 label: '默认资源组',

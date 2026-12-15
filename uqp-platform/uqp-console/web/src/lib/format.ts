@@ -48,19 +48,12 @@ export function overrideAudience(override: { account?: string | null; resourceGr
   return isTenantConcurrency(override) ? '全租户共享' : '全组';
 }
 
-/** 经 DB Proxy 接入、受直连库保护规则约束的直连库引擎。 */
-export const DB_ENGINES = ['MYSQL', 'CLICKHOUSE', 'DORIS'] as const;
-
 export const ENTRY_LABEL: Record<string, string> = { analytic: '分析入口', serving: '在线入口' };
 export const LEVEL_LABEL: Record<string, string> = { standard: '普通', trusted: '受信' };
 export const STATUS_LABEL: Record<string, string> = { ACTIVE: '启用', INACTIVE: '停用', DISABLED: '停用' };
 export const STRATEGY_LABEL: Record<string, string> = { ROUND_ROBIN: '轮询', RANDOM: '随机' };
-/** Proxy 组可选分发策略：网关仅支持轮询与随机。 */
-export const ADAPTER_STRATEGY_OPTIONS = ['ROUND_ROBIN', 'RANDOM'].map((v) => ({
-  value: v,
-  label: STRATEGY_LABEL[v],
-}));
-export const KIND_LABEL: Record<string, string> = { DB: 'DB Proxy', SPARK: 'Spark Proxy' };
+/** Historical audit values only. These are not available execution paths. */
+export const KIND_LABEL: Record<string, string> = { DB: '历史数据库代理', SPARK: '历史 Spark 代理' };
 export const METER_LABEL: Record<string, string> = { cpu: 'Trino CPU', spark: 'Spark' };
 export const VIP_LABEL: Record<string, string> = { NONE: '普通', P0: 'VIP P0', P1: 'VIP P1', P2: 'VIP P2' };
 export const ISOLATION_LABEL: Record<string, string> = { SHARED: '共享', VIP_ELASTIC: '共享（旧标签）', DEDICATED: '独占' };
@@ -69,8 +62,8 @@ export const ISO_DIM_LABEL: Record<string, string> = {
   gatewayServing: '在线网关',
   trino: 'Trino Engine',
   spark: 'Spark Engine',
-  dbAnalytic: 'DB Proxy',
-  dbServing: '在线 DB Proxy',
+  dbAnalytic: '历史数据库分析入口',
+  dbServing: '历史数据库在线入口',
 };
 export const ROUTING_MODE_LABEL: Record<string, string> = {
   OFF: '静态路由',
@@ -81,7 +74,7 @@ export const ROUTING_MODE_LABEL: Record<string, string> = {
 export const SCALE_ENGINE_LABEL: Record<string, string> = {
   TRINO: 'Trino Engine',
   SPARK: 'Spark Engine',
-  DB_ADAPTER: 'DB Proxy',
+  DB_ADAPTER: '历史数据库代理',
 };
 export const TARGET_LABEL: Record<string, string> = {
   tenant: '租户',
@@ -91,9 +84,9 @@ export const TARGET_LABEL: Record<string, string> = {
   rule: '分组规则',
   'quota-override': '临时提额',
   'spark-pool': 'Spark Engine',
-  'guard-rule': '直连库保护规则',
-  'adapter-cap': '单实例并发上限',
-  'adapter-group': 'Proxy 组',
+  'guard-rule': '历史直连库保护规则',
+  'adapter-cap': '历史实例并发上限',
+  'adapter-group': '历史代理组',
   usage: '用量',
   slot: '并发计数',
   query: '查询',

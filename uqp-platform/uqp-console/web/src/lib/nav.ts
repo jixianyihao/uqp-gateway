@@ -21,7 +21,6 @@ export const RESOURCE_TABS = [
   { id: 'overview', label: '资源池总览' },
   { id: 'trino', label: 'Trino Engine' },
   { id: 'spark', label: 'Spark Engine' },
-  { id: 'adapters', label: 'DB Proxy' },
   { id: 'groups', label: '全平台资源组' },
 ];
 
@@ -157,6 +156,7 @@ export const TENANT_PAGES = new Set([
 export function navTargetFor(name: string, tab: string, platformAdmin: boolean): { key: string; tab: string } {
   switch (name) {
     case 'protection':
+      if (tab === 'adapters') return { key: 'resources', tab: '' };
       return { key: 'query-guards', tab: '' };
     case 'trino-backends':
     case 'trino-backstop':

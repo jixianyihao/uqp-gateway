@@ -8,7 +8,6 @@ import { fmtNum } from '../lib/format';
 import {
   GLOSSARY,
   GUIDE_SECTIONS,
-  LIMITS_DB,
   LIMITS_SPARK,
   LIMITS_TRINO,
   RAISE_KINDS,
@@ -140,7 +139,7 @@ export default function ModelGuidePage(): React.ReactElement {
   return (
     <PageLayout
       title="平台模型说明"
-      desc="Workspace 用于自助分析和数据开发，Console 管理租户、数据源和配额。企业权限中心维护账号的数据角色及表级授权。"
+      desc="Console 管理 Trino Engine 和 Spark Engine 的资源与租户配额。Trino 查询走分析网关，交互式 Spark 由 Workspace 单独提交，正式 ETL 由 Airflow 3.4.1 托管。"
       crumbs={crumbsFor('guide')}
     >
       <nav className="guide-toc" aria-label="章节目录">
@@ -161,7 +160,7 @@ export default function ModelGuidePage(): React.ReactElement {
 
       {/* 1. 一条查询怎么走 */}
       <section id="guide-flow" className={sectionClass('flow')}>
-        <Card title="1. 一条查询怎么走" sub="以下步骤适用于经分析网关提交的 Trino SQL。工作台直连 Spark Connect 和企业批处理见第 4 节。">
+        <Card title="1. 一条查询怎么走" sub="查询网关只接收 Trino SQL。Workspace 提交 Spark 和 Airflow 托管作业的流程见第 4 节。">
           <div className="guide-lanes is-single">
             <div className="guide-lane is-analytic">
               <div className="guide-lane-head">
@@ -230,15 +229,6 @@ export default function ModelGuidePage(): React.ReactElement {
             </div>
           </div>
 
-          <details className="adv-details" style={{ marginTop: '14px' }}>
-            <summary>历史配置与当前部署的区别</summary>
-            <div className="adv-body">
-              <p className="muted" style={{ marginTop: 0 }}>
-                当前部署不包含独立在线只读网关、Spark Proxy 或 DB Proxy。控制台保留旧版资源登记和审批记录。
-                配置 <code>serving</code> 字段不会启用在线查询服务。工作台的模型推理端点另行配置。
-              </p>
-            </div>
-          </details>
         </Card>
       </section>
 
@@ -293,27 +283,27 @@ export default function ModelGuidePage(): React.ReactElement {
 
       {/* 4. 分析、开发与批处理 */}
       <section id="guide-target" className={sectionClass('target')}>
-        <Card title="4. 分析、开发与批处理" sub="多个租户可以共享 Trino 集群和企业 Airflow，按工作负载使用计算资源。">
-          <div className="guide-split">
+        <Card title="4. 分析、开发与批处理" sub="两种引擎分别接收交互请求。企业权限中心按表授予读写权限。">
+          <div className="guide-split is-two">
             <div className="guide-engine-box is-trino">
-              <div className="guide-engine-name">交互式 SQL 分析</div>
+              <div className="guide-engine-name">Trino Engine · 交互分析</div>
               <p className="guide-engine-path">
-                分析网关将 SQL 路由至 Trino 集群。访问 MySQL 等业务库时，使用实际接入的 Trino Catalog。
+                Workspace SQL 编辑器通过查询网关提交 Trino SQL。网关核对访问权限并选择 Trino 集群。Iceberg 湖表和外部数据库通过已接入的 Catalog 访问。
               </p>
             </div>
             <div className="guide-engine-box is-spark">
-              <div className="guide-engine-name">交互式 Spark 开发</div>
+              <div className="guide-engine-name">Spark Engine · 交互开发</div>
               <p className="guide-engine-path">
-                Workspace 直连已配置的 Spark Connect，与 Trino 分析网关使用相同的表级授权规则。
-              </p>
-            </div>
-            <div className="guide-engine-box is-db">
-              <div className="guide-engine-name">企业批处理</div>
-              <p className="guide-engine-path">
-                启用调度对接后，Workspace 在提交前逐节点检查表权限。企业 Airflow 调度原生 Kubernetes Spark 作业，按需申请算力。
+                Workspace 单独接收 Spark SQL，核对当前账号的表级读写权限和租户配额，直接提交到 Spark Connect。该请求不经过 Trino 查询网关。
               </p>
             </div>
           </div>
+          <h3 className="guide-h3">正式 ETL 由 Airflow 3.4.1 托管</h3>
+          <ol className="guide-ordered">
+            <li><strong>发布前</strong>，Workspace 逐节点检查开发者对来源表和目标表的读写权限，提交作业版本、排期与租户服务身份供审核。</li>
+            <li><strong>发布后</strong>，Airflow 按排期执行。手动触发需具备作业运行权限。执行器核对已审批版本与租户服务身份，不再复查开发者的个人表权限。</li>
+            <li><strong>Spark 批处理</strong>需接入企业 Kubernetes 执行器，由执行器按需申请弹性算力。仅支持 Trino 的托管执行器无法运行 Spark 节点。</li>
+          </ol>
           <p className="guide-explain">
             智能体通过 bd-cli 保存的查询可以在 Workspace 中复用。获准查看查询的成员重新运行时，服务端按当前账号核对表权限。查看作业日志需要另行授权。
           </p>
@@ -324,7 +314,7 @@ export default function ModelGuidePage(): React.ReactElement {
       <section id="guide-limits" className={sectionClass('limits')}>
         <Card title="5. 分层限额" sub="Trino 查询由分析网关和集群分别控制。Spark Connect 直连查询由工作台检查租户配额及工作台的并发上限。">
           <Notice kind="info">
-            <strong>免占位豁免语句：</strong>
+            <strong>Trino 查询占位规则 </strong>
             <code>SHOW</code>、<code>DESCRIBE</code>、系统表 schema 探测，以及租户配额大于 0 时的平凡常量探测（如 <code>SELECT 1</code>）不占用并发占位；业务表查询、非平凡计算（如 <code>UNNEST</code> / 递归 CTE / 函数 / JOIN）以及零配额租户查询必须获取占位。
           </Notice>
 
@@ -340,14 +330,6 @@ export default function ModelGuidePage(): React.ReactElement {
           <DataTable
             caption="Spark 查询分层限额"
             rows={[...LIMITS_SPARK]}
-            rowKey={(r) => r.layer}
-            columns={LIMIT_COLUMNS}
-          />
-
-          <h3 className="guide-h3">外部数据库访问与旧版直连库配置</h3>
-          <DataTable
-            caption="外部数据库访问限制"
-            rows={[...LIMITS_DB]}
             rowKey={(r) => r.layer}
             columns={LIMIT_COLUMNS}
           />

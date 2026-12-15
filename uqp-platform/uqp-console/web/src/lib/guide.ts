@@ -1,4 +1,4 @@
-// 平台模型说明的数据源，与仓库 docs/design.md §2 术语表保持完全一致。
+// 平台模型说明。章节 ID 供控制台各页面的帮助链接使用。
 
 export interface GuideSection {
   id: string;
@@ -73,23 +73,22 @@ export interface GlossaryItem {
 }
 
 export const GLOSSARY: readonly GlossaryItem[] = [
-  { term: '查询网关', code: 'uqp-gateway', def: 'Trino 分析入口，负责认证、表级授权、租户与资源组匹配、并发和用量控制', where: 'Helm / GitOps（运行状态页只读）', who: '运维 / 平台管理员' },
+  { term: '查询网关', code: 'uqp-gateway', def: '仅接收 Trino 查询，负责认证、表级授权、租户与资源组匹配、并发和用量控制', where: 'Helm / GitOps（运行状态页只读）', who: '运维 / 平台管理员' },
   { term: '独占网关', code: 'uqp_tenant_gateway / uqp.owner-tenant / Helm dedicatedGateways', def: '按租户独立部署的查询网关实例，通过双向门禁与共享网关隔离（非本租户报 403 TENANT_GATEWAY_MISMATCH，共享侧拒单 403 USE_DEDICATED_GATEWAY 并提示独占入口）', where: 'Helm dedicatedGateways；租户管理 → 资源与隔离；审批与变更', who: '运维 / 平台管理员' },
   { term: '负载类型', code: 'workload: ADHOC / ETL / AGENT / CONSOLE', def: '请求的工作负载分类：人工查询（ADHOC）、调度作业（ETL）、智能体（AGENT）、控制台（CONSOLE）', where: '账号管理 → 服务账号；路由与分组 → 分组规则', who: '平台管理员 / 租户管理员' },
   { term: '企业数据角色', code: 'READ / WRITE', def: '企业权限中心按表分别授权读写。命中资源组或拥有管理角色不会自动取得表权限。', where: '企业权限中心', who: '企业数据授权管理人员' },
-  { term: '资源池', code: 'Trino Engine / Spark Engine', def: '已登记的计算资源。Proxy 组仅用于核对旧版配置', where: '资源池管理', who: '平台管理员' },
+  { term: '资源池', code: 'Trino Engine / Spark Engine', def: '控制台登记的两类计算资源。Trino 由查询网关路由，交互式 Spark 由 Workspace 单独提交', where: '资源池管理', who: '平台管理员' },
   { term: 'Trino Engine', code: 'gateway_backend（单行）', def: '一个 Trino 计算引擎实例（对应一套 Trino 计算节点）', where: '资源池管理 → Trino Engine', who: '平台管理员' },
   { term: 'Trino 路由组', code: 'routing_group / trino_group', def: '将一组 Trino Engine 归并的逻辑路由标识，资源组与租户允许清单按此引用', where: '资源池管理 → Trino Engine', who: '平台管理员' },
-  { term: 'Spark Engine', code: 'uqp_spark_pool', def: '一个 Spark Connect 计算池登记项及其总并发上限', where: '资源池管理 → Spark Engine', who: '平台管理员' },
-  { term: 'Proxy 组', code: 'uqp_adapter_group（审计类型 adapter-group）', def: '旧版代理的登记信息，登记操作不会部署服务', where: '资源池管理 → Spark Engine / DB Proxy', who: '平台管理员' },
-  { term: 'Spark Proxy', code: 'uqp_adapter_group (kind=SPARK, uqp-spark-adapter)', def: '旧版 Spark 代理。工作台现在可直连 Spark Connect', where: '资源池管理 → Spark Engine', who: '平台管理员' },
-  { term: 'DB Proxy', code: 'uqp_adapter_group (kind=DB, uqp-db-adapter)', def: '旧版数据库代理。当前分析网关通过 Trino 已接入的 Catalog 查询外部数据', where: '资源池管理 → DB Proxy', who: '平台管理员' },
+  { term: 'Spark Engine', code: 'uqp_spark_pool', def: '控制台登记的 Spark 计算池及容量。Workspace 单独配置 Spark Connect 地址和并发上限', where: '资源池管理 → Spark Engine', who: '平台管理员' },
+  { term: 'Spark 交互开发', code: 'POST /ws/api/v1/spark/execute', def: 'Workspace 核对当前账号的表级读写权限和租户配额后，直接向 Spark Connect 提交 SQL', where: 'Workspace', who: '获授权的开发者' },
+  { term: '正式 ETL 调度', code: 'Airflow 3.4.1', def: '按租户已审批的发布版本和服务身份执行。Spark 批处理由企业执行器向 Kubernetes 申请弹性算力', where: 'Workspace → 作业与运行记录', who: '作业负责人 / 调度运维人员' },
   { term: '租户', code: 'uqp_tenant', def: '业务线治理主体，拥有引擎配额、允许清单、归属成员与资源组', where: '租户管理', who: '平台管理员' },
   { term: '公共租户', code: "uqp_tenant.id='public'", def: '平台内置兜底租户，未配置部门或个人归属的人员默认归入此租户', where: '租户管理', who: '平台管理员' },
   { term: '租户归属', code: 'uqp_tenant_member (DEPT / PERSON)', def: '将部门（自动覆盖下级部门）或个人账号映射到指定租户的规则', where: '租户管理 → 成员与归属', who: '平台管理员' },
   { term: '允许清单', code: 'uqp_tenant_allow (TRINO / SPARK)', def: '租户可使用的 Trino 路由组与 Spark Engine 白名单', where: '租户管理 → 资源与隔离', who: '平台管理员' },
   { term: '租户配额', code: 'trino_quota / spark_quota', def: '租户在 Trino Engine 与 Spark Engine 上各自允许同时运行的总查询并发上限', where: '租户管理 → 配额与资源组', who: '平台管理员（租户管理员可申请调整）' },
-  { term: '资源组', code: 'uqp_resource_group', def: '租户内的查询治理单元，配置按引擎并发、累计用量、单查询上限与目标计算引擎', where: '资源池管理 → 全平台资源组；租户管理 / 我的资源', who: '平台管理员 / 租户管理员（仅自定义资源组）' },
+  { term: '资源组', code: 'uqp_resource_group', def: '租户内的查询治理单元。Trino 查询按组控制并发、累计 CPU 用量、单查询上限和目标路由组', where: '资源池管理 → 全平台资源组；租户管理 / 我的资源', who: '平台管理员 / 租户管理员（仅自定义资源组）' },
   { term: '默认资源组', code: 'uqp_resource_group.is_default=1', def: '每个租户唯一的兜底资源组，未命中任何分组规则的查询进入此组', where: '资源池管理 → 全平台资源组；租户管理', who: '仅平台管理员可改与切换' },
   { term: '自定义资源组', code: 'uqp_resource_group.is_default=0', def: '租户在默认资源组之外按场景（如 ETL、Agent）拆分的子资源组，额度受租户配额与默认组约束', where: '资源池管理 → 全平台资源组；租户管理 / 我的资源', who: '平台管理员 / 租户管理员' },
   { term: '分组规则', code: 'uqp_rg_rule', def: '按优先级确定网关接收的 Trino 查询落入哪个租户资源组', where: '路由与分组 → 分组规则；租户管理', who: '平台管理员 / 租户管理员' },
@@ -98,20 +97,19 @@ export const GLOSSARY: readonly GlossaryItem[] = [
   { term: '临时提额', code: 'uqp_quota_override（resource_group 非空）', def: '针对资源组（或组内单账号）临时提高并发或用量上限的有时效覆盖', where: '租户管理 / 我的资源', who: '平台管理员 / 租户管理员（仅自定义资源组）' },
   { term: '临时额外并发', code: 'uqp_quota_override（tenant 级）', def: '经审批签发的租户级临时额外 Trino/Spark 并发名额（可全租户共享或指定单账号）', where: '审批与变更 / 我的资源', who: '租户管理员申请，平台管理员审批' },
   { term: '租户配额调整', code: 'uqp_approval_request (kind=TENANT_QUOTA)', def: '申请调整租户 Trino/Spark 并发总配额、VIP 等级或默认资源组上限的审批单', where: '审批与变更 / 我的资源', who: '租户管理员申请，平台管理员审批' },
-  { term: '查询安全红线', code: 'uqp_query_ceiling + uqp_tenant_query_ceiling + uqp_guard_rule', def: '平台单查询最长运行上限（全局默认 / 租户覆盖）与直连库保护规则的合称', where: '查询安全红线', who: '仅平台管理员' },
-  { term: '直连库保护规则', code: 'uqp_guard_rule', def: '旧版数据库代理的运行、返回行数和并发限制，不适用于 Trino Catalog', where: '查询安全红线', who: '仅平台管理员' },
-  { term: '单实例并发上限', code: 'uqp_adapter_cap / max_concurrency_per_instance', def: '旧版代理对单个数据源或所有数据源的并发限制', where: '资源池管理 → Spark Engine / DB Proxy；查询安全红线', who: '仅平台管理员' },
+  { term: '查询安全红线', code: 'uqp_query_ceiling + uqp_tenant_query_ceiling', def: 'Trino 单次查询最长运行时间。租户可使用全局默认值或单独设置上限', where: '查询安全红线', who: '仅平台管理员' },
+  { term: 'Trino 数据目录', code: 'Catalog', def: 'Trino 通过 Catalog 访问 Iceberg 湖表或外部数据库。业务表使用 catalog.schema.table 定位', where: '数据源管理', who: 'Trino 运维人员 / 平台管理员' },
   { term: 'Trino 累计 CPU 时长', code: 'cpu_1d_sec / cpu_7d_sec（Redis cpu）', def: '资源组或单账号在今日 / 近 7 天累计消耗的 Trino CPU 时长', where: '资源组编辑；用量审计', who: '平台管理员 / 租户管理员' },
-  { term: 'Spark 累计占池时长', code: 'spark_1d_sec / spark_7d_sec（Redis spark）', def: '资源组或单账号在今日 / 近 7 天累计占用 Spark Engine 的时长', where: '资源组编辑；用量审计', who: '平台管理员 / 租户管理员' },
+  { term: 'Spark Connect 当前并发占位', code: 'GET /ws/api/v1/spark/status · activeSlots', def: 'Workspace 记录的当前租户交互式 Spark 并发占位数，仅反映查询时点的状态，不含 Airflow 批处理', where: 'Workspace → 作业', who: '当前租户成员' },
   { term: '占位', code: 'Redis uqp:slot:p:{id} / uqp:slot:q:{id}', def: '查询网关在 Redis 中为运行中业务查询登记的并发槽位记录', where: '用量审计（查看与强制释放）', who: '网关自动管理，平台管理员可强制释放' },
-  { term: '用量清零', code: 'POST /api/v1/usage/reset', def: '清除指定资源组（或单账号）今日或近 7 天的 Trino CPU / Spark 累计用量计数', where: '用量审计；概览', who: '平台管理员 / 租户管理员（本租户）' },
+  { term: '用量清零', code: 'POST /api/v1/usage/reset', def: '清除指定资源组或单个账号今日或近 7 天的 Trino 累计 CPU 用量计数', where: '用量审计；概览', who: '平台管理员 / 租户管理员（本租户）' },
   { term: '强制释放并发', code: 'POST /api/v1/slots/release', def: '手动释放异常滞留的已绑定查询占位（仅限已绑定 queryId，p_ 开头 60 秒自动过期）', where: '用量审计', who: '仅平台管理员' },
   { term: '平台管理员', code: 'platformAdmin=true', def: '拥有全平台资源池、租户、数据源、查询安全红线、审批与系统运维全部权限的管理员', where: 'Console 配置', who: '平台运维' },
   { term: '租户管理员', code: 'uqp_tenant_admin', def: '管理所属租户的自定义资源组、分组规则、服务账号、用量审计与提交审批申请的管理员', where: '租户管理 → 成员与归属', who: '平台管理员指定' },
   { term: '服务账号', code: 'uqp_service_account', def: '面向程序调用的非个人账号，绑定租户与负载类型。智能体保存个人查询须使用用户本人的凭据', where: '账号管理 → 服务账号', who: '平台管理员 / 租户管理员' },
   { term: 'Token', code: 'uqp_sa_token (standard / trusted)', def: '签发给服务账号的三段式 JWT 凭证；standard 为常规长期凭据，trusted 为受限短期凭据（上限 7 天）', where: '账号管理 → 服务账号', who: '平台管理员 / 租户管理员' },
   { term: '个人 Token 吊销', code: 'uqp_person_revocation', def: '按个人账号设定吊销时间点，早于该时间点签发且未过期的个人 Token 全部失效', where: '账号管理 → 按人吊销', who: '仅平台管理员' },
-  { term: '入口允许网段', code: 'uqp_allowed_network', def: '控制允许接入统一查询网关的客户端来源 CIDR 白名单', where: '系统运维 → 入口允许网段', who: '仅平台管理员' },
+  { term: '入口允许网段', code: 'uqp_allowed_network', def: '控制允许接入 Trino 查询网关的客户端来源 CIDR 白名单', where: '系统运维 → 入口允许网段', who: '仅平台管理员' },
 ];
 
 export interface LimitRow {
@@ -177,23 +175,6 @@ export const LIMITS_SPARK: readonly LimitRow[] = [
   },
 ];
 
-export const LIMITS_DB: readonly LimitRow[] = [
-  {
-    layer: '外部数据源',
-    item: '已接入的 Trino Catalog',
-    where: 'Trino 目录与网关数据源配置',
-    who: 'Trino 运维人员与平台管理员',
-    onHit: '沿用 Trino 查询限额，数据源自身限制仍然生效。',
-  },
-  {
-    layer: '旧版代理配置',
-    item: 'DB Proxy 并发与直连库保护规则',
-    where: '资源池管理、查询安全红线',
-    who: '平台管理员',
-    onHit: '仅供旧配置核对，不适用于当前 Trino 查询。',
-  },
-];
-
 export interface RaiseKindRow {
   kind: string;
   name: string;
@@ -224,7 +205,7 @@ export const RAISE_KINDS: readonly RaiseKindRow[] = [
     kind: 'RESOURCE_SCALE',
     name: '资源池扩容',
     autoApply: '仅已登记 Spark Engine 自动改上限',
-    afterApprove: '对已登记的 Spark Engine 申请调整并发上限时，审批后自动生效。其他扩容进入待交付（DELIVERY_PENDING）。Trino / Spark 由引擎提供方调整容量，平台管理员核对登记并验证接入。旧版代理扩容记录不适用于当前部署。',
+    afterApprove: '已登记的 Spark Engine 在审批后自动更新登记上限。其他扩容进入待交付（DELIVERY_PENDING）。引擎提供方调整容量后，平台管理员核对登记并验证接入。Workspace 的 Spark Connect 并发上限需独立配置。',
   },
 ];
 
@@ -272,12 +253,12 @@ export const ROLE_ROWS: readonly RoleRow[] = [
   { capability: '我的资源（#/gov-my-resources）', platform: '可访问（通常使用租户管理）', tenant: '查看本租户配额/隔离/默认资源组（只读）、管理自定义资源组、管理组内临时提额、发起审批申请' },
   { capability: '资源池管理（#/gov-resources）', platform: '管理 Trino 集群、保护上限、Spark 计算池登记和全平台资源组', tenant: '不可访问' },
   { capability: '默认资源组', platform: '可编辑、可切换默认资源组', tenant: '只读（不可修改配额，不可切换默认组，需发起配额申请）' },
-  { capability: '自定义资源组', platform: '全平台任意租户增删改与跨租户迁移', tenant: '仅本租户增删改（不得超过租户各引擎配额、不得超过默认组用量/DB 上限）' },
+  { capability: '自定义资源组', platform: '全平台任意租户增删改与跨租户迁移', tenant: '仅本租户增删改，受租户引擎配额和默认资源组用量上限约束' },
   { capability: '路由与分组（#/gov-routing）', platform: '配置 Trino 路由策略（关闭/影子/灰度/全量）+ 试算 + 全平台分组规则', tenant: '只读查看 Trino 路由策略，管理本租户的分组规则与试算' },
-  { capability: '数据源管理（#/gov-datasources）', platform: '维护数据源目录和权限标识，核对旧版代理配置', tenant: '不可访问' },
+  { capability: '数据源管理（#/gov-datasources）', platform: '维护 Trino 数据目录和企业表权限标识', tenant: '不可访问' },
   { capability: '账号管理（#/gov-accounts）', platform: '全部服务账号、签发/吊销 Token、HR 归属查询、按人吊销', tenant: '仅本租户服务账号与 Token、本租户成员 HR 归属查询；不可按人吊销' },
-  { capability: '查询安全红线（#/gov-query-guards）', platform: '配置全局/租户单查询最长运行上限与直连库保护规则', tenant: '不可访问（仅平台管理员）' },
-  { capability: '用量审计（#/gov-usage）', platform: '查看全平台实时并发与 1d/7d 用量、用量清零、强制释放并发', tenant: '仅看本租户用量与本租户用量清零；不可强制释放并发、不可看 Spark Engine 全池在跑数' },
+  { capability: '查询安全红线（#/gov-query-guards）', platform: '配置 Trino 单次查询的全局和租户运行时长上限', tenant: '不可访问（仅平台管理员）' },
+  { capability: '用量审计（#/gov-usage）', platform: '查看全平台 Trino 实时并发和今日、近 7 天的 CPU 用量，清零用量或强制释放并发', tenant: '仅可查看本租户用量和清零本租户用量，不能强制释放并发' },
   { capability: '审批与变更（#/gov-changes）', platform: '审批全部申请、确认交付、查看并回滚全平台变更记录', tenant: '查看本租户审批单与变更记录（不可自审、不可回滚平台级对象）' },
   { capability: '系统运维（#/gov-system）', platform: '查看运行状态与管理入口允许网段', tenant: '不可访问' },
 ];
@@ -302,14 +283,14 @@ export const STATUS_ROWS: readonly StatusRow[] = [
     note: 'Console 校验资源登记，分析网关检查租户可用的 Trino 路由组。工作台的 Spark Connect 连接需单独配置。',
   },
   {
-    item: '旧版代理和在线入口（owner_tenant / serving）',
-    status: 'declared',
-    note: '保留历史配置与审批信息。当前部署不包含独立在线查询网关、Spark Proxy 或 DB Proxy。',
+    item: '正式 ETL 托管（Airflow 3.4.1）',
+    status: 'partial',
+    note: 'Workspace 在发布前逐节点检查表级读写权限。托管后按租户服务身份执行，运行时核对发布版本和服务身份，不再复查开发者的个人表权限。Spark 批处理需接入企业 Kubernetes 执行器。',
   },
   {
-    item: '数据源租户访问授权（authorizedTenants）',
-    status: 'partial',
-    note: '此字段用于旧版代理的凭据访问控制。业务表读写须核对企业权限中心的数据角色与表授权。',
+    item: '交互分析表级授权',
+    status: 'live',
+    note: 'Trino 查询网关和 Workspace 的 Spark Connect 通道按当前账号核对企业表权限。登记数据源或配置计算配额不会授予表的读写权限。',
   },
   {
     item: '资源隔离策略声明（isolation_json）',
@@ -334,11 +315,11 @@ export const STATUS_ROWS: readonly StatusRow[] = [
   {
     item: '资源组并发与直连 Spark 配额',
     status: 'partial',
-    note: '网关限制 Trino 查询并发。工作台直连 Spark Connect 时取租户配额与工作台并发上限中的较小值。跨副本计数依赖 Redis，并发申请时可能短时超限。',
+    note: '网关限制 Trino 查询并发。Workspace 向 Spark Connect 提交时按租户配额与工作台并发上限中的较小值申请占位，跨副本通过 Redis 协调。',
   },
   {
-    item: '租户级单查询最长运行上限与直连库保护规则',
-    status: 'partial',
-    note: '网关对 Trino 查询执行适用的运行时间限制，旧版直连库保护规则不适用于 Trino Catalog。',
+    item: 'Trino 单次查询最长运行时间',
+    status: 'live',
+    note: '优先使用租户上限，未设置时采用全局默认值。资源组设置了更短时限时，按更短时限执行。',
   },
 ];

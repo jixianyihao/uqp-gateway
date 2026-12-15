@@ -49,7 +49,7 @@ export const CODE_MESSAGES: Record<string, string> = {
   NOT_FOUND: '目标记录不存在或已被删除，请刷新后重试。',
   IN_USE: '当前仍在使用中，不可删除。',
   ALREADY_REVIEWED: '该审批申请已处理，不能重复操作。',
-  POOL_DATASOURCE_DENIED: '该数据源未授权给这个独占 Proxy 组（DB Proxy / Spark Proxy），请先在「数据源」中授权对应租户。',
+  POOL_DATASOURCE_DENIED: '该数据源未授权给目标租户，请检查数据源的授权范围。',
   PRIORITY_TAKEN: '该优先级已被另一条规则占用，请更换数字。',
   ACCOUNT_DISABLED: '该服务账号已停用，请先启用后再签发 Token。',
   CONFLICT: '与现有配置冲突，请刷新后重试。',

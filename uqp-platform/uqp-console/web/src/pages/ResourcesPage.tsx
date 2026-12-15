@@ -8,7 +8,6 @@ import {
   ErrorBlock,
   KpiRow,
   LoadingBlock,
-  MiniBar,
   NameCell,
   PageLayout,
   Pill,
@@ -21,14 +20,12 @@ import {
   type KpiItem,
 } from '../components/Primitives';
 import { MoreMenu } from '../components/Tip';
-import { fmtConcLimit, fmtNum, KIND_LABEL, label, STRATEGY_LABEL } from '../lib/format';
+import { fmtConcLimit, fmtNum } from '../lib/format';
 import { crumbsFor, RESOURCE_TABS, resourceTab } from '../lib/nav';
-import { go, replaceParams, tenantName, useAppStore } from '../store/appStore';
+import { go, replaceParams, useAppStore } from '../store/appStore';
 import {
-  AdapterPoolsPanel,
   openPoolDialog,
   openProbeDialog,
-  openStrategyDialog,
   SparkPoolsPanel,
 } from './ProtectionPage';
 import ResourceGroupsPage, { openResourceGroupPanel } from './ResourceGroupsPage';
@@ -63,30 +60,12 @@ interface SparkPoolItem {
   maxConcurrency?: number | null;
 }
 
-interface AdapterGroupItem {
-  name: string;
-  kind?: string;
-  entry?: string;
-  ownerTenant?: string | null;
-  sparkPool?: string | null;
-  statefulSet?: string | null;
-  headlessService?: string | null;
-  port?: number | string | null;
-  strategy?: string | null;
-  groupSlug?: string | null;
-}
-
 interface ResourceGroupItem {
   name: string;
   tenant?: string;
   isDefault?: boolean;
   trinoGroup?: string | null;
   sparkPool?: string | null;
-}
-
-interface RunningPoolItem {
-  name: string;
-  concurrency?: number | null;
 }
 
 interface TenantItem {
@@ -97,30 +76,18 @@ interface TenantItem {
   sparkPools?: string[];
 }
 
-interface DatasourceItem {
-  cid: string;
-  name: string;
-  engine?: string;
-  adapterGroupAnalytic?: string | null;
-  adapterGroupServing?: string | null;
-}
-
 interface PoolsData {
   backends: BackendItem[];
   backstopClusters: BackstopItem[];
   backstopUnset: BackstopItem[];
   sparkPools: SparkPoolItem[];
-  adapterGroups: AdapterGroupItem[];
   resourceGroups: ResourceGroupItem[];
-  runningGroups: unknown[];
-  runningPools: RunningPoolItem[];
   tenants: TenantItem[];
-  datasources: DatasourceItem[];
 }
 
 interface LedgerRow {
   key: string;
-  type: 'trino' | 'spark' | 'spark-proxy' | 'adapter';
+  type: 'trino' | 'spark';
   name: string;
   owner: 'shared' | 'ded';
   search: string;
@@ -133,55 +100,29 @@ interface LedgerRow {
 }
 
 async function loadPools(): Promise<PoolsData> {
-  const [tb, bs, sp, ag, rg, ov, tn, ds] = await Promise.all([
+  const [tb, bs, sp, rg, tn] = await Promise.all([
     api.get('/api/v1/trino-backends'),
     api.get('/api/v1/trino-backstop').catch(() => ({ clusters: [], unset: [] })),
     api.get('/api/v1/spark-pools'),
-    api.get('/api/v1/adapter-groups'),
     api.get('/api/v1/resource-groups'),
-    api.get('/api/v1/overview').catch(() => ({ groups: [], sparkPools: [] })),
     api.get('/api/v1/tenants'),
-    api.get('/api/v1/datasources').catch(() => ({ datasources: [] })),
   ]);
   return {
     backends: ((tb && tb.backends) || []) as BackendItem[],
     backstopClusters: ((bs && bs.clusters) || []) as BackstopItem[],
     backstopUnset: ((bs && bs.unset) || []) as BackstopItem[],
     sparkPools: ((sp && sp.sparkPools) || []) as SparkPoolItem[],
-    adapterGroups: ((ag && ag.adapterGroups) || []) as AdapterGroupItem[],
     resourceGroups: ((rg && rg.resourceGroups) || []) as ResourceGroupItem[],
-    runningGroups: (ov && ov.groups) || [],
-    runningPools: ((ov && ov.sparkPools) || []) as RunningPoolItem[],
     tenants: ((tn && tn.tenants) || []) as TenantItem[],
-    datasources: ((ds && ds.datasources) || []) as DatasourceItem[],
   };
 }
 
 const uniq = (list: Array<string | null | undefined>): string[] =>
   [...new Set(list.filter((x): x is string => Boolean(x)))];
 
-function renderBar(used: number | null | undefined, limit: number | null | undefined, text = '并发'): React.ReactNode {
-  const u = Number(used) || 0;
-  const l = Number(limit) || 0;
-  const pct = l > 0 ? Math.round((u / l) * 100) : 0;
-  return (
-    <MiniBar
-      label={text}
-      valueText={`${fmtNum(u)} / ${fmtConcLimit(limit)}`}
-      pct={pct}
-      level={pct >= 100 ? 'err' : pct >= 80 ? 'warn' : 'ok'}
-    />
-  );
-}
-
-function renderTypeBadge(kind?: string): React.ReactNode {
+function renderTypeBadge(kind: LedgerRow['type']): React.ReactNode {
   if (kind === 'trino') return <span className="pool-type pool-type-trino">Trino Engine</span>;
-  if (kind === 'spark') return <span className="pool-type pool-type-spark">Spark Engine</span>;
-  return String(kind || '').toUpperCase() === 'SPARK' ? (
-    <span className="pool-type pool-type-sadapter">Spark Proxy</span>
-  ) : (
-    <span className="pool-type pool-type-db">DB Proxy</span>
-  );
+  return <span className="pool-type pool-type-spark">Spark Engine</span>;
 }
 
 function renderBindSummary(tenantNames: string[], groupNames: string[]): React.ReactNode {
@@ -206,40 +147,6 @@ function renderBindSummary(tenantNames: string[], groupNames: string[]): React.R
         ))}
         {rest > 0 ? <span className="pool-bind-more">{`+${rest}`}</span> : null}
       </div>
-    </div>
-  );
-}
-
-function renderDbProxyBind(matched: DatasourceItem[], ownerTenant?: string | null): React.ReactNode {
-  if (!matched.length && !ownerTenant) {
-    return <span className="muted">暂未绑定数据源</span>;
-  }
-  const shown = matched.slice(0, 2);
-  const rest = matched.length - shown.length;
-  const titleParts = [
-    ...matched.map((ds) => ds.name || ds.cid),
-    ownerTenant ? `独占租户：${tenantName(ownerTenant)}` : null,
-  ].filter(Boolean);
-  return (
-    <div className="pool-cell-stack" title={titleParts.join('、')}>
-      {matched.length ? (
-        <>
-          <div className="pool-bind-summary">{`${matched.length} 个数据源`}</div>
-          <div className="pool-bind-tags">
-            {shown.map((ds) => (
-              <Tag key={ds.cid}>{ds.name || ds.cid}</Tag>
-            ))}
-            {rest > 0 ? <span className="pool-bind-more">{`+${rest}`}</span> : null}
-          </div>
-        </>
-      ) : null}
-      {ownerTenant ? (
-        matched.length ? (
-          <Sub>{`独占租户：${tenantName(ownerTenant)}`}</Sub>
-        ) : (
-          <span>{`独占租户：${tenantName(ownerTenant)}`}</span>
-        )
-      ) : null}
     </div>
   );
 }
@@ -342,17 +249,15 @@ function buildLedgerRows(d: PoolsData, selectTab: (id: string) => void, refreshA
   }
 
   for (const p of d.sparkPools) {
-    const run = d.runningPools.find((x) => x.name === p.name);
     const tenants = d.tenants.filter((t) => (t.sparkPools || []).includes(p.name));
     const groups = d.resourceGroups.filter((g) => g.sparkPool === p.name);
-    const adapters = d.adapterGroups.filter((a) => a.sparkPool === p.name);
     const ded = tenants.length === 1;
     rows.push({
       key: `spark:${p.name}`,
       type: 'spark',
       name: p.name,
       owner: ded ? 'ded' : 'shared',
-      search: [p.name, ...adapters.map((a) => a.name), ...tenants.map((t) => t.name)].filter(Boolean).join(' '),
+      search: [p.name, ...tenants.map((t) => t.name)].filter(Boolean).join(' '),
       colName: (
         <NameCell
           name={p.name}
@@ -363,16 +268,8 @@ function buildLedgerRows(d: PoolsData, selectTab: (id: string) => void, refreshA
         />
       ),
       colOwner: ded ? <Pill kind="ded">{`独占 · ${tenants[0].name}`}</Pill> : <Pill kind="muted">共享</Pill>,
-      colMeta: (
-        <div className="pool-cell-row">
-          {adapters.length ? (
-            adapters.map((a) => <Tag key={a.name}>{a.name}</Tag>)
-          ) : (
-            <span className="muted">—</span>
-          )}
-        </div>
-      ),
-      colState: renderBar(run ? run.concurrency : 0, p.maxConcurrency, '运行中'),
+      colMeta: <span>Workspace 独立提交</span>,
+      colState: <span className="muted">实际用量暂未接入</span>,
       colBind: (
         <div className="pool-bind-tags">
           {renderBindSummary(
@@ -390,85 +287,8 @@ function buildLedgerRows(d: PoolsData, selectTab: (id: string) => void, refreshA
             ariaLabel={`Spark Engine ${p.name} 更多操作`}
             items={[
               { label: '连通探测', onClick: () => openProbeDialog() },
-              { label: 'Spark Proxy 与单实例上限', onClick: () => selectTab('spark') },
             ]}
           />
-        </RowActions>
-      ),
-    });
-  }
-
-  for (const a of d.adapterGroups) {
-    if (String(a.entry || 'analytic').toLowerCase() === 'serving') continue;
-    const isSparkProxy = String(a.kind || 'DB').toUpperCase() === 'SPARK';
-    const ded = Boolean(a.ownerTenant);
-    const matchedDs = isSparkProxy
-      ? []
-      : d.datasources.filter((ds) => ds.adapterGroupAnalytic === a.name || ds.adapterGroupServing === a.name);
-    const ownerLabel = a.ownerTenant ? tenantName(a.ownerTenant) : null;
-    const metaText = `${a.statefulSet || '—'} · ${a.headlessService || '—'}:${a.port ?? '—'}`;
-    rows.push({
-      key: `adapter:${a.name}`,
-      type: isSparkProxy ? 'spark-proxy' : 'adapter',
-      name: a.name,
-      owner: ded ? 'ded' : 'shared',
-      search: [
-        a.name,
-        a.sparkPool,
-        a.statefulSet,
-        a.headlessService,
-        a.groupSlug,
-        a.ownerTenant,
-        ownerLabel,
-        ...matchedDs.map((ds) => ds.name || ds.cid),
-      ]
-        .filter(Boolean)
-        .join(' '),
-      colName: (
-        <NameCell
-          name={a.name}
-          onOpen={() => openStrategyDialog(a, refreshAll)}
-          ariaLabel={`配置 Proxy ${a.name}`}
-          tags={[renderTypeBadge(a.kind)]}
-          sub={label(KIND_LABEL, a.kind)}
-        />
-      ),
-      colOwner: ded ? (
-        <Pill kind="ded">{`独占 · ${tenantName(a.ownerTenant)}`}</Pill>
-      ) : (
-        <Pill kind="muted">共享</Pill>
-      ),
-      colMeta: (
-        <div className="pool-cell-stack">
-          <span className="code-ellipsis" title={metaText}>
-            {metaText}
-          </span>
-          <Sub>
-            {`分配方式 ${label(STRATEGY_LABEL, a.strategy)}${a.sparkPool ? ` · Spark Engine ${a.sparkPool}` : ''}`}
-          </Sub>
-        </div>
-      ),
-      colState: (
-        <div className="pool-cell-stack">
-          <div className="pool-cell-row">
-            <Status kind="ok">{ded ? '独占' : '共享'}</Status>
-          </div>
-          {a.groupSlug ? <Sub>{a.groupSlug}</Sub> : null}
-        </div>
-      ),
-      colBind: isSparkProxy ? (
-        <div className="pool-cell-stack">
-          <span>{`关联 Spark Engine ${a.sparkPool || '—'}`}</span>
-          {a.ownerTenant ? <Sub>{`独占归属：${tenantName(a.ownerTenant)}`}</Sub> : <Sub>全平台共享</Sub>}
-        </div>
-      ) : (
-        renderDbProxyBind(matchedDs, a.ownerTenant)
-      ),
-      actions: () => (
-        <RowActions>
-          <Btn kind="text" ariaLabel={`配置 Proxy ${a.name}`} onClick={() => openStrategyDialog(a, refreshAll)}>
-            配置
-          </Btn>
         </RowActions>
       ),
     });
@@ -481,7 +301,7 @@ const LEDGER_COLUMNS: Column<LedgerRow>[] = [
   { label: '资源池 / 类型', render: (r) => r.colName },
   { label: '归属与隔离', render: (r) => r.colOwner },
   { label: '连接信息', render: (r) => r.colMeta, priority: 3 },
-  { label: '状态与实时负载', render: (r) => r.colState },
+  { label: '状态与用量', render: (r) => r.colState },
   { label: '关联对象', render: (r) => r.colBind, priority: 2 },
 ];
 
@@ -490,7 +310,7 @@ const LedgerCard: React.FC<{
   selectTab: (id: string) => void;
   refreshAll: () => void;
 }> = ({ data, selectTab, refreshAll }) => {
-  const [typeFilter, setTypeFilter] = useState<'all' | 'trino' | 'spark' | 'spark-proxy' | 'adapter'>('all');
+  const [typeFilter, setTypeFilter] = useState<'all' | 'trino' | 'spark'>('all');
   const [ownerFilter, setOwnerFilter] = useState<'all' | 'shared' | 'ded'>('all');
   const [kw, setKw] = useState('');
 
@@ -505,7 +325,7 @@ const LedgerCard: React.FC<{
     });
   }, [all, typeFilter, ownerFilter, kw]);
 
-  const countType = (t: 'trino' | 'spark' | 'spark-proxy' | 'adapter') => all.filter((r) => r.type === t).length;
+  const countType = (t: 'trino' | 'spark') => all.filter((r) => r.type === t).length;
   const sharedCount = all.filter((r) => r.owner === 'shared').length;
   const dedCount = all.filter((r) => r.owner === 'ded').length;
 
@@ -526,8 +346,6 @@ const LedgerCard: React.FC<{
                 ['all', '全部', all.length],
                 ['trino', 'Trino Engine', countType('trino')],
                 ['spark', 'Spark Engine', countType('spark')],
-                ['spark-proxy', 'Spark Proxy', countType('spark-proxy')],
-                ['adapter', 'DB Proxy', countType('adapter')],
               ] as const
             ).map(([val, lbl, cnt]) => (
               <button
@@ -731,30 +549,14 @@ const PoolMapCard: React.FC<{ data: PoolsData; refreshAll: () => void }> = ({ da
     for (const p of data.sparkPools) {
       const tenants = data.tenants.filter((t) => (t.sparkPools || []).includes(p.name));
       const groups = data.resourceGroups.filter((g) => g.sparkPool === p.name);
-      const adapters = data.adapterGroups.filter((a) => a.sparkPool === p.name);
       out.push({
         key: `spark:${p.name}`,
         title: p.name,
         badge: renderTypeBadge('spark'),
-        subText: `并发上限 ${fmtConcLimit(p.maxConcurrency)} · ${adapters.length} 个 Spark Proxy`,
+        subText: `并发上限配置 ${fmtConcLimit(p.maxConcurrency)}`,
         tenants,
         groups,
-        foot: adapters.length ? `Spark Proxy：${adapters.map((a) => a.name).join(' · ')}` : '无旧版 Spark 代理登记',
-      });
-    }
-    for (const a of data.adapterGroups.filter(
-      (x) => Boolean(x.ownerTenant) && String(x.entry || 'analytic').toLowerCase() !== 'serving',
-    )) {
-      const tenants = data.tenants.filter((t) => t.id === a.ownerTenant);
-      const groups = a.sparkPool ? data.resourceGroups.filter((g) => g.sparkPool === a.sparkPool) : [];
-      out.push({
-        key: `adapter:${a.name}`,
-        title: a.name,
-        badge: renderTypeBadge(a.kind),
-        subText: `${label(KIND_LABEL, a.kind)} · 独占`,
-        tenants,
-        groups,
-        foot: `${a.statefulSet || '—'} · ${a.headlessService || '—'}:${a.port ?? '—'}`,
+        foot: '由 Workspace 单独提交，作业调度由 Airflow 托管',
       });
     }
     return out;
@@ -861,7 +663,7 @@ const ResourcesPage: React.FC = () => {
   }, [data, selectTab]);
 
   return (
-    <PageLayout title="资源池管理" desc="这里展示已登记的计算资源。旧版代理记录不代表当前部署运行了代理服务。" crumbs={crumbsFor('resources')}>
+    <PageLayout title="资源池管理" desc="Trino 查询经网关路由。Spark 由 Workspace 单独提交，已发布的定时作业由 Airflow 托管。" crumbs={crumbsFor('resources')}>
       <div>
         {kpiError ? (
           <ErrorBlock err={kpiError} retry={() => void loadInitial()} what="资源池汇总" />
@@ -902,10 +704,6 @@ const ResourcesPage: React.FC = () => {
 
       <div className="tab-panel embedded-page" role="tabpanel" hidden={activeTab !== 'spark'}>
         {mountedTabs.spark ? <SparkPoolsPanel onChanged={refreshAll} /> : null}
-      </div>
-
-      <div className="tab-panel embedded-page" role="tabpanel" hidden={activeTab !== 'adapters'}>
-        {mountedTabs.adapters ? <AdapterPoolsPanel kind="DB" onChanged={refreshAll} /> : null}
       </div>
 
       <div className="tab-panel embedded-page" role="tabpanel" hidden={activeTab !== 'groups'}>

@@ -1,24 +1,15 @@
-// 保护上限（平台管理员），分四个页签：Spark Engine、单查询上限、直连库保护规则、DB Proxy；
-// 以及查询安全红线页（QueryGuardsPage）和供资源池管理页嵌入的 SparkPoolsPanel / AdapterPoolsPanel。
-
 import React, { useCallback, useEffect, useId, useRef, useState } from 'react';
 import { api, reportError } from '../api/client';
 import { DataTable } from '../components/DataTable';
 import {
-  ByteInput,
   DurationInput,
   Field,
-  FormSection,
   FormSheet,
   NumberInput,
-  RadioGroup,
-  initByteState,
   initDurationState,
   parseNumText,
-  readByteValue,
   readDurationSeconds,
   validateNum,
-  type ByteState,
   type DurationState,
   type SelectOption,
 } from '../components/FormFields';
@@ -34,62 +25,24 @@ import {
   PageLayout,
   Pill,
   RowActions,
-  Section,
   Status,
-  Tabs,
   type KvPair,
 } from '../components/Primitives';
 import { MoreMenu, Tip } from '../components/Tip';
-import { AdapterCapsPanel, useAdapterCaps } from '../features/adapter-caps/AdapterCapsPanel';
-import {
-  ADAPTER_STRATEGY_OPTIONS,
-  CORE_WORKLOAD_OPTIONS,
-  DB_ENGINES,
-  ENGINE_LABEL,
-  ENTRY_LABEL,
-  KIND_LABEL,
-  STRATEGY_LABEL,
-  WORKLOAD_LABEL,
-  WORKLOAD_OPTIONS,
-  fmtBytes,
-  fmtNum,
-  fmtSec,
-  joinList,
-  label,
-} from '../lib/format';
+import { fmtNum, fmtSec } from '../lib/format';
 import { crumbsFor } from '../lib/nav';
-import { enc, query } from '../lib/url';
+import { enc, navHref } from '../lib/url';
 import {
   confirmAction,
   effect,
   openModal,
-  openPanel,
-  replaceParams,
   tenantName,
   toast,
   useAppStore,
   type SheetContext,
 } from '../store/appStore';
 
-export { capTargets } from '../features/adapter-caps/model';
-
 const POOL_RE = /^[a-z0-9][a-z0-9_-]{1,63}$/;
-const SLUG_RE = /^[a-z0-9]{2,16}$/;
-
-const TABS = [
-  { id: 'pools', label: 'Spark Engine' },
-  { id: 'ceiling', label: '单查询上限' },
-  { id: 'guards', label: '直连库保护规则' },
-  { id: 'adapters', label: 'DB Proxy' },
-];
-
-const DB_ENGINE_SET = new Set<string>(DB_ENGINES);
-
-interface GuardData {
-  rules: any[];
-  datasources: any[];
-  tenants: any[];
-}
 
 function isHandledError(err: unknown): boolean {
   return Boolean(err && typeof err === 'object' && 'handled' in err && (err as { handled?: boolean }).handled);
@@ -112,18 +65,6 @@ function checkDuration(
   return null;
 }
 
-function checkBytes(
-  st: ByteState,
-  opts: { min?: number; max?: number; required?: boolean } = {},
-): string | null {
-  const v = readByteValue(st);
-  if (v === null) return opts.required ? '请填写。' : null;
-  if (Number.isNaN(v)) return '请填写数字，例如 512 或 1.5。';
-  if (opts.min !== undefined && v < opts.min) return `不能小于 ${fmtBytes(opts.min)}。`;
-  if (opts.max !== undefined && v > opts.max) return `不能超过 ${fmtBytes(opts.max)}。`;
-  return null;
-}
-
 /* ---------------- Spark Engine 表格与弹窗 ---------------- */
 
 const PoolLimitText: React.FC<{ value: unknown }> = ({ value }) =>
@@ -136,7 +77,7 @@ const PoolsTable: React.FC<{ list: any[]; reload: () => void }> = ({ list, reloa
       caption="Spark Engine"
       rows={list}
       rowKey={(p) => String(p.name)}
-      empty={<EmptyContent message="还没有 Spark Engine，Spark 查询会被拒绝。" />}
+      empty={<EmptyContent message="尚未登记 Spark Engine。" />}
       columns={[
         {
           label: 'Spark Engine',
@@ -147,10 +88,6 @@ const PoolsTable: React.FC<{ list: any[]; reload: () => void }> = ({ list, reloa
           tip: 'sparkPool',
           num: true,
           render: (p) => <PoolLimitText value={p.maxConcurrency} />,
-        },
-        {
-          label: '关联 Spark Proxy',
-          render: (p) => joinList(p.adapterGroups, '—'),
         },
       ]}
       actions={(p) => (
@@ -284,7 +221,7 @@ async function removePool(p: any, reload: () => void): Promise<void> {
     toast(effect('已删除'));
     reload();
   } catch (e) {
-    reportError(e, { IN_USE: '先在资源组里换掉它，或删除关联的 Spark Proxy 后再试。' });
+    reportError(e, { IN_USE: '该 Spark Engine 仍被引用，请先解除关联后再删除。' });
   }
 }
 
@@ -449,7 +386,7 @@ const CeilingDialogForm: React.FC<{ sheet: SheetContext; ceiling: any; reload: (
       </Field>
       <Field
         name="sparkMaxRunTimeSec"
-        label="单个 Spark 查询最长运行"
+        label="Spark 登记时限（实际时限由执行端控制）"
         htmlFor={sparkId}
         required
         error={errors.sparkMaxRunTimeSec}
@@ -588,7 +525,7 @@ const TenantCeilingDialogForm: React.FC<{
       </Field>
       <Field
         name="sparkMaxRunTimeSec"
-        label="单个 Spark 查询上限"
+        label="Spark 登记时限（实际时限由执行端控制）"
         htmlFor={sparkId}
         hint="留空表示继承平台全局默认"
         error={errors.sparkMaxRunTimeSec}
@@ -634,7 +571,7 @@ function openTenantCeilingDialog(
 async function removeTenantCeiling(tenant: string, reload: () => void): Promise<void> {
   const ok = await confirmAction({
     title: `恢复 ${tenantName(tenant)} 的全局默认单查询上限？`,
-    message: '删除该租户的覆盖后，其 Trino 与 Spark 查询均改回受平台全局单查询上限约束。',
+    message: '删除后，该租户的 Trino 和 Spark 单查询上限将恢复为平台默认值。',
     confirmText: '恢复全局',
   });
   if (!ok) return;
@@ -684,7 +621,7 @@ const TenantCeilingsTable: React.FC<{
           ),
       },
       {
-        label: 'Spark 最长运行',
+        label: 'Spark 登记时限',
         num: true,
         render: (r) =>
           r.sparkMaxRunTimeSec != null ? (
@@ -719,963 +656,6 @@ const TenantCeilingsTable: React.FC<{
     )}
   />
 );
-
-/* ---------------- 直连库保护规则 ---------------- */
-
-function workloadText(w: string): React.ReactNode {
-  return w === '*' ? <span className="muted">其余负载类型</span> : label(WORKLOAD_LABEL, w);
-}
-
-function workloadPlain(w: string): string {
-  return w === '*' ? '其余负载类型' : label(WORKLOAD_LABEL, w);
-}
-
-const GuardsTable: React.FC<{ data: GuardData; reload: () => void; scope?: string }> = ({
-  data,
-  reload,
-  scope = 'ALL',
-}) => {
-  const names: Record<string, string> = Object.fromEntries(data.datasources.map((d) => [String(d.cid), d.name]));
-  const scopeOf = (r: any): string => r.tenant || '*';
-  const filtered = data.rules.filter((r) => {
-    const t = scopeOf(r);
-    if (scope === '*') return t === '*';
-    if (scope && scope !== 'ALL') return t === scope || t === '*';
-    return true;
-  });
-  // 租户视图先显示租户覆盖再显示全局规则；全部视图先显示全局再按租户分组；具体的库与负载类型排在 * 前面。
-  const rows = [...filtered].sort((a, b) => {
-    const ta = scopeOf(a);
-    const tb = scopeOf(b);
-    const rank = (t: string) => {
-      if (scope !== 'ALL' && scope !== '*') return t === scope ? '0' : '1';
-      return t === '*' ? '0' : `1${t}`;
-    };
-    const k = (r: any, t: string) =>
-      `${rank(t)}|${r.dataSource === '*' ? '1' : '0'}${r.dataSource}|${r.workload === '*' ? '1' : '0'}${r.workload}`;
-    return k(a, ta).localeCompare(k(b, tb));
-  });
-  const open = (r: any) => openGuardPanel(r, data, reload);
-  const coreRows = rows.filter((r) => String(r.workload || '').toUpperCase() !== 'SERVING');
-  const servingRows = rows.filter((r) => String(r.workload || '').toUpperCase() === 'SERVING');
-
-  const renderTable = (tableRows: any[], caption: string, emptyMsg: string) => (
-    <DataTable
-      caption={caption}
-      rows={tableRows}
-      rowKey={(r) => `${scopeOf(r)}|${r.dataSource}|${r.workload}`}
-      empty={<EmptyContent message={emptyMsg} />}
-      columns={[
-        {
-          label: '适用范围',
-          render: (r) => {
-            const t = scopeOf(r);
-            return t === '*' ? <Pill kind="muted">全局</Pill> : <Pill kind="info">{tenantName(t)}</Pill>;
-          },
-        },
-        {
-          label: '数据源',
-          tip: 'other',
-          render: (r) => {
-            const ds = String(r.dataSource);
-            const name = ds === '*' ? '其余数据源' : names[ds] || `编号 ${ds}`;
-            return (
-              <NameCell
-                name={name}
-                onOpen={() => open(r)}
-                ariaLabel={`编辑直连库保护规则 ${scopeOf(r) === '*' ? '全局' : tenantName(scopeOf(r))} ${name} ${workloadPlain(r.workload)}`}
-                sub={ds !== '*' && names[ds] ? `编号 ${ds}` : null}
-              />
-            );
-          },
-        },
-        {
-          label: '负载类型',
-          render: (r) => <span className="nowrap">{workloadText(r.workload)}</span>,
-        },
-        { label: '最长运行', num: true, render: (r) => fmtSec(r.maxRunTimeSec) },
-        { label: '最多返回行数', num: true, priority: 2, render: (r) => `${fmtNum(r.maxRows)} 行` },
-        { label: '最多返回数据量', num: true, priority: 2, render: (r) => fmtBytes(r.maxBytes) },
-        {
-          label: '单实例并发上限',
-          tip: 'guardCap',
-          num: true,
-          priority: 3,
-          render: (r) => `${fmtNum(r.maxConcurrencyPerInstance)} 个`,
-        },
-      ]}
-      actions={(r) => {
-        const isGlobalFallback = scopeOf(r) === '*' && String(r.dataSource) === '*' && String(r.workload) === '*';
-        return (
-          <RowActions>
-            <Btn
-              kind="text"
-              ariaLabel={`编辑直连库保护规则 ${r.dataSource} ${workloadPlain(r.workload)}`}
-              onClick={() => open(r)}
-            >
-              编辑
-            </Btn>
-            {isGlobalFallback ? null : (
-              <MoreMenu
-                items={[{ label: '删除', danger: true, onClick: () => void removeGuard(r, names, reload) }]}
-                ariaLabel="这条直连库保护规则的更多操作"
-              />
-            )}
-          </RowActions>
-        );
-      }}
-    />
-  );
-
-  return (
-    <>
-      {renderTable(coreRows, '直连库保护规则', '当前范围暂无自定义直连库保护规则，沿用上方默认保护。')}
-      {servingRows.length > 0 ? (
-        <div style={{ padding: '12px 16px' }}>
-          <details className="adv-details">
-            <summary>{`旧版在线入口保护规则（${servingRows.length} 条）`}</summary>
-            <div className="adv-body">
-              {renderTable(servingRows, '独立在线入口保护规则', '暂无独立在线入口保护规则。')}
-            </div>
-          </details>
-        </div>
-      ) : null}
-    </>
-  );
-};
-
-const GuardPanelForm: React.FC<{
-  sheet: SheetContext;
-  rule: any | null;
-  data: GuardData;
-  reload: () => void;
-  defaultScope: string;
-}> = ({ sheet, rule, data, reload, defaultScope }) => {
-  const isNew = !rule;
-  const tenantId = useId();
-  const dsId = useId();
-  const wlId = useId();
-  const runId = useId();
-  const rowsId = useId();
-  const bytesId = useId();
-  const capId = useId();
-
-  const names: Record<string, string> = Object.fromEntries(data.datasources.map((d) => [String(d.cid), d.name]));
-  const dbSources = data.datasources.filter((d) => DB_ENGINE_SET.has(String(d.engine).toUpperCase()));
-  const tenantList = data.tenants || [];
-  const initialTenant = defaultScope && defaultScope !== 'ALL' ? defaultScope : '*';
-  const tenantOptions = withCurrentOption(
-    [
-      { value: '*', label: '全局默认' },
-      ...tenantList.map((t) => ({
-        value: t.id,
-        label: t.id === 'public' ? '公共租户' : `${t.name || t.id}（${t.id}）`,
-      })),
-    ],
-    initialTenant,
-  );
-  const dsOptions: SelectOption[] = [
-    { value: '', label: '请选择' },
-    { value: '*', label: '其余数据源' },
-    ...dbSources.map((d) => ({ value: String(d.cid), label: `${d.name}（${d.cid}，${label(ENGINE_LABEL, d.engine)}）` })),
-  ];
-  const exists = new Set(data.rules.map((r) => `${r.tenant || '*'}|${r.dataSource}|${r.workload}`));
-  const initVal = rule || {
-    maxRunTimeSec: 60,
-    maxRows: 50000,
-    maxBytes: 50 * 1024 * 1024,
-    maxConcurrencyPerInstance: 16,
-  };
-
-  const [tenant, setTenant] = useState(initialTenant);
-  const [dataSource, setDataSource] = useState('');
-  const [workload, setWorkload] = useState('');
-  const [allowServingWl, setAllowServingWl] = useState(false);
-  const [runDur, setRunDur] = useState<DurationState>(() =>
-    initDurationState(initVal.maxRunTimeSec, ['s', 'm', 'h'], 's'),
-  );
-  const [maxRowsText, setMaxRowsText] = useState(String(initVal.maxRows ?? ''));
-  const [maxBytesState, setMaxBytesState] = useState<ByteState>(() => initByteState(initVal.maxBytes));
-  const [maxCapText, setMaxCapText] = useState(String(initVal.maxConcurrencyPerInstance ?? ''));
-  const [errors, setErrors] = useState<Record<string, string | null>>({});
-
-  const allowedWorkloads =
-    (tenant || '*') === '*' && (allowServingWl || workload === 'SERVING') ? WORKLOAD_OPTIONS : CORE_WORKLOAD_OPTIONS;
-  const wlOptions: SelectOption[] = [
-    { value: '', label: '请选择' },
-    ...allowedWorkloads,
-    { value: '*', label: '其余负载类型' },
-  ];
-
-  const isGlobalFallback =
-    rule && (rule.tenant || '*') === '*' && String(rule.dataSource) === '*' && String(rule.workload) === '*';
-
-  return (
-    <FormSheet
-      sheet={sheet}
-      kind="panel"
-      remove={
-        rule && !isGlobalFallback
-          ? { label: '删除规则', onClick: () => void removeGuard(rule, names, reload, sheet) }
-          : null
-      }
-      onValidate={() => {
-        const next: Record<string, string | null> = {};
-        if (isNew) {
-          if (!tenant) next.tenant = '请选择。';
-          if (!dataSource) next.dataSource = '请选择。';
-          if (!workload) {
-            next.workload = '请选择。';
-          } else if ((tenant || '*') !== '*' && workload === 'SERVING') {
-            next.workload = '在线服务仅支持配置全局保护规则，不支持按租户单独设置。';
-          } else if (exists.has(`${tenant || '*'}|${dataSource}|${workload}`)) {
-            next.workload = '该适用范围、数据源和负载类型已有规则，请直接编辑。';
-          }
-        }
-        const rErr = checkDuration(runDur, { min: 1, required: true });
-        if (rErr) next.maxRunTimeSec = rErr;
-        const rowsVal = parseNumText(maxRowsText, true);
-        const rowsErr = validateNum(rowsVal, { min: 1, required: true });
-        if (rowsErr) next.maxRows = rowsVal === null ? '请填写。' : rowsErr;
-        const bErr = checkBytes(maxBytesState, { min: 1, required: true });
-        if (bErr) next.maxBytes = bErr;
-        const capVal = parseNumText(maxCapText, true);
-        const capErr = validateNum(capVal, { min: 1, required: true });
-        if (capErr) next.maxConcurrencyPerInstance = capVal === null ? '请填写。' : capErr;
-        setErrors(next);
-        return { fieldErrors: next };
-      }}
-      onApiFieldError={(field, msg) => {
-        const rendered = isNew
-          ? ['tenant', 'dataSource', 'workload', 'maxRunTimeSec', 'maxRows', 'maxBytes', 'maxConcurrencyPerInstance']
-          : ['maxRunTimeSec', 'maxRows', 'maxBytes', 'maxConcurrencyPerInstance'];
-        if (!rendered.includes(field)) return false;
-        setErrors((prev) => ({ ...prev, [field]: msg }));
-        return true;
-      }}
-      onSubmit={async () => {
-        await api.put('/api/v1/guard-rules', {
-          tenant: isNew ? tenant || '*' : rule.tenant || '*',
-          dataSource: isNew ? dataSource : String(rule.dataSource),
-          workload: isNew ? workload : rule.workload,
-          maxRunTimeSec: readDurationSeconds(runDur),
-          maxRows: parseNumText(maxRowsText, true),
-          maxBytes: readByteValue(maxBytesState),
-          maxConcurrencyPerInstance: parseNumText(maxCapText, true),
-        });
-        reload();
-      }}
-    >
-      {isNew ? (
-        <>
-          <Field
-            name="tenant"
-            label="适用范围"
-            htmlFor={tenantId}
-            required
-            hint="租户规则优先于全局规则。"
-            error={errors.tenant}
-          >
-            <select
-              id={tenantId}
-              className="input"
-              value={tenant}
-              onChange={(e) => {
-                const nextTenant = e.target.value;
-                setTenant(nextTenant);
-                if ((nextTenant || '*') !== '*') {
-                  setAllowServingWl(false);
-                  if (workload === 'SERVING') setWorkload('*');
-                }
-                if (errors.tenant || errors.workload) {
-                  setErrors((prev) => ({ ...prev, tenant: null, workload: null }));
-                }
-              }}
-            >
-              {tenantOptions.map((o) => (
-                <option key={o.value} value={o.value}>
-                  {o.label}
-                </option>
-              ))}
-            </select>
-          </Field>
-          <Field
-            name="dataSource"
-            label="数据源"
-            htmlFor={dsId}
-            tipKey="other"
-            required
-            hint="仅列出直连数据库"
-            error={errors.dataSource}
-          >
-            <select
-              id={dsId}
-              className="input"
-              value={dataSource}
-              onChange={(e) => {
-                setDataSource(e.target.value);
-                if (errors.dataSource || errors.workload) {
-                  setErrors((prev) => ({ ...prev, dataSource: null, workload: null }));
-                }
-              }}
-            >
-              {dsOptions.map((o) => (
-                <option key={o.value} value={o.value}>
-                  {o.label}
-                </option>
-              ))}
-            </select>
-          </Field>
-          <Field name="workload" label="负载类型" htmlFor={wlId} required error={errors.workload}>
-            <select
-              id={wlId}
-              className="input"
-              value={workload}
-              onChange={(e) => {
-                setWorkload(e.target.value);
-                if (errors.workload) setErrors((prev) => ({ ...prev, workload: null }));
-              }}
-            >
-              {wlOptions.map((o) => (
-                <option key={o.value} value={o.value}>
-                  {o.label}
-                </option>
-              ))}
-            </select>
-          </Field>
-          {(tenant || '*') === '*' ? (
-            <details className="more" open={allowServingWl || workload === 'SERVING'}>
-              <summary>旧版在线入口规则（可选）</summary>
-              <label className="check-item" style={{ marginTop: '4px' }}>
-                <input
-                  type="checkbox"
-                  checked={allowServingWl || workload === 'SERVING'}
-                  onChange={(e) => {
-                    const checked = e.target.checked;
-                    setAllowServingWl(checked);
-                    if (checked) setWorkload('SERVING');
-                    else if (workload === 'SERVING') setWorkload('*');
-                  }}
-                />
-                <span>配置独立在线入口（SERVING）全局保护规则</span>
-              </label>
-            </details>
-          ) : null}
-        </>
-      ) : null}
-
-      <FormSection title="上限" />
-      <Field
-        name="maxRunTimeSec"
-        label="单个查询最长运行"
-        htmlFor={runId}
-        required
-        error={errors.maxRunTimeSec}
-      >
-        <DurationInput
-          id={runId}
-          state={runDur}
-          onChange={(st) => {
-            setRunDur(st);
-            if (errors.maxRunTimeSec) setErrors((prev) => ({ ...prev, maxRunTimeSec: null }));
-          }}
-          units={['s', 'm', 'h']}
-          placeholder=""
-        />
-      </Field>
-      <Field name="maxRows" label="最多返回行数" htmlFor={rowsId} required error={errors.maxRows}>
-        <NumberInput
-          id={rowsId}
-          value={maxRowsText}
-          onChange={(v) => {
-            setMaxRowsText(v);
-            if (errors.maxRows) setErrors((prev) => ({ ...prev, maxRows: null }));
-          }}
-          placeholder=""
-          suffix="行"
-        />
-      </Field>
-      <Field name="maxBytes" label="最多返回数据量" htmlFor={bytesId} required error={errors.maxBytes}>
-        <ByteInput
-          id={bytesId}
-          state={maxBytesState}
-          onChange={(st) => {
-            setMaxBytesState(st);
-            if (errors.maxBytes) setErrors((prev) => ({ ...prev, maxBytes: null }));
-          }}
-          placeholder=""
-        />
-      </Field>
-      <Field
-        name="maxConcurrencyPerInstance"
-        label="单实例并发上限"
-        htmlFor={capId}
-        tipKey="guardCap"
-        required
-        error={errors.maxConcurrencyPerInstance}
-      >
-        <NumberInput
-          id={capId}
-          value={maxCapText}
-          onChange={(v) => {
-            setMaxCapText(v);
-            if (errors.maxConcurrencyPerInstance) {
-              setErrors((prev) => ({ ...prev, maxConcurrencyPerInstance: null }));
-            }
-          }}
-          placeholder=""
-          suffix="个"
-        />
-      </Field>
-    </FormSheet>
-  );
-};
-
-function openGuardPanel(rule: any | null, data: GuardData, reload: () => void, defaultScope = 'ALL'): void {
-  const isNew = !rule;
-  const names: Record<string, string> = Object.fromEntries(data.datasources.map((d) => [String(d.cid), d.name]));
-  const dsName = rule
-    ? rule.dataSource === '*'
-      ? '其余数据源'
-      : names[rule.dataSource] || `编号 ${rule.dataSource}`
-    : '';
-  const ruleScopeLabel = rule ? ((rule.tenant || '*') === '*' ? '全局' : tenantName(rule.tenant)) : '';
-  openPanel({
-    title: isNew ? '新建直连库保护规则' : '编辑直连库保护规则',
-    subtitle: rule ? `${ruleScopeLabel} · ${dsName} · ${workloadPlain(rule.workload)}` : null,
-    render: (sheet) => (
-      <GuardPanelForm sheet={sheet} rule={rule} data={data} reload={reload} defaultScope={defaultScope} />
-    ),
-  });
-}
-
-async function removeGuard(
-  r: any,
-  names: Record<string, string>,
-  reload: () => void,
-  sheet?: SheetContext,
-): Promise<void> {
-  const tScope = r.tenant || '*';
-  const scopeText = tScope === '*' ? '全局' : tenantName(tScope);
-  const ds =
-    r.dataSource === '*'
-      ? '其余数据源'
-      : names[r.dataSource]
-        ? `${names[r.dataSource]}（${r.dataSource}）`
-        : `编号 ${r.dataSource}`;
-  const ok = await confirmAction({
-    title: '删除这条直连库保护规则？',
-    message: `${scopeText} · ${ds} · ${workloadPlain(r.workload)}：删除后将回落至更低优先级的规则或默认保护上限；如需还原可在「审批与变更」中回滚。`,
-    confirmText: '删除',
-  });
-  if (!ok) return;
-  try {
-    await api.del(`/api/v1/guard-rules${query({ tenant: tScope, dataSource: r.dataSource, workload: r.workload })}`);
-    if (sheet) {
-      sheet.markClean();
-      sheet.close();
-    }
-    toast(effect('已删除'));
-    reload();
-  } catch (e) {
-    reportError(e);
-  }
-}
-
-/* ---------------- DB Proxy ---------------- */
-
-function strategyCell(a: any): React.ReactNode {
-  const s = String(a.strategy || 'ROUND_ROBIN').toUpperCase();
-  if (STRATEGY_LABEL[s]) return <span className="nowrap">{STRATEGY_LABEL[s]}</span>;
-  return <Status kind="error">{`不支持的分配方式 ${s}，请改为轮询或随机`}</Status>;
-}
-
-async function removeAdapterGroup(a: any, reload: () => void): Promise<void> {
-  const kindLabel = String(a.kind || 'DB').toUpperCase() === 'SPARK' ? 'Spark Proxy' : 'DB Proxy';
-  const ok = await confirmAction({
-    title: `删除 ${kindLabel} ${a.name}？`,
-    message: '仅删除控制台登记记录，不影响已部署的 K8s 工作负载；删除后不能恢复。',
-    confirmText: '删除',
-  });
-  if (!ok) return;
-  try {
-    await api.del(`/api/v1/adapter-groups/${enc(a.name)}`);
-    toast(effect('已删除'));
-    reload();
-  } catch (e) {
-    reportError(e, { IN_USE: '请先在数据源或单实例并发上限中解除引用后再删除。' });
-  }
-}
-
-const RegisterAdapterGroupModal: React.FC<{
-  sheet: SheetContext;
-  fixedKind: 'SPARK' | 'DB';
-  sparkPools: string[];
-  tenants: any[];
-  reload: () => void;
-}> = ({ sheet, fixedKind, sparkPools, tenants, reload }) => {
-  const isSpark = fixedKind === 'SPARK';
-  const nameId = useId();
-  const slugId = useId();
-  const sparkPoolId = useId();
-  const stsId = useId();
-  const svcId = useId();
-  const portId = useId();
-  const ownerId = useId();
-
-  const [name, setName] = useState('');
-  const [groupSlug, setGroupSlug] = useState('');
-  const [entry, setEntry] = useState<'analytic' | 'serving'>('analytic');
-  const [sparkPool, setSparkPool] = useState('');
-  const [statefulSet, setStatefulSet] = useState('');
-  const [headlessService, setHeadlessService] = useState('');
-  const [portText, setPortText] = useState('8080');
-  const [strategy, setStrategy] = useState('ROUND_ROBIN');
-  const [ownerTenant, setOwnerTenant] = useState('');
-  const [errors, setErrors] = useState<Record<string, string | null>>({});
-
-  const clearErr = (k: string) => {
-    if (errors[k]) setErrors((prev) => ({ ...prev, [k]: null }));
-  };
-
-  const tenantOpts: SelectOption[] = [
-    { value: '', label: '共享（不绑定单一租户）' },
-    ...tenants
-      .filter((t) => t.id !== 'public')
-      .map((t) => ({ value: t.id, label: `独占 · ${t.name || t.id}（${t.id}）` })),
-  ];
-
-  const sparkPoolOpts: SelectOption[] = [
-    { value: '', label: sparkPools.length ? '请选择 Spark Engine' : '暂无已登记的 Spark Engine' },
-    ...sparkPools.map((p) => ({ value: p, label: p })),
-  ];
-
-  return (
-    <FormSheet
-      sheet={sheet}
-      kind="modal"
-      submitText="登记"
-      fieldForCode={{ NAME_TAKEN: 'name', SLUG_TAKEN: 'groupSlug' }}
-      onValidate={() => {
-        const next: Record<string, string | null> = {};
-        const trimmedName = name.trim();
-        if (!trimmedName) next.name = '请填写。';
-        else if (!POOL_RE.test(trimmedName)) {
-          next.name = '要用 2–64 位小写字母、数字、短横线或下划线，以字母或数字开头。';
-        }
-
-        const trimmedSlug = groupSlug.trim();
-        if (!trimmedSlug) next.groupSlug = '请填写。';
-        else if (!SLUG_RE.test(trimmedSlug)) {
-          next.groupSlug = '要用 2–16 位小写字母或数字。';
-        }
-
-        if (isSpark && !sparkPool) {
-          next.sparkPool = sparkPools.length ? '请选择。' : '请先新建 Spark Engine 后再登记。';
-        }
-
-        if (!statefulSet.trim()) next.statefulSet = '请填写。';
-        if (!headlessService.trim()) next.headlessService = '请填写。';
-
-        const portVal = parseNumText(portText, true);
-        const portErr = validateNum(portVal, { integer: true, min: 1, max: 65535, required: true });
-        if (portErr) next.port = portVal === null ? '请填写。' : portErr;
-
-        setErrors(next);
-        return { fieldErrors: next };
-      }}
-      onApiFieldError={(field, msg) => {
-        const rendered = new Set<string>([
-          'name',
-          'groupSlug',
-          'statefulSet',
-          'headlessService',
-          'port',
-          'strategy',
-          'ownerTenant',
-        ]);
-        if (isSpark) rendered.add('sparkPool');
-        else rendered.add('entry');
-        if (!rendered.has(field)) return false;
-        setErrors((prev) => ({ ...prev, [field]: msg }));
-        return true;
-      }}
-      onSubmit={async () => {
-        const portVal = parseNumText(portText, true) ?? 8080;
-        await api.post('/api/v1/adapter-groups', {
-          name: name.trim(),
-          groupSlug: groupSlug.trim(),
-          kind: fixedKind,
-          entry: isSpark ? 'analytic' : entry,
-          sparkPool: isSpark ? sparkPool || null : null,
-          statefulSet: statefulSet.trim(),
-          headlessService: headlessService.trim(),
-          port: portVal,
-          strategy,
-          ownerTenant: ownerTenant || null,
-        });
-        reload();
-      }}
-    >
-      <Field
-        name="name"
-        label="名称"
-        htmlFor={nameId}
-        required
-        hint="2–64 位小写字母、数字、短横线或下划线，以字母或数字开头；登记后不可修改"
-        error={errors.name}
-      >
-        <input
-          id={nameId}
-          type="text"
-          className="input"
-          placeholder={isSpark ? '例如 spark-pool-b' : '例如 db-analytic-flagship'}
-          maxLength={64}
-          autoComplete="off"
-          spellCheck={false}
-          value={name}
-          onChange={(e) => {
-            setName(e.target.value);
-            clearErr('name');
-          }}
-        />
-      </Field>
-
-      <Field
-        name="groupSlug"
-        label="短码（groupSlug）"
-        htmlFor={slugId}
-        required
-        hint="全局唯一短码，用于翻页粘滞寻址（2–16 位小写字母或数字）"
-        error={errors.groupSlug}
-      >
-        <input
-          id={slugId}
-          type="text"
-          className="input input-short"
-          placeholder={isSpark ? '例如 spkb' : '例如 dbf1'}
-          maxLength={16}
-          autoComplete="off"
-          spellCheck={false}
-          value={groupSlug}
-          onChange={(e) => {
-            setGroupSlug(e.target.value);
-            clearErr('groupSlug');
-          }}
-        />
-      </Field>
-
-      {isSpark ? (
-        <Field
-          name="sparkPool"
-          label="关联 Spark Engine"
-          htmlFor={sparkPoolId}
-          required
-          hint={sparkPools.length ? '选择该 Spark Proxy 对应的 Spark Engine' : '当前暂无 Spark Engine，请先在上方点击「新建 Spark Engine」'}
-          error={errors.sparkPool}
-        >
-          <select
-            id={sparkPoolId}
-            className="input"
-            value={sparkPool}
-            onChange={(e) => {
-              setSparkPool(e.target.value);
-              clearErr('sparkPool');
-            }}
-          >
-            {sparkPoolOpts.map((o) => (
-              <option key={o.value} value={o.value}>
-                {o.label}
-              </option>
-            ))}
-          </select>
-        </Field>
-      ) : null}
-
-      <Field
-        name="statefulSet"
-        label="K8s 工作负载名"
-        htmlFor={stsId}
-        required
-        error={errors.statefulSet}
-      >
-        <input
-          id={stsId}
-          type="text"
-          className="input input-wide"
-          placeholder={isSpark ? '例如 uqp-spark-adapter-b' : '例如 uqp-db-adapter-flagship'}
-          maxLength={128}
-          autoComplete="off"
-          spellCheck={false}
-          value={statefulSet}
-          onChange={(e) => {
-            setStatefulSet(e.target.value);
-            clearErr('statefulSet');
-          }}
-        />
-      </Field>
-
-      <Field
-        name="headlessService"
-        label="Headless Service 地址"
-        htmlFor={svcId}
-        required
-        error={errors.headlessService}
-      >
-        <input
-          id={svcId}
-          type="text"
-          className="input input-wide"
-          placeholder={
-            isSpark
-              ? '例如 uqp-spark-adapter-b.uqp.svc.cluster.local'
-              : '例如 uqp-db-adapter-flagship.uqp.svc.cluster.local'
-          }
-          maxLength={256}
-          autoComplete="off"
-          spellCheck={false}
-          value={headlessService}
-          onChange={(e) => {
-            setHeadlessService(e.target.value);
-            clearErr('headlessService');
-          }}
-        />
-      </Field>
-
-      <div className="form-row">
-        <Field name="port" label="端口" htmlFor={portId} required error={errors.port}>
-          <NumberInput
-            id={portId}
-            value={portText}
-            onChange={(v) => {
-              setPortText(v);
-              clearErr('port');
-            }}
-            placeholder="8080"
-          />
-        </Field>
-        <Field name="strategy" label="分配方式" tipKey="strategy" error={errors.strategy}>
-          <RadioGroup options={ADAPTER_STRATEGY_OPTIONS} value={strategy} onChange={setStrategy} />
-        </Field>
-      </div>
-
-      <Field
-        name="ownerTenant"
-        label="独占归属租户"
-        htmlFor={ownerId}
-        hint={
-          isSpark
-            ? '可选；绑定后仅归属租户可使用该 Spark Proxy'
-            : '可选；绑定后仅归属租户可使用该 DB Proxy，且仅可拉取授权给此租户的数据源连接凭据'
-        }
-        error={errors.ownerTenant}
-      >
-        <select
-          id={ownerId}
-          className="input"
-          value={ownerTenant}
-          onChange={(e) => {
-            setOwnerTenant(e.target.value);
-            clearErr('ownerTenant');
-          }}
-        >
-          {tenantOpts.map((o) => (
-            <option key={o.value} value={o.value}>
-              {o.label}
-            </option>
-          ))}
-        </select>
-      </Field>
-
-      {!isSpark ? (
-        <details className="more" open={entry === 'serving' || Boolean(errors.entry)}>
-          <summary>旧版在线入口（可选）</summary>
-          <p className="more-hint">
-            此处仅维护旧版代理记录。当前分析网关通过 Trino Catalog 查询外部数据库。
-          </p>
-          <Field name="entry" error={errors.entry}>
-            <label className="check-item">
-              <input
-                type="checkbox"
-                checked={entry === 'serving'}
-                onChange={(e) => {
-                  setEntry(e.target.checked ? 'serving' : 'analytic');
-                  clearErr('entry');
-                }}
-              />
-              <span>登记为独立在线入口 DB Proxy（serving）</span>
-            </label>
-          </Field>
-        </details>
-      ) : null}
-    </FormSheet>
-  );
-};
-
-export function openRegisterAdapterGroupDialog(
-  fixedKind: 'SPARK' | 'DB',
-  sparkPools: string[],
-  tenants: any[],
-  reload: () => void,
-): void {
-  openModal({
-    title: fixedKind === 'SPARK' ? '登记 Spark Proxy' : '登记 DB Proxy',
-    render: (sheet) => (
-      <RegisterAdapterGroupModal
-        sheet={sheet}
-        fixedKind={fixedKind}
-        sparkPools={sparkPools}
-        tenants={tenants}
-        reload={reload}
-      />
-    ),
-  });
-}
-
-const AdaptersTable: React.FC<{ list: any[]; reload: () => void; kind?: 'DB' | 'SPARK' }> = ({
-  list,
-  reload,
-  kind,
-}) => {
-  const isDbOnly = kind === 'DB';
-  const isSparkOnly = kind === 'SPARK';
-  const caption = isSparkOnly ? 'Spark Proxy' : 'DB Proxy';
-  const showEntryCol = list.some((a) => String(a.entry || 'analytic').toLowerCase() === 'serving');
-  return (
-    <DataTable
-      caption={caption}
-      rows={list}
-      rowKey={(a) => String(a.name)}
-      empty={
-        <EmptyContent
-          message={
-            isSparkOnly
-              ? '还没有 Spark Proxy，点击右上角「登记 Spark Proxy」进行登记。'
-              : '还没有 DB Proxy，点击右上角「登记 DB Proxy」进行登记。'
-          }
-        />
-      }
-      columns={[
-        { label: isSparkOnly ? 'Spark Proxy' : 'DB Proxy', render: (a) => <span className="strong nowrap">{a.name}</span> },
-        !isDbOnly && !isSparkOnly
-          ? { label: '类型', render: (a) => <span className="nowrap">{label(KIND_LABEL, a.kind)}</span> }
-          : null,
-        showEntryCol
-          ? { label: '入口', render: (a) => <span className="nowrap">{label(ENTRY_LABEL, a.entry)}</span> }
-          : null,
-        !isDbOnly
-          ? { label: 'Spark Engine', priority: 2, render: (a) => <span className="nowrap">{a.sparkPool || '—'}</span> }
-          : null,
-        {
-          label: '归属',
-          priority: 2,
-          render: (a) =>
-            a.ownerTenant ? (
-              <Status kind="warn">{`独占 · ${tenantName(a.ownerTenant)}`}</Status>
-            ) : (
-              <span className="muted">共享</span>
-            ),
-        },
-        { label: '分配方式', tip: 'strategy', render: strategyCell },
-      ]}
-      actions={(a) => (
-        <RowActions>
-          <Btn kind="text" ariaLabel={`配置 ${caption} ${a.name}`} onClick={() => openStrategyDialog(a, reload)}>
-            配置
-          </Btn>
-          <MoreMenu
-            items={[{ label: '删除', danger: true, onClick: () => void removeAdapterGroup(a, reload) }]}
-            ariaLabel={`${caption} ${a.name} 的更多操作`}
-          />
-        </RowActions>
-      )}
-    />
-  );
-};
-
-const StrategyDialogForm: React.FC<{ sheet: SheetContext; adapter: any; reload: () => void }> = ({
-  sheet,
-  adapter,
-  reload,
-}) => {
-  const ownerId = useId();
-  const current = String(adapter.strategy || 'ROUND_ROBIN').toUpperCase();
-  const [strategy, setStrategy] = useState(STRATEGY_LABEL[current] ? current : 'ROUND_ROBIN');
-  const [ownerTenant, setOwnerTenant] = useState<string>(adapter.ownerTenant || '');
-  const tenants = useAppStore((s) => s.tenants);
-  const tenantOpts = withCurrentOption(
-    [
-      { value: '', label: '共享（不绑定单一租户）' },
-      ...tenants
-        .filter((t) => t.id !== 'public')
-        .map((t) => ({ value: t.id, label: `独占 · ${t.name}（${t.id}）` })),
-    ],
-    adapter.ownerTenant || '',
-  );
-
-  return (
-    <FormSheet
-      sheet={sheet}
-      kind="modal"
-      onSubmit={async () => {
-        await api.put('/api/v1/adapter-groups', {
-          name: adapter.name,
-          strategy,
-          ownerTenant: ownerTenant || null,
-        });
-        reload();
-      }}
-    >
-      <Field
-        name="strategy"
-        label="分配方式"
-        tipKey="strategy"
-        hint="轮询：依次分配给各实例；随机：每次随机选择健康实例"
-      >
-        <RadioGroup options={ADAPTER_STRATEGY_OPTIONS} value={strategy} onChange={setStrategy} />
-      </Field>
-      <Field
-        name="ownerTenant"
-        label="独占归属租户"
-        htmlFor={ownerId}
-        hint="绑定后，该 Proxy 组仅可访问已授权给此租户的数据源连接凭据"
-      >
-        <select
-          id={ownerId}
-          className="input"
-          value={ownerTenant}
-          onChange={(e) => setOwnerTenant(e.target.value)}
-        >
-          {tenantOpts.map((o) => (
-            <option key={o.value} value={o.value}>
-              {o.label}
-            </option>
-          ))}
-        </select>
-      </Field>
-      <div style={{ marginTop: '4px' }}>
-        <Facts
-          pairs={[
-            ['工作负载名称', adapter.statefulSet || '—'],
-            ['服务内部地址', adapter.headlessService ? `${adapter.headlessService}:${adapter.port || 8080}` : '—'],
-            ['Proxy 标识', adapter.groupSlug || '—'],
-          ]}
-        />
-      </div>
-    </FormSheet>
-  );
-};
-
-export function openStrategyDialog(adapter: any, reload: () => void): void {
-  openModal({
-    title: `配置 ${adapter.name}`,
-    subtitle:
-      String(adapter.entry || '').toLowerCase() === 'serving'
-        ? `${label(KIND_LABEL, adapter.kind)} · ${label(ENTRY_LABEL, adapter.entry)}`
-        : label(KIND_LABEL, adapter.kind),
-    render: (sheet) => <StrategyDialogForm sheet={sheet} adapter={adapter} reload={reload} />,
-  });
-}
 
 /* ---------------- 供资源池管理页嵌入的面板 ---------------- */
 
@@ -1725,6 +705,7 @@ export function SparkPoolsPanel(props: { onChanged?: () => void }): React.ReactE
           </>
         }
       >
+        <p className="tab-intro">Spark 任务由 Workspace 单独提交。此处管理资源池登记和并发上限，连通探测使用 Spark Connect 地址。</p>
         {err ? (
           <ErrorBlock err={err} retry={() => void reload(false)} what="Spark Engine" />
         ) : pools === null ? (
@@ -1733,105 +714,6 @@ export function SparkPoolsPanel(props: { onChanged?: () => void }): React.ReactE
           <PoolsTable list={pools} reload={() => void reload(true)} />
         )}
       </Card>
-      <AdapterPoolsPanel
-        kind="SPARK"
-        sparkPools={(pools || []).map((p) => String(p.name))}
-        onChanged={() => void reload(true)}
-      />
-    </div>
-  );
-}
-
-export function AdapterPoolsPanel(props: {
-  onChanged?: () => void;
-  kind?: 'DB' | 'SPARK';
-  sparkPools?: string[];
-}): React.ReactElement {
-  const { onChanged, kind = 'DB', sparkPools: sparkPoolsProp } = props;
-  const title = kind === 'SPARK' ? 'Spark Proxy' : 'DB Proxy';
-  const storeTenants = useAppStore((s) => s.tenants);
-  const [adapters, setAdapters] = useState<any[] | null>(null);
-  const [adaptersErr, setAdaptersErr] = useState<unknown>(null);
-  const [fetchedSparkPools, setFetchedSparkPools] = useState<string[]>([]);
-  const caps = useAdapterCaps(kind);
-  const aliveRef = useRef(true);
-
-  const effectiveSparkPools = sparkPoolsProp ?? fetchedSparkPools;
-
-  const reloadAdapters = useCallback(
-    async (changed = false) => {
-      try {
-        const [d, sp] = await Promise.all([
-          api.get('/api/v1/adapter-groups'),
-          kind === 'SPARK' && sparkPoolsProp === undefined
-            ? api.get('/api/v1/spark-pools').catch(() => ({ sparkPools: [] }))
-            : Promise.resolve(null),
-        ]);
-        if (!aliveRef.current) return;
-        const filtered = (d.adapterGroups || []).filter((a: any) => String(a.kind || 'DB').toUpperCase() === kind);
-        setAdapters(filtered);
-        if (sp) {
-          setFetchedSparkPools((sp.sparkPools || []).map((p: any) => String(p.name)));
-        }
-        setAdaptersErr(null);
-        if (changed && onChanged) onChanged();
-      } catch (e) {
-        if (!aliveRef.current || isHandledError(e)) return;
-        setAdaptersErr(e);
-      }
-    },
-    [onChanged, kind, sparkPoolsProp],
-  );
-
-  useEffect(() => {
-    aliveRef.current = true;
-    void reloadAdapters(false);
-    return () => {
-      aliveRef.current = false;
-    };
-  }, [reloadAdapters]);
-
-  const handleAdaptersMutated = () => {
-    void reloadAdapters(true);
-    caps.reload();
-  };
-
-  const coreAdapters = (adapters || []).filter((a) => String(a.entry || 'analytic').toLowerCase() !== 'serving');
-  const servingAdapters = (adapters || []).filter((a) => String(a.entry || 'analytic').toLowerCase() === 'serving');
-
-  return (
-    <div className="pool-overview-stack">
-      <Card
-        title={title}
-        flush
-        actions={
-          <Btn
-            kind="primary"
-            onClick={() =>
-              openRegisterAdapterGroupDialog(kind, effectiveSparkPools, storeTenants, handleAdaptersMutated)
-            }
-          >
-            {kind === 'SPARK' ? '登记 Spark Proxy' : '登记 DB Proxy'}
-          </Btn>
-        }
-      >
-        {adaptersErr ? (
-          <ErrorBlock err={adaptersErr} retry={() => void reloadAdapters(false)} what={title} />
-        ) : adapters === null ? (
-          <LoadingBlock />
-        ) : (
-          <AdaptersTable list={coreAdapters} reload={handleAdaptersMutated} kind={kind} />
-        )}
-      </Card>
-      {kind === 'DB' && servingAdapters.length > 0 ? (
-        <details className="adv-details">
-          <summary>{`旧版在线入口 DB Proxy（${servingAdapters.length} 个）`}</summary>
-          <div className="adv-body">
-            <AdaptersTable list={servingAdapters} reload={handleAdaptersMutated} kind={kind} />
-          </div>
-        </details>
-      ) : null}
-      <AdapterCapsPanel {...caps} />
     </div>
   );
 }
@@ -1841,20 +723,15 @@ export function AdapterPoolsPanel(props: {
 export function QueryGuardsPage(): React.ReactElement {
   const [scope, setScope] = useState('ALL');
   const [tenants, setTenants] = useState<any[]>([]);
-  const tenantsRef = useRef<any[]>([]);
   const [ceilingValue, setCeilingValue] = useState<any | null>(null);
   const [ceilingErr, setCeilingErr] = useState<unknown>(null);
-  const [guardData, setGuardData] = useState<GuardData | null>(null);
-  const [guardsErr, setGuardsErr] = useState<unknown>(null);
   const aliveRef = useRef(true);
 
   const reloadTenants = useCallback(async () => {
     const tRes = await api.get('/api/v1/tenants').catch(() => null);
     if (!aliveRef.current) return;
     if (tRes && Array.isArray(tRes.tenants)) {
-      tenantsRef.current = tRes.tenants;
       setTenants(tRes.tenants);
-      setGuardData((prev) => (prev ? { ...prev, tenants: tRes.tenants } : prev));
     }
   }, []);
 
@@ -1870,38 +747,14 @@ export function QueryGuardsPage(): React.ReactElement {
     }
   }, []);
 
-  const reloadGuards = useCallback(async () => {
-    try {
-      const [g, ds] = await Promise.all([
-        api.get('/api/v1/guard-rules'),
-        api.get('/api/v1/datasources').catch((e) => {
-          if (isHandledError(e)) throw e;
-          return null;
-        }),
-      ]);
-      if (!aliveRef.current) return;
-      setGuardData({
-        rules: g.guardRules || [],
-        datasources: (ds && ds.datasources) || [],
-        tenants: tenantsRef.current,
-      });
-      setGuardsErr(null);
-    } catch (e) {
-      if (!aliveRef.current || isHandledError(e)) return;
-      setGuardsErr(e);
-    }
-  }, []);
-
   useEffect(() => {
     aliveRef.current = true;
-    void (async () => {
-      await reloadTenants();
-      await Promise.all([reloadCeiling(), reloadGuards()]);
-    })();
+    void reloadTenants();
+    void reloadCeiling();
     return () => {
       aliveRef.current = false;
     };
-  }, [reloadTenants, reloadCeiling, reloadGuards]);
+  }, [reloadTenants, reloadCeiling]);
 
   const effectiveScope =
     scope !== 'ALL' && scope !== '*' && !tenants.some((t) => t.id === scope) ? 'ALL' : scope;
@@ -1928,7 +781,7 @@ export function QueryGuardsPage(): React.ReactElement {
         </span>,
         fmtSec(ceilingValue.trinoMaxRunTimeSec),
       ],
-      ['平台全局 · 单个 Spark 查询', fmtSec(ceilingValue.sparkMaxRunTimeSec)],
+      ['平台全局 · Spark 登记时限', fmtSec(ceilingValue.sparkMaxRunTimeSec)],
     ];
 
     if (effectiveScope !== 'ALL' && effectiveScope !== '*') {
@@ -1947,7 +800,7 @@ export function QueryGuardsPage(): React.ReactElement {
           ),
         ],
         [
-          `${tenantName(effectiveScope)} · Spark 生效`,
+          `${tenantName(effectiveScope)} · Spark 配置`,
           tc && tc.sparkMaxRunTimeSec != null ? (
             <span>
               {fmtSec(tc.sparkMaxRunTimeSec)} <Pill kind="info">租户覆盖</Pill>
@@ -1988,7 +841,11 @@ export function QueryGuardsPage(): React.ReactElement {
   };
 
   return (
-    <PageLayout title="查询安全红线" crumbs={crumbsFor('query-guards')}>
+    <PageLayout
+      title="查询安全红线"
+      desc="Trino 查询通过网关执行。Spark 任务由 Workspace 单独提交，实际运行时限由执行端控制。"
+      crumbs={crumbsFor('query-guards')}
+    >
       <div className="pool-overview-stack">
         <div className="toolbar">
           <div className="toolbar-start">
@@ -2037,318 +894,21 @@ export function QueryGuardsPage(): React.ReactElement {
         >
           {renderCeilingContent()}
         </Card>
-
-        <Card
-          title="直连库保护规则"
-          tipKey="guardPriority"
-          flush
-          actions={
-            <Btn
-              kind="primary"
-              disabled={!guardData || Boolean(guardsErr)}
-              onClick={() => guardData && openGuardPanel(null, guardData, () => void reloadGuards(), effectiveScope)}
-            >
-              新建直连库保护规则
-            </Btn>
-          }
-        >
-          <div style={{ padding: '12px 16px' }}>
-            <Notice kind="info">
-              未命中自定义规则时，系统兜底默认保护：最长运行 300 秒 · 最多返回 100,000 行 · 最多返回 64 MiB · 单实例并发 10 个。
-            </Notice>
-          </div>
-          {guardsErr ? (
-            <ErrorBlock err={guardsErr} retry={() => void reloadGuards()} what="直连库保护规则" />
-          ) : guardData === null ? (
-            <LoadingBlock />
-          ) : (
-            <GuardsTable data={guardData} reload={() => void reloadGuards()} scope={effectiveScope} />
-          )}
-        </Card>
       </div>
     </PageLayout>
   );
 }
 
-/* ---------------- 保护上限主页面（兼容旧入口 #/protection） ---------------- */
-
-export default function ProtectionPage(): React.ReactElement {
-  const params = useAppStore((s) => s.params);
-  const initialTab = params.get('tab') || 'pools';
-  const [tab, setTab] = useState(TABS.some((t) => t.id === initialTab) ? initialTab : 'pools');
-
-  const [tenants, setTenants] = useState<any[]>([]);
-  const [pools, setPools] = useState<any[] | null>(null);
-  const [poolsErr, setPoolsErr] = useState<unknown>(null);
-
-  const [ceilingValue, setCeilingValue] = useState<any | null>(null);
-  const [ceilingErr, setCeilingErr] = useState<unknown>(null);
-
-  const [guardData, setGuardData] = useState<GuardData | null>(null);
-  const [guardsErr, setGuardsErr] = useState<unknown>(null);
-
-  const caps = useAdapterCaps('DB');
-
-  const [adapters, setAdapters] = useState<any[] | null>(null);
-  const [adaptersErr, setAdaptersErr] = useState<unknown>(null);
-
-  const aliveRef = useRef(true);
-
+// 旧书签仅跳转到现有管理入口，无需获取配置数据。
+export default function ProtectionPage(): null {
+  const tab = useAppStore((s) => s.params.get('tab'));
   useEffect(() => {
-    const raw = params.get('tab') || 'pools';
-    setTab(TABS.some((t) => t.id === raw) ? raw : 'pools');
-  }, [params]);
-
-  const loadTenants = useCallback(async () => {
-    const t = await api.get('/api/v1/tenants').catch((e) => {
-      if (isHandledError(e)) throw e;
-      return null;
-    });
-    if (!aliveRef.current) return;
-    if (t && Array.isArray(t.tenants)) {
-      setTenants(t.tenants);
-    }
-  }, []);
-
-  const loadPools = useCallback(async () => {
-    try {
-      const d = await api.get('/api/v1/spark-pools');
-      if (!aliveRef.current) return;
-      setPools(d.sparkPools || []);
-      setPoolsErr(null);
-    } catch (e) {
-      if (!aliveRef.current || isHandledError(e)) return;
-      setPoolsErr(e);
-    }
-  }, []);
-
-  const loadCeiling = useCallback(async () => {
-    try {
-      const c = await api.get('/api/v1/query-ceiling');
-      if (!aliveRef.current) return;
-      setCeilingValue(c);
-      setCeilingErr(null);
-    } catch (e) {
-      if (!aliveRef.current || isHandledError(e)) return;
-      setCeilingErr(e);
-    }
-  }, []);
-
-  const loadGuards = useCallback(async () => {
-    try {
-      const [g, ds, t] = await Promise.all([
-        api.get('/api/v1/guard-rules'),
-        api.get('/api/v1/datasources').catch((e) => {
-          if (isHandledError(e)) throw e;
-          return null;
-        }),
-        api.get('/api/v1/tenants').catch((e) => {
-          if (isHandledError(e)) throw e;
-          return null;
-        }),
-      ]);
-      if (!aliveRef.current) return;
-      const tList = (t && t.tenants) || [];
-      if (tList.length) setTenants(tList);
-      setGuardData({
-        rules: g.guardRules || [],
-        datasources: (ds && ds.datasources) || [],
-        tenants: tList,
-      });
-      setGuardsErr(null);
-    } catch (e) {
-      if (!aliveRef.current || isHandledError(e)) return;
-      setGuardsErr(e);
-    }
-  }, []);
-
-  const loadAdapters = useCallback(async () => {
-    try {
-      const d = await api.get('/api/v1/adapter-groups');
-      if (!aliveRef.current) return;
-      setAdapters(d.adapterGroups || []);
-      setAdaptersErr(null);
-    } catch (e) {
-      if (!aliveRef.current || isHandledError(e)) return;
-      setAdaptersErr(e);
-    }
-  }, []);
-
-  useEffect(() => {
-    aliveRef.current = true;
-    void Promise.all([loadTenants(), loadPools(), loadCeiling(), loadGuards(), loadAdapters()]);
-    return () => {
-      aliveRef.current = false;
-    };
-  }, [loadTenants, loadPools, loadCeiling, loadGuards, loadAdapters]);
-
-  const renderTabActions = (): React.ReactNode => {
-    if (tab === 'pools') {
-      return (
-        <>
-          <Btn kind="secondary" onClick={() => openProbeDialog()}>
-            连通探测
-          </Btn>
-          <Btn kind="primary" onClick={() => openPoolDialog(null, () => void loadPools())}>
-            新建 Spark Engine
-          </Btn>
-        </>
-      );
-    }
-    if (tab === 'ceiling') {
-      return (
-        <>
-          <Btn
-            kind="secondary"
-            disabled={!ceilingValue || Boolean(ceilingErr)}
-            onClick={() => ceilingValue && openCeilingDialog(ceilingValue, () => void loadCeiling())}
-          >
-            编辑全局默认
-          </Btn>
-          <Btn
-            kind="primary"
-            disabled={!ceilingValue || Boolean(ceilingErr)}
-            onClick={() =>
-              ceilingValue && openTenantCeilingDialog(null, ceilingValue, tenants, () => void loadCeiling(), 'ALL')
-            }
-          >
-            新建租户上限
-          </Btn>
-        </>
-      );
-    }
-    if (tab === 'guards') {
-      return (
-        <Btn
-          kind="primary"
-          disabled={!guardData || Boolean(guardsErr)}
-          onClick={() => guardData && openGuardPanel(null, guardData, () => void loadGuards())}
-        >
-          新建直连库保护规则
-        </Btn>
-      );
-    }
-    return null;
-  };
-
-  return (
-    <PageLayout
-      title="保护上限"
-      desc="管理平台单查询超时与资源池保护上限。直连库和代理页签保留旧配置。"
-      crumbs={crumbsFor('protection')}
-    >
-      <div className="tab-bar">
-        <Tabs
-          items={TABS}
-          active={tab}
-          label="保护上限分类"
-          onSelect={(id) => {
-            setTab(id);
-            replaceParams({ tab: id === 'pools' ? null : id });
-          }}
-        />
-        <div className="tab-actions">{renderTabActions()}</div>
-      </div>
-
-      <div className="tab-panel" role="tabpanel" hidden={tab !== 'pools'}>
-        {poolsErr ? (
-          <ErrorBlock err={poolsErr} retry={() => void loadPools()} what="Spark Engine" />
-        ) : pools === null ? (
-          <LoadingBlock />
-        ) : (
-          <PoolsTable list={pools} reload={() => void loadPools()} />
-        )}
-        <div style={{ marginTop: '16px' }}>
-          <AdapterPoolsPanel
-            kind="SPARK"
-            sparkPools={(pools || []).map((p) => String(p.name))}
-            onChanged={() => void loadPools()}
-          />
-        </div>
-      </div>
-
-      <div className="tab-panel" role="tabpanel" hidden={tab !== 'ceiling'}>
-        {ceilingErr ? (
-          <ErrorBlock err={ceilingErr} retry={() => void loadCeiling()} what="单查询上限" />
-        ) : ceilingValue === null ? (
-          <LoadingBlock />
-        ) : (
-          <>
-            <div style={{ maxWidth: '560px', marginBottom: '12px' }}>
-              <Facts
-                pairs={[
-                  [
-                    <span>
-                      单个 Trino 查询最长运行
-                      <Tip helpKey="queryCeiling" label="单查询上限说明" />
-                    </span>,
-                    fmtSec(ceilingValue.trinoMaxRunTimeSec),
-                  ],
-                  ['单个 Spark 查询最长运行', fmtSec(ceilingValue.sparkMaxRunTimeSec)],
-                ]}
-              />
-            </div>
-            <TenantCeilingsTable
-              rows={ceilingValue.tenantCeilings || []}
-              globalCeiling={ceilingValue}
-              tenants={tenants}
-              emptyMessage="暂未设置租户级单查询上限覆盖，所有租户均沿用平台全局默认。"
-              reload={() => void loadCeiling()}
-            />
-          </>
-        )}
-      </div>
-
-      <div className="tab-panel" role="tabpanel" hidden={tab !== 'guards'}>
-        <p className="tab-intro">旧版数据库代理的单查询保护上限，不影响通过 Trino Catalog 发起的查询。</p>
-        <div style={{ marginBottom: '12px' }}>
-          <Notice kind="info">
-            未命中自定义规则时，系统兜底默认保护：最长运行 300 秒 · 最多返回 100,000 行 · 最多返回 64 MiB · 单实例并发 10 个。
-          </Notice>
-        </div>
-        {guardsErr ? (
-          <ErrorBlock err={guardsErr} retry={() => void loadGuards()} what="直连库保护规则" />
-        ) : guardData === null ? (
-          <LoadingBlock />
-        ) : (
-          <GuardsTable data={guardData} reload={() => void loadGuards()} />
-        )}
-      </div>
-
-      <div className="tab-panel" role="tabpanel" hidden={tab !== 'adapters'}>
-        <Section
-          title="DB Proxy"
-          actions={
-            <Btn
-              kind="primary"
-              onClick={() =>
-                openRegisterAdapterGroupDialog('DB', [], tenants, () => {
-                  void loadAdapters();
-                  caps.reload();
-                })
-              }
-            >
-              登记 DB Proxy
-            </Btn>
-          }
-        >
-          {adaptersErr ? (
-            <ErrorBlock err={adaptersErr} retry={() => void loadAdapters()} what="DB Proxy" />
-          ) : adapters === null ? (
-            <LoadingBlock />
-          ) : (
-            <AdaptersTable
-              list={adapters.filter((a) => String(a.kind || 'DB').toUpperCase() === 'DB')}
-              reload={() => {
-                void loadAdapters();
-                caps.reload();
-              }}
-              kind="DB"
-            />
-          )}
-        </Section>
-        <AdapterCapsPanel {...caps} section />
-      </div>
-    </PageLayout>
-  );
+    const href = tab === 'adapters'
+      ? navHref('resources')
+      : !tab || tab === 'pools'
+        ? navHref('resources', 'spark')
+        : navHref('query-guards');
+    window.location.replace(href);
+  }, [tab]);
+  return null;
 }

@@ -246,7 +246,7 @@ class TenancyPostgresTest
                     reply(ex, 200, "{\"tenant\":\"" + tenant + "\",\"trinoConcurrency\":" + n[0] + ",\"sparkConcurrency\":" + n[1] + "}");
                 }
                 else {
-                    reply(ex, 200, "{\"groupConcurrency\":1,\"cpu1dMs\":5,\"cpu7dMs\":9,\"spark1dMs\":0,\"spark7dMs\":0,\"sparkPoolConcurrency\":2}");
+                    reply(ex, 200, "{\"groupConcurrency\":3,\"trinoGroupConcurrency\":1,\"cpu1dMs\":5,\"cpu7dMs\":9,\"spark1dMs\":10,\"spark7dMs\":40,\"sparkPoolConcurrency\":2}");
                 }
             }
             case "/uqp/v1/usage/reset" -> reply(ex, 200, "{\"clearedMs\":0}");
@@ -1119,19 +1119,32 @@ class TenancyPostgresTest
     void theOverviewShowsEachTenantsRunningQueriesNextToItsQuotas()
             throws Exception
     {
-        TENANT_COUNTS.put("bi", new int[] {2, 0});
+        TENANT_COUNTS.put("bi", new int[] {2, 8});
         Answer li = li("GET", "/api/v1/overview", null);
         ok(li);
         JsonNode tenant = li.json().path("tenants").path(0);
         assertEquals("bi", tenant.path("id").asText());
         assertEquals(7, tenant.path("trinoQuota").asInt());
         assertEquals(2, tenant.path("trinoConcurrency").asInt());
+        assertEquals(0, tenant.path("sparkQuota").asInt(-1));
+        assertTrue(tenant.path("sparkConcurrency").isNull());
         assertEquals(1, li.json().path("tenants").size());
-        li.json().path("groups").forEach(g -> assertEquals("bi", g.path("tenant").asText()));
+        assertTrue(li.json().path("groups").size() > 0);
+        li.json().path("groups").forEach(g -> {
+            assertEquals("bi", g.path("tenant").asText());
+            assertEquals(1, g.at("/usage/trinoConcurrency").asInt(-1));
+            assertTrue(g.at("/usage/concurrency").isNull());
+            assertTrue(g.at("/usage/spark1dMs").isNull());
+        });
         assertEquals(0, li.json().path("sparkPools").size(), "Spark pool totals are the platform's");
         Answer root = root("GET", "/api/v1/overview", null);
+        ok(root);
         assertEquals(List.of("public", "bi"), names(root.json().path("tenants"), "id"));
-        assertTrue(root.json().path("sparkPools").size() >= 1);
+        JsonNode pools = root.json().path("sparkPools");
+        pools.forEach(pool -> assertTrue(pool.path("concurrency").isNull()));
+        int poolB = names(pools, "name").indexOf("pool-b");
+        assertTrue(poolB >= 0);
+        assertEquals(4, pools.path(poolB).path("maxConcurrency").asInt(-1));
         assertEquals(count("SELECT COUNT(*) FROM uqp_datasource"), root.json().at("/counts/dataSources").asInt(-1));
     }
 

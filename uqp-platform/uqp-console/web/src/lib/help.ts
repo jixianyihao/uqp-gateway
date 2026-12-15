@@ -14,14 +14,14 @@ export const HELP: Record<string, string | (() => string)> = {
     '租户管理员可管理本租户的自定义资源组（默认资源组仅只读查看）、临时提额、分组规则、用量、服务账号（仅可签发普通 Token），并可提交配额调整与扩容审批。租户级额外并发与默认资源组由平台管理员配置。',
   builtInTenant: '未归属任何业务租户的个人账号均归入公共租户，不可删除。',
   members: '个人账号按部门归属（含下级部门），也可单独指定个人。服务账号在创建时指定所属租户。',
-  defaultGroup: '未命中任何分组规则的查询进入该默认资源组。',
+  defaultGroup: '未命中任何分组规则的 Trino 查询进入该默认资源组。',
 
   // 资源组、用量
   concurrency:
-    '网关按资源组控制 Trino 并发。工作台直连 Spark 时检查租户配额和工作台并发上限。DB Proxy 字段仅供旧版配置核对。',
-  usageLimits: () => `Trino 按累计 CPU 时长统计，Spark 按累计占池时长统计；“今天”按${zone()}自然日切分。`,
-  queryLimits: '超出后自动终止查询。运行时长留空沿用平台上限，其余留空表示不限。',
-  sparkPool: '这里显示已登记的 Spark 计算池上限。工作台直连 Spark Connect 的并发上限在工作台部署时设置。',
+    '查询网关只接收 Trino 查询，按资源组控制并发。Workspace 单独向 Spark Connect 提交交互式 SQL，并发取租户 Spark 配额和工作台上限中的较小值。',
+  usageLimits: () => `今日和近 7 天的用量仅统计 Trino 累计 CPU 时长，按${zone()}自然日切分。Spark Connect 当前并发占位可在 Workspace 作业页查看。`,
+  queryLimits: 'Trino 查询超出上限后终止。运行时长留空时沿用租户或平台上限，其余留空表示不限。',
+  sparkPool: '这里显示 Spark Engine 的登记容量。Workspace 单独设置 Spark Connect 并发上限。Airflow 3.4.1 托管的 Spark 批处理通过企业执行器按需申请 Kubernetes 资源。',
   releaseSlot: '查询结束后并发计数会自动释放；仅在查询已结束但计数未回落时手动强制释放。',
   submitting: '查询正在提交中，60 秒内会自动转为运行中或自动释放。',
 
@@ -37,16 +37,16 @@ export const HELP: Record<string, string | (() => string)> = {
   workload: '标识服务账号的业务场景：调度作业（ETL）或智能体（AGENT）。',
   trusted: '受信 Token 不校验来源网段，每次调用均记录审计日志。',
   personRevoke: '使该账号此前签发的 Token 立即失效；重新登录后获取的新 Token 仍可使用。如需长期禁用，请在统一登录系统停用账号。',
-  analyticEntry: '允许接入统一查询网关的客户端来源网段（供 Trino 客户端、bd-cli、调度作业和智能体访问）。',
-  servingEntry: '旧版在线查询入口的来源网段。当前平台未部署该入口。',
+  analyticEntry: '允许向 Trino 查询网关提交查询的客户端来源网段，适用于 Trino 客户端、Workspace、bd-cli、调度作业和智能体。',
+  servingEntry: '入口网段控制 Trino 查询网关的访问范围。Workspace 单独配置 Spark Connect 连接。',
 
   // 平台
-  queryCeiling: '包含平台全局默认上限和租户级覆盖（留空继承全局）；资源组配置的更长时限会被截断至生效上限。',
-  guardPriority: '匹配优先级：租户 + 数据源 + 负载类型 → 租户 + 数据源 → 租户默认 → 全局规则。',
+  queryCeiling: 'Trino 查询运行时长优先使用租户上限，留空时沿用平台默认值。资源组可进一步缩短时限。',
+  guardPriority: 'Trino 查询优先采用租户上限，租户未设置时采用全局默认值。',
   other: '未单独配置规则的数据源或负载类型均归入“其余”。',
-  guardCap: '旧版 DB Proxy 单实例并发上限不适用于 Trino Catalog 查询。',
-  adapterCap: '旧版代理实例的并发上限，不影响工作台直连 Spark Connect。',
-  strategy: '同一 Proxy 组包含多个实例时，新查询的分发方式。',
+  guardCap: '通过 Trino Catalog 查询外部数据时，Trino 查询限额和数据源自身的限制均生效。',
+  adapterCap: 'Trino 并发由查询网关与 Trino Engine 控制。交互式 Spark 并发由 Workspace 结合租户配额控制。',
+  strategy: 'Trino 路由策略决定网关如何从租户可用的 Trino Engine 中选择查询目标。',
   catalog: '填写已接入 Trino 的 Catalog 名称。在控制台登记数据源不会自动安装连接器。',
   permissionName: 'Trino 和 Spark 访问同一张表时，须将目录映射到同一企业权限标识。',
   secret: '连接凭据加密存储，保存后不在页面显示。',

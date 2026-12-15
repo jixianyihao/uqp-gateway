@@ -33,7 +33,6 @@ import {
 } from '../components/Primitives';
 import { MoreMenu } from '../components/Tip';
 import {
-  ENTRY_LABEL,
   fmtBytes,
   fmtDateTime,
   fmtLimitSec,
@@ -49,11 +48,9 @@ import {
 import { helpText } from '../lib/help';
 import {
   CORE_ISO_DIMS,
-  ISO_DIMS,
   ISO_MODE_OPTIONS,
-  SERVING_ISO_DIMS,
   computeIsolationRows,
-  computeServingIsolationRows,
+  isolationPatch,
   normalizeSelectableIsoMode,
   summarizeIsolationPills,
   type DedicatedGatewayInfo,
@@ -95,17 +92,16 @@ interface DomainPreset {
   vipTier: string;
   trinoQuota: number;
   sparkQuota: number;
-  isolation: Record<string, string>;
 }
 
 const DOMAIN_PRESETS: DomainPreset[] = [
-  { id: 'power_thermal', name: '功耗热领域', vipTier: 'P1', trinoQuota: 30, sparkQuota: 10, isolation: {} },
-  { id: 'flagship', name: '旗舰', vipTier: 'P0', trinoQuota: 60, sparkQuota: 20, isolation: { dbAnalytic: 'DEDICATED' } },
-  { id: 'iot', name: 'IOT', vipTier: 'P1', trinoQuota: 40, sparkQuota: 15, isolation: {} },
-  { id: 'nova', name: 'Nova', vipTier: 'P1', trinoQuota: 35, sparkQuota: 10, isolation: {} },
-  { id: 'wearable', name: '穿戴', vipTier: 'P2', trinoQuota: 25, sparkQuota: 8, isolation: {} },
-  { id: 'audio', name: '音频', vipTier: 'P2', trinoQuota: 20, sparkQuota: 5, isolation: {} },
-  { id: 'tablet_pc', name: '平板PC', vipTier: 'P1', trinoQuota: 30, sparkQuota: 10, isolation: {} },
+  { id: 'power_thermal', name: '功耗热领域', vipTier: 'P1', trinoQuota: 30, sparkQuota: 10 },
+  { id: 'flagship', name: '旗舰', vipTier: 'P0', trinoQuota: 60, sparkQuota: 20 },
+  { id: 'iot', name: 'IOT', vipTier: 'P1', trinoQuota: 40, sparkQuota: 15 },
+  { id: 'nova', name: 'Nova', vipTier: 'P1', trinoQuota: 35, sparkQuota: 10 },
+  { id: 'wearable', name: '穿戴', vipTier: 'P2', trinoQuota: 25, sparkQuota: 8 },
+  { id: 'audio', name: '音频', vipTier: 'P2', trinoQuota: 20, sparkQuota: 5 },
+  { id: 'tablet_pc', name: '平板PC', vipTier: 'P1', trinoQuota: 30, sparkQuota: 10 },
 ];
 
 interface TenantMember {
@@ -133,8 +129,7 @@ interface TenantRecord {
   resourceGroups?: string[];
   members?: TenantMember[];
   serviceAccounts?: number;
-  dedicatedAdapters?: Array<{ name: string; kind: string; entry: string; sparkPool?: string | null }>;
-  dedicatedGateways?: Partial<Record<'analytic' | 'serving', DedicatedGatewayInfo>>;
+  dedicatedGateways?: { analytic?: DedicatedGatewayInfo };
   updatedAt?: string;
   updatedBy?: string;
 }
@@ -155,16 +150,11 @@ interface ResourceGroupRecord {
   trinoMaxConcurrencyPerAccount?: number | null;
   sparkMaxConcurrency?: number | null;
   sparkMaxConcurrencyPerAccount?: number | null;
-  dbMaxConcurrency?: number | null;
-  dbMaxConcurrencyPerAccount?: number | null;
   cpu1dSec?: number | null;
   cpu7dSec?: number | null;
-  spark1dSec?: number | null;
-  spark7dSec?: number | null;
   trinoMaxRunTimeSec?: number | null;
   trinoMaxScanBytes?: number | null;
   trinoMaxMemoryBytes?: number | null;
-  sparkMaxRunTimeSec?: number | null;
   trinoGroup?: string | null;
   sparkPool?: string | null;
 }
@@ -174,14 +164,6 @@ interface OverrideRecord {
   tenant?: string;
   active?: boolean;
   [key: string]: unknown;
-}
-
-interface AdapterGroupRecord {
-  name: string;
-  kind?: string;
-  entry?: string;
-  ownerTenant?: string | null;
-  sparkPool?: string | null;
 }
 
 interface ServiceAccountRecord {
@@ -201,7 +183,7 @@ function cannotDelete(t: TenantRecord): string | null {
   return null;
 }
 
-function renderIsolationPills(t: TenantRecord, allTenants: TenantRecord[]): React.ReactNode {
+function renderIsolationPills(t: TenantRecord, allTenants?: TenantRecord[]): React.ReactNode {
   const summary = summarizeIsolationPills(t, { allTenants });
   if (!summary.items.length) return <span className="muted">全部共享</span>;
   return (
@@ -244,7 +226,7 @@ function targetOptions(all?: string[], current?: string[]): Array<{ value: strin
 
 function defaultIsoMap(iso?: Record<string, string>): Record<string, string> {
   const out: Record<string, string> = {};
-  for (const dim of ISO_DIMS) out[dim.key] = normalizeSelectableIsoMode(iso?.[dim.key]);
+  for (const dim of CORE_ISO_DIMS) out[dim.key] = normalizeSelectableIsoMode(iso?.[dim.key]);
   return out;
 }
 
@@ -253,14 +235,13 @@ function defaultIsoMap(iso?: Record<string, string>): Record<string, string> {
 const DedicatedGatewayModal: React.FC<{
   sheet: SheetContext;
   tenant: TenantRecord;
-  mode: 'analytic' | 'serving';
+  mode: 'analytic';
   existing?: DedicatedGatewayInfo | null;
   reload: () => void;
 }> = ({ sheet, tenant, mode, existing, reload }) => {
   const urlId = useId();
   const nameId = useId();
   const refId = useId();
-  const modeLabel = mode === 'serving' ? '在线网关' : '查询网关';
 
   const [endpointUrl, setEndpointUrl] = useState(existing?.endpointUrl || '');
   const [gatewayName, setGatewayName] = useState(existing?.gatewayName || '');
@@ -272,7 +253,7 @@ const DedicatedGatewayModal: React.FC<{
       sheet={sheet}
       kind="modal"
       submitText={existing ? '保存入口' : '登记独占入口'}
-      doneText={effect(existing ? `已更新独占${modeLabel}入口` : `已登记独占${modeLabel}入口`)}
+      doneText={effect(existing ? `已更新独占查询网关入口` : `已登记独占查询网关入口`)}
       onValidate={() => {
         const next: Record<string, string | null> = {};
         const url = endpointUrl.trim();
@@ -301,10 +282,10 @@ const DedicatedGatewayModal: React.FC<{
     >
       <Field
         name="endpointUrl"
-        label={`独占${modeLabel}入口地址`}
+        label="独占查询网关入口地址"
         htmlFor={urlId}
         required
-        hint="登记后共享网关将拒绝该租户并提示此地址；请先确认对应 Helm dedicatedGateways 实例已就绪"
+        hint="请先确认独占查询网关已就绪。登记后，该租户的 Trino 查询需通过此地址提交。"
         error={errors.endpointUrl}
       >
         <input
@@ -335,7 +316,7 @@ const DedicatedGatewayModal: React.FC<{
           id={nameId}
           type="text"
           className="input input-wide"
-          placeholder={mode === 'serving' ? `uqp-gateway-serving-${tenant.id}` : `uqp-gateway-${tenant.id}`}
+          placeholder={`uqp-gateway-${tenant.id}`}
           maxLength={128}
           autoComplete="off"
           spellCheck={false}
@@ -376,13 +357,12 @@ const DedicatedGatewayModal: React.FC<{
 
 function openDedicatedGatewayModal(
   tenant: TenantRecord,
-  mode: 'analytic' | 'serving',
+  mode: 'analytic',
   existing: DedicatedGatewayInfo | null,
   reload: () => void,
 ): void {
-  const modeLabel = mode === 'serving' ? '在线网关' : '查询网关';
   openModal({
-    title: existing ? `编辑独占${modeLabel}入口` : `登记独占${modeLabel}入口`,
+    title: existing ? `编辑独占查询网关入口` : `登记独占查询网关入口`,
     subtitle: `${tenant.name}（${tenant.id}）`,
     render: (sheet) => (
       <DedicatedGatewayModal sheet={sheet} tenant={tenant} mode={mode} existing={existing} reload={reload} />
@@ -393,13 +373,12 @@ function openDedicatedGatewayModal(
 async function unbindDedicatedGateway(
   tenantId: string,
   tenantLabel: string,
-  mode: 'analytic' | 'serving',
+  mode: 'analytic',
   reload: () => void,
 ): Promise<void> {
-  const modeLabel = mode === 'serving' ? '在线网关' : '查询网关';
   const ok = await confirmAction({
-    title: `解除 ${tenantLabel} 的独占${modeLabel}绑定？`,
-    message: `解除后共享${modeLabel}将重新允许该租户接入。若原独占网关工作负载不再使用，请同步从 Helm dedicatedGateways 下线。`,
+    title: `解除 ${tenantLabel} 的独占查询网关绑定？`,
+    message: `解除后共享查询网关将重新允许该租户接入。若原独占网关工作负载不再使用，请同步从 Helm dedicatedGateways 下线。`,
     confirmText: '解除绑定',
   });
   if (!ok) return;
@@ -458,7 +437,7 @@ const TenantFormBody: React.FC<{
     setVipTier(p.vipTier);
     setTrinoQuota(String(p.trinoQuota));
     setSparkQuota(String(p.sparkQuota));
-    setIsolation(defaultIsoMap(p.isolation));
+    setIsolation(defaultIsoMap());
     if ((targets.trinoGroups || []).length) {
       setTrinoGroups([targets.trinoGroups![0]]);
     }
@@ -507,7 +486,7 @@ const TenantFormBody: React.FC<{
     const body = {
       name: name.trim(),
       vipTier: vipTier || 'NONE',
-      isolation,
+      isolation: isolationPatch(isolation, isNew ? undefined : t?.isolation ?? {}),
       trinoQuota: parseNumText(trinoQuota, true) ?? 0,
       sparkQuota: parseNumText(sparkQuota, true) ?? 0,
       trinoGroups,
@@ -684,6 +663,7 @@ const TenantFormBody: React.FC<{
       </div>
 
       <FormSection title="资源隔离策略" />
+      <p className="more-hint">Trino 查询通过查询网关提交。Spark 由 Workspace 单独提交，按租户分配资源池。</p>
       <div className="iso-grid">
         {CORE_ISO_DIMS.map((dim) => {
           const selectId = `iso-${dim.key}`;
@@ -707,38 +687,6 @@ const TenantFormBody: React.FC<{
           );
         })}
       </div>
-      <details
-        className="more"
-        open={SERVING_ISO_DIMS.some((d) => normalizeSelectableIsoMode(isolation[d.key]) === 'DEDICATED')}
-      >
-        <summary>旧版在线入口隔离（兼容配置）</summary>
-        <p className="more-hint">
-          这里保留旧版配置。当前部署不包含独立在线查询网关。
-        </p>
-        <div className="iso-grid">
-          {SERVING_ISO_DIMS.map((dim) => {
-            const selectId = `iso-${dim.key}`;
-            return (
-              <div key={dim.key} className="iso-item">
-                <Field label={dim.label} htmlFor={selectId} name={`iso_${dim.key}`}>
-                  <select
-                    id={selectId}
-                    className="input"
-                    value={normalizeSelectableIsoMode(isolation[dim.key])}
-                    onChange={(e) => setIsolation((prev) => ({ ...prev, [dim.key]: e.target.value }))}
-                  >
-                    {ISO_MODE_OPTIONS.map((m) => (
-                      <option key={m.value} value={m.value}>
-                        {m.label}
-                      </option>
-                    ))}
-                  </select>
-                </Field>
-              </div>
-            );
-          })}
-        </div>
-      </details>
 
       <FormSection title="允许清单" tipKey="allowList" />
       <Field
@@ -770,15 +718,15 @@ const TenantFormBody: React.FC<{
       </Field>
 
       <Field
-        label="Spark Engine"
-        hint={sparkOpts.length ? undefined : '还没有 Spark Engine，要用时先到“资源池管理”新建'}
+        label="Spark Engine 资源池"
+        hint={sparkOpts.length ? undefined : '请先到“资源池管理”新建 Spark 资源池'}
         error={errors.sparkPools}
         name="sparkPools"
       >
         {sparkOpts.length ? (
           <CheckboxGroup options={sparkOpts} values={sparkPools} onChange={setSparkPools} />
         ) : (
-          <TagInput values={sparkPools} onChange={setSparkPools} placeholder="Spark Engine 名称，回车添加" />
+          <TagInput values={sparkPools} onChange={setSparkPools} placeholder="Spark 资源池名称，回车添加" />
         )}
       </Field>
 
@@ -949,7 +897,7 @@ const TenantListView: React.FC = () => {
       {
         label: '隔离状态',
         priority: 2,
-        render: (t) => renderIsolationPills(t, tenants),
+        render: (t) => renderIsolationPills(t, canEdit ? tenants : undefined),
       },
       {
         label: '可用资源池',
@@ -967,7 +915,7 @@ const TenantListView: React.FC = () => {
               (t.sparkPools || []).length ? (
                 `Spark ${joinList(t.sparkPools)}`
               ) : (
-                <span className="muted">无 Spark Engine</span>
+                <span className="muted">未配置 Spark 资源池</span>
               ),
             ]}
           />
@@ -1022,7 +970,7 @@ const TenantListView: React.FC = () => {
         <Attention
           items={missing.map((t) => ({
             level: 'error' as const,
-            text: `${t.name}没有默认资源组，它的查询会被拒绝`,
+            text: `${t.name} 缺少默认资源组，查询网关将拒绝该租户的 Trino 查询。`,
             action: { label: '进入工作台', onClick: () => go('tenants', { id: t.id }) },
           }))}
         />
@@ -1045,7 +993,7 @@ const TenantListView: React.FC = () => {
                     go('usage', { rg: t.defaultResourceGroup });
                   }}
                 >
-                  用量
+                  Trino 用量
                 </Btn>
               ) : null}
               {canEdit ? (
@@ -1095,7 +1043,6 @@ interface WorkbenchData {
   targets: TenantTargets;
   groups: ResourceGroupRecord[];
   overrides: OverrideRecord[];
-  adapterGroups: AdapterGroupRecord[];
   serviceAccounts: ServiceAccountRecord[];
   rules: unknown[];
 }
@@ -1126,12 +1073,11 @@ const TenantWorkbenchView: React.FC<{ id: string }> = ({ id }) => {
       const includeExp = expiredOverride !== undefined ? expiredOverride : showExpiredOv;
       setError(null);
       try {
-        const [t, listRes, rgRes, ovRes, agRes, saRes, rulesRes] = await Promise.all([
+        const [t, listRes, rgRes, ovRes, saRes, rulesRes] = await Promise.all([
           api.get(`/api/v1/tenants/${enc(id)}`),
           api.get('/api/v1/tenants'),
           api.get(`/api/v1/resource-groups${query({ tenant: id })}`),
           api.get(`/api/v1/quota-overrides${query({ tenant: id, includeExpired: includeExp ? 'true' : 'false' })}`),
-          api.get('/api/v1/adapter-groups').catch(() => ({ adapterGroups: [] })),
           api.get(`/api/v1/service-accounts${query({ tenant: id })}`).catch(() => ({ serviceAccounts: [] })),
           api.get(`/api/v1/rules${query({ tenant: id })}`).catch(() => ({ rules: [] })),
         ]);
@@ -1144,7 +1090,6 @@ const TenantWorkbenchView: React.FC<{ id: string }> = ({ id }) => {
           targets: ((listRes && listRes.targets) || {}) as TenantTargets,
           groups,
           overrides,
-          adapterGroups: ((agRes && agRes.adapterGroups) || []) as AdapterGroupRecord[],
           serviceAccounts: ((saRes && saRes.serviceAccounts) || []) as ServiceAccountRecord[],
           rules: (rulesRes && rulesRes.rules) || [],
         });
@@ -1218,7 +1163,7 @@ const TenantWorkbenchView: React.FC<{ id: string }> = ({ id }) => {
     );
   }
 
-  const { t, allTenants, canEdit, targets, groups, overrides, adapterGroups, serviceAccounts, rules } = wb;
+  const { t, allTenants, canEdit, targets, groups, overrides, serviceAccounts, rules } = wb;
   const defRg = groups.find((g) => g.isDefault) || null;
   const subGroups = groups.filter((g) => !g.isDefault);
   const modified = t.updatedAt ? `更新于 ${fmtDateTime(t.updatedAt)} · ${fmtOperator(t.updatedBy)}` : '未记录修改';
@@ -1279,20 +1224,7 @@ const TenantWorkbenchView: React.FC<{ id: string }> = ({ id }) => {
     }
   };
 
-  const ownedAdapters = adapterGroups.length
-    ? adapterGroups.filter((a) => a.ownerTenant === id)
-    : (t.dedicatedAdapters || []);
-  const dedicatedDbProxies = ownedAdapters.filter((a) => String(a.kind || 'DB').toUpperCase() === 'DB');
-  const dedicatedSparkProxies = ownedAdapters.filter((a) => String(a.kind || '').toUpperCase() === 'SPARK');
-  const isoRows = computeIsolationRows(t, {
-    adapters: adapterGroups,
-    allTenants,
-  });
-  const servingIsoRows = computeServingIsolationRows(t, {
-    adapters: adapterGroups,
-    allTenants,
-  });
-  const servingDedicatedCount = servingIsoRows.filter((r) => r.status !== 'shared').length;
+  const isoRows = computeIsolationRows(t, { allTenants: canEdit ? allTenants : undefined });
 
   return (
     <div className="page">
@@ -1326,7 +1258,7 @@ const TenantWorkbenchView: React.FC<{ id: string }> = ({ id }) => {
                 go('usage', { rg: defRg.name });
               }}
             >
-              查看实时用量
+              查看 Trino 实时用量
             </Btn>
           ) : null}
           {canEdit ? (
@@ -1389,7 +1321,7 @@ const TenantWorkbenchView: React.FC<{ id: string }> = ({ id }) => {
                   pairs={[
                     ['默认资源组', <span key="rg" className="mono strong">{defRg.name}</span>],
                     [
-                      '分引擎并发（全组 / 单账号）',
+                      '并发配置（全组 / 单账号）',
                       <EngineConcStack key="conc" rg={defRg} />,
                     ],
                     [
@@ -1397,18 +1329,13 @@ const TenantWorkbenchView: React.FC<{ id: string }> = ({ id }) => {
                       `${fmtLimitSec(defRg.cpu1dSec)} / ${fmtLimitSec(defRg.cpu7dSec)}`,
                     ],
                     [
-                      'Spark 累计占池时长上限（今日 / 近 7 天）',
-                      `${fmtLimitSec(defRg.spark1dSec)} / ${fmtLimitSec(defRg.spark7dSec)}`,
-                    ],
-                    [
-                      '单查询上限',
-                      `Trino ${nul(defRg.trinoMaxRunTimeSec) ? '按平台' : fmtSec(defRg.trinoMaxRunTimeSec)} · 扫描 ${
+                      'Trino 单查询上限',
+                      `执行 ${nul(defRg.trinoMaxRunTimeSec) ? '按平台' : fmtSec(defRg.trinoMaxRunTimeSec)} · 扫描 ${
                         nul(defRg.trinoMaxScanBytes) ? '不限' : fmtBytes(defRg.trinoMaxScanBytes)
-                      } · 内存 ${nul(defRg.trinoMaxMemoryBytes) ? '不限' : fmtBytes(defRg.trinoMaxMemoryBytes)} · Spark ${
-                        nul(defRg.sparkMaxRunTimeSec) ? '按平台' : fmtSec(defRg.sparkMaxRunTimeSec)
-                      }`,
+                      } · 内存 ${nul(defRg.trinoMaxMemoryBytes) ? '不限' : fmtBytes(defRg.trinoMaxMemoryBytes)}`,
                     ],
-                    ['目标计算引擎', `${defRg.trinoGroup || '未配置'} / ${defRg.sparkPool || '不指定'}`],
+                    ['Trino 路由组', defRg.trinoGroup || '未配置'],
+                    ['Spark 资源池', defRg.sparkPool || '未指定'],
                   ]}
                 />
               ) : (
@@ -1496,12 +1423,12 @@ const TenantWorkbenchView: React.FC<{ id: string }> = ({ id }) => {
                     ),
                   },
                   {
-                    label: '并发上限',
+                    label: '并发配置',
                     tip: 'concurrency',
                     render: (g) => <EngineConcStack rg={g} />,
                   },
                   { label: 'Trino 路由组', render: (g) => g.trinoGroup || '—' },
-                  { label: 'Spark Engine', render: (g) => g.sparkPool || '—' },
+                  { label: 'Spark 资源池', render: (g) => g.sparkPool || '—' },
                 ]}
                 actions={(g) => (
                   <Btn kind="text" onClick={() => openResourceGroupPanel(g, { onSaved: () => void loadAll() })}>
@@ -1516,6 +1443,7 @@ const TenantWorkbenchView: React.FC<{ id: string }> = ({ id }) => {
         <div className="tab-panel" role="tabpanel" hidden={activeTab !== 'isolation'}>
           <Card
             title="资源隔离状态"
+            sub="Trino 查询通过查询网关提交。Spark 由 Workspace 单独提交，不经过查询网关。"
             flush
             actions={
               canEdit ? (
@@ -1572,60 +1500,7 @@ const TenantWorkbenchView: React.FC<{ id: string }> = ({ id }) => {
             />
           </Card>
 
-          <details className="adv-details" open={servingDedicatedCount > 0}>
-            <summary>
-              {`旧版在线入口隔离（兼容配置${servingDedicatedCount ? ` · ${servingDedicatedCount} 项独占` : ''}）`}
-            </summary>
-            <div className="adv-body">
-              <DataTable
-                caption="独立在线入口隔离状态"
-                rows={servingIsoRows}
-                rowKey={(r) => r.key}
-                columns={[
-                  { label: '资源维度', render: (r) => <span className="strong">{r.label}</span> },
-                  { label: '隔离状态', render: (r) => <Pill kind={r.pillKind}>{r.statusLabel}</Pill> },
-                  { label: '目标资源与交付状态', render: (r) => <span className="break">{r.targetText}</span> },
-                ]}
-                actions={
-                  canEdit && !t.builtIn
-                    ? (r) => {
-                        if (r.kind !== 'gateway' || !r.entry) return null;
-                        const gwMode = r.entry;
-                        if (r.gateway) {
-                          const existingGw = r.gateway;
-                          return (
-                            <RowActions>
-                              <Btn
-                                kind="text"
-                                onClick={() => openDedicatedGatewayModal(t, gwMode, existingGw, () => void loadAll())}
-                              >
-                                编辑入口
-                              </Btn>
-                              <Btn
-                                kind="text-danger"
-                                onClick={() => void unbindDedicatedGateway(t.id, t.name, gwMode, () => void loadAll())}
-                              >
-                                解除绑定
-                              </Btn>
-                            </RowActions>
-                          );
-                        }
-                        return (
-                          <Btn
-                            kind="text"
-                            onClick={() => openDedicatedGatewayModal(t, gwMode, null, () => void loadAll())}
-                          >
-                            登记独占入口
-                          </Btn>
-                        );
-                      }
-                    : undefined
-                }
-              />
-            </div>
-          </details>
-
-          <Card title="允许清单与独占 Proxy" tipKey="allowList">
+          <Card title="引擎资源允许清单" tipKey="allowList">
             <Facts
               pairs={[
                 [
@@ -1643,7 +1518,7 @@ const TenantWorkbenchView: React.FC<{ id: string }> = ({ id }) => {
                   ),
                 ],
                 [
-                  '允许 Spark Engine',
+                  '允许 Spark 资源池',
                   (t.sparkPools || []).length ? (
                     <div className="pill-row">
                       {(t.sparkPools || []).map((p) => (
@@ -1654,36 +1529,6 @@ const TenantWorkbenchView: React.FC<{ id: string }> = ({ id }) => {
                     </div>
                   ) : (
                     <span className="muted">未配置</span>
-                  ),
-                ],
-                [
-                  '绑定独占 DB Proxy',
-                  dedicatedDbProxies.length ? (
-                    <div className="pill-row">
-                      {dedicatedDbProxies.map((a) => (
-                        <Pill key={a.name} kind="ded">
-                          {String(a.entry || '').toLowerCase() === 'serving'
-                            ? `${a.name}（${label(ENTRY_LABEL, a.entry)}）`
-                            : a.name}
-                        </Pill>
-                      ))}
-                    </div>
-                  ) : (
-                    <span className="muted">无</span>
-                  ),
-                ],
-                [
-                  '绑定独占 Spark Proxy',
-                  dedicatedSparkProxies.length ? (
-                    <div className="pill-row">
-                      {dedicatedSparkProxies.map((a) => (
-                        <Pill key={a.name} kind="ded">
-                          {a.sparkPool ? `${a.name}（${a.sparkPool}）` : a.name}
-                        </Pill>
-                      ))}
-                    </div>
-                  ) : (
-                    <span className="muted">无</span>
                   ),
                 ],
               ]}

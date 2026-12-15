@@ -51,8 +51,6 @@ const REFRESH_MS = 15000;
 const isNil = (v: unknown): v is null | undefined => v === null || v === undefined;
 const concLimit = (v: unknown): number | null => (isNil(v) || Number(v) === 0 ? null : Number(v));
 const secToMs = (v: unknown): number | null => (isNil(v) ? null : Number(v) * 1000);
-/** 网关在单个 Spark Engine 没有登记上限时按 20 算。 */
-const POOL_DEFAULT = 20;
 
 interface ResourceGroupItem {
   name: string;
@@ -63,24 +61,11 @@ interface ResourceGroupItem {
   maxConcurrencyPerAccount?: number | null;
   trinoMaxConcurrency?: number | null;
   trinoMaxConcurrencyPerAccount?: number | null;
-  sparkMaxConcurrency?: number | null;
-  sparkMaxConcurrencyPerAccount?: number | null;
-  dbMaxConcurrency?: number | null;
-  dbMaxConcurrencyPerAccount?: number | null;
   cpu1dSec?: number | null;
   cpu7dSec?: number | null;
   accountCpu1dSec?: number | null;
   accountCpu7dSec?: number | null;
-  spark1dSec?: number | null;
-  spark7dSec?: number | null;
-  accountSpark1dSec?: number | null;
-  accountSpark7dSec?: number | null;
   [key: string]: unknown;
-}
-
-interface SparkPoolItem {
-  name: string;
-  maxConcurrency?: number | null;
 }
 
 interface OverrideItem {
@@ -92,36 +77,18 @@ interface OverrideItem {
 }
 
 interface UsageData {
-  groupConcurrency?: number | null;
-  accountConcurrency?: number | null;
   trinoGroupConcurrency?: number | null;
   trinoGroupConcurrencyLimit?: number | null;
-  sparkGroupConcurrency?: number | null;
-  sparkGroupConcurrencyLimit?: number | null;
-  dbGroupConcurrency?: number | null;
-  dbGroupConcurrencyLimit?: number | null;
   trinoAccountConcurrency?: number | null;
   trinoAccountConcurrencyLimit?: number | null;
-  sparkAccountConcurrency?: number | null;
-  sparkAccountConcurrencyLimit?: number | null;
-  dbAccountConcurrency?: number | null;
-  dbAccountConcurrencyLimit?: number | null;
-  sparkPoolConcurrency?: number | null;
   cpu1dMs?: number | null;
   cpu7dMs?: number | null;
-  spark1dMs?: number | null;
-  spark7dMs?: number | null;
   account_cpu1dMs?: number | null;
   accountCpu1dMs?: number | null;
   account_cpu7dMs?: number | null;
   accountCpu7dMs?: number | null;
-  account_spark1dMs?: number | null;
-  accountSpark1dMs?: number | null;
-  account_spark7dMs?: number | null;
-  accountSpark7dMs?: number | null;
   activeQueryIds?: string[];
   trinoConcurrency?: number | null;
-  sparkConcurrency?: number | null;
   [key: string]: unknown;
 }
 
@@ -139,7 +106,6 @@ interface TenantDetail {
 interface UsageSnapshot {
   group: ResourceGroupItem;
   account: string;
-  pools: SparkPoolItem[];
   tenantUsage: UsageData | null;
   tenant: TenantDetail | null;
   usage: UsageData | null;
@@ -185,7 +151,6 @@ export interface ResetDialogOptions {
   rg?: string;
   tenant?: string;
   account?: string;
-  meter?: string;
   scope?: string;
   groups?: string[];
   accounts?: string[];
@@ -207,7 +172,7 @@ const ResetUsageModal: React.FC<{
   const [resourceGroup, setResourceGroup] = useState<string>(initialRg || opts.groups?.[0] || '');
   const [target, setTarget] = useState<'group' | 'account'>(opts.account ? 'account' : 'group');
   const [account, setAccount] = useState<string>(opts.account || '');
-  const [meter, setMeter] = useState<'cpu' | 'spark'>(opts.meter === 'spark' ? 'spark' : 'cpu');
+  const meter = 'cpu';
   const [scope, setScope] = useState<'1d' | '7d'>(opts.scope === '7d' ? '7d' : '1d');
   const [reason, setReason] = useState<string>('');
   const [errors, setErrors] = useState<Record<string, string | null>>({});
@@ -285,7 +250,6 @@ const ResetUsageModal: React.FC<{
         const rendered = new Set([
           'resourceGroup',
           'target',
-          'meter',
           'scope',
           'reason',
           ...(target === 'account' ? ['account'] : []),
@@ -373,14 +337,7 @@ const ResetUsageModal: React.FC<{
             </Field>
           ) : null}
           <Field name="meter" label="计量项">
-            <RadioGroup
-              options={[
-                { value: 'cpu', label: 'Trino CPU' },
-                { value: 'spark', label: 'Spark' },
-              ]}
-              value={meter}
-              onChange={(v) => setMeter(v as 'cpu' | 'spark')}
-            />
+            <span>Trino CPU</span>
           </Field>
           <Field name="scope" label="统计周期">
             <RadioGroup
@@ -433,7 +390,7 @@ const ResetUsageModal: React.FC<{
 /** 用量清零对话框（概览、用量页共用）。groups 不给时自己读资源组列表。 */
 export function openResetDialog(opts: ResetDialogOptions = {}): void {
   openModal({
-    title: '用量清零',
+    title: 'Trino CPU 用量清零',
     render: (sheet) => <ResetUsageModal sheet={sheet} opts={opts} />,
   });
 }
@@ -660,18 +617,10 @@ const OVERRIDE_FIELD: Record<string, string> = {
   maxConcurrencyPerAccount: 'maxConcurrencyPerAccount',
   trinoMaxConcurrency: 'trinoMaxConcurrency',
   trinoMaxConcurrencyPerAccount: 'trinoMaxConcurrencyPerAccount',
-  sparkMaxConcurrency: 'sparkMaxConcurrency',
-  sparkMaxConcurrencyPerAccount: 'sparkMaxConcurrencyPerAccount',
-  dbMaxConcurrency: 'dbMaxConcurrency',
-  dbMaxConcurrencyPerAccount: 'dbMaxConcurrencyPerAccount',
   cpu1dSec: 'cpu1dSec',
   cpu7dSec: 'cpu7dSec',
-  spark1dSec: 'spark1dSec',
-  spark7dSec: 'spark7dSec',
   accountCpu1dSec: 'cpu1dSec',
   accountCpu7dSec: 'cpu7dSec',
-  accountSpark1dSec: 'spark1dSec',
-  accountSpark7dSec: 'spark7dSec',
 };
 
 function serverDetail(err: unknown, platformAdmin: boolean): string | null {
@@ -731,11 +680,7 @@ function scopeColumns(args: {
     {
       title: 'Trino Engine',
       label: 'Trino Engine 并发',
-      used: U
-        ? acct
-          ? (U.trinoAccountConcurrency ?? U.accountConcurrency)
-          : (U.trinoGroupConcurrency ?? U.groupConcurrency)
-        : null,
+      used: acct ? U?.trinoAccountConcurrency : U?.trinoGroupConcurrency,
       limit: concLimit(
         acct
           ? (limits.trinoMaxConcurrencyPerAccount ?? limits.maxConcurrencyPerAccount ?? U?.trinoAccountConcurrencyLimit)
@@ -751,45 +696,6 @@ function scopeColumns(args: {
       toUnit: concLimit,
     },
   ];
-  const sparkRunning = U ? (acct ? U.sparkAccountConcurrency : U.sparkGroupConcurrency) : null;
-  if (group.sparkPool || (sparkRunning !== null && sparkRunning !== undefined && Number(sparkRunning) > 0)) {
-    concMetrics.push({
-      title: 'Spark Engine',
-      label: 'Spark Engine 并发',
-      used: sparkRunning ?? null,
-      limit: concLimit(
-        acct
-          ? (limits.sparkMaxConcurrencyPerAccount ?? limits.maxConcurrencyPerAccount ?? U?.sparkAccountConcurrencyLimit)
-          : (limits.sparkMaxConcurrency ?? limits.maxConcurrency ?? U?.sparkGroupConcurrencyLimit),
-      ),
-      base: concLimit(
-        acct
-          ? (group.sparkMaxConcurrencyPerAccount ?? group.maxConcurrencyPerAccount)
-          : (group.sparkMaxConcurrency ?? group.maxConcurrency),
-      ),
-      fmt: fmtCount,
-      field: acct ? 'sparkMaxConcurrencyPerAccount' : 'sparkMaxConcurrency',
-      toUnit: concLimit,
-    });
-  }
-  concMetrics.push({
-    title: 'DB Proxy',
-    label: 'DB Proxy 并发',
-    used: U ? (acct ? U.dbAccountConcurrency : U.dbGroupConcurrency) : null,
-    limit: concLimit(
-      acct
-        ? (limits.dbMaxConcurrencyPerAccount ?? limits.maxConcurrencyPerAccount ?? U?.dbAccountConcurrencyLimit)
-        : (limits.dbMaxConcurrency ?? limits.maxConcurrency ?? U?.dbGroupConcurrencyLimit),
-    ),
-    base: concLimit(
-      acct
-        ? (group.dbMaxConcurrencyPerAccount ?? group.maxConcurrencyPerAccount)
-        : (group.dbMaxConcurrency ?? group.maxConcurrency),
-    ),
-    fmt: fmtCount,
-    field: acct ? 'dbMaxConcurrencyPerAccount' : 'dbMaxConcurrency',
-    toUnit: concLimit,
-  });
 
   return [
     {
@@ -808,13 +714,6 @@ function scopeColumns(args: {
           acct ? 'accountCpu1dMs' : 'cpu1dMs',
           acct ? 'accountCpu1dSec' : 'cpu1dSec',
         ),
-        usageMetric(
-          'Spark 累计占池时长',
-          'Spark 累计占池时长（今天）',
-          acct ? 'account_spark1dMs' : 'spark1dMs',
-          acct ? 'accountSpark1dMs' : 'spark1dMs',
-          acct ? 'accountSpark1dSec' : 'spark1dSec',
-        ),
       ],
     },
     {
@@ -826,13 +725,6 @@ function scopeColumns(args: {
           acct ? 'account_cpu7dMs' : 'cpu7dMs',
           acct ? 'accountCpu7dMs' : 'cpu7dMs',
           acct ? 'accountCpu7dSec' : 'cpu7dSec',
-        ),
-        usageMetric(
-          'Spark 累计占池时长',
-          'Spark 累计占池时长（近 7 天）',
-          acct ? 'account_spark7dMs' : 'spark7dMs',
-          acct ? 'accountSpark7dMs' : 'spark7dMs',
-          acct ? 'accountSpark7dSec' : 'spark7dSec',
         ),
       ],
     },
@@ -918,34 +810,20 @@ function exportUsageCsv(snap: UsageSnapshot | null): void {
       '租户',
       '资源组',
       '维度',
-      '当前并发(合计)',
       'Trino当前并发',
       'Trino并发上限',
-      'Spark当前并发',
-      'Spark并发上限',
-      'DB Proxy当前并发',
-      'DB Proxy并发上限',
       '今日TrinoCPU(ms)',
       '近7天TrinoCPU(ms)',
-      '今日Spark(ms)',
-      '近7天Spark(ms)',
     ],
     [
       new Date().toISOString(),
       snap.group.tenant,
       snap.group.name,
       '全组',
-      U.groupConcurrency ?? '',
       U.trinoGroupConcurrency ?? '',
       L.trinoMaxConcurrency ?? L.maxConcurrency ?? U.trinoGroupConcurrencyLimit ?? '',
-      U.sparkGroupConcurrency ?? '',
-      snap.group.sparkPool ? (L.sparkMaxConcurrency ?? L.maxConcurrency ?? U.sparkGroupConcurrencyLimit ?? '') : '未启用',
-      U.dbGroupConcurrency ?? '',
-      L.dbMaxConcurrency ?? L.maxConcurrency ?? U.dbGroupConcurrencyLimit ?? '',
       U.cpu1dMs ?? '',
       U.cpu7dMs ?? '',
-      U.spark1dMs ?? '',
-      U.spark7dMs ?? '',
     ],
   ];
   if (snap.account) {
@@ -954,19 +832,10 @@ function exportUsageCsv(snap: UsageSnapshot | null): void {
       snap.group.tenant,
       snap.group.name,
       `账号:${snap.account}`,
-      U.accountConcurrency ?? '',
       U.trinoAccountConcurrency ?? '',
       L.trinoMaxConcurrencyPerAccount ?? L.maxConcurrencyPerAccount ?? U.trinoAccountConcurrencyLimit ?? '',
-      U.sparkAccountConcurrency ?? '',
-      snap.group.sparkPool
-        ? (L.sparkMaxConcurrencyPerAccount ?? L.maxConcurrencyPerAccount ?? U.sparkAccountConcurrencyLimit ?? '')
-        : '未启用',
-      U.dbAccountConcurrency ?? '',
-      L.dbMaxConcurrencyPerAccount ?? L.maxConcurrencyPerAccount ?? U.dbAccountConcurrencyLimit ?? '',
       U.account_cpu1dMs ?? U.accountCpu1dMs ?? '',
       U.account_cpu7dMs ?? U.accountCpu7dMs ?? '',
-      U.account_spark1dMs ?? U.accountSpark1dMs ?? '',
-      U.account_spark7dMs ?? U.accountSpark7dMs ?? '',
     ]);
   }
   const csv = `\uFEFF${rows.map((r) => r.map(csvCell).join(',')).join('\r\n')}\r\n`;
@@ -974,7 +843,7 @@ function exportUsageCsv(snap: UsageSnapshot | null): void {
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
   a.href = url;
-  a.download = `uqp-usage-${snap.group.name}.csv`;
+  a.download = `uqp-trino-usage-${snap.group.name}.csv`;
   document.body.append(a);
   a.click();
   a.remove();
@@ -1000,7 +869,6 @@ export default function UsagePage(): React.ReactElement {
   const [initLoading, setInitLoading] = useState(true);
   const [initErr, setInitErr] = useState<unknown>(null);
   const [groups, setGroups] = useState<ResourceGroupItem[]>([]);
-  const [pools, setPools] = useState<SparkPoolItem[]>([]);
   const [accounts, setAccounts] = useState<string[]>([]);
 
   const initialTab = params.get('tab') === 'log' ? 'log' : 'usage';
@@ -1037,27 +905,18 @@ export default function UsagePage(): React.ReactElement {
     setInitLoading(true);
     setInitErr(null);
     try {
-      const [rg, sp, sa] = (await Promise.all([
+      const [rg, sa] = (await Promise.all([
         api.get(`/api/v1/resource-groups${query(tenantQuery(tenant))}`),
-        // Spark Engine 的总并发是平台的事，租户管理员看不到。
-        platformAdmin
-          ? api.get('/api/v1/spark-pools').catch((e: unknown) => {
-              if (e instanceof ApiError && e.handled) throw e;
-              return null;
-            })
-          : null,
         api.get(`/api/v1/service-accounts${query(tenantQuery(tenant))}`).catch((e: unknown) => {
           if (e instanceof ApiError && e.handled) throw e;
           return null;
         }),
       ])) as [
         { resourceGroups?: ResourceGroupItem[] },
-        { sparkPools?: SparkPoolItem[] } | null,
         { serviceAccounts?: Array<{ account: string }> } | null,
       ];
       if (!aliveRef.current || seq !== metaSeqRef.current) return;
       setGroups(rg.resourceGroups || []);
-      setPools((sp && sp.sparkPools) || []);
       setAccounts(((sa && sa.serviceAccounts) || []).map((a) => a.account));
       setInitLoading(false);
     } catch (e) {
@@ -1066,7 +925,7 @@ export default function UsagePage(): React.ReactElement {
       setInitErr(e);
       setInitLoading(false);
     }
-  }, [platformAdmin, tenant]);
+  }, [tenant]);
 
   useEffect(() => {
     void loadMeta();
@@ -1101,7 +960,6 @@ export default function UsagePage(): React.ReactElement {
     const qs = query({
       rg: group.name,
       account: accountParam,
-      sparkPool: platformAdmin ? group.sparkPool : null,
     });
     const [u, eff, ovr, tu, tq] = await Promise.allSettled([
       api.get(`/api/v1/usage${qs}`),
@@ -1122,7 +980,6 @@ export default function UsagePage(): React.ReactElement {
     setSnapshot({
       group,
       account: accountParam,
-      pools,
       tenantUsage: tu.status === 'fulfilled' ? (tu.value as UsageData) : null,
       tenant: tq.status === 'fulfilled' ? (tq.value as TenantDetail) : null,
       usage: u.status === 'fulfilled' ? (u.value as UsageData) : null,
@@ -1134,7 +991,7 @@ export default function UsagePage(): React.ReactElement {
           ? ((ovr.value as { overrides?: OverrideItem[] }).overrides || [])
           : [],
     });
-  }, [group, accountParam, platformAdmin, pools]);
+  }, [group, accountParam]);
 
   const loadLog = useCallback(async () => {
     const seq = ++logSeqRef.current;
@@ -1269,7 +1126,6 @@ export default function UsagePage(): React.ReactElement {
     const {
       group: snapGroup,
       account: snapAccount,
-      pools: snapPools,
       tenantUsage,
       tenant: snapTenant,
       usage: U,
@@ -1281,7 +1137,9 @@ export default function UsagePage(): React.ReactElement {
 
     const limits = (effective && effective.limits) || snapGroup;
     const appliedIds = new Set(((effective && effective.overridesApplied) || []).map(String));
-    const applied = overrides.filter((o) => appliedIds.has(String(o.id)));
+    const applied = overrides.filter(
+      (o) => appliedIds.has(String(o.id)) && Object.values(OVERRIDE_FIELD).some((key) => !isNil(o[key])),
+    );
 
     const resolveMetricField = (obj: Record<string, unknown>, field: string): unknown => {
       if (obj[field] !== undefined && obj[field] !== null) return obj[field];
@@ -1328,7 +1186,7 @@ export default function UsagePage(): React.ReactElement {
     const known = tenantUsage && tenantUsage.trinoConcurrency !== undefined;
     const runText = (v: unknown) => (known && !isNil(v) ? fmtNum(v) : '—');
     const quotaText = (v: unknown) =>
-      !snapTenant ? '—' : Number(v) === 0 ? '0（不可用）' : fmtNum(v);
+      !snapTenant || isNil(v) ? '—' : Number(v) === 0 ? '0（不可用）' : fmtNum(v);
 
     const factRows: KvPair[] = [
       [
@@ -1336,21 +1194,17 @@ export default function UsagePage(): React.ReactElement {
           租户配额
           <Tip helpKey="quota" label="配额说明" />
         </span>,
-        `${tenantName(snapGroup.tenant)} · Trino 在跑 ${runText(tenantUsage?.trinoConcurrency)} / 配额 ${quotaText(snapTenant?.trinoQuota)} · Spark 在跑 ${runText(tenantUsage?.sparkConcurrency)} / 配额 ${quotaText(snapTenant?.sparkQuota)}`,
+        `${tenantName(snapGroup.tenant)} · Trino 在跑 ${runText(tenantUsage?.trinoConcurrency)} / 配额 ${quotaText(snapTenant?.trinoQuota)}`,
+      ],
+      [
+        'Spark Engine',
+        [
+          snapGroup.sparkPool && `计算池 ${snapGroup.sparkPool}`,
+          `租户配额 ${quotaText(snapTenant?.sparkQuota)}`,
+          'Workspace 独立提交，实际用量尚未接入',
+        ].filter(Boolean).join(' · '),
       ],
     ];
-
-    if (snapGroup.sparkPool && platformAdmin) {
-      const pool = snapPools.find((p) => p.name === snapGroup.sparkPool);
-      const cap = pool ? concLimit(pool.maxConcurrency) : POOL_DEFAULT;
-      factRows.push([
-        <span key="sp" className="nowrap">
-          Spark Engine
-          <Tip helpKey="sparkPool" label="Spark Engine 说明" />
-        </span>,
-        `${snapGroup.sparkPool} · 在跑 ${U && !isNil(U.sparkPoolConcurrency) ? fmtNum(U.sparkPoolConcurrency) : '—'} / 上限 ${cap === null ? '不限' : fmtNum(cap)}${pool ? '' : '（未登记，按 20 个算）'}`,
-      ]);
-    }
 
     if (applied.length) {
       factRows.push([
@@ -1488,7 +1342,7 @@ export default function UsagePage(): React.ReactElement {
           />
         ) : (
           <>
-            <Card title="资源组用量与实时水位">
+            <Card title="Trino 资源组用量与实时水位">
               <div className="pool-toolbar">
                 <div className="pool-toolbar-group">
                   <span className="pool-toolbar-label">资源组 / 账号</span>

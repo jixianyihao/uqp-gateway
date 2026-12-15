@@ -99,8 +99,8 @@ const FIELD_LABEL: Record<string, string> = {
   trinoMaxConcurrencyPerAccount: 'Trino 每账号并发',
   sparkMaxConcurrency: 'Spark 全组并发',
   sparkMaxConcurrencyPerAccount: 'Spark 每账号并发',
-  dbMaxConcurrency: 'DB Proxy 全组并发',
-  dbMaxConcurrencyPerAccount: 'DB Proxy 每账号并发',
+  dbMaxConcurrency: '历史数据库代理全组并发',
+  dbMaxConcurrencyPerAccount: '历史数据库代理每账号并发',
   extraConcurrency: '增加的并发数',
   cpu1dSec: '今天 Trino CPU',
   cpu7dSec: '近 7 天 Trino CPU',
@@ -160,8 +160,8 @@ const FIELD_LABEL: Record<string, string> = {
   maxRows: '最多返回行数',
   maxBytes: '最多返回数据量',
   maxConcurrencyPerInstance: '单实例并发上限',
-  adapterGroup: 'Proxy 组',
-  adapterGroups: 'Proxy 组',
+  adapterGroup: '历史代理组',
+  adapterGroups: '历史代理组',
   strategy: '分配方式',
   meter: '计量项',
   scope: '统计周期',
@@ -184,8 +184,8 @@ const FIELD_LABEL: Record<string, string> = {
   cidr: '网段',
   engine: '引擎',
   catalogs: 'catalog',
-  adapterGroupAnalytic: '分析入口 DB Proxy',
-  adapterGroupServing: '在线入口 Proxy',
+  adapterGroupAnalytic: '历史分析入口代理',
+  adapterGroupServing: '历史在线入口代理',
   trinoClusterServing: '在线入口 Trino Engine',
   secrets: '连接凭据',
   analyticSecret: '分析连接凭据',
@@ -1291,6 +1291,7 @@ export default function ChangesPage(): React.ReactElement {
               columns={changeColumns}
               actions={(e) =>
                 e.restorable &&
+                !['adapter-cap', 'adapter-group', 'guard-rule'].includes(e.targetType || '') &&
                 (platformAdmin ||
                   e.targetType !== 'quota-override' ||
                   !isTenantConcurrency(changeObject(e))) ? (

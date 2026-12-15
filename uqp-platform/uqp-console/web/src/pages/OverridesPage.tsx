@@ -67,18 +67,16 @@ type ConcFieldKey =
   | 'trinoMaxConcurrency'
   | 'trinoMaxConcurrencyPerAccount'
   | 'sparkMaxConcurrency'
-  | 'sparkMaxConcurrencyPerAccount'
-  | 'dbMaxConcurrency'
-  | 'dbMaxConcurrencyPerAccount';
+  | 'sparkMaxConcurrencyPerAccount';
 
-type DurFieldKey = 'cpu1dSec' | 'cpu7dSec' | 'spark1dSec' | 'spark7dSec';
+type DurFieldKey = 'cpu1dSec' | 'cpu7dSec';
 
 type DisplayFieldKey = ConcFieldKey | DurFieldKey | 'maxConcurrency' | 'maxConcurrencyPerAccount';
 
 interface OverrideFieldMeta {
   key: DisplayFieldKey;
   kind: 'conc' | 'sec';
-  engine?: 'trino' | 'spark' | 'db';
+  engine?: 'trino' | 'spark';
   group: string;
   account: string;
   base: string;
@@ -89,7 +87,7 @@ interface OverrideFieldMeta {
   legacyOnly?: boolean;
 }
 
-/** 临时提额支持调整与展示的全部项（6 个分引擎并发 + 2 个旧并发兼容展示 + 4 个累计用量）。 */
+/** 并发配置和 Trino CPU 上限，兼容只记录全组或单账号并发的历史提额。 */
 const ALL_DISPLAY_FIELDS: readonly OverrideFieldMeta[] = [
   {
     key: 'trinoMaxConcurrency',
@@ -138,29 +136,6 @@ const ALL_DISPLAY_FIELDS: readonly OverrideFieldMeta[] = [
     fallbackAccountBase: 'maxConcurrencyPerAccount',
   },
   {
-    key: 'dbMaxConcurrency',
-    kind: 'conc',
-    engine: 'db',
-    group: 'DB Proxy 全组并发',
-    account: 'DB Proxy 全组并发',
-    base: 'dbMaxConcurrency',
-    accountBase: 'dbMaxConcurrency',
-    fallbackBase: 'maxConcurrency',
-    fallbackAccountBase: 'maxConcurrency',
-    accountTip: true,
-  },
-  {
-    key: 'dbMaxConcurrencyPerAccount',
-    kind: 'conc',
-    engine: 'db',
-    group: 'DB Proxy 每账号并发',
-    account: 'DB Proxy 该账号并发',
-    base: 'dbMaxConcurrencyPerAccount',
-    accountBase: 'dbMaxConcurrencyPerAccount',
-    fallbackBase: 'maxConcurrencyPerAccount',
-    fallbackAccountBase: 'maxConcurrencyPerAccount',
-  },
-  {
     key: 'maxConcurrency',
     kind: 'conc',
     group: '全组并发',
@@ -196,32 +171,13 @@ const ALL_DISPLAY_FIELDS: readonly OverrideFieldMeta[] = [
     base: 'cpu7dSec',
     accountBase: 'accountCpu7dSec',
   },
-  {
-    key: 'spark1dSec',
-    kind: 'sec',
-    engine: 'spark',
-    group: '今天 Spark',
-    account: '今天 Spark',
-    base: 'spark1dSec',
-    accountBase: 'accountSpark1dSec',
-  },
-  {
-    key: 'spark7dSec',
-    kind: 'sec',
-    engine: 'spark',
-    group: '近 7 天 Spark',
-    account: '近 7 天 Spark',
-    base: 'spark7dSec',
-    accountBase: 'accountSpark7dSec',
-  },
 ];
 
 const EDIT_FIELDS: readonly OverrideFieldMeta[] = ALL_DISPLAY_FIELDS.filter((f) => !f.legacyOnly);
 
-const CONC_ENGINE_PAIRS: ReadonlyArray<[ConcFieldKey, ConcFieldKey, 'trino' | 'spark' | 'db']> = [
+const CONC_ENGINE_PAIRS: ReadonlyArray<[ConcFieldKey, ConcFieldKey, 'trino' | 'spark']> = [
   ['trinoMaxConcurrency', 'trinoMaxConcurrencyPerAccount', 'trino'],
   ['sparkMaxConcurrency', 'sparkMaxConcurrencyPerAccount', 'spark'],
-  ['dbMaxConcurrency', 'dbMaxConcurrencyPerAccount', 'db'],
 ];
 
 const TTL_PRESETS = [
@@ -270,16 +226,18 @@ function resolveBaseVal(g: any, f: OverrideFieldMeta, perAccount: boolean): unkn
   return fallback ? g[fallback] : v;
 }
 
-/** “Trino 全组并发：10 个 改为 20 个” */
+function includesRetiredLimits(o: any): boolean {
+  return ['dbMaxConcurrency', 'dbMaxConcurrencyPerAccount', 'spark1dSec', 'spark7dSec'].some((key) => !isNil(o[key]));
+}
+
+function hasCurrentLimits(o: any): boolean {
+  return isTenantConcurrency(o) || ALL_DISPLAY_FIELDS.some((f) => !isNil(o[f.key]));
+}
 function changesCell(o: any, groupsByName: Record<string, any>): React.ReactNode {
   if (isTenantConcurrency(o)) return `增加 ${fmtNum(o.extraConcurrency)} 个${o.account ? '专属' : '共享'}并发`;
   const g = isActive(o) ? groupsByName[o.resourceGroup] : null;
-  const hasPerEngineGroup =
-    !isNil(o.trinoMaxConcurrency) || !isNil(o.sparkMaxConcurrency) || !isNil(o.dbMaxConcurrency);
-  const hasPerEngineAcct =
-    !isNil(o.trinoMaxConcurrencyPerAccount) ||
-    !isNil(o.sparkMaxConcurrencyPerAccount) ||
-    !isNil(o.dbMaxConcurrencyPerAccount);
+  const hasPerEngineGroup = !isNil(o.trinoMaxConcurrency) || !isNil(o.sparkMaxConcurrency);
+  const hasPerEngineAcct = !isNil(o.trinoMaxConcurrencyPerAccount) || !isNil(o.sparkMaxConcurrencyPerAccount);
 
   const parts: string[] = [];
   for (const f of ALL_DISPLAY_FIELDS) {
@@ -292,6 +250,7 @@ function changesCell(o: any, groupsByName: Record<string, any>): React.ReactNode
       g ? `${name}：${fmtValue(f.kind, resolveBaseVal(g, f, Boolean(o.account)))} 改为 ${now}` : `${name}：改为 ${now}`,
     );
   }
+  if (includesRetiredLimits(o)) parts.push('历史配置可在变更记录中查看');
   if (!parts.length) return '—';
   return (
     <div className="lines">
@@ -308,7 +267,9 @@ async function endEarly(o: any, reload: () => void): Promise<void> {
     title: '提前结束这条临时提额？',
     message: isTenantConcurrency(o)
       ? `${who} 的额外并发将减少 ${fmtNum(o.extraConcurrency)} 个。已运行的查询继续执行。`
-      : `${who}的上限回到原来的值；用量已经超过原上限时，新查询会马上被拒绝。`,
+      : includesRetiredLimits(o)
+        ? `${who} 的这条提额还包含历史配置，提前结束将同时恢复整条记录中的上限。`
+        : `${who} 的上限将恢复原值。若已超过原用量上限，新查询可能被拒绝。`,
     confirmText: '提前结束',
   });
   if (!ok) return;
@@ -338,7 +299,7 @@ export function OverridesTable(props: {
   return (
     <DataTable
       caption="临时提额"
-      rows={list}
+      rows={showExpired ? list : list.filter(hasCurrentLimits)}
       rowKey={(o, idx) => String(o.id ?? idx)}
       rowClass={(o) => (isActive(o) ? undefined : 'is-ended')}
       empty={<EmptyContent message={showExpired ? '最近 7 天没有临时提额。' : '现在没有生效中的临时提额。'} />}
@@ -392,7 +353,7 @@ export function OverridesTable(props: {
         },
       ]}
       actions={(o) =>
-        isActive(o) && (!isTenantConcurrency(o) || platformAdmin) ? (
+        isActive(o) && hasCurrentLimits(o) && (!isTenantConcurrency(o) || platformAdmin) ? (
           <Btn
             kind="text"
             ariaLabel={`提前结束${overrideTarget(o)}的临时提额`}
@@ -461,14 +422,10 @@ const OverrideCreateForm: React.FC<{
     trinoMaxConcurrencyPerAccount: '',
     sparkMaxConcurrency: '',
     sparkMaxConcurrencyPerAccount: '',
-    dbMaxConcurrency: '',
-    dbMaxConcurrencyPerAccount: '',
   });
   const [durVals, setDurVals] = useState<Record<DurFieldKey, DurationState>>(() => ({
     cpu1dSec: initDurationState(null, ['m', 'h'], 'h'),
     cpu7dSec: initDurationState(null, ['m', 'h'], 'h'),
-    spark1dSec: initDurationState(null, ['m', 'h'], 'h'),
-    spark7dSec: initDurationState(null, ['m', 'h'], 'h'),
   }));
 
   const [ttlDur, setTtlDur] = useState<DurationState>(() => initDurationState(3600, ['m', 'h', 'd'], 'h'));
@@ -617,6 +574,11 @@ const OverrideCreateForm: React.FC<{
             account: scope === 'account' ? account.trim() : null,
             maxConcurrency: null,
             maxConcurrencyPerAccount: null,
+            // 创建请求沿用完整的空字段契约，旧字段不参与提额。
+            dbMaxConcurrency: null,
+            dbMaxConcurrencyPerAccount: null,
+            spark1dSec: null,
+            spark7dSec: null,
           });
           for (const f of EDIT_FIELDS) {
             if (!sparkEnabled && f.engine === 'spark') {
@@ -698,6 +660,12 @@ const OverrideCreateForm: React.FC<{
             </select>
           </Field>
         </>
+      ) : null}
+
+      {(isTenantScope ? engine === 'spark' : sparkEnabled) ? (
+        <p className="field-hint">
+          Spark 任务由 Workspace 独立提交。此处登记的临时提额不会直接改变 Workspace 的运行并发。
+        </p>
       ) : null}
 
       {scope !== 'group' ? (
@@ -802,7 +770,7 @@ const OverrideCreateForm: React.FC<{
           </div>
 
           <div className="gcp-subhead" style={{ marginTop: '14px', marginBottom: '8px' }}>
-            <span>累计用量上限</span>
+            <span>Trino 累计 CPU 上限</span>
           </div>
           <div className="grid-form" style={{ '--cols': 2 } as React.CSSProperties}>
             <span className="gf-head" aria-hidden="true" />
@@ -851,7 +819,7 @@ const OverrideCreateForm: React.FC<{
             </p>
           ) : null}
           <p className="field-hint" hidden={!hasZero} aria-live="polite">
-            并发填 0 表示不限；用量填 0 会拒绝新查询
+            并发填 0 表示不限。Trino CPU 上限填 0 会拒绝新的 Trino 查询。
           </p>
           {warnText ? (
             <div className="ceiling-warn" role="alert">
