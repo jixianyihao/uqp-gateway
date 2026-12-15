@@ -7,6 +7,8 @@ import io.trino.sql.tree.Identifier;
 import io.trino.sql.tree.Node;
 import io.trino.sql.tree.Parameter;
 import io.trino.sql.tree.Query;
+import io.trino.sql.tree.QuerySpecification;
+import io.trino.sql.tree.Table;
 import io.uqp.workspace.WorkspaceApiException;
 
 import java.util.ArrayList;
@@ -59,6 +61,50 @@ public final class PrepSqlCompiler
     public static void validateQuality(JsonNode steps)
     {
         PrepQuality.rules(steps);
+    }
+
+    /** Only for a frozen, verified release. The mutable flow is never consulted during observation. */
+    public static String qualityCountSql(String sql, String engine, String catalog, String schema, String key, String policy)
+    {
+        try {
+            if (PARSER.createStatement(sql) instanceof Query query) {
+                String previous = null;
+                if (query.getWith().isPresent()) {
+                    var with = query.getWith().get();
+                    if (with.isRecursive() || !sql.startsWith("WITH step_1 AS (\n  SELECT ")) throw invalidCount();
+                    int index = 0;
+                    for (var step : with.getQueries()) {
+                        String name = "step_" + ++index;
+                        if (!name.equals(step.getName().getValue()) || step.getQuery().getWith().isPresent()) throw invalidCount();
+                        checkCountSource(step.getQuery(), previous, catalog, schema);
+                        previous = name;
+                    }
+                }
+                else if (!sql.startsWith("SELECT COUNT(*)")) throw invalidCount();
+                String source = checkCountSource(query, previous, catalog, schema);
+                return checkedQuery(PrepQuality.countSql(sql, source, engine, key, policy));
+            }
+        }
+        catch (RuntimeException | StackOverflowError ignored) {
+            // Never include parser diagnostics or approved SQL in an observation error.
+        }
+        throw invalidCount();
+    }
+
+    private static String checkCountSource(Query query, String previous, String catalog, String schema)
+    {
+        if (!(query.getQueryBody() instanceof QuerySpecification select) || !scalar(select)
+                || !(select.getFrom().orElse(null) instanceof Table table)) throw invalidCount();
+        String source = String.join(".", table.getName().getOriginalParts().stream().map(Identifier::getValue).toList());
+        String expected = previous == null
+                ? buildQualifiedTable("TRINO", catalog, schema, table.getName().getOriginalParts().getLast().getValue()) : previous;
+        if (!expected.equals(source)) throw invalidCount();
+        return source;
+    }
+
+    private static WorkspaceApiException invalidCount()
+    {
+        return WorkspaceApiException.badRequest("INVALID_PREP_QUALITY", "无法核实发布版本中的质量计数查询");
     }
 
     public static Plan plan(JsonNode body, Purpose purpose)

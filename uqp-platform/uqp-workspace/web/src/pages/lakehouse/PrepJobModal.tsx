@@ -147,6 +147,10 @@ function PrepJobEditor({ flow, sql, qualityChecks = [], onClose, onSaved }: Prop
             <div>
               <strong>执行顺序 · {qualityChecks.length} 项质量检查和 1 个结果节点</strong>
               <div className="db-field__hint">每条规则单独查询。仅当上游成功时，才执行下一个节点。</div>
+              <div className="db-field__hint">
+                绑定已保存的流程 <code>{flow.id}</code>。提交发布时会重新编译核对。作业中的 SQL、数据源和依赖将锁定，
+                如需调整，请回到数据准备修改流程并重新生成作业。
+              </div>
             </div>
             {qualityChecks.map((check, index) => {
               const task = draft.tasks[index];

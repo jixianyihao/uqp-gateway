@@ -31,6 +31,8 @@ export interface BackfillBatch extends BackfillRange {
 }
 
 export interface JobTaskDef {
+  /** Only compiler-generated rule checks carry a source. The final result node has none. */
+  qualitySource?: { flowId: string; ruleKey: string; policy: PrepQualityCheck['action'] };
   businessDateOffsetDays?: number;
   taskKey?: string;
   dependsOn?: string[];
@@ -213,6 +215,32 @@ export interface JobRunItem {
   hasAirflowLogs: boolean;
 }
 
+export interface JobQualityObservation {
+  taskKey: string;
+  ruleKey: string;
+  ruleSha256: string;
+  attempt: number;
+  blocked: boolean;
+  recordedAt: string;
+  policy?: 'KEEP' | 'DROP' | 'FAIL';
+  outcome?: 'PASSED' | 'VIOLATIONS' | 'BLOCKED' | 'UNAVAILABLE';
+  inputCount?: string;
+  invalidCount?: string;
+}
+
+export interface JobQualityRun extends Pick<JobRunItem, 'startedAt' | 'triggerType' | 'status'> {
+  runId: string;
+  businessDate?: string;
+  observations: JobQualityObservation[];
+}
+
+export interface JobQualityReport {
+  jobId: string;
+  tenantId: string;
+  canViewCounts: boolean;
+  runs: JobQualityRun[];
+}
+
 export interface PrepQualityCheck {
   ruleKey: string;
   action: 'KEEP' | 'DROP' | 'FAIL';
@@ -316,6 +344,8 @@ export const engineeringApi = {
     lhRequest<BackfillBatch>('POST', `/ws/api/v1/jobs/${enc(id)}/backfills`, body),
   listBackfills: async (id: string) =>
     (await lhRequest<{ batches: BackfillBatch[] }>('GET', `/ws/api/v1/jobs/${enc(id)}/backfills`)).batches,
+  getJobQuality: (id: string, limit: 10 | 30 | 100 = 30) =>
+    lhRequest<JobQualityReport>('GET', `/ws/api/v1/jobs/${enc(id)}/quality?limit=${limit}`),
   listRuns: async (jobId?: string, limit = 100) => {
     const qs = jobId ? `?jobId=${enc(jobId)}&limit=${limit}` : `?limit=${limit}`;
     return (await lhRequest<{ runs?: JobRunItem[] }>('GET', `/ws/api/v1/runs${qs}`)).runs ?? [];

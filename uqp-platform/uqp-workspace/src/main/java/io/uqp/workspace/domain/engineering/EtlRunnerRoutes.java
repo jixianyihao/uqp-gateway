@@ -1,0 +1,90 @@
+package io.uqp.workspace.domain.engineering;
+
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.node.ObjectNode;
+import io.javalin.router.JavalinDefaultRoutingApi;
+import io.uqp.workspace.WorkspaceApiException;
+import io.uqp.workspace.auth.WorkspaceAuth;
+import io.uqp.workspace.domain.governance.ApprovalStore;
+import io.uqp.workspace.domain.governance.EtlRelease;
+import io.uqp.workspace.domain.governance.GitReleaseService;
+import org.jdbi.v3.core.Jdbi;
+
+import java.util.Map;
+import java.util.Set;
+import java.util.function.Supplier;
+
+import static io.uqp.workspace.support.RouteSupport.requireUser;
+
+/** Browser history and machine callbacks share the same ledger but never an authentication path. */
+public final class EtlRunnerRoutes
+{
+    private static final String BASE = "/ws/api/v1/internal/etl/";
+    private static final Set<String> RESOLVE_FIELDS = Set.of("tenant", "jobId", "approvalId", "payloadSha256",
+            "servicePrincipalClientId", "taskKey", "sourceRunId", "runnerRunId");
+
+    private final WorkspaceAuth auth;
+    private final Supplier<GitReleaseService> git;
+    private final QualityObservationStore quality;
+    private final RunnerCredentials credentials;
+
+    public EtlRunnerRoutes(WorkspaceAuth auth, Jdbi db, Supplier<GitReleaseService> git, String credentialConfig)
+    {
+        this.auth = auth;
+        this.git = git;
+        this.quality = new QualityObservationStore(db);
+        this.credentials = new RunnerCredentials(credentialConfig);
+    }
+
+    public void register(JavalinDefaultRoutingApi app)
+    {
+        app.get("/ws/api/v1/jobs/{id}/quality", ctx -> {
+            var user = requireUser(auth, ctx);
+            String limit = ctx.queryParam("limit");
+            if (limit != null && !Set.of("10", "30", "100").contains(limit)) {
+                throw WorkspaceApiException.badRequest("INVALID_QUALITY_LIMIT", "请选择最近 10、30 或 100 次运行");
+            }
+            ctx.json(quality.history(user, ctx.pathParam("id"), limit == null ? 30 : Integer.parseInt(limit)));
+        });
+        app.post(BASE + "quality/resolve", ctx -> ctx.json(resolve(credentials.authenticate(ctx))));
+        app.post(BASE + "quality/observations", ctx -> {
+            var receipt = quality.record(credentials.authenticate(ctx));
+            ctx.status(Boolean.TRUE.equals(receipt.get("created")) ? 201 : 200).json(receipt);
+        });
+    }
+
+    private Map<String, Object> resolve(JsonNode body)
+    {
+        String source = body.path("sourceRunId").asText("");
+        String tenant = body.path("tenant").asText("");
+        String job = body.path("jobId").asText("");
+        String key = body.path("taskKey").asText("");
+        if (body.size() != RESOLVE_FIELDS.size() || !JobGraph.validKey(key)
+                || RESOLVE_FIELDS.stream().anyMatch(name -> !body.path(name).isTextual() || body.get(name).textValue().isBlank())) {
+            throw WorkspaceApiException.badRequest("INVALID_QUALITY_REQUEST", "请提供有效的质量检查运行标识");
+        }
+        String nodeId = EtlRelease.gitDagId(tenant, job) + ":" + source + ":node_" + key;
+        if (!("uqp_" + ApprovalStore.sha256Hex(nodeId)).equals(body.get("runnerRunId").textValue())) {
+            throw WorkspaceApiException.forbidden("QUALITY_RUNNER_MISMATCH", "执行节点与原运行不匹配");
+        }
+        String runId;
+        if (source.matches("uqp_run-[0-9a-f]{12}")) {
+            runId = source.substring(4);
+        }
+        else if (source.startsWith("scheduled__") && git.get() != null) {
+            runId = git.get().registerScheduledRun(tenant, job, body.get("approvalId").textValue(),
+                    body.get("payloadSha256").textValue(), source, body.get("servicePrincipalClientId").textValue());
+        }
+        else throw WorkspaceApiException.badRequest("INVALID_QUALITY_SOURCE", "无法确认调度运行来源");
+        ObjectNode identity = body.deepCopy();
+        identity.remove("sourceRunId");
+        identity.remove("runnerRunId");
+        identity.put("runId", runId);
+        JsonNode task = quality.resolveTask(identity);
+        var rule = task.get("quality");
+        return Map.of("runId", runId, "ruleKey", rule.get("ruleKey").textValue(),
+                "ruleSha256", rule.get("ruleSha256").textValue(), "policy", rule.get("policy").textValue(),
+                "countSql", QualityBinding.countSql(task), "engine", task.get("engine").textValue(),
+                "cid", task.path("cid").asText(""), "catalog", task.path("catalog").asText(""), "schema", task.path("schema").asText(""));
+    }
+}

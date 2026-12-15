@@ -1,5 +1,5 @@
 import type { PrepFlowItem, PrepQualityCheck, PrepStep } from '../../api/lakehouse/engineering';
-import { jobDraft, saveJobDraft, type JobDraft } from '../../features/jobs/jobDraft';
+import { jobDraft, saveJobDraft, validQualityFlowId, type JobDraft } from '../../features/jobs/jobDraft';
 import { prepQualityActions, qualityStageErrors } from './prepStages';
 
 // Bind compiler receipts to the ordered recipe. A missing check must never become a single-task job.
@@ -25,7 +25,7 @@ export function prepQualityError(steps: PrepStep[], checks: PrepQualityCheck[] =
 }
 
 export function prepJobDraft(flow: PrepFlowItem, sql: string, checks: PrepQualityCheck[] = []): JobDraft {
-  const error = prepQualityError(flow.steps, checks);
+  const error = qualityBindingError(flow, checks);
   if (error) throw new Error(error);
   const source = {
     cid: flow.sourceCid.trim(),
@@ -37,6 +37,7 @@ export function prepJobDraft(flow: PrepFlowItem, sql: string, checks: PrepQualit
   const tasks: JobDraft['tasks'] = checks.map((check, i) => ({
     ...source,
     taskKey: `quality_${check.ruleKey}`,
+    qualitySource: { flowId: flow.id, ruleKey: check.ruleKey, policy: check.action },
     dependsOn: i ? [`quality_${checks[i - 1].ruleKey}`] : [],
     name: `质量检查 · ${check.ruleKey} · ${prepQualityActions[check.action]}`,
     sql: check.sql,
@@ -60,13 +61,20 @@ export function prepJobDraft(flow: PrepFlowItem, sql: string, checks: PrepQualit
   };
 }
 
+function qualityBindingError(flow: PrepFlowItem, checks?: PrepQualityCheck[]) {
+  if (flow.steps.some((step) => step.type === 'QUALITY') && !validQualityFlowId(flow.id)) {
+    return '缺少已保存的流程编号，请先保存数据准备流程，再重新核对作业。';
+  }
+  return prepQualityError(flow.steps, checks);
+}
+
 export function prepJobSourceError(flow: PrepFlowItem, sql: string, checks?: PrepQualityCheck[]): string | null {
   if (!flow.sourceCid.trim() || !flow.sourceTable.trim()) return '请先在流程中选择数据源和源表。';
   if (!['TRINO', 'SPARK'].includes(flow.sourceEngine.trim().toUpperCase())) {
     return '作业目前只支持 Trino 和 Spark，请返回流程切换数据源并重新编译。';
   }
   if (typeof sql !== 'string' || !sql.trim()) return '请返回流程重新编译完整 SQL。';
-  return prepQualityError(flow.steps, checks);
+  return qualityBindingError(flow, checks);
 }
 
 export async function savePrepJob(draft: JobDraft) {

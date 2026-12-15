@@ -2,6 +2,7 @@ package io.uqp.workspace.support;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import io.uqp.workspace.WorkspaceApiException;
+import io.uqp.workspace.WorkspaceJson;
 
 import java.util.ArrayList;
 import java.util.HashSet;
@@ -82,6 +83,29 @@ record PrepQuality(String ruleKey, String action, String predicate)
             return counts + "\nHAVING IF(" + failed + " = 0, TRUE, raise_error(" + message + "))";
         }
         return counts + "\nHAVING CAST(CASE WHEN " + failed + " = 0 THEN '0' ELSE " + message + " END AS BIGINT) = 0";
+    }
+
+    /** Rebuild the exact compiler output before removing the FAIL gate for a count-only observation. */
+    static String countSql(String sql, String source, String engine, String key, String policy)
+    {
+        String marker = "SELECT COUNT(*) AS checked_rows, COUNT(CASE WHEN (";
+        int start = sql.lastIndexOf(marker);
+        int stop = sql.indexOf(") THEN NULL ELSE 1 END) AS failed_rows\nFROM ", start);
+        if (start < 0 || stop <= start + marker.length() || !KEY.matcher(key).matches() || !ACTIONS.contains(policy)) {
+            throw invalid("缺少有效的质量计数表达式");
+        }
+        String[] parts = sql.substring(start + marker.length(), stop).split(" ", 3);
+        if (parts.length != 3) throw invalid("无法核实质量比较条件");
+        var step = WorkspaceJson.MAPPER.createObjectNode().put("column", parts[0]).put("op", parts[1]);
+        if (parts[1].equals("IS") && parts[2].equals("NOT NULL")) step.put("op", "NOT_NULL");
+        else if (parts[2].startsWith("CAST('") && parts[2].indexOf("' AS DECIMAL(") > 6) {
+            step.put("value", parts[2].substring(6, parts[2].indexOf("' AS DECIMAL(")));
+        }
+        else step.put(DECIMAL.matcher(parts[2]).matches() ? "value" : "otherColumn", parts[2]);
+        var rule = new PrepQuality(key, policy, comparison(step));
+        String prefix = sql.substring(0, start);
+        if (!sql.equals(prefix + rule.aggregate(source, engine))) throw invalid("质量计数与已发布规则不匹配");
+        return prefix + new PrepQuality(key, "KEEP", rule.predicate()).aggregate(source, engine);
     }
 
     private static WorkspaceApiException invalid(String message)

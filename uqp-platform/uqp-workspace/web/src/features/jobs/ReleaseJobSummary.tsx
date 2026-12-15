@@ -4,6 +4,8 @@ import { enc, lhRequest } from '../../api/lakehouse/http';
 import { Tag } from '../../components';
 import { formatDateTime } from '../../lib/format';
 import { buildRouteHash } from '../../lib/router';
+import { prepQualityActions } from '../../pages/lakehouse/prepStages';
+import { qualityGraphError } from './jobDraft';
 import { inspectTaskGraph } from './jobGraph';
 import { businessDateError, describeBusinessDate } from './jobBusinessDate';
 import './release-job-summary.css';
@@ -14,7 +16,7 @@ function releaseError(job: JobItem) {
   if (job.businessDateOffsetDays !== undefined && job.businessDateOffsetDays !== job.tasks[0]?.businessDateOffsetDays) {
     return '作业与节点的业务日期偏移不一致，请重新核对';
   }
-  return businessDateError(job.tasks);
+  return qualityGraphError(job.tasks) ?? businessDateError(job.tasks);
 }
 
 export async function loadReleaseJob(id: string, tenantId: string) {
@@ -113,6 +115,12 @@ function ReleaseTask({ task, index, tenantId, onUnavailable }: {
           {task.dependsOn?.length ? (
             <>上游全部成功后执行 · <code>{task.dependsOn.join('、')}</code></>
           ) : '起点'}
+        </div>
+      )}
+      {task.qualitySource && (
+        <div className="release-review__source">
+          流程 <code>{task.qualitySource.flowId}</code> · 质量规则 <code>{task.qualitySource.ruleKey}</code>
+          <Tag>{prepQualityActions[task.qualitySource.policy]} · {task.qualitySource.policy}</Tag>
         </div>
       )}
       {queryId && (

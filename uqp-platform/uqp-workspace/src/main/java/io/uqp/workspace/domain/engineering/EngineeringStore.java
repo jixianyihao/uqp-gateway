@@ -7,6 +7,7 @@ import io.uqp.workspace.api.SavedQueryParameters;
 import io.uqp.workspace.auth.WorkspaceAuth.AuthenticatedUser;
 import io.uqp.workspace.domain.governance.ApprovalStore;
 import io.uqp.workspace.domain.governance.EtlRelease;
+import io.uqp.workspace.domain.governance.ScheduledRunRegistry;
 import io.uqp.workspace.store.WorkspaceStore;
 import io.uqp.workspace.support.JobAccess;
 import io.uqp.workspace.support.JobAccess.Action;
@@ -132,6 +133,7 @@ public final class EngineeringStore
         if (tasks == null) return "[]";
         JobGraph.parse(tasks);
         JobBusinessDate.offset(tasks);
+        QualityBinding.validateDraft(tasks);
         return WorkspaceJson.write(tasks);
     }
 
@@ -464,7 +466,8 @@ public final class EngineeringStore
             if (!"AIRFLOW3".equals(task.path("scheduler").textValue())
                     || !approval.equals(task.path("approvalId").textValue())
                     || !str(run.get("id")).matches("[a-zA-Z0-9_-]{1,40}")
-                    || !("uqp_" + run.get("id")).equals(dagRun)
+                    || (!("uqp_" + run.get("id")).equals(dagRun) && !("SCHEDULED".equals(run.get("trigger_type"))
+                        && ScheduledRunRegistry.matches(user.tenant(), job, str(run.get("id")), dagRun)))
                     || !Set.of("queued", "running", "success", "failed").contains(state)
                     // Legacy pre-submission failures used "failed" without recording a scheduler receipt.
                     || ("failed".equals(state) && task.has("error") && !task.has("bundleVersion"))) {

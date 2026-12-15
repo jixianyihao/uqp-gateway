@@ -68,7 +68,7 @@ public final class EngineeringService
             String demoCallbackUrl)
     {
         this(store, workspaceStore, auth, bridge, airflow, sparkEtl, metrics,
-                new JobTaskPreflight(workspaceStore, auth, bridge, airflow, sparkEtl, demoCallbackUrl), null, null);
+                new JobTaskPreflight(workspaceStore, auth, bridge, airflow, sparkEtl, demoCallbackUrl, store), null, null);
     }
 
     public EngineeringService(
@@ -215,6 +215,10 @@ public final class EngineeringService
             String sessionCookie, LocalDate requestedDate)
     {
         String normalizedTrigger = nonBlank(triggerType, "MANUAL");
+        if ("REPAIR".equalsIgnoreCase(normalizedTrigger.strip())
+                || (jobRunPolicy.gitEnabled() && "SCHEDULED".equalsIgnoreCase(normalizedTrigger.strip()))) {
+            throw WorkspaceApiException.badRequest("INVALID_TRIGGER", "不能手工指定修复或已发布的周期运行");
+        }
         if ("BACKFILL".equalsIgnoreCase(normalizedTrigger.strip())) {
             throw WorkspaceApiException.badRequest("INVALID_TRIGGER", "补数须通过区间补数入口确认并排队");
         }

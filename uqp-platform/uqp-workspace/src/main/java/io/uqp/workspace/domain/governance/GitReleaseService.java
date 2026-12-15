@@ -34,6 +34,7 @@ public final class GitReleaseService implements AutoCloseable
     private final WorkspaceStore audit;
     private final GitReleaseLedger ledger;
     private final GitBackfillDispatcher backfills;
+    private final ScheduledRunRegistry schedules;
     private final Map<String, GitTarget> targets;
     private final GitReviewAdapter git;
     private final Airflow3Client airflow;
@@ -55,6 +56,7 @@ public final class GitReleaseService implements AutoCloseable
         git = adapter;
         airflow = new Airflow3Client(GitTarget.required(config, "airflowUrl"), airflowToken, http);
         if (!airflow.isEnabled()) throw new IllegalArgumentException("Airflow 3 service authentication required");
+        schedules = new ScheduledRunRegistry(db, airflow);
     }
 
     public boolean connected()
@@ -276,6 +278,12 @@ public final class GitReleaseService implements AutoCloseable
         return new EtlRelease(id, digest, payload.path("servicePrincipalClientId").asText(),
                 WorkspaceJson.MAPPER.convertValue(payload.get("tasks"), new com.fasterxml.jackson.core.type.TypeReference<>() {}),
                 payload.path("dagId").asText(), t.bundle(), payload.path("timezone").asText());
+    }
+
+    public String registerScheduledRun(String tenant, String jobId, String approvalId, String sha, String sourceRunId, String clientId)
+    {
+        requireAdapter();
+        return schedules.register(this, tenant, jobId, approvalId, sha, sourceRunId, clientId);
     }
 
     public List<Map<String, Object>> failedRunTimeline(String dagId, String dagRunId, java.time.Instant origin,

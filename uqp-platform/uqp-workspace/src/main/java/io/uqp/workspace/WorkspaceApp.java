@@ -24,6 +24,7 @@ import io.uqp.workspace.domain.analytics.AnalyticsStore;
 import io.uqp.workspace.domain.analytics.JupyterInstanceClient;
 import io.uqp.workspace.domain.engineering.AirflowClient;
 import io.uqp.workspace.domain.engineering.EngineeringRoutes;
+import io.uqp.workspace.domain.engineering.EtlRunnerRoutes;
 import io.uqp.workspace.domain.engineering.EngineeringService;
 import io.uqp.workspace.domain.engineering.EngineeringStore;
 import io.uqp.workspace.domain.engineering.JobTaskPreflight;
@@ -178,7 +179,7 @@ public final class WorkspaceApp
         AiGatewayService aiService = new AiGatewayService(aiStore, auth, bridge, tlsHttp, analyticsStore::listAlerts);
         AnalyticsService analyticsService = new AnalyticsService(analyticsStore, workspaceStore, auth, bridge, aiService, tlsHttp);
         JobTaskPreflight preflight = new JobTaskPreflight(
-                workspaceStore, auth, bridge, airflowClient, sparkEtlClient, demoCallbackUrl);
+                workspaceStore, auth, bridge, airflowClient, sparkEtlClient, demoCallbackUrl, engineeringStore);
         ApprovalService approvalService = new ApprovalService(
                 principalStore, approvalStore, workspaceStore, engineeringStore, preflight,
                 auth, bridge, sparkEtlClient, tlsHttp, config.governance(), defaultOidcIssuer);
@@ -201,6 +202,7 @@ public final class WorkspaceApp
         List<Consumer<JavalinDefaultRoutingApi>> domainRoutes = new ArrayList<>(List.of(
                 new AnalyticsRoutes(auth, analyticsStore, analyticsService, jupyterClient, aclService, metrics)::register,
                 new EngineeringRoutes(auth, engineeringStore, engineeringService)::register,
+                new EtlRunnerRoutes(auth, jdbi, approvalService::gitReleases, System.getenv("UQP_ETL_RUNNER_CREDENTIALS"))::register,
                 new AiRoutes(auth, aiStore, aiService)::register,
                 new MlRoutes(auth, mlStore, mlService)::register,
                 new HubRoutes(auth, hubStore, hubService)::register,

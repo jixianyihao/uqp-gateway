@@ -1,6 +1,8 @@
 package io.uqp.workspace;
 
 import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.node.ArrayNode;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
 import io.javalin.Javalin;
@@ -12,8 +14,11 @@ import io.uqp.workspace.domain.engineering.EngineeringRoutes;
 import io.uqp.workspace.domain.engineering.EngineeringService;
 import io.uqp.workspace.domain.engineering.EngineeringStore;
 import io.uqp.workspace.domain.engineering.JobTaskPreflight;
+import io.uqp.workspace.domain.engineering.QualityBinding;
 import io.uqp.workspace.domain.governance.ApprovalService;
 import io.uqp.workspace.domain.governance.ApprovalStore;
+import io.uqp.workspace.domain.engineering.EtlRunnerRoutes;
+import io.uqp.workspace.domain.governance.EtlRelease;
 import io.uqp.workspace.domain.governance.GitReleaseService;
 import io.uqp.workspace.domain.governance.GitReviewAdapter;
 import io.uqp.workspace.domain.governance.GovernanceRoutes;
@@ -71,6 +76,7 @@ class GovernanceAndApprovalsTest
     private record TableCheck(String authorization, String sql) {}
 
     private final HttpClient http = HttpClient.newHttpClient();
+    private final String runnerToken = UUID.randomUUID().toString();
     private final List<String> executedSqls = new CopyOnWriteArrayList<>();
     private final List<JsonNode> airflowConfs = new CopyOnWriteArrayList<>();
     private final List<TableCheck> tableChecks = new CopyOnWriteArrayList<>();
@@ -213,7 +219,7 @@ class GovernanceAndApprovalsTest
                 upUrl, Set.of("127.0.0.1"), http, jdbi, 500, 300, temp.resolve("spills"));
         engStore = new EngineeringStore(jdbi);
         AirflowClient airflow = new AirflowClient(new WorkspaceConfig.AirflowConfig(upUrl, "af", "af", "shared", upUrl), http);
-        JobTaskPreflight preflight = new JobTaskPreflight(store, auth, bridge, airflow, null, "");
+        JobTaskPreflight preflight = new JobTaskPreflight(store, auth, bridge, airflow, null, "", engStore);
         principalStore = new PrincipalStore(jdbi);
         approvalStore = new ApprovalStore(jdbi);
         GovernanceConfig govCfg = new GovernanceConfig(
@@ -229,6 +235,9 @@ class GovernanceAndApprovalsTest
                 auth, store, bridge, console, null, jdbi, null,
                 upUrl, "", List.of(
                         new EngineeringRoutes(auth, engStore, engService)::register,
+                        new EtlRunnerRoutes(auth, jdbi, () -> gitReleases, WorkspaceJson.write(List.of(
+                                Map.of("tenant", "sales", "servicePrincipalClientId", "sa-sales-etl",
+                                        "tokenSha256", ApprovalStore.sha256Hex(runnerToken)))))::register,
                         new GovernanceRoutes(auth, principalStore, approvalStore, approvalService, console, "https://idp.corp.internal")::register),
                 null, guards, new ResourceAclService(jdbi), null, null,
                 principalStore, approvalService, "https://idp.corp.internal",
@@ -1369,6 +1378,133 @@ class GovernanceAndApprovalsTest
         }
     }
 
+    private ArrayNode qualityTasks(String owner) throws Exception
+    {
+        String path = "/ws/api/v1/prep-flows";
+        var flow = qualityFlow(List.of(Map.of("type", "QUALITY", "ruleKey", "valid_counts", "action", "FAIL",
+                "column", "successes", "op", "<=", "otherColumn", "attempts")));
+        var saved = post(path, owner, flow);
+        assertEquals(201, saved.statusCode(), saved.body());
+        String id = WorkspaceJson.tryParse(saved.body()).path("id").asText();
+        var compiled = post(path + "/compile", owner, flow);
+        assertEquals(200, compiled.statusCode(), compiled.body());
+        var plan = WorkspaceJson.tryParse(compiled.body());
+        var source = WorkspaceJson.MAPPER.createObjectNode().put("cid", "10").put("engine", "TRINO")
+                .put("catalog", "datalake").put("schema", "terminal_ops").put("readOnly", true);
+        var check = source.deepCopy().put("name", "检查解锁次数").put("taskKey", "quality_valid_counts")
+                .put("sql", plan.at("/qualityChecks/0/sql").asText());
+        check.putArray("dependsOn");
+        check.putObject("qualitySource").put("flowId", id).put("ruleKey", "valid_counts").put("policy", "FAIL");
+        source.put("name", "指纹解锁明细").put("taskKey", "prepared_result").put("sql", plan.get("compiledSql").asText());
+        source.putArray("dependsOn").add("quality_valid_counts");
+        return WorkspaceJson.MAPPER.createArrayNode().add(check).add(source);
+    }
+
+    private String qualityJobId(ArrayNode tasks) throws Exception
+    {
+        var created = post("/ws/api/v1/jobs", aliceCookie, Map.of("name", "指纹质量作业",
+                "timezone", "Asia/Shanghai", "scheduleCron", "0 6 * * *", "tasks", tasks));
+        assertEquals(201, created.statusCode(), created.body());
+        return WorkspaceJson.tryParse(created.body()).path("id").asText();
+    }
+
+    private PublishedDateJob publishQualityJob(GitReleaseUpstream upstream) throws Exception
+    {
+        enableGitReleases(upstream);
+        return publishGitJob(upstream, qualityJobId(qualityTasks(aliceCookie)));
+    }
+
+    @Test
+    void qualityReleaseFreezesTheCompilerChecksAndDoesNotReadTheFlowOnDispatch() throws Exception
+    {
+        var upstream = new GitReleaseUpstream();
+        var release = publishQualityJob(upstream);
+        String payload = jdbi.withHandle(h -> h.createQuery("SELECT payload_json FROM ws_approval WHERE id=:id")
+                .bind("id", release.approvalId()).mapTo(String.class).one());
+        assertEquals(release.digest(), ApprovalStore.sha256Hex(payload));
+        JsonNode tasks = WorkspaceJson.tryParse(payload).path("tasks");
+        assertEquals(2, tasks.size());
+        assertTrue(tasks.findValues("qualitySource").isEmpty());
+        assertEquals("quality_valid_counts", tasks.at("/0/taskKey").asText());
+        assertEquals("prepared_result", tasks.at("/1/taskKey").asText());
+        assertFalse(tasks.get(1).has("quality"));
+        var node = tasks.get(0);
+        assertEquals(WorkspaceJson.MAPPER.valueToTree(Map.of("ruleKey", "valid_counts", "policy", "FAIL",
+                "ruleSha256", QualityBinding.digest(node, "valid_counts", "FAIL"))), node.get("quality"));
+        assertTrue(QualityBinding.valid(node));
+        assertTrue(node.path("sql").asText().contains("\nHAVING "));
+        assertEquals(List.of(5L, 3L), prepSampleCounts(QualityBinding.countSql(node)));
+        var review = get("/ws/api/v1/approvals/" + release.approvalId() + "/etl-review", aliceCookie);
+        assertEquals(200, review.statusCode(), review.body());
+        assertTrue(WorkspaceJson.tryParse(review.body()).path("definitionMatches").asBoolean(), review.body());
+        assertTrue(tableChecks.stream().anyMatch(check -> check.sql().equals(node.get("sql").asText())));
+        tableChecks.clear();
+        denyTableAccess = true;
+        jdbi.useHandle(h -> h.execute("UPDATE ws_prep_flow SET steps_json='[]' WHERE owner='alice'"));
+        var run = post(release.path() + "/run", aliceCookie, Map.of());
+        assertEquals(200, run.statusCode(), run.body());
+        assertEquals("SUCCEEDED", WorkspaceJson.tryParse(run.body()).path("status").asText());
+        assertEquals(1, upstream.triggers.size());
+        assertFalse(upstream.triggers.getFirst().path("conf").has("tasks"));
+        assertTrue(tableChecks.isEmpty());
+    }
+
+    @Test
+    void qualityReleaseRejectsForgedTasksPrivateFlowsAndChangesDuringPreflight() throws Exception
+    {
+        var upstream = new GitReleaseUpstream();
+        enableGitReleases(upstream);
+        ArrayNode tasks = qualityTasks(aliceCookie);
+        for (var field : List.of("quality", "readOnly", "queryId", "taskKey", "dependsOn")) {
+            var invalid = tasks.deepCopy();
+            var check = (ObjectNode) invalid.get(0);
+            switch (field) {
+                case "quality" -> check.putObject("quality").put("ruleKey", "forged");
+                case "readOnly" -> check.put("readOnly", false);
+                case "queryId" -> check.put("queryId", "other");
+                case "taskKey" -> ((ObjectNode) invalid.get(1)).put("taskKey", "another_task");
+                case "dependsOn" -> ((ObjectNode) invalid.get(1)).putArray("dependsOn");
+            }
+            var created = post("/ws/api/v1/jobs", aliceCookie, Map.of("name", "无效质量作业", "tasks", invalid));
+            assertEquals(400, created.statusCode(), created.body());
+        }
+        // Prep flows without an explicit ACL are readable by every tenant member.
+        String runner = loginCookie("runner");
+        var privateTasks = qualityTasks(runner);
+        String flowId = privateTasks.at("/0/qualitySource/flowId").asText();
+        String flowPath = "/ws/api/v1/prep-flows/" + flowId;
+        assertEquals(200, get(flowPath, aliceCookie).statusCode());
+        var restricted = put("/ws/api/v1/acl/prep_flow/" + flowId, runner, Map.of("entries", List.of(
+                Map.of("granteeKind", "USER", "granteeId", "runner", "permission", "OWNER"))));
+        assertEquals(200, restricted.statusCode(), restricted.body());
+        assertEquals(200, get(flowPath, runner).statusCode());
+        assertEquals(404, get(flowPath, aliceCookie).statusCode());
+        submitGitRelease(qualityJobId(privateTasks), "sales", 404);
+        assertTrue(tableChecks.isEmpty());
+        assertTrue(upstream.submissions.isEmpty());
+        String job = qualityJobId(tasks);
+        for (String field : List.of("sql", "cid", "catalog", "schema", "engine", "policy", "result")) {
+            var invalid = tasks.deepCopy();
+            var check = (ObjectNode) invalid.get(0);
+            switch (field) {
+                case "result" -> ((ObjectNode) invalid.get(1)).put("sql", "SELECT 1");
+                case "policy" -> ((ObjectNode) check.get("qualitySource")).put("policy", "KEEP");
+                case "engine" -> check.put("engine", "SPARK");
+                case "sql" -> check.put("sql", "SELECT 0 AS checked_rows, 0 AS failed_rows");
+                default -> check.put(field, "other");
+            }
+            assertEquals(200, put("/ws/api/v1/jobs/" + job, aliceCookie, Map.of("tasks", invalid)).statusCode());
+            assertEquals("QUALITY_SOURCE_CHANGED", submitGitRelease(job, "sales", 409).path("code").asText());
+        }
+        assertTrue(tableChecks.isEmpty());
+        assertEquals(200, put("/ws/api/v1/jobs/" + job, aliceCookie, Map.of("tasks", tasks)).statusCode());
+        onTableCheck = () -> jdbi.useHandle(h -> h.execute("UPDATE ws_prep_flow SET steps_json='[]' WHERE id=?",
+                tasks.at("/0/qualitySource/flowId").asText()));
+        assertEquals("QUALITY_SOURCE_CHANGED", submitGitRelease(job, "sales", 409).path("code").asText());
+        assertFalse(tableChecks.isEmpty());
+        assertTrue(upstream.submissions.isEmpty());
+    }
+
     private PublishedDateJob publishDateJob(GitReleaseUpstream upstream, ZoneId publishedZone) throws Exception
     {
         String sql = "SELECT COUNT(*) FROM datalake.terminal_ops.fold_fingerprint WHERE dt = DATE '${business_date}'";
@@ -1387,7 +1523,11 @@ class GovernanceAndApprovalsTest
         assertEquals(-1, draft.path("businessDateOffsetDays").asInt());
         assertFalse(draft.has("runBusinessDateOffsetDays"));
         assertFalse(draft.has("runTimezone"));
-        String id = draft.path("id").asText();
+        return publishGitJob(upstream, draft.path("id").asText());
+    }
+
+    private PublishedDateJob publishGitJob(GitReleaseUpstream upstream, String id) throws Exception
+    {
         JsonNode approval = submitGitRelease(id, "sales", 201);
         String digest = approval.path("payloadSha256").asText();
         mockUpstream.createContext("/api/v2/dags/", ex -> upstream.airflow(ex, approval.at("/result/dagId").asText(), digest));
@@ -2148,6 +2288,81 @@ class GovernanceAndApprovalsTest
         HttpResponse<String> r = post("/ws/api/v1/session", null, Map.of("token", TOKEN_PREFIX + account));
         assertEquals(200, r.statusCode());
         return r.headers().firstValue("Set-Cookie").orElseThrow().split(";")[0];
+    }
+
+    private HttpResponse<String> runnerPost(String path, Object body) throws Exception
+    {
+        HttpRequest request = HttpRequest.newBuilder(URI.create(baseUrl + "/ws/api/v1/internal/etl/" + path))
+                .header("Authorization", "Bearer " + runnerToken)
+                .header("Content-Type", "application/json")
+                .POST(HttpRequest.BodyPublishers.ofString(WorkspaceJson.write(body))).build();
+        return http.send(request, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+    }
+
+    @Test
+    void qualityCallbacksRequireTheDispatchedPrincipalAndNeverReadTheEditorsCurrentTableGrants() throws Exception
+    {
+        var upstream = new GitReleaseUpstream();
+        var release = publishQualityJob(upstream);
+        String history = release.path() + "/quality";
+        tableChecks.clear();
+        denyTableAccess = true;
+        assertEquals(400, post(release.path() + "/run", aliceCookie, Map.of("triggerType", "SCHEDULED")).statusCode());
+        var manual = post(release.path() + "/run", aliceCookie, Map.of());
+        assertEquals(200, manual.statusCode(), manual.body());
+        String runId = WorkspaceJson.tryParse(manual.body()).path("id").asText();
+        String key = "quality_valid_counts";
+        String source = "uqp_" + runId;
+        String node = EtlRelease.gitDagId("sales", release.id()) + ":" + source + ":node_" + key;
+        var request = WorkspaceJson.MAPPER.createObjectNode()
+                .put("tenant", "sales").put("servicePrincipalClientId", "sa-sales-etl")
+                .put("jobId", release.id()).put("approvalId", release.approvalId())
+                .put("payloadSha256", release.digest()).put("taskKey", key)
+                .put("sourceRunId", source).put("runnerRunId", "uqp_" + ApprovalStore.sha256Hex(node));
+        String route = "quality/resolve";
+        assertEquals(403, post("/ws/api/v1/internal/etl/" + route, aliceCookie, request).statusCode());
+        assertEquals(403, runnerPost(route, request.deepCopy().put("tenant", "finance")).statusCode());
+        assertEquals(403, runnerPost(route, request.deepCopy().put("runnerRunId", "wrong")).statusCode());
+        assertEquals(400, runnerPost(route, request.deepCopy().put("sql", "SELECT 1")).statusCode());
+        var resolved = runnerPost(route, request);
+        assertEquals(200, resolved.statusCode(), resolved.body());
+        var rule = WorkspaceJson.tryParse(resolved.body());
+        assertEquals("valid_counts", rule.path("ruleKey").asText());
+        assertEquals("FAIL", rule.path("policy").asText());
+        assertTrue(rule.path("countSql").asText().contains("failed_rows"));
+        assertFalse(rule.path("countSql").asText().contains("HAVING"));
+        assertEquals(runId, rule.path("runId").asText());
+        request.remove("sourceRunId");
+        request.remove("runnerRunId");
+        request.put("runId", runId).put("attempt", 1)
+                .put("ruleKey", "valid_counts").put("ruleSha256", rule.path("ruleSha256").asText())
+                .put("policy", "FAIL").put("outcome", "PASSED").put("inputCount", "9007199254741001").put("invalidCount", "0");
+        var write = runnerPost("quality/observations", request);
+        assertEquals(201, write.statusCode(), write.body());
+        assertTrue(WorkspaceJson.tryParse(write.body()).path("created").asBoolean());
+        assertEquals(200, runnerPost("quality/observations", request).statusCode());
+        assertEquals(409, runnerPost("quality/observations", request.deepCopy().put("inputCount", "2")).statusCode());
+        var response = get(history, aliceCookie);
+        assertEquals(200, response.statusCode(), response.body());
+        var trend = WorkspaceJson.tryParse(response.body());
+        assertTrue(trend.path("canViewCounts").asBoolean());
+        assertEquals(1, trend.at("/runs/0/observations").size());
+        assertEquals("9007199254741001", trend.at("/runs/0/observations/0/inputCount").asText());
+        assertFalse(response.body().contains("SELECT"));
+        assertFalse(response.body().contains("sa-sales-etl"));
+        assertEquals(400, get(history + "?limit=101", aliceCookie).statusCode());
+        assertEquals(404, get(history, otherTenantCookie).statusCode());
+        assertEquals(200, put("/ws/api/v1/acl/job/" + release.id(), aliceCookie, Map.of("entries",
+                List.of(Map.of("granteeId", "runner", "permission", "VIEWER")))).statusCode());
+        var limited = get(history, loginCookie("runner"));
+        assertEquals(200, limited.statusCode(), limited.body());
+        var reduced = WorkspaceJson.tryParse(limited.body());
+        assertFalse(reduced.path("canViewCounts").asBoolean());
+        assertFalse(reduced.at("/runs/0/observations/0").required("blocked").asBoolean());
+        for (String restricted : List.of("outcome", "policy", "inputCount", "invalidCount")) {
+            assertTrue(reduced.findValues(restricted).isEmpty(), restricted);
+        }
+        assertTrue(tableChecks.isEmpty());
     }
 
     private HttpResponse<String> get(String path, String cookie)

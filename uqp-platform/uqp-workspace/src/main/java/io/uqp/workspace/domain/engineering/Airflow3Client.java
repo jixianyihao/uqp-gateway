@@ -25,6 +25,8 @@ public final class Airflow3Client
 
     public record Run(String dagId, String dagRunId, String state, String bundleVersion) {}
 
+    public record ScheduledRun(String state, Instant startedAt, Instant intervalEnd) {}
+
     private static final String RELEASE_TAG = "uqp-sha256:";
     private static final Set<String> RUN_STATES = Set.of("queued", "running", "success", "failed");
     private static final long MAX_SAFE_INTEGER = (1L << 53) - 1;
@@ -123,6 +125,38 @@ public final class Airflow3Client
         validateDagId(dagId);
         validateRunId(dagRunId);
         return parseRun(send(dagId + "/dagRuns/" + dagRunId, null), dagId, dagRunId, null);
+    }
+
+    /** Airflow, not a caller-supplied run ID prefix, must attest the timetable and the deployed bundle. */
+    public ScheduledRun getScheduledRun(String dagId, String bundle, String version, String sourceRunId)
+    {
+        validateDagId(dagId);
+        validateRunId(sourceRunId);
+        if (!sourceRunId.startsWith("scheduled__") || bundle == null || bundle.isBlank()
+                || version == null || version.isBlank()) throw scheduledUnverified();
+
+        var response = send(dagId + "/dagRuns/" + sourceRunId, null);
+        var run = parseRun(response, dagId, sourceRunId, new Dag(dagId, bundle, version, false));
+        JsonNode body = WorkspaceJson.tryParse(response.body());
+        JsonNode conf = body.path("conf");
+        JsonNode versions = body.path("dag_versions");
+        Instant started = timestamp(body.path("start_date"));
+        Instant intervalEnd = timestamp(body.path("data_interval_end"));
+        if (!"scheduled".equals(body.path("run_type").textValue())
+                || !"timetable".equals(body.path("triggered_by").textValue())
+                || !(conf.isNull() || (conf.isObject() && conf.isEmpty()))
+                || !versions.isArray() || versions.isEmpty() || started == null || intervalEnd == null) {
+            throw scheduledUnverified();
+        }
+        for (JsonNode item : versions) {
+            if (!version.equals(item.path("bundle_version").textValue())) throw scheduledUnverified();
+        }
+        return new ScheduledRun(run.state(), started, intervalEnd);
+    }
+
+    private static WorkspaceApiException scheduledUnverified()
+    {
+        return new WorkspaceApiException(409, "SCHEDULED_RUN_UNVERIFIED", "无法确认 Airflow 周期运行的来源、时间或发布版本");
     }
 
     /** Airflow 3 taskInstances supports "~" across runs. Never allow that wildcard for a run-scoped read. */

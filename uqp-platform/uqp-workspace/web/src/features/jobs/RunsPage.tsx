@@ -18,6 +18,7 @@ import { useAppStore } from '../../store/appStore';
 import { jobAccessLost, readRunDetail } from './jobAccess';
 import { ManualJobRun, recordedBusinessDate, type RunnableJob } from './ManualJobRun';
 import { JobRunComparison } from './JobRunComparison';
+import { JobQualityTrend } from './JobQualityTrend';
 import { JobRepairPreview } from './JobRepairPreview';
 import { JobRunTimeline, readJobTimeline, type TimelineSnapshot } from './JobRunTimeline';
 
@@ -133,7 +134,7 @@ function RunBrowser({ tenantId, userAccount, jobFilter }: {
     };
   }, [loadAll, tenantId, userAccount]);
 
-  const openRunDetail = async (row: JobRunItem) => {
+  const openRunDetail = async (row: Pick<JobRunItem, 'id' | 'tenantId' | 'jobId'>) => {
     if (row.tenantId !== tenantId) return;
     closeDetail();
     const ticket = detailRequest.current;
@@ -345,8 +346,14 @@ function RunBrowser({ tenantId, userAccount, jobFilter }: {
         {!selectedRun && afLogsLoading && <Spinner label="正在核对当前运行记录…" />}
         {selectedRun ? (
           <div className="db-form-stack">
-            <div className="row" style={{ justifyContent: 'space-between' }}>
+            <div className="row gap-2" style={{ flexWrap: 'wrap' }}>
               <RunStatusTag status={selectedRun.status} />
+              <div className="spacer" />
+              <JobQualityTrend key={JSON.stringify([tenantId, userAccount, selectedRun.jobId, selectedRun.id, selectedRun.canViewLogs])}
+                run={selectedRun} onSelect={openRunDetail} onAccessLost={() => {
+                  void loadAll();
+                  toast.warning('作业或质量记录访问权限已变化，已刷新列表');
+                }} />
               <ManualJobRun
                 job={byId.get(selectedRun.jobId)}
                 run={selectedRun}

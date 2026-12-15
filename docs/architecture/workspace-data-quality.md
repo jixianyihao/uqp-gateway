@@ -1,4 +1,4 @@
-# D05 数据准备质量规则
+# D05 数据准备质量规则与 D06 生产质量趋势
 
 在 Workspace「数据准备」中选取本人的数据源和表，点击「质量规则」。每条规则定义一个通过条件。条件不成立或者比较结果为空都算异常。以 `datalake.terminal_ops.fold_fingerprint` 为例，在聚合之前检查数据。
 
@@ -20,10 +20,19 @@
 
 ## 存储与验证
 
-`ws_prep_flow.steps_json` 中一条通过条件如下。作业和审批继续存储 SQL 与依赖快照。无 DDL 或历史回填，不持久化异常行。当前预览计数未写为长期质量趋势。该规则编辑器不自动更改独立的 AresClaw 旧日报模板。
+`ws_prep_flow.steps_json` 中一条通过条件如下。作业和审批继续存储 SQL 与依赖快照。V7 只记录已发布作业的受信质量回执，不回填，不持久化异常行。开发预览不进入生产趋势。该规则编辑器不自动更改独立的 AresClaw 旧日报模板。
 
 ```json
 {"type":"QUALITY","ruleKey":"valid_counts","column":"successes","op":"<=","otherColumn":"attempts","action":"FAIL"}
 ```
 
 `PrepQualityTest` 在隔离 PostgreSQL 上执行兼容的聚合及阻断 SQL，覆盖第 201 行异常。`GovernanceAndApprovalsTest` 核对授权、查询顺序、无效结果和五行维测样本。Trino 通过解析器与模拟网关验证，Spark 通过 SQL 生成和授权测试验证。仍需在现场引擎及企业 runner 验证实际投递。
+
+## D06 · 从异常率追溯到一次尝试
+
+1. 在数据准备中保存流程，生成作业草稿。提交发布时，服务端以提交人身份重读流程、重新编译并逐项核对任务链。只有受控检查节点携带冻结的规则摘要。手写查询和旧审批不能事后补挂规则。
+2. Git 合并生效后，按[执行器接入说明](../../integrations/airflow/README.md)接入受信检查。执行器先调用 `POST /ws/api/v1/internal/etl/quality/resolve` 获取审批中的计数语句，再向 `POST /ws/api/v1/internal/etl/quality/observations` 报告本次尝试。执行阶段只验证租户执行身份、审批、运行和节点。周期任务首次解析时还要核对 Airflow 的实际调度来源和版本，已登记的运行按原审批继续。
+3. 在作业运行详情选质量趋势。按任务、规则和摘要分组，在最近 10、30 或 100 次运行中比较最后一次尝试。展开查看每次尝试和对应业务日。规则或上游输入定义改变时，按新摘要重新比较。异常率只描述本规则的输入，不能把多条规则的异常数直接相加。
+4. 使用 `GET /ws/api/v1/jobs/{id}/quality?limit=30` 验证同一可见范围。有日志权可读计数和结果，无日志权只返回阻断标记及定位信息。没有回执不代表通过，零输入与缺失计数分别显示。规则阻断和检查执行异常均阻断下游。
+
+数据库使用 [V7](../../uqp-platform/uqp-workspace/src/main/resources/db/migration/V7__quality_observations.sql)。同一次尝试重复上报相同值不会增加行数，冲突保留原值并审计。卸载步骤见[数据库变更说明](workspace-quality-repair-db-review.md)。未配置企业执行器时不会产生真实历史。

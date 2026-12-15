@@ -4,6 +4,8 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import io.uqp.workspace.WorkspaceApiException;
 import io.uqp.workspace.WorkspaceJson;
+import io.uqp.workspace.domain.engineering.QualityBinding;
+import io.uqp.workspace.support.PrepSqlCompiler;
 import org.junit.jupiter.api.Test;
 
 import java.io.File;
@@ -86,6 +88,60 @@ class GitDagFileTest
         assertFalse(source.contains("{{"));
         ((ObjectNode) plan.at("/tasks/0")).putArray("dependsOn").add("daily");
         assertEquals(400, assertThrows(WorkspaceApiException.class, () -> render(plan)).status());
+    }
+
+    @Test
+    void qualityChecksPreserveTheApprovedRuleAndOnlyRemoveTheCompilerGateForCounts() throws IOException
+    {
+        for (String engine : List.of("TRINO", "SPARK")) {
+            for (String policy : List.of("KEEP", "DROP", "FAIL")) {
+                var flow = WorkspaceJson.MAPPER.createObjectNode().put("sourceEngine", engine)
+                        .put("sourceCatalog", "lake").put("sourceSchema", "sales").put("sourceTable", "samples");
+                var steps = flow.putArray("steps");
+                steps.addObject().put("type", "SELECT_COLS").putArray("columns").add("attempts").add("successes");
+                steps.addObject().put("type", "FILTER").put("column", "attempts").put("operator", ">").put("value", "0");
+                var rule = steps.addObject().put("type", "QUALITY").put("ruleKey", "valid_counts")
+                        .put("action", policy).put("column", "successes");
+                switch (policy) {
+                    case "KEEP" -> rule.put("op", "NOT_NULL");
+                    case "DROP" -> rule.put("op", "<=").put("otherColumn", "attempts");
+                    case "FAIL" -> rule.put("op", "<").put("value", "123456789012345678901");
+                }
+                var compiled = PrepSqlCompiler.plan(flow, PrepSqlCompiler.Purpose.JOB);
+                var plan = payload();
+                var tasks = plan.withArray("tasks");
+                var node = (ObjectNode) tasks.get(0);
+                String sql = (String) compiled.qualityChecks().getFirst().get("sql");
+                node.put("taskKey", "quality_valid_counts").put("queryId", "").put("engine", engine).put("sql", sql)
+                        .putArray("dependsOn");
+                var metadata = node.putObject("quality").put("ruleKey", "valid_counts").put("policy", policy)
+                        .put("ruleSha256", QualityBinding.digest(node, "valid_counts", policy));
+                var result = node.deepCopy().put("taskKey", "prepared_result").put("sql", compiled.sql());
+                result.remove("quality");
+                result.putArray("dependsOn").add("quality_valid_counts");
+                tasks.set(1, result);
+                var encoded = Pattern.compile("b64decode\\(\"([A-Za-z0-9+/=]+)\"\\)").matcher(render(plan));
+                assertTrue(encoded.find());
+                JsonNode release = WorkspaceJson.MAPPER.readTree(Base64.getDecoder().decode(encoded.group(1)));
+                assertEquals(tasks, release.path("tasks"));
+                rule.put("action", "KEEP");
+                String expected = (String) PrepSqlCompiler.plan(flow, PrepSqlCompiler.Purpose.JOB).qualityChecks().getFirst().get("sql");
+                assertEquals(expected, QualityBinding.countSql(release.at("/tasks/0")));
+                assertEquals(policy.equals("FAIL"), sql.contains("\nHAVING "));
+                assertFalse(QualityBinding.valid(node.deepCopy().put("cid", "other")));
+                assertFalse(QualityBinding.valid(node.deepCopy().put("readOnly", false)));
+                metadata.put("token", "untrusted");
+                assertThrows(WorkspaceApiException.class, () -> render(plan));
+                metadata.remove("token");
+                for (String forged : List.of("SELECT 0 AS checked_rows, 0 AS failed_rows",
+                        sql.replace("lake.sales.samples", "lake.other.samples"), sql + "\nLIMIT 1")) {
+                    node.put("sql", forged);
+                    metadata.put("ruleSha256", QualityBinding.digest(node, "valid_counts", policy));
+                    assertThrows(WorkspaceApiException.class, () -> QualityBinding.countSql(node));
+                    assertThrows(WorkspaceApiException.class, () -> render(plan));
+                }
+            }
+        }
     }
 
     @Test

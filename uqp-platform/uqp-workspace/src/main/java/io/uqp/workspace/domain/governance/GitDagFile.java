@@ -6,6 +6,7 @@ import io.uqp.workspace.WorkspaceApiException;
 import io.uqp.workspace.WorkspaceJson;
 import io.uqp.workspace.domain.engineering.JobBusinessDate;
 import io.uqp.workspace.domain.engineering.JobGraph;
+import io.uqp.workspace.domain.engineering.QualityBinding;
 
 import java.nio.charset.StandardCharsets;
 import java.time.Month;
@@ -81,6 +82,16 @@ public final class GitDagFile
                 graph.parents(index).forEach(parents::add);
             }
             if (dateOffset != null) resolved.put("businessDateOffsetDays", dateOffset);
+            if (task.has("qualitySource")) throw invalid("发布任务不得携带可变的数据准备流程引用");
+            if (task.has("quality")) {
+                // Check the signed task before projecting only the three runner fields.
+                QualityBinding.countSql(task);
+                var quality = task.get("quality");
+                resolved.putObject("quality")
+                        .put("ruleKey", quality.get("ruleKey").textValue())
+                        .put("ruleSha256", quality.get("ruleSha256").textValue())
+                        .put("policy", quality.get("policy").textValue());
+            }
         }
 
         // Only Base64 and validated hex enter Python source. Airflow renders callable template

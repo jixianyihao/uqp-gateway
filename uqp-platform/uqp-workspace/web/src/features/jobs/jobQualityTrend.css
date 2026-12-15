@@ -1,0 +1,140 @@
+.job-quality {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 12px;
+  overflow-wrap: anywhere;
+  font-variant-numeric: tabular-nums;
+}
+.job-quality__row,
+.job-quality__legend,
+.job-quality__run {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+}
+.job-quality__row > strong,
+.job-quality__legend span:first-child {
+  margin-right: auto;
+}
+.job-quality__run {
+  align-items: flex-end;
+}
+.job-quality__run .db-field {
+  min-width: 0;
+  flex: 1 1 320px;
+}
+.job-quality__run .db-tag {
+  margin-bottom: 6px;
+}
+.job-quality .db-select-wrap,
+.job-quality .db-select {
+  width: 100%;
+  min-width: 0;
+}
+.job-quality__version {
+  margin-top: -6px;
+  color: var(--db-text-subtle);
+  font-size: 12px;
+}
+.job-quality__version summary {
+  cursor: pointer;
+  color: var(--db-accent-text);
+}
+.job-quality__trend {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 9px;
+  padding: 14px;
+  border: 1px solid var(--db-border-base);
+  border-radius: var(--db-radius-md);
+}
+.job-quality__trend .job-quality__row span,
+.job-quality__legend,
+.job-quality__axis {
+  color: var(--db-text-subtle);
+  font-size: 12px;
+}
+.job-quality__plot {
+  display: flex;
+  gap: 8px;
+}
+.job-quality__axis {
+  display: flex;
+  flex-direction: column;
+  height: 112px;
+  justify-content: space-between;
+  text-align: right;
+}
+.job-quality__points {
+  display: flex;
+  position: relative;
+  flex: 1;
+  overflow-x: auto;
+  padding: 3px 2px;
+  gap: 3px;
+}
+.job-quality__points button {
+  flex: 1 0 18px;
+  min-width: 0;
+  display: grid;
+  justify-items: center;
+  gap: 6px;
+  padding: 3px;
+  border-radius: 3px;
+}
+.job-quality__points button[aria-pressed='true'],
+.job-quality__points button:hover {
+  background: var(--db-accent-surface-subtle);
+  outline: 1px solid var(--db-accent-border);
+}
+.job-quality__bar {
+  display: flex;
+  align-items: flex-end;
+  justify-content: center;
+  width: 100%;
+  height: 100px;
+  background: repeating-linear-gradient(to top, var(--db-border-base) 0 1px, transparent 1px 25%);
+  color: var(--db-text-subtle);
+}
+.job-quality__bar i {
+  min-height: 2px;
+  width: min(100%, 46px);
+  background: var(--verdict);
+  border-radius: 2px 2px 0 0;
+}
+.job-quality [data-verdict] { --verdict: var(--db-text-subtle); }
+.job-quality [data-verdict^='阻断'] { --verdict: var(--db-danger); }
+.job-quality [data-verdict='存在异常'] { --verdict: var(--db-warning); }
+.job-quality [data-verdict='通过'] { --verdict: var(--db-success); }
+.job-quality [data-verdict='未阻断'] { --verdict: var(--db-accent-text); }
+.job-quality__mark {
+  display: inline-block;
+  width: 9px;
+  height: 9px;
+  border-radius: 2px;
+  background: var(--verdict);
+}
+.job-quality__points .job-quality__mark {
+  height: 10px;
+  width: min(100%, 46px);
+}
+.job-quality__legend .job-quality__mark,
+.job-quality__table .job-quality__mark {
+  margin-right: 6px;
+}
+.job-quality [data-verdict='无记录'] .job-quality__mark {
+  background: transparent;
+  border: 1px dashed var(--db-border-strong);
+}
+.job-quality__table {
+  max-height: 220px;
+  overflow: auto;
+}
+.job-quality__table :is(th, td) {
+  white-space: nowrap;
+  font-size: 12px;
+}
+.job-quality__table :is(th, td):nth-child(n + 5) {
+  text-align: right;
+}

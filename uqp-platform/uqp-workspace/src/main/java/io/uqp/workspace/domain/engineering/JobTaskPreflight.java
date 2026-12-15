@@ -30,10 +30,18 @@ public final class JobTaskPreflight
     private final AirflowClient airflow;
     private final SparkEtlClient sparkEtl;
     private final String demoCallbackUrl;
+    private final EngineeringStore engineeringStore;
 
     public JobTaskPreflight(WorkspaceStore workspaceStore, WorkspaceAuth auth, TrinoStatementBridge bridge,
             AirflowClient airflow, SparkEtlClient sparkEtl, String demoCallbackUrl)
     {
+        this(workspaceStore, auth, bridge, airflow, sparkEtl, demoCallbackUrl, null);
+    }
+
+    public JobTaskPreflight(WorkspaceStore workspaceStore, WorkspaceAuth auth, TrinoStatementBridge bridge,
+            AirflowClient airflow, SparkEtlClient sparkEtl, String demoCallbackUrl, EngineeringStore engineeringStore)
+    {
+        this.engineeringStore = engineeringStore;
         this.workspaceStore = workspaceStore;
         this.auth = auth;
         this.bridge = bridge;
@@ -64,20 +72,23 @@ public final class JobTaskPreflight
 
     public CheckedTasks check(AuthenticatedUser user, String clientIp, Map<String, Object> job, boolean gitMode)
     {
-        List<Map<String, Object>> resolved = resolveJobTasks(user, job);
+        JsonNode tasks = WorkspaceJson.MAPPER.valueToTree(job.get("tasks"));
+        List<Map<String, Object>> resolved = resolveJobTasks(user, job, tasks);
         String ssoToken = auth.requireUserSsoToken(user);
         preflightResolvedTasks(user, clientIp, str(job.get("id")), resolved, ssoToken, gitMode);
+        // A flow can be edited or unshared while the gateway is checking its tables.
+        if (tasks.path(0).has("qualitySource")) QualityBinding.verifyDraft(engineeringStore, user, tasks);
         return new CheckedTasks(resolved, ssoToken);
     }
 
-    private List<Map<String, Object>> resolveJobTasks(AuthenticatedUser user, Map<String, Object> job)
+    private List<Map<String, Object>> resolveJobTasks(AuthenticatedUser user, Map<String, Object> job, JsonNode tasksNode)
     {
-        JsonNode tasksNode = WorkspaceJson.MAPPER.valueToTree(job.get("tasks"));
         if (tasksNode == null || !tasksNode.isArray() || tasksNode.isEmpty()) {
             throw WorkspaceApiException.badRequest("EMPTY_JOB_TASKS", "该作业尚未配置任何 SQL 任务节点");
         }
         JobGraph.parse(tasksNode);
         JobBusinessDate.offset(tasksNode);
+        QualityBinding.verifyDraft(engineeringStore, user, tasksNode);
         List<Map<String, Object>> resolved = new ArrayList<>();
         int idx = 0;
         for (JsonNode t : tasksNode) {
@@ -131,6 +142,7 @@ public final class JobTaskPreflight
             rt.put("dependsOn", t.path("dependsOn").valueStream().map(JsonNode::textValue).toList());
         }
         if (offset != null) rt.put("businessDateOffsetDays", offset);
+        if (t.has("qualitySource")) rt.put("quality", QualityBinding.projection(t.get("qualitySource"), rt));
         return rt;
     }
 
