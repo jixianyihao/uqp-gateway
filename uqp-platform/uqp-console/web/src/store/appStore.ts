@@ -164,6 +164,17 @@ export const useAppStore = create<AppState>((set, get) => ({
   },
 
   setTenant(tenantId) {
+    const { route, tenant, params } = get();
+    if (tenant === tenantId) return;
+    if (route === 'usage') {
+      // Change the tenant and its query scope in a single render, including the reset form.
+      get().closeAllLayers();
+      const next = new URLSearchParams(params);
+      for (const key of ['rg', 'account', 'focus']) next.delete(key);
+      window.history.replaceState(window.history.state, '', hashFor(route, Object.fromEntries(next)));
+      set((st) => ({ tenant: tenantId, params: next, navSeq: st.navSeq + 1 }));
+      return;
+    }
     set((st) => ({ tenant: tenantId, navSeq: st.navSeq + 1 }));
   },
 
