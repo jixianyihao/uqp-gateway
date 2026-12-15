@@ -392,6 +392,8 @@ public class RedisQuotaManager
         {
             requireNonNull(tenant, "tenant is null");
             requireNonNull(engine, "engine is null");
+            // Zero disables the tenant engine. Losing Redis must never enable it.
+            requireSlot = requireSlot || quota <= 0;
         }
     }
 

@@ -156,6 +156,13 @@ class TestRedisQuotaManager
         assertThat(manager.getSlotBypassed()).isEqualTo(1);
         RedisQuotaManager disabled = new RedisQuotaManager(UqpConfig.fromProperties(Map.of()));
         assertThat(disabled.acquireSlot("p3", group(0, 0, null), "bob", strict, null, 0, "none").reason()).isEqualTo(TENANT_QUOTA_UNAVAILABLE);
+        for (RedisQuotaManager target : List.of(manager, disabled)) {
+            AcquireResult zero = target.acquireSlot("p_zero", group(0, 0, null), "alice", new TenantQuota("bi", "trino", 0), null, 0, "cpu");
+            assertThat(zero.admitted()).isFalse();
+            assertThat(zero.bypassed()).isFalse();
+            assertThat(zero.reason()).isEqualTo(TENANT_QUOTA_UNAVAILABLE);
+        }
+        assertThat(manager.getSlotBypassed()).isEqualTo(1);
         RedisQuotaManager requireAck = new RedisQuotaManager(UqpConfig.fromProperties(Map.of("uqp.redis.require-replica-ack", "true")));
         assertThat(requireAck.acquireSlot("p4", group(1, 0, null), "bob", null, null, 0, "none").reason()).isEqualTo(QUOTA_UNAVAILABLE);
     }
