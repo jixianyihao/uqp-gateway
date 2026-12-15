@@ -145,6 +145,7 @@
     "gitRelease": {
       "type": "object", "additionalProperties": false,
       "properties": {
+        "runnerCallbacks": {"type": "boolean"},
         "enabled": {"type": "boolean"},
         "secretName": {"oneOf": [{"const": ""}, {"$ref": "#/definitions/isolatedSecretName"}]}
       },

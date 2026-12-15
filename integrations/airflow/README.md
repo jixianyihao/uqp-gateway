@@ -8,6 +8,8 @@
 2. 在密钥管理系统内用 `secrets.token_urlsafe(32)` 生成独立随机令牌。令牌只允许 32 至 256 个英文字母、数字、下划线或短横线。将原值写入执行器专用的 Airflow Connection 密码字段，将 `hashlib.sha256(token.encode("ascii")).hexdigest()` 写入 Workspace 配置。配置和轮换期间均不要打印原值。
 3. Workspace 服务端环境变量 `UQP_ETL_RUNNER_CREDENTIALS` 是 JSON 数组。将下方占位内容替换为真实摘要。每个租户与服务主体组合、每个摘要都只能出现一次。未配置时服务拒绝回调。
 
+   使用 [Workspace 生产 Helm 模板](../../uqp-platform/deploy/k8s-workspace-production/chart/values.yaml) 时，在 `gitRelease.secretName` 指向的专用 Secret 中增加 `runner-credentials` 键，内容是下面的摘要数组。确认 `gitRelease.enabled=true` 后设置 `gitRelease.runnerCallbacks=true`。默认关闭，不影响已有安装。开启但缺少该键时 Pod 无法启动。轮换摘要后须滚动更新 Workspace，原始令牌只交给执行器。
+
 ```json
 [{"tenant":"terminal","servicePrincipalClientId":"etl.quality","tokenSha256":"<64 位小写 SHA-256 十六进制摘要>"}]
 ```

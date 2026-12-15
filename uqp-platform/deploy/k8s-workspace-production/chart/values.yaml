@@ -108,6 +108,8 @@ airflow:
 # Optional Git releases with Airflow 3, independent of the legacy Airflow integration.
 gitRelease:
   enabled: false
+  # Optional runner-credentials entry in this Secret contains tenant/client token digests only.
+  runnerCallbacks: false
   # Pre-create a dedicated Secret with config-json (release settings) and airflow-token.
   # The enterprise deployment supplies its own Git integration.
   secretName: ""

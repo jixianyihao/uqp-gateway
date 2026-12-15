@@ -54,8 +54,14 @@
 {{- end -}}
 {{- $gitRelease := .Values.gitRelease | default dict -}}
 {{- $gitReleaseSecret := "" -}}
-{{- if omit $gitRelease "enabled" "secretName" -}}
-  {{- fail "gitRelease accepts only enabled and secretName. Store the configuration and Airflow token in the dedicated Secret" -}}
+{{- if omit $gitRelease "enabled" "secretName" "runnerCallbacks" -}}
+  {{- fail "gitRelease accepts only enabled, secretName and runnerCallbacks. Use the dedicated Secret for credentials" -}}
+{{- end -}}
+{{- if and (hasKey $gitRelease "runnerCallbacks") (not (kindIs "bool" $gitRelease.runnerCallbacks)) -}}
+  {{- fail "gitRelease.runnerCallbacks must be a boolean" -}}
+{{- end -}}
+{{- if and $gitRelease.runnerCallbacks (not (eq $gitRelease.enabled true)) -}}
+  {{- fail "gitRelease.runnerCallbacks requires gitRelease.enabled" -}}
 {{- end -}}
 {{- if eq $gitRelease.enabled true -}}
   {{- $gitReleaseSecret = include "uqp-workspace.assertIsolatedSecret" (required "gitRelease.enabled requires gitRelease.secretName" ($gitRelease.secretName | default "" | trim)) -}}
@@ -332,6 +338,13 @@ spec:
                 secretKeyRef:
                   name: {{ $gitReleaseSecret | quote }}
                   key: airflow-token
+            {{- if $gitRelease.runnerCallbacks }}
+            - name: UQP_ETL_RUNNER_CREDENTIALS
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $gitReleaseSecret | quote }}
+                  key: runner-credentials
+            {{- end }}
             {{- end }}
             {{- if $jupyter.url }}
             - name: UQP_JUPYTER_MODE

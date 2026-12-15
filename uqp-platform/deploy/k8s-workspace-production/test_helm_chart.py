@@ -326,6 +326,25 @@ class WorkspaceProductionHelmTest(unittest.TestCase):
                 container["env"] = [e for e in container["env"] if e["name"] not in refs]
                 self.assertEqual(enabled, baseline)
 
+    def test_runner_callbacks_require_explicit_opt_in_and_only_reference_digests(self):
+        vals = base_values()
+        settings = {"enabled": True, "secretName": "ws-git-release"}
+        vals["gitRelease"] = settings
+        baseline = self.render(vals)
+        settings["runnerCallbacks"] = True
+        enabled = self.render(vals)
+        container, = enabled[("Deployment", "uqp-workspace")]["spec"]["template"]["spec"]["containers"]
+        key = "UQP_ETL_RUNNER_CREDENTIALS"
+        self.assertEqual([item for item in container["env"] if item["name"] == key],
+                         [{"name": key, "valueFrom": {"secretKeyRef": {
+                             "name": "ws-git-release", "key": "runner-credentials"}}}])
+        container["env"] = [item for item in container["env"] if item["name"] != key]
+        self.assertEqual(enabled, baseline)
+        self.assert_git_release_rejected(vals, [
+            {**settings, "enabled": False}, {**settings, "runnerCallbacks": "true"},
+            {**settings, "runnerCredentials": []},
+        ])
+
     def assert_git_release_rejected(self, vals, cases):
         chart_without_schema = shutil.copytree(
             CHART, self.tmp / "chart", ignore=shutil.ignore_patterns("values.schema.json")
