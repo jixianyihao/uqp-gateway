@@ -78,7 +78,11 @@ class HostedRunSyncTest
 
     private static String seed(Jdbi db, int timeout)
     {
-        var tasks = List.of(Map.of("sql", "SELECT DATE '${business_date}'", "businessDateOffsetDays", -1));
+        // Intentionally keep SQL first. The persisted draft and the resolved approval have different representations.
+        var task = new LinkedHashMap<String, Object>();
+        task.put("sql", "SELECT DATE '${business_date}'");
+        task.put("businessDateOffsetDays", -1);
+        var tasks = List.of(task);
         var job = new LinkedHashMap<String, Object>();
         job.put("id", "job");
         job.put("tenantId", "ops");
@@ -87,8 +91,11 @@ class HostedRunSyncTest
         job.put("scheduleCron", "0 4 * * *");
         job.put("maxRetries", 0);
         job.put("timeoutSec", timeout);
-        job.put("tasks", tasks);
+        String tasksJson = WorkspaceJson.write(tasks);
+        // EngineeringStore reads the original JSON tree. EtlRelease.snapshot uses resolved task maps.
+        job.put("tasks", WorkspaceJson.tryParse(tasksJson));
         var payload = new LinkedHashMap<>(job);
+        payload.put("tasks", tasks);
         payload.remove("id");
         payload.remove("tenantId");
         payload.put("tenant", "ops");
@@ -109,7 +116,7 @@ class HostedRunSyncTest
                     INSERT INTO ws_job (id,tenant,name,owner,schedule_cron,tasks_json,timeout_sec,
                                         approved_approval_id,approved_payload_sha256,service_principal_id)
                     VALUES ('job','ops','日报','alice','0 4 * * *',?,?,'approved',?,'sp')
-                    """, WorkspaceJson.write(tasks), timeout, sha);
+                    """, tasksJson, timeout, sha);
             h.execute("""
                     INSERT INTO ws_approval (id,tenant,kind,title,status,requester_account,payload_json,payload_sha256)
                     VALUES ('approved','ops','ETL_RELEASE','日报','EXECUTED','alice',?,?)
