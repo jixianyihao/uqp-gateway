@@ -3,6 +3,7 @@ package io.uqp.workspace.support;
 import com.fasterxml.jackson.databind.JsonNode;
 import io.trino.sql.parser.SqlParser;
 import io.trino.sql.tree.FunctionCall;
+import io.trino.sql.tree.Identifier;
 import io.trino.sql.tree.Node;
 import io.trino.sql.tree.Parameter;
 import io.trino.sql.tree.Query;
@@ -11,6 +12,7 @@ import io.uqp.workspace.WorkspaceApiException;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Set;
 
 import static io.uqp.workspace.support.SqlSafetyGuard.buildQualifiedTable;
@@ -23,6 +25,8 @@ import static io.uqp.workspace.support.SqlSafetyGuard.containsForbiddenKeyword;
 public final class PrepSqlCompiler
 {
     public enum Purpose { PREVIEW, JOB }
+
+    public record Plan(String sql, List<Map<String, Object>> qualityChecks) {}
 
     public static final int PREVIEW_ROWS = 200;
     private static final SqlParser PARSER = new SqlParser();
@@ -44,7 +48,22 @@ public final class PrepSqlCompiler
 
     public static String compile(JsonNode body, Purpose purpose)
     {
-        return compile(body.path("sourceEngine").asText("TRINO"), body.path("sourceCatalog").asText(""),
+        return plan(body, purpose).sql();
+    }
+
+    public static List<Map<String, Object>> qualityChecks(JsonNode body)
+    {
+        return plan(body, purpose(body)).qualityChecks();
+    }
+
+    public static void validateQuality(JsonNode steps)
+    {
+        PrepQuality.rules(steps);
+    }
+
+    public static Plan plan(JsonNode body, Purpose purpose)
+    {
+        return plan(body.path("sourceEngine").asText("TRINO"), body.path("sourceCatalog").asText(""),
                 body.path("sourceSchema").asText(""), body.path("sourceTable").asText(""), body.get("steps"), purpose);
     }
 
@@ -59,6 +78,12 @@ public final class PrepSqlCompiler
     }
 
     public static String compile(String sourceEngine, String sourceCatalog, String sourceSchema, String sourceTable,
+            JsonNode stepsNode, Purpose purpose)
+    {
+        return plan(sourceEngine, sourceCatalog, sourceSchema, sourceTable, stepsNode, purpose).sql();
+    }
+
+    private static Plan plan(String sourceEngine, String sourceCatalog, String sourceSchema, String sourceTable,
             JsonNode stepsNode, Purpose purpose)
     {
         if (stepsNode != null && !stepsNode.isNull() && !stepsNode.isArray()) {
@@ -76,6 +101,9 @@ public final class PrepSqlCompiler
         StringBuilder cte = new StringBuilder();
         int cteIdx = 0;
         Sort sort = null;
+        var quality = PrepQuality.rules(stepsNode).iterator();
+        List<Map<String, Object>> checks = new ArrayList<>();
+        List<String> gates = new ArrayList<>();
         for (int i = 0; stepsNode != null && i < stepsNode.size(); i++) {
             JsonNode step = stepsNode.get(i);
             String type = step.path("type").asText("").trim().toUpperCase(Locale.ROOT);
@@ -88,7 +116,19 @@ public final class PrepSqlCompiler
             if (type.equals("AGGREGATE") || (sort != null && type.equals("SELECT_COLS") && !sort.retainedBy(step))) {
                 sort = null;
             }
-            String stepSql = switch (type) {
+            String stepSql;
+            if (type.equals("QUALITY")) {
+                var rule = quality.next();
+                String aggregate = rule.aggregate(currentSource, engine);
+                // Each query sees exactly the prefix before its rule. A later LIMIT, DROP or
+                // aggregation cannot hide failures. Earlier user-authored steps still apply.
+                String check = cte.isEmpty() ? aggregate : cte + "\n" + aggregate;
+                checks.add(Map.of("ruleKey", rule.ruleKey(), "action", rule.action(), "sql", checkedQuery(check)));
+                if (rule.action().equals("FAIL")) gates.add(aggregate);
+                if (!rule.action().equals("DROP")) continue;
+                stepSql = "SELECT *\nFROM " + currentSource + "\nWHERE " + rule.predicate();
+            }
+            else stepSql = switch (type) {
                 case "SELECT_COLS" -> compileSelectCols(currentSource, step);
                 case "FILTER" -> compileFilter(currentSource, step);
                 case "DERIVE" -> compileDerive(currentSource, step);
@@ -105,12 +145,27 @@ public final class PrepSqlCompiler
             currentSource = cteName;
         }
         if (!cte.isEmpty()) cte.append('\n');
-        cte.append("SELECT *\nFROM ").append(currentSource);
-        if (sort != null) cte.append(sort.clause());
+        if (gates.isEmpty()) {
+            cte.append("SELECT *\nFROM ").append(currentSource);
+        }
+        else {
+            // The independent checks run first. Repeat FAIL gates in the data query so its
+            // own snapshot is checked too, before applying the outer preview limit.
+            cte.append("SELECT prep_rows.*\nFROM ").append(currentSource).append(" AS prep_rows");
+            for (int i = 0; i < gates.size(); i++) {
+                cte.append("\nCROSS JOIN (\n  ").append(gates.get(i).replace("\n", "\n  "))
+                        .append("\n) AS quality_gate_").append(i + 1);
+            }
+        }
+        if (sort != null) cte.append(sort.clause(gates.isEmpty() ? "" : "prep_rows."));
         // A user LIMIT is part of the workflow, even if another transformation follows it.
         // Only previews get an additional cap, always at the outermost level.
         if (purpose != Purpose.JOB) cte.append("\nLIMIT ").append(PREVIEW_ROWS);
-        String sql = cte.toString();
+        return new Plan(checkedQuery(cte.toString()), List.copyOf(checks));
+    }
+
+    private static String checkedQuery(String sql)
+    {
         try {
             if (PARSER.createStatement(sql) instanceof Query) return sql;
         }
@@ -118,6 +173,19 @@ public final class PrepSqlCompiler
             // Do not return a parser error containing user data.
         }
         throw WorkspaceApiException.badRequest("INVALID_PREP_SQL", "请检查表名、字段名和表达式，数据准备仅支持单条只读查询");
+    }
+
+    static String qualityColumn(String column)
+    {
+        if (column.matches("[A-Za-z_][A-Za-z0-9_]{0,127}")) {
+            try {
+                if (PARSER.createExpression(column) instanceof Identifier) return column;
+            }
+            catch (RuntimeException ignored) {
+                // SQL keywords and literals must not turn a column check into a constant.
+            }
+        }
+        throw WorkspaceApiException.badRequest("INVALID_PREP_QUALITY", "质量规则需要合法的字段名，不能使用 SQL 表达式");
     }
 
     private static String requireSafeIdent(String value, String label)
@@ -235,7 +303,7 @@ public final class PrepSqlCompiler
 
     private record Sort(String column, String direction)
     {
-        String clause() { return "\nORDER BY " + column + " " + direction; }
+        String clause(String qualifier) { return "\nORDER BY " + qualifier + column + " " + direction; }
 
         boolean retainedBy(JsonNode select)
         {
@@ -262,7 +330,7 @@ public final class PrepSqlCompiler
         if (!limit.isIntegralNumber() || !limit.canConvertToInt() || limit.intValue() < 1) {
             throw WorkspaceApiException.badRequest("INVALID_PREP_STEP", "限制行数必须为正整数");
         }
-        return "SELECT *\nFROM " + src + (sort == null ? "" : sort.clause()) + "\nLIMIT " + limit.intValue();
+        return "SELECT *\nFROM " + src + (sort == null ? "" : sort.clause("")) + "\nLIMIT " + limit.intValue();
     }
 
     private static String formatLiteral(String val)

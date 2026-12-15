@@ -1,6 +1,67 @@
 import type { PrepFlowItem, PrepStep } from '../../api/lakehouse/engineering';
 import type { CompactQueryResult } from '../../api/lakehouse/http';
 
+export const prepQualityActions = {
+  KEEP: '保留并计数',
+  DROP: '剔除异常行',
+  FAIL: '异常时阻断',
+} as const;
+export const qualityOperators = ['NOT_NULL', '=', '!=', '>', '>=', '<', '<='] as const;
+const validColumn = (name?: string) => typeof name === 'string' && /^[A-Za-z_][A-Za-z0-9_]{0,127}$/.test(name)
+  && !/^(?:true|false|null|current_date|current_time|current_timestamp)$/i.test(name);
+const qualityKeys = new Set(['id', 'type', 'ruleKey', 'action', 'column', 'op', 'otherColumn', 'value']);
+
+export function qualityRuleError(step: PrepStep, others: PrepStep[] = []): string | null {
+  if (step.type !== 'QUALITY') return null;
+  const rules = others.filter((other) => other.type === 'QUALITY');
+  if (rules.length >= 8) return '每个流程最多配置 8 条质量规则';
+  if (Object.keys(step).some((key) => !qualityKeys.has(key))) return '质量规则包含不支持的字段';
+  if (typeof step.ruleKey !== 'string' || !/^[A-Za-z][A-Za-z0-9_]{0,39}$/.test(step.ruleKey)) {
+    return '规则标识用英文字母开头，只能包含字母、数字或下划线，最多 40 个字符';
+  }
+  if (rules.some((other) => typeof other.ruleKey === 'string' && other.ruleKey.toLowerCase() === step.ruleKey?.toLowerCase())) {
+    return '规则标识不能重复，大小写视作相同';
+  }
+  if (!step.action || !Object.hasOwn(prepQualityActions, step.action)) return '请选择异常处理动作';
+  if (!validColumn(step.column)) return '请填写有效的检查字段名';
+  if (!step.op || !qualityOperators.includes(step.op)) return '请选择通过条件';
+  const hasColumn = 'otherColumn' in step;
+  const hasValue = 'value' in step;
+  if (step.op === 'NOT_NULL') return hasColumn || hasValue ? '非空检查不需要比较对象' : null;
+  if (hasColumn === hasValue) return '请选择一个比较字段或填写一个数值';
+  if (hasColumn) return validColumn(step.otherColumn) ? null : '请填写有效的比较字段名';
+  if (typeof step.value !== 'string' || !/^-?[0-9]+(?:\.[0-9]+)?$/.test(step.value)
+      || step.value.replace(/[-.]/g, '').length > 38) return '比较值须为十进制数，整数和小数合计最多 38 位';
+  return null;
+}
+
+export function qualityCondition(step: PrepStep) {
+  const column = step.column || '待选字段';
+  return step.op === 'NOT_NULL' ? `${column} IS NOT NULL`
+    : `${column} ${step.op} ${step.otherColumn || step.value || '待填写'}`;
+}
+
+// Source metadata may be unavailable. Only assert a missing column when the input shape is known.
+export function qualityStageErrors(source: string[], steps: PrepStep[]) {
+  const issues = new Map<number, string>();
+  let known = source.length > 0;
+  let columns = source;
+  const prior: PrepStep[] = [];
+  for (const [index, step] of steps.entries()) {
+    if (step.type === 'QUALITY') {
+      const issue = qualityRuleError(step, prior);
+      const missing = !issue && [step.column, step.otherColumn].find((name) => name
+        && !columns.some((column) => column.toLowerCase() === name.toLowerCase()));
+      if (issue) issues.set(index, issue);
+      else if (known && missing) issues.set(index, `当前步骤的输入中没有 ${missing}，请修改字段或调整步骤顺序`);
+      prior.push(step);
+    }
+    columns = stageColumns(columns, [step]);
+    if (step.type === 'SELECT_COLS' || step.type === 'AGGREGATE') known = true;
+  }
+  return issues;
+}
+
 // Stage 0 is the source. Stage n contains exactly the first n transformations.
 export function stageDefinition(flow: PrepFlowItem, stage = flow.steps.length) {
   if (!Number.isInteger(stage) || stage < 0 || stage > flow.steps.length) throw new Error('步骤已变更，请重新选择');
@@ -29,6 +90,8 @@ export function stepSummary(step: PrepStep) {
       return (step.columns ?? []).join(', ');
     case 'FILTER':
       return [step.column, step.operator, step.value].filter(Boolean).join(' ');
+    case 'QUALITY':
+      return `${step.ruleKey} · 通过条件 ${qualityCondition(step)}`;
     case 'DERIVE':
       return `${step.alias} = ${step.expression}`;
     case 'AGGREGATE':

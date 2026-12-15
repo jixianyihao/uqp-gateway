@@ -487,7 +487,7 @@ public final class EngineeringService
                 ExecutionSession exec = bridge.executeSync(
                         user.tenant(), user.account(), ssoToken, clientIp, user.identity().dedicatedEndpoint(),
                         qid.isEmpty() ? null : qid, "作业:" + jobName + "/" + taskName,
-                        str(task.get("cid")), engine, str(task.get("catalog")), schema, sql, readOnly, 200, Math.min(timeoutMs, 60_000L));
+                        str(task.get("cid")), engine, str(task.get("catalog")), schema, sql, readOnly, 200, Math.min(timeoutMs, 60_000L), true);
                 result.put("status", exec.status);
                 result.put("rowCount", exec.totalRows);
                 result.put("gatewayQueryId", exec.gatewayQueryId);
@@ -571,12 +571,39 @@ public final class EngineeringService
         }
         // The preview endpoint never executes caller SQL or opts into unbounded job compilation.
         PrepSqlCompiler.purpose(body);
-        String compiledSql = PrepSqlCompiler.compile(body, PrepSqlCompiler.Purpose.PREVIEW);
-        String ssoToken = auth.requireUserSsoToken(user);
-        ExecutionSession exec = bridge.executeSync(
-                user.tenant(), user.account(), ssoToken, clientIp, user.identity().dedicatedEndpoint(),
-                null, "可视化数据准备预览:" + table, cid, engine, catalog, schema, compiledSql, true, PrepSqlCompiler.PREVIEW_ROWS, 30_000L);
-        return Map.of("compiledSql", compiledSql, "execution", exec.toView());
+        var plan = PrepSqlCompiler.plan(body, PrepSqlCompiler.Purpose.PREVIEW);
+        boolean spark = "SPARK".equalsIgnoreCase(engine);
+        String token = spark ? null : auth.requireUserSsoToken(user);
+        var results = new ArrayList<Map<String, String>>();
+        // Execute the independent aggregate before sampling. A later LIMIT or empty join
+        // must not turn a failed full-input check into a green preview.
+        for (var check : plan.qualityChecks()) {
+            String key = str(check.get("ruleKey"));
+            Map<String, Object> view;
+            try {
+                view = runPrep(user, clientIp, token, cid, engine, catalog, schema, "质量检查:" + key, str(check.get("sql")), 2);
+            }
+            catch (WorkspaceApiException e) {
+                if ("SPARK_EXECUTION_ERROR".equals(e.code())) throw PrepQualityResult.blocked(key);
+                throw e;
+            }
+            results.add(PrepQualityResult.read(key, str(check.get("action")), view));
+        }
+        var preview = runPrep(user, clientIp, token, cid, engine, catalog, schema, "可视化数据准备预览:" + table,
+                plan.sql(), PrepSqlCompiler.PREVIEW_ROWS);
+        return Map.of("compiledSql", plan.sql(), "execution", preview, "qualityResults", results);
+    }
+
+    private Map<String, Object> runPrep(AuthenticatedUser user, String clientIp, String token, String cid,
+            String engine, String catalog, String schema, String name, String sql, int limit)
+    {
+        if ("SPARK".equalsIgnoreCase(engine)) {
+            var request = WorkspaceJson.MAPPER.createObjectNode().put("sql", sql).put("schema", nonBlank(schema, "default"))
+                    .put("readOnly", true).put("limit", limit).put("timeoutSec", 30);
+            return executeSparkSql(user, clientIp, request);
+        }
+        return bridge.executeSync(user.tenant(), user.account(), token, clientIp, user.identity().dedicatedEndpoint(),
+                null, name, cid, engine, catalog, schema, sql, true, limit, 30_000L, true).toView();
     }
 
     public Map<String, Object> probeIngestionPipeline(AuthenticatedUser user, String clientIp, String pipelineId)

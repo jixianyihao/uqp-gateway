@@ -1,7 +1,7 @@
 import type { ReactNode } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import type { PrepFlowItem } from '../../api/lakehouse/engineering';
+import type { PrepFlowItem, PrepQualityCheck } from '../../api/lakehouse/engineering';
 import { PrepJobModal } from './PrepJobModal';
 import { prepJobDraft, prepJobSourceError, savePrepJob } from './prepJob';
 
@@ -22,6 +22,7 @@ const flow: PrepFlowItem = {
   name: '指纹解锁率',
   description: '',
   owner: 'analyst',
+  canEdit: true,
   domain: '',
   sourceCid: '42',
   sourceEngine: 'TRINO',
@@ -38,6 +39,31 @@ const flow: PrepFlowItem = {
 };
 const sql = 'SELECT success_rate\nFROM datalake.quality.fingerprint';
 const limited = { ...flow, steps: [...flow.steps, { type: 'LIMIT' as const, limit: 15 }] };
+const checked: PrepFlowItem = {
+  ...flow, sourceSchema: 'terminal_ops', sourceTable: 'fold_fingerprint',
+  steps: [
+    { type: 'QUALITY', ruleKey: 'has_model', action: 'KEEP', column: 'model', op: 'NOT_NULL' },
+    { type: 'SELECT_COLS', columns: ['attempts', 'successes'] },
+    { type: 'QUALITY', ruleKey: 'positive', action: 'DROP', column: 'attempts', op: '>', value: '0' },
+    { type: 'QUALITY', ruleKey: 'valid_counts', action: 'FAIL', column: 'successes', op: '<=', otherColumn: 'attempts' },
+  ],
+};
+const table = 'datalake.terminal_ops.fold_fingerprint';
+const prepared = `SELECT attempts, successes FROM ${table} WHERE attempts > 0`;
+const checks: PrepQualityCheck[] = [
+  { ruleKey: 'has_model', action: 'KEEP', sql: `SELECT COUNT_IF(model IS NULL) FROM ${table}` },
+  { ruleKey: 'positive', action: 'DROP', sql: `SELECT COUNT_IF(attempts <= 0) FROM ${table}` },
+  {
+    ruleKey: 'valid_counts', action: 'FAIL',
+    sql: `SELECT COUNT(*) FROM (${prepared}) t HAVING CAST(IF(COUNT_IF(successes > attempts) = 0, '0', 'invalid') AS BIGINT) = 0`,
+  },
+];
+
+function review(recipe: PrepFlowItem, qualityChecks?: PrepQualityCheck[], statement = prepared) {
+  return renderToStaticMarkup(
+    <PrepJobModal flow={recipe} sql={statement} qualityChecks={qualityChecks} onClose={vi.fn()} onSaved={vi.fn()} />,
+  );
+}
 
 afterEach(() => vi.unstubAllGlobals());
 
@@ -62,6 +88,8 @@ describe('create a job from the final prep SQL', () => {
     const draft = prepJobDraft(flow, sql);
     await expect(savePrepJob(draft)).resolves.toMatchObject({ id: 'job-1' });
     expect(fetch).toHaveBeenCalledExactlyOnceWith('/ws/api/v1/jobs', expect.objectContaining({ method: 'POST' }));
+    expect(draft.tasks[0]).not.toHaveProperty('taskKey');
+    expect(draft.tasks[0]).not.toHaveProperty('dependsOn');
     expect(JSON.parse(fetch.mock.calls[0][1].body)).toMatchObject({
       name: '数据准备作业 · 指纹解锁率',
       enabled: false,
@@ -74,6 +102,54 @@ describe('create a job from the final prep SQL', () => {
         { name: flow.name, sql, readOnly: true, cid: '42', engine: 'TRINO', catalog: 'datalake', schema: 'quality' },
       ],
     });
+  });
+
+  it('reviews all quality actions, their original step numbers and dependencies before saving', () => {
+    const html = review(checked, checks);
+    for (const label of [
+      '第 1 步 · has_model', '第 3 步 · positive', '第 4 步 · valid_counts',
+      '保留并计数 · KEEP', '剔除异常行 · DROP', '异常时阻断 · FAIL',
+      '起点', '上游', 'quality_has_model', 'quality_positive', 'quality_valid_counts', 'prepared_result',
+      'COUNT_IF(model IS NULL)', 'COUNT_IF(attempts &lt;= 0)', 'HAVING CAST', '保存作业草稿',
+    ]) expect(html).toContain(label);
+    expect(html).not.toContain('previous_preview');
+    expect(review({ ...checked, canEdit: false }, checks)).toBe('');
+    expect(review({ ...checked, canEdit: undefined }, checks)).toBe('');
+  });
+
+  it('saves the exact audit statements in a read-only chain before the prepared result', async () => {
+    const fetch = vi.fn().mockResolvedValue(Response.json({ id: 'job-3' }, { status: 201 }));
+    vi.stubGlobal('fetch', fetch);
+    await savePrepJob(prepJobDraft(checked, prepared, checks));
+    expect(fetch).toHaveBeenCalledExactlyOnceWith('/ws/api/v1/jobs', expect.objectContaining({ method: 'POST' }));
+    const saved = JSON.parse(fetch.mock.calls[0][1].body);
+    const shared = { readOnly: true, cid: '42', engine: 'TRINO', catalog: 'datalake', schema: 'terminal_ops' };
+    expect(saved).toMatchObject({
+      enabled: false, scheduleCron: '',
+      tasks: [
+        { ...shared, taskKey: 'quality_has_model', dependsOn: [], sql: checks[0].sql },
+        { ...shared, taskKey: 'quality_positive', dependsOn: ['quality_has_model'], sql: checks[1].sql },
+        { ...shared, taskKey: 'quality_valid_counts', dependsOn: ['quality_positive'], sql: checks[2].sql },
+        { ...shared, taskKey: 'prepared_result', dependsOn: ['quality_valid_counts'], sql: prepared },
+      ],
+    });
+  });
+
+  it('never falls back to one task on missing, surplus, reordered or inconsistent quality evidence', () => {
+    const wrong: Array<PrepQualityCheck[] | undefined> = [
+      undefined, [], checks.slice(0, 2), [...checks, checks[0]], [...checks].reverse(),
+      [checks[0], { ...checks[1], ruleKey: 'different' }, checks[2]],
+      [checks[0], checks[1], { ...checks[2], action: 'KEEP' }],
+      [checks[0], { ...checks[1], sql: ' ' }, checks[2]],
+    ];
+    for (const evidence of wrong) {
+      expect(() => prepJobDraft(checked, prepared, evidence)).toThrow();
+      expect(review(checked, evidence)).not.toContain('保存作业草稿');
+    }
+    expect(() => prepJobDraft(flow, sql, checks)).toThrow();
+    expect(review(checked, checks, ' ')).not.toContain('保存作业草稿');
+    const duplicate = { ...checked, steps: [...checked.steps, { ...checked.steps[0], ruleKey: 'HAS_MODEL' }] };
+    expect(() => prepJobDraft(duplicate, prepared, [...checks, { ...checks[0], ruleKey: 'HAS_MODEL' }])).toThrow('重复');
   });
 
   it('keeps Spark, explicit LIMIT, midnight and zero retries when the user sets a schedule', async () => {

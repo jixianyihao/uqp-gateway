@@ -1,10 +1,12 @@
 import React, { useState } from 'react';
 import type { PrepStep } from '../../api/lakehouse/engineering';
 import { Button, Field, Input, Modal, Select } from '../../components';
+import { prepQualityActions, qualityCondition, qualityOperators, qualityRuleError } from './prepStages';
 
 export const PREP_STEP_LABELS: Record<PrepStep['type'], string> = {
   SELECT_COLS: '选择字段 (SELECT)',
   FILTER: '条件筛选 (WHERE)',
+  QUALITY: '数据质量校验',
   DERIVE: '新增派生列 (CALC)',
   AGGREGATE: '分组聚合 (GROUP BY)',
   SORT: '结果排序 (ORDER BY)',
@@ -15,6 +17,9 @@ export interface PrepStepModalProps {
   open: boolean;
   columns: string[];
   initialStep?: PrepStep;
+  defaultType?: PrepStep['type'];
+  otherSteps?: PrepStep[];
+  supportsQuality?: boolean;
   onClose: () => void;
   onAdd: (step: PrepStep) => void;
 }
@@ -27,6 +32,11 @@ export function prepStepForm(step: PrepStep = { type: 'FILTER' }) {
     column: step.column ?? '',
     operator: step.operator ?? '=',
     value: step.value ?? '',
+    ruleKey: step.ruleKey ?? '',
+    action: step.action ?? 'KEEP' as const,
+    op: step.op ?? 'NOT_NULL' as const,
+    compareColumn: step.otherColumn !== undefined,
+    otherColumn: step.otherColumn ?? '',
     alias: step.alias ?? '',
     expression: step.expression ?? '',
     groupBy: (step.groupBy ?? []).join(', '),
@@ -49,6 +59,12 @@ export function prepStepValue(form: StepForm): PrepStep {
       return { ...identity, type, columns: names(form.columns) };
     case 'FILTER':
       return { ...identity, type, column: form.column.trim(), operator, ...(unary(operator) ? {} : { value: form.value }) };
+    case 'QUALITY':
+      return {
+        ...identity, type, ruleKey: form.ruleKey.trim(), action: form.action, column: form.column.trim(), op: form.op,
+        ...(form.op === 'NOT_NULL' ? {} : form.compareColumn
+          ? { otherColumn: form.otherColumn.trim() } : { value: form.value.trim() }),
+      };
     case 'DERIVE':
       return { ...identity, type, alias: form.alias.trim(), expression: form.expression.trim() };
     case 'AGGREGATE':
@@ -63,8 +79,10 @@ export function prepStepValue(form: StepForm): PrepStep {
   }
 }
 
-export function prepStepError(step: PrepStep): string | null {
+export function prepStepError(step: PrepStep, others: PrepStep[] = []): string | null {
   switch (step.type) {
+    case 'QUALITY':
+      return qualityRuleError(step, others);
     case 'SELECT_COLS':
       return step.columns?.length ? null : '请至少填写一个保留字段';
     case 'FILTER':
@@ -86,13 +104,97 @@ export function prepStepError(step: PrepStep): string | null {
 export const PrepStepModal: React.FC<PrepStepModalProps> = (props) =>
   props.open ? <StepEditor {...props} /> : null;
 
-function StepEditor({ columns, initialStep, onClose, onAdd }: PrepStepModalProps) {
-  const [form, setForm] = useState(() => prepStepForm(initialStep));
+const ruleExamples: Partial<StepForm>[] = [
+  { ruleKey: 'valid_counts', column: 'successes', op: '<=', compareColumn: true, otherColumn: 'attempts', value: '' },
+  { ruleKey: 'positive_attempts', column: 'attempts', op: '>', compareColumn: false, value: '0', otherColumn: '' },
+  { ruleKey: 'nonnegative_successes', column: 'successes', op: '>=', compareColumn: false, value: '0', otherColumn: '' },
+];
+
+const actionHints = {
+  KEEP: '异常行保留在输出中，仍会参与后续计算。',
+  DROP: '异常行从本步骤的输出中剔除，源表保持不变。',
+  FAIL: '出现任意异常行时阻断预览和正式作业。',
+};
+
+function QualityFields({ form, columns, change }: {
+  form: StepForm;
+  columns: string[];
+  change: (patch: Partial<StepForm>) => void;
+}) {
+  const list = React.useId();
+  const examples = ruleExamples.filter((rule) => columns.includes(rule.column!)
+    && (!rule.otherColumn || columns.includes(rule.otherColumn)));
+  return (
+    <>
+      <datalist id={list}>{columns.map((column) => <option key={column} value={column} />)}</datalist>
+      {examples.length > 0 && (
+        <div className="row gap-1" style={{ flexWrap: 'wrap' }}>
+          <span className="db-field__hint">常用条件</span>
+          {examples.map((rule) => (
+            <Button key={rule.ruleKey} size="small" onClick={() => change(rule)}>
+              {rule.column} {rule.op} {rule.otherColumn || rule.value}
+            </Button>
+          ))}
+        </div>
+      )}
+      <div className="db-form-grid">
+        <Field label="规则标识" required hint="流程内唯一，最多 40 个字符">
+          <Input aria-label="规则标识" value={form.ruleKey} placeholder="valid_counts"
+            onChange={(e) => change({ ruleKey: e.target.value })} />
+        </Field>
+        <Field label="未通过时" required>
+          <Select aria-label="质量处理动作" value={form.action}
+            options={Object.entries(prepQualityActions).map(([value, label]) => ({ value, label }))}
+            onChange={(value) => change({ action: value as StepForm['action'] })} />
+        </Field>
+      </div>
+      <div className="db-form-grid">
+        <Field label="检查字段" required>
+          <Input aria-label="检查字段" value={form.column} placeholder={columns[0] || 'successes'} list={list}
+            onChange={(e) => change({ column: e.target.value })} />
+        </Field>
+        <Field label="通过条件">
+          <Select aria-label="质量通过条件" value={form.op}
+            options={qualityOperators.map((value) => ({ value, label: value === 'NOT_NULL' ? '非空 (IS NOT NULL)' : value }))}
+            onChange={(value) => change({ op: value as StepForm['op'] })} />
+        </Field>
+      </div>
+      {form.op !== 'NOT_NULL' && (
+        <div className="db-form-grid">
+          <Field label="比较对象">
+            <Select aria-label="比较对象" value={form.compareColumn ? 'column' : 'number'}
+              options={[{ value: 'number', label: '固定数值' }, { value: 'column', label: '同一行的另一字段' }]}
+              onChange={(value) => change({ compareColumn: value === 'column' })} />
+          </Field>
+          {form.compareColumn ? (
+            <Field label="比较字段" required>
+              <Input aria-label="比较字段" list={list} value={form.otherColumn} placeholder="attempts"
+                onChange={(e) => change({ otherColumn: e.target.value })} />
+            </Field>
+          ) : (
+            <Field label="比较数值" required>
+              <Input aria-label="比较数值" value={form.value} placeholder="0" inputMode="decimal"
+                onChange={(e) => change({ value: e.target.value })} />
+            </Field>
+          )}
+        </div>
+      )}
+      <div className="prep-quality-preview" aria-live="polite">
+        <strong>通过条件</strong> <code>{qualityCondition(prepStepValue(form))}</code>
+        <div>比较结果为 NULL 时也算异常。{actionHints[form.action]}</div>
+      </div>
+    </>
+  );
+}
+
+function StepEditor({ columns, initialStep, defaultType, otherSteps, supportsQuality = true, onClose, onAdd }: PrepStepModalProps) {
+  const [form, setForm] = useState(() => prepStepForm(initialStep ?? { type: defaultType ?? 'FILTER' }));
   const change = (patch: Partial<StepForm>) => setForm((prev) => ({ ...prev, ...patch }));
   const metricChange = (index: number, patch: Partial<StepForm['metrics'][number]>) =>
     change({ metrics: form.metrics.map((m, i) => i === index ? { ...m, ...patch } : m) });
   const step = prepStepValue(form);
-  const error = prepStepError(step);
+  const error = !supportsQuality && step.type === 'QUALITY'
+    ? '质量规则仅支持 Trino 和 Spark 数据源' : prepStepError(step, otherSteps);
   const submit = () => {
     if (error) return;
     onAdd(step);
@@ -114,18 +216,21 @@ function StepEditor({ columns, initialStep, onClose, onAdd }: PrepStepModalProps
       }
     >
       <div className="db-form-stack">
-        <Field label="步骤类型" hint={columns.length && form.type !== 'LIMIT' ? `可用列：${columns.join(', ')}` : undefined}>
+        <Field label="步骤类型" hint={columns.length && form.type !== 'LIMIT' && form.type !== 'QUALITY' ? `可用列：${columns.join(', ')}` : undefined}>
           <Select
             aria-label="步骤类型"
             value={form.type}
             options={(Object.keys(PREP_STEP_LABELS) as PrepStep['type'][]).map((value) => ({
-              value, label: PREP_STEP_LABELS[value],
+              value, label: PREP_STEP_LABELS[value], disabled: value === 'QUALITY' && !supportsQuality,
             }))}
             onChange={(value) => setForm(prepStepForm(initialStep?.type === value
               ? initialStep
               : { id: initialStep?.id, type: value as PrepStep['type'] }))}
           />
         </Field>
+        {form.type === 'QUALITY' && (
+          <QualityFields form={form} columns={columns} change={change} />
+        )}
         {form.type === 'SELECT_COLS' && (
           <Field label="保留字段列表（逗号分隔）" required>
             <Input aria-label="保留字段" value={form.columns} placeholder="model, os_version, unlock_success"

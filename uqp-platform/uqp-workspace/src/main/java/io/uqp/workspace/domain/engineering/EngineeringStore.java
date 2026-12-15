@@ -476,6 +476,7 @@ public final class EngineeringStore
         if (merged.hasNonNull("steps") && !merged.get("steps").isArray()) {
             throw WorkspaceApiException.badRequest("INVALID_PREP_STEP", "数据准备步骤必须是数组");
         }
+        PrepSqlCompiler.validateQuality(merged.path("steps"));
         if (merged.path("sourceTable").asText("").isBlank() || merged.path("sourceCid").asText("").isBlank()
                 || (!merged.path("sourceCatalog").asText("").isBlank() && merged.path("sourceSchema").asText("").isBlank())) {
             return "";

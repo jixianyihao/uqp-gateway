@@ -203,9 +203,24 @@ export interface JobRunItem {
   hasAirflowLogs: boolean;
 }
 
+export interface PrepQualityCheck {
+  ruleKey: string;
+  action: 'KEEP' | 'DROP' | 'FAIL';
+  sql: string;
+}
+
+export interface PrepQualityResult extends Omit<PrepQualityCheck, 'sql'> {
+  checkedRows: string;
+  failedRows: string;
+}
+
 export interface PrepStep {
+  ruleKey?: string;
+  action?: PrepQualityCheck['action'];
+  op?: '<=' | '<' | '=' | '!=' | '>' | '>=' | 'NOT_NULL';
+  otherColumn?: string;
   id?: string;
-  type: 'SELECT_COLS' | 'FILTER' | 'DERIVE' | 'AGGREGATE' | 'SORT' | 'LIMIT';
+  type: 'SELECT_COLS' | 'FILTER' | 'DERIVE' | 'AGGREGATE' | 'SORT' | 'LIMIT' | 'QUALITY';
   columns?: string[];
   column?: string;
   operator?: string;
@@ -309,9 +324,9 @@ export const engineeringApi = {
   createPrepFlow: (body: Record<string, unknown>) => lhRequest<PrepFlowItem>('POST', '/ws/api/v1/prep-flows', body),
   updatePrepFlow: (id: string, body: Record<string, unknown>) => lhRequest<PrepFlowItem>('PUT', `/ws/api/v1/prep-flows/${enc(id)}`, body),
   deletePrepFlow: (id: string) => lhRequest<void>('DELETE', `/ws/api/v1/prep-flows/${enc(id)}`),
-  compilePrepFlow: (body: Record<string, unknown>) => lhRequest<{ compiledSql: string; purpose?: 'PREVIEW' | 'JOB' }>('POST', '/ws/api/v1/prep-flows/compile', body),
+  compilePrepFlow: (body: Record<string, unknown>) => lhRequest<{ compiledSql: string; purpose?: 'PREVIEW' | 'JOB'; qualityChecks?: PrepQualityCheck[] }>('POST', '/ws/api/v1/prep-flows/compile', body),
   previewPrepFlow: (body: Record<string, unknown>) =>
-    lhRequest<{ compiledSql: string; execution: Record<string, unknown> }>('POST', '/ws/api/v1/prep-flows/preview', body),
+    lhRequest<{ compiledSql: string; execution: Record<string, unknown>; qualityResults?: PrepQualityResult[] }>('POST', '/ws/api/v1/prep-flows/preview', body),
 
   listIngestionPipelines: async () =>
     (await lhRequest<{ pipelines?: IngestionPipelineItem[] }>('GET', '/ws/api/v1/ingestion/pipelines')).pipelines ?? [],

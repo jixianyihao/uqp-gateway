@@ -6,7 +6,7 @@ import { useAppStore } from '../../store/appStore';
 import type { EngineType } from '../../store/types';
 import { PREP_STEP_LABELS, PrepStepModal } from './PrepStepModal';
 import { PrepInspector } from './PrepInspector';
-import { stageColumns, stageDefinition, stepSummary } from './prepStages';
+import { prepQualityActions, qualityStageErrors, stageColumns, stageDefinition, stepSummary } from './prepStages';
 import { PageBackHeader, safeErrMsg } from './shared';
 import './prep.css';
 
@@ -27,7 +27,7 @@ export const PrepWorkbench: React.FC<PrepWorkbenchProps> = ({ initialFlow, onBac
   const [tables, setTables] = useState<string[]>([]);
   const [columns, setColumns] = useState<string[]>([]);
   const [saving, setSaving] = useState(false);
-  const [stepIndex, setStepIndex] = useState<number | null>(null);
+  const [editor, setEditor] = useState<{ index: number; quality?: boolean } | null>(null);
   const [selected, setSelected] = useState(initialFlow.steps.length);
   const key = recipeKey(editing);
   const editable = editing.canEdit === true;
@@ -40,8 +40,12 @@ export const PrepWorkbench: React.FC<PrepWorkbenchProps> = ({ initialFlow, onBac
   );
   const connected = sourceIndex !== -1;
   const ready = connected && Boolean(editing.sourceSchema.trim() && editing.sourceTable.trim());
+  const ruleCount = editing.steps.filter((step) => step.type === 'QUALITY').length;
+  const supportsQuality = ['TRINO', 'SPARK'].includes(editing.sourceEngine.toUpperCase());
+  const issues = qualityStageErrors(columns, editing.steps);
+  const invalidQuality = issues.size > 0 || (!supportsQuality && ruleCount > 0);
   const update = (changes: Partial<PrepFlowItem>, stage = 0) => {
-    setStepIndex(null);
+    setEditor(null);
     setEditing({ ...editing, ...changes });
     setSelected(stage);
   };
@@ -115,7 +119,7 @@ export const PrepWorkbench: React.FC<PrepWorkbenchProps> = ({ initialFlow, onBac
   ]);
 
   const saveFlow = async () => {
-    if (saving || !editable || !ready) return;
+    if (saving || !editable || !ready || invalidQuality) return;
     setSaving(true);
     try {
       const updated = await engineeringApi.updatePrepFlow(editing.id, stageDefinition(editing));
@@ -152,7 +156,7 @@ export const PrepWorkbench: React.FC<PrepWorkbenchProps> = ({ initialFlow, onBac
               <Button
                 icon="save"
                 loading={saving}
-                disabled={saving || !dirty || !ready}
+                disabled={saving || !dirty || !ready || invalidQuality}
                 onClick={() => void saveFlow()}
               >
                 保存流程
@@ -164,12 +168,20 @@ export const PrepWorkbench: React.FC<PrepWorkbenchProps> = ({ initialFlow, onBac
       <div className="db-page__body">
         <div className="lh-split lh-split--wide-left prep-layout">
           <section className="lh-pane">
-            <div className="lh-pane__head">
+            <div className="lh-pane__head prep-row">
               <span>转换流程 · {editing.steps.length} 步</span>
               {editable && (
-                <Button size="small" icon="plus" disabled={!ready} onClick={() => setStepIndex(editing.steps.length)}>
-                  添加步骤
-                </Button>
+                <div className="row gap-1">
+                  {supportsQuality && (
+                    <Button size="small" disabled={!ready || ruleCount >= 8}
+                      onClick={() => setEditor({ index: editing.steps.length, quality: true })}>
+                      质量规则 {ruleCount}/8
+                    </Button>
+                  )}
+                  <Button size="small" icon="plus" disabled={!ready} onClick={() => setEditor({ index: editing.steps.length })}>
+                    添加步骤
+                  </Button>
+                </div>
               )}
             </div>
             <div className="lh-pane__body">
@@ -249,6 +261,9 @@ export const PrepWorkbench: React.FC<PrepWorkbenchProps> = ({ initialFlow, onBac
                   </Field>
                 </div>
               </div>
+              {ruleCount > 0 && !supportsQuality && (
+                <p role="alert" className="db-field__error">质量规则仅支持 Trino 和 Spark，请切换数据源或移除规则。</p>
+              )}
               <ol className="prep-track">
                 <li aria-current={selected === 0 ? 'step' : undefined}>
                   <button className="prep-node" onClick={() => setSelected(0)}>
@@ -264,12 +279,18 @@ export const PrepWorkbench: React.FC<PrepWorkbenchProps> = ({ initialFlow, onBac
                       <strong>
                         {i + 1} · {PREP_STEP_LABELS[step.type]}{' '}
                         {step.type === 'LIMIT' && <Tag tone="warning">限制行数</Tag>}
+                        {step.type === 'QUALITY' && step.action && (
+                          <Tag tone={step.action === 'FAIL' ? 'danger' : step.action === 'DROP' ? 'warning' : 'teal'}>
+                            {prepQualityActions[step.action]}
+                          </Tag>
+                        )}
                       </strong>
                       <span>{stepSummary(step)}</span>
+                      {issues.has(i) && <span className="prep-quality-error">{issues.get(i)}</span>}
                     </button>
                     {editable && selected === i + 1 && (
                       <div className="row gap-1 prep-actions">
-                        <Button size="small" variant="ghost" icon="edit" onClick={() => setStepIndex(i)}>
+                        <Button size="small" variant="ghost" icon="edit" onClick={() => setEditor({ index: i })}>
                           编辑
                         </Button>
                         <Button
@@ -300,30 +321,33 @@ export const PrepWorkbench: React.FC<PrepWorkbenchProps> = ({ initialFlow, onBac
                   </li>
                 ))}
               </ol>
-              {editing.steps.length === 0 && <p className="muted">添加筛选、分组聚合或派生列，逐步检查转换结果。</p>}
+              {editing.steps.length === 0 && <p className="muted">添加筛选、质量规则、分组聚合或派生列，逐步检查转换结果。</p>}
             </div>
           </section>
           <PrepInspector
             key={key + String(connected) + String(editable)}
             flow={editing}
             ready={ready}
-            saved={!dirty && !saving}
+            saved={!dirty && !saving && !invalidQuality}
             selected={selected}
             onSelect={setSelected}
           />
         </div>
       </div>
-      {editable && stepIndex !== null && (
+      {editable && editor && (
         <PrepStepModal
-          key={stepIndex}
+          key={editor.index}
           open
-          initialStep={editing.steps[stepIndex]}
-          columns={stageColumns(columns, editing.steps.slice(0, stepIndex))}
-          onClose={() => setStepIndex(null)}
+          initialStep={editing.steps[editor.index]}
+          defaultType={editor.quality ? 'QUALITY' : undefined}
+          otherSteps={editing.steps.filter((_, i) => i !== editor.index)}
+          supportsQuality={supportsQuality}
+          columns={stageColumns(columns, editing.steps.slice(0, editor.index))}
+          onClose={() => setEditor(null)}
           onAdd={(step) => {
             const steps = [...editing.steps];
-            steps[stepIndex] = step;
-            update({ steps }, stepIndex + 1);
+            steps[editor.index] = step;
+            update({ steps }, editor.index + 1);
           }}
         />
       )}

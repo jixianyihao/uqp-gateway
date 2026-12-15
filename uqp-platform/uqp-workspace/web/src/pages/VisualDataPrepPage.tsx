@@ -203,7 +203,7 @@ function PrepFlowList() {
       <header className="db-page__header">
         <div className="db-page__title-group">
           <h1 className="db-page__title">可视化数据准备</h1>
-          <p className="db-page__subtitle">逐步筛选、派生和聚合数据，对照每一步的输入与输出。确认完整流程后，可创建只读 SQL 作业。</p>
+          <p className="db-page__subtitle">逐步筛选、派生和聚合数据，检查异常记录。核对检查规则和结果 SQL 后，可生成只读作业草稿。</p>
         </div>
         <div className="db-page__actions">
           <Button icon="refresh" onClick={() => void loadList()}>
@@ -284,6 +284,8 @@ export function PrepFlowRow({ flow, onOpen, onReload }: {
 }) {
   const canEdit = flow.canEdit === true;
   const canDelete = flow.canDelete === true;
+  const checks = flow.steps?.filter((step) => step.type === 'QUALITY') ?? [];
+  const blocking = checks.filter((step) => step.action === 'FAIL').length;
   const mutate = async (action: 'favorite' | 'delete') => {
     if (action === 'favorite' ? !canEdit : !canDelete) return;
     try {
@@ -313,7 +315,14 @@ export function PrepFlowRow({ flow, onOpen, onReload }: {
         <Tag>{flow.sourceEngine}</Tag>{' '}
         <code>{[flow.sourceCatalog, flow.sourceSchema, flow.sourceTable].filter(Boolean).join('.')}</code>
       </td>
-      <td>{flow.steps?.length ?? 0} 步</td>
+      <td>
+        {flow.steps?.length ?? 0} 步{' '}
+        {checks.length > 0 && (
+          <Tag tone={blocking ? 'warning' : 'neutral'}>
+            {checks.length} 项质量检查{blocking ? ` · ${blocking} 项阻断` : ''}
+          </Tag>
+        )}
+      </td>
       <td>
         <CertificationBadges domain={flow.domain} certified={flow.certified} deprecated={flow.deprecated} />
       </td>

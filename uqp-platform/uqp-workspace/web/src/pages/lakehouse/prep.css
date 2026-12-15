@@ -64,9 +64,26 @@
 .prep-node:hover {
   background: var(--db-surface-subtle);
 }
-.prep-node span {
+.prep-node > span {
   color: var(--db-text-secondary);
   font-size: 12px;
+}
+.prep-node > .prep-quality-error {
+  color: var(--db-danger-text);
+}
+.prep-quality-preview {
+  border-radius: var(--db-radius-md);
+  background: var(--db-surface-subtle);
+  padding: 10px 12px;
+  overflow-wrap: anywhere;
+  line-height: 1.6;
+}
+.prep-quality-preview code {
+  color: var(--db-accent-text);
+}
+.prep-quality-preview > div {
+  font-size: 12px;
+  color: var(--db-text-secondary);
 }
 .prep-actions {
   padding: 0 8px 6px;

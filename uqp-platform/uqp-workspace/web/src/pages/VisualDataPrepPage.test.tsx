@@ -66,4 +66,15 @@ describe('preparation flow access', () => {
     expect(removal).not.toContain('aria-label="收藏"');
     expect(removal).toContain('删除准备流');
   });
+
+  it('shows how many checks can block a job without exposing actions to a read-only member', () => {
+    const html = row({ steps: [
+      { type: 'QUALITY', action: 'KEEP' }, { type: 'LIMIT', limit: 10 },
+      { type: 'QUALITY', action: 'DROP' }, { type: 'QUALITY', action: 'FAIL' },
+    ] });
+    expect(html).toContain('4 步');
+    expect(html).toContain('3 项质量检查 · 1 项阻断');
+    expect(html).toContain('查看流程');
+    expect(html).not.toContain('进入编排');
+  });
 });

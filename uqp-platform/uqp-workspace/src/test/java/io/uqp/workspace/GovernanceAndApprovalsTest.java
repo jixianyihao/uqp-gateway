@@ -600,6 +600,7 @@ class GovernanceAndApprovalsTest
         assertEquals(200, formal.statusCode(), formal.body());
         var job = WorkspaceJson.tryParse(formal.body());
         assertEquals("JOB", job.path("purpose").asText());
+        assertTrue(job.path("qualityChecks").isEmpty());
         assertTrue(job.path("compiledSql").asText().contains("LIMIT 1000"));
         assertEquals(job.path("compiledSql").asText() + "\nLIMIT 200", preview.path("compiledSql").asText());
         assertTrue(tableChecks.isEmpty());
@@ -616,6 +617,177 @@ class GovernanceAndApprovalsTest
         denyTableAccess = true;
         assertEquals(403, post(base + "/preview", aliceCookie, flow).statusCode());
         assertEquals(1, executedSqls.size());
+    }
+
+    @Test
+    void prepQualityChecksRunOnTheirOwnInputBeforeTheBoundedPreview() throws Exception
+    {
+        String base = "/ws/api/v1/prep-flows";
+        var steps = List.of(
+                Map.of("type", "QUALITY", "ruleKey", "present", "action", "KEEP", "column", "successes", "op", "NOT_NULL"),
+                Map.of("type", "QUALITY", "ruleKey", "valid_counts", "action", "DROP", "column", "successes",
+                        "op", "<=", "otherColumn", "attempts"),
+                Map.of("type", "QUALITY", "ruleKey", "positive", "action", "DROP", "column", "attempts", "op", ">", "value", "0"),
+                Map.of("type", "AGGREGATE", "metrics", List.of(
+                        Map.of("func", "SUM", "column", "attempts", "alias", "denominator"),
+                        Map.of("func", "SUM", "column", "successes", "alias", "numerator"))));
+        var flow = qualityFlow(steps);
+        var formal = post(base + "/compile", aliceCookie, flow);
+        assertEquals(200, formal.statusCode(), formal.body());
+        var job = WorkspaceJson.tryParse(formal.body());
+        var checks = job.path("qualityChecks");
+        assertEquals("JOB", job.path("purpose").asText());
+        assertEquals(3, checks.size(), job::toString);
+        var pages = new LinkedHashMap<String, List<Long>>();
+        for (int i = 0; i < checks.size(); i++) {
+            var check = checks.get(i);
+            assertEquals(steps.get(i).get("ruleKey"), check.path("ruleKey").asText());
+            assertEquals(steps.get(i).get("action"), check.path("action").asText());
+            String sql = check.path("sql").asText();
+            assertFalse(sql.contains("LIMIT 200"), sql);
+            pages.put(sql, prepSampleCounts(sql));
+        }
+        String previewSql = job.path("compiledSql").asText() + "\nLIMIT 200";
+        pages.put(previewSql, prepSampleCounts(previewSql));
+        // KEEP observes but retains the missing numerator. DROP removes both NULL and false comparisons.
+        assertEquals(List.of(List.of(5L, 1L), List.of(5L, 3L), List.of(2L, 1L), List.of(10L, 9L)), List.copyOf(pages.values()));
+
+        flow.put("compiledSql", "SELECT 999");
+        flow.put("qualityChecks", List.of(Map.of("ruleKey", "forged", "sql", "SELECT 999")));
+        var saved = post(base, aliceCookie, flow);
+        assertEquals(201, saved.statusCode(), saved.body());
+        String path = base + "/" + WorkspaceJson.tryParse(saved.body()).path("id").asText();
+        var stored = WorkspaceJson.tryParse(get(path, aliceCookie).body());
+        assertEquals(WorkspaceJson.MAPPER.valueToTree(steps), stored.path("steps"));
+        assertEquals(previewSql, stored.path("compiledSql").asText());
+        assertTrue(tableChecks.isEmpty());
+        assertTrue(executedSqls.isEmpty());
+
+        // Only serve the four SQL statements actually compiled and evaluated above.
+        mockUpstream.removeContext("/v1/statement");
+        mockUpstream.createContext("/v1/statement", ex -> {
+            String sql = new String(ex.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
+            executedSqls.add(sql);
+            if (!pages.containsKey(sql)) {
+                reply(ex, 400, "{}");
+                return;
+            }
+            boolean preview = previewSql.equals(sql);
+            reply(ex, 200, WorkspaceJson.write(Map.of("id", "quality-" + executedSqls.size(),
+                    "columns", List.of(Map.of("name", preview ? "denominator" : "checked_rows", "type", "bigint"),
+                            Map.of("name", preview ? "numerator" : "failed_rows", "type", "bigint")),
+                    "data", List.of(pages.get(sql)), "stats", Map.of("state", "FINISHED"))));
+        });
+        var run = post(base + "/preview", aliceCookie, flow);
+        assertEquals(200, run.statusCode(), run.body());
+        var response = WorkspaceJson.tryParse(run.body());
+        assertEquals(previewSql, response.path("compiledSql").asText());
+        assertEquals("SUCCEEDED", response.at("/execution/status").asText());
+        assertEquals(10, response.at("/execution/rows/0/0").asInt());
+        assertEquals(9, response.at("/execution/rows/0/1").asInt());
+        assertEquals(3, response.path("qualityResults").size());
+        for (int i = 0; i < checks.size(); i++) {
+            var receipt = response.path("qualityResults").get(i);
+            assertEquals(checks.get(i).path("ruleKey"), receipt.path("ruleKey"));
+            assertEquals(checks.get(i).path("action"), receipt.path("action"));
+            var counts = pages.get(checks.get(i).path("sql").asText());
+            assertEquals(counts.getFirst().toString(), receipt.path("checkedRows").textValue());
+            assertEquals(counts.getLast().toString(), receipt.path("failedRows").textValue());
+        }
+        assertEquals(List.copyOf(pages.keySet()), executedSqls);
+        assertEquals(executedSqls.stream().map(sql -> new TableCheck("Bearer " + TOKEN_PREFIX + "alice", sql)).toList(), tableChecks);
+        denyTableAccess = true;
+        assertEquals(403, post(base + "/preview", aliceCookie, flow).statusCode());
+        assertEquals(4, executedSqls.size());
+    }
+
+    private static Map<String, Object> qualityFlow(List<?> steps)
+    {
+        return new LinkedHashMap<>(Map.of("name", "指纹质量", "sourceCid", "10", "sourceEngine", "TRINO",
+                "sourceCatalog", "datalake", "sourceSchema", "terminal_ops", "sourceTable", "fold_fingerprint",
+                "steps", steps, "purpose", "JOB"));
+    }
+
+    private List<Long> prepSampleCounts(String sql)
+    {
+        // Execute the portable KEEP/DROP queries on the isolated test PostgreSQL database. No lake writes.
+        String table = "datalake.terminal_ops.fold_fingerprint";
+        assertTrue(sql.contains(table), sql);
+        String sample = "(VALUES (10,9), (2,3), (0,0), (NULL,1), (1,NULL)) AS sample(attempts,successes)";
+        return jdbi.withHandle(h -> h.createQuery(sql.replace(table, sample))
+                .map((rs, ctx) -> List.of(rs.getLong(1), rs.getLong(2))).one());
+    }
+
+    @Test
+    void prepQualityCannotContinueAfterMalformedCountersOrAnEngineFailure() throws Exception
+    {
+        String base = "/ws/api/v1/prep-flows";
+        var flow = qualityFlow(List.of(Map.of("type", "QUALITY", "ruleKey", "valid_counts", "action", "FAIL",
+                "column", "successes", "op", "<=", "otherColumn", "attempts")));
+        var formal = post(base + "/compile", aliceCookie, flow);
+        assertEquals(200, formal.statusCode(), formal.body());
+        var job = WorkspaceJson.tryParse(formal.body());
+        String check = job.at("/qualityChecks/0/sql").asText();
+        assertEquals("FAIL", job.at("/qualityChecks/0/action").asText());
+        assertTrue(check.contains("UQP_QUALITY_valid_counts_"));
+        assertTrue(job.path("compiledSql").asText().contains("UQP_QUALITY_valid_counts_"));
+        // The regular fixture returns HTTP 200 but only one column, not the required quality counts.
+        var malformed = post(base + "/preview", aliceCookie, flow);
+        assertEquals(422, malformed.statusCode(), malformed.body());
+        assertEquals("PREP_QUALITY_INVALID", WorkspaceJson.tryParse(malformed.body()).path("code").asText());
+        assertEquals(List.of(check), executedSqls);
+
+        mockUpstream.removeContext("/v1/statement");
+        mockUpstream.createContext("/v1/statement", ex -> {
+            executedSqls.add(new String(ex.getRequestBody().readAllBytes(), StandardCharsets.UTF_8));
+            reply(ex, 200, """
+                    {"id":"q-failed","error":{"errorName":"INVALID_CAST_ARGUMENT",
+                    "message":"Cannot cast UQP_QUALITY_valid_counts_3 to BIGINT. private-engine-detail"}}
+                    """);
+        });
+        var failed = post(base + "/preview", aliceCookie, flow);
+        assertEquals(422, failed.statusCode(), failed.body());
+        assertEquals("PREP_QUALITY_FAILED", WorkspaceJson.tryParse(failed.body()).path("code").asText());
+        assertFalse(failed.body().contains("private-engine-detail"));
+        assertEquals(List.of(check, check), executedSqls);
+        flow.put("sourceEngine", "SPARK");
+        var spark = post(base + "/compile", aliceCookie, flow);
+        assertEquals(200, spark.statusCode(), spark.body());
+        var sparkJob = WorkspaceJson.tryParse(spark.body());
+        assertTrue(sparkJob.at("/qualityChecks/0/sql").asText().contains("raise_error("));
+        assertTrue(sparkJob.path("compiledSql").asText().contains("raise_error("));
+    }
+
+    @Test
+    void prepQualityRejectsInvalidRulesBeforeSavingOrExecuting() throws Exception
+    {
+        String base = "/ws/api/v1/prep-flows";
+        var rule = WorkspaceJson.MAPPER.createObjectNode().put("type", "QUALITY").put("ruleKey", "valid_counts")
+                .put("column", "successes").put("action", "DROP").put("op", "<=").put("otherColumn", "attempts");
+        for (var invalid : List.of(rule.deepCopy().put("ruleKey", "9bad"),
+                rule.deepCopy().put("ruleKey", "x".repeat(41)), rule.deepCopy().put("action", "IGNORE"),
+                rule.deepCopy().put("column", "successes OR true"), rule.deepCopy().put("otherColumn", "attempts; DELETE"),
+                rule.deepCopy().put("op", "LIKE"), rule.deepCopy().put("op", "NOT_NULL"),
+                rule.deepCopy().put("value", "1"), rule.deepCopy().without("otherColumn"),
+                rule.deepCopy().put("value", "0 OR TRUE").without("otherColumn"))) {
+            assertEquals(400, post(base + "/compile", aliceCookie, qualityFlow(List.of(invalid))).statusCode(), invalid::toString);
+        }
+        var duplicate = qualityFlow(List.of(rule, rule));
+        assertEquals(400, post(base + "/compile", aliceCookie, duplicate).statusCode());
+        assertEquals(400, post(base + "/preview", aliceCookie, duplicate).statusCode());
+        assertEquals(400, post(base, aliceCookie, duplicate).statusCode());
+        duplicate.remove("sourceCid");
+        assertEquals(400, post(base, aliceCookie, duplicate).statusCode());
+        var rules = new java.util.ArrayList<JsonNode>();
+        for (int i = 0; i < 8; i++) rules.add(rule.deepCopy().put("ruleKey", "valid_" + i));
+        var saved = post(base, aliceCookie, qualityFlow(rules));
+        assertEquals(201, saved.statusCode(), saved.body());
+        String path = base + "/" + WorkspaceJson.tryParse(saved.body()).path("id").asText();
+        rules.add(rule);
+        assertEquals(400, put(path, aliceCookie, Map.of("steps", rules)).statusCode());
+        assertEquals(8, WorkspaceJson.tryParse(get(path, aliceCookie).body()).path("steps").size());
+        assertTrue(tableChecks.isEmpty());
+        assertTrue(executedSqls.isEmpty());
     }
 
     @Test

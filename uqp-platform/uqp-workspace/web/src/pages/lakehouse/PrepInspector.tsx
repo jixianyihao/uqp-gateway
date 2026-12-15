@@ -1,17 +1,19 @@
 import { useEffect, useRef, useState } from 'react';
-import { engineeringApi, type PrepFlowItem } from '../../api/lakehouse/engineering';
+import { engineeringApi, type PrepFlowItem, type PrepQualityResult, type PrepQualityCheck } from '../../api/lakehouse/engineering';
 import { toQueryResult } from '../../api/lakehouse/http';
 import type { ColumnType } from '../../api/WorkspaceBackend';
 import { Alert, Button, DataGrid, EmptyState, Tag, toast } from '../../components';
 import { formatCell, formatDuration } from '../../lib/format';
 import { useAppStore } from '../../store/appStore';
+import { checkQualityResults, PrepQualitySummary } from './PrepQualitySummary';
+import { prepQualityError } from './prepJob';
 import { PrepJobModal } from './PrepJobModal';
 import { PREP_STEP_LABELS } from './PrepStepModal';
 import { columnProfile, inspectPreview, jobStatement, stageDefinition } from './prepStages';
 import { openSqlInEditor, safeErrMsg } from './shared';
 
 type View = '数据' | '字段' | 'SQL';
-type Preview = ReturnType<typeof inspectPreview>;
+type Preview = ReturnType<typeof inspectPreview> & { quality: PrepQualityResult[] };
 interface Props {
   flow: PrepFlowItem;
   saved: boolean;
@@ -29,6 +31,7 @@ export function PrepInspector({ flow, saved, selected, ready, onSelect }: Props)
   const [previews, setPreviews] = useState<Record<number, Preview>>({});
   const [busy, setBusy] = useState<number | 'job' | null>(null);
   const [failure, setFailure] = useState<{ stage: number; message: string } | null>(null);
+  const [checks, setChecks] = useState<PrepQualityCheck[]>([]);
   const [jobSql, setJobSql] = useState('');
   const active = useRef(false);
   useEffect(() => {
@@ -57,7 +60,9 @@ export function PrepInspector({ flow, saved, selected, ready, onSelect }: Props)
       return rest;
     });
     try {
-      const next = inspectPreview(await engineeringApi.previewPrepFlow(stageDefinition(flow, target)));
+      const response = await engineeringApi.previewPrepFlow(stageDefinition(flow, target));
+      const quality = checkQualityResults(flow.steps.slice(0, target), response.qualityResults);
+      const next = { ...inspectPreview(response), quality };
       if (active.current) setPreviews((prev) => ({ ...prev, [target]: next }));
     } catch (error) {
       if (active.current) {
@@ -74,8 +79,14 @@ export function PrepInspector({ flow, saved, selected, ready, onSelect }: Props)
     if (!editable || !saved || !ready || !complete || busy !== null) return;
     setBusy('job');
     try {
-      const sql = jobStatement(await engineeringApi.compilePrepFlow({ ...stageDefinition(flow), purpose: 'JOB' }));
-      if (active.current) setJobSql(sql);
+      const compiled = await engineeringApi.compilePrepFlow({ ...stageDefinition(flow), purpose: 'JOB' });
+      const error = prepQualityError(flow.steps, compiled.qualityChecks);
+      if (error) throw new Error(error);
+      const sql = jobStatement(compiled);
+      if (active.current) {
+        setChecks(compiled.qualityChecks ?? []);
+        setJobSql(sql);
+      }
     } catch (error) {
       if (active.current) {
         setPreviews({});
@@ -137,6 +148,7 @@ export function PrepInspector({ flow, saved, selected, ready, onSelect }: Props)
                 : `${stageTitle(stage)} · 最多 200 行`}
           </span>
         </div>
+        {preview && <PrepQualitySummary results={preview.quality} />}
         {failure?.stage === stage ? (
           <Alert tone="error" title={`${stageTitle(stage)} 预览失败`}>
             {failure.message}
@@ -257,6 +269,7 @@ export function PrepInspector({ flow, saved, selected, ready, onSelect }: Props)
         <PrepJobModal
           flow={flow}
           sql={jobSql}
+          qualityChecks={checks}
           onClose={() => setJobSql('')}
           onSaved={(job) => {
             if (!active.current) return;

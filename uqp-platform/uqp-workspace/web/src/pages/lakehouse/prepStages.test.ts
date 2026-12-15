@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
-import type { PrepFlowItem } from '../../api/lakehouse/engineering';
-import { columnProfile, inspectPreview, jobStatement, stageColumns, stageDefinition, stepSummary } from './prepStages';
+import type { PrepFlowItem, PrepStep } from '../../api/lakehouse/engineering';
+import { columnProfile, inspectPreview, jobStatement, qualityStageErrors, stageColumns, stageDefinition, stepSummary } from './prepStages';
 
 const flow = {
   sourceCid: 'lake',
@@ -44,6 +44,20 @@ describe('数据准备工作台', () => {
     expect(stageColumns(source, flow.steps.slice(0, 1))).toEqual(source);
     expect(stageColumns(source, flow.steps.slice(0, 3))).toEqual(['model', 'ok', 'total', 'pct']);
     expect(stageColumns(source, flow.steps)).toEqual(['model', 'pct']);
+  });
+  it('质量校验保留列结构，调序后对照实际输入识别丢失的比较字段', () => {
+    const columns = ['successes', 'attempts', 'model'];
+    const rule: PrepStep = {
+      type: 'QUALITY', ruleKey: 'valid_counts', action: 'DROP', column: 'successes', op: '<=', otherColumn: 'attempts',
+    };
+    const select: PrepStep = { type: 'SELECT_COLS', columns: ['successes', 'model'] };
+    expect(stageColumns(columns, [rule])).toEqual(columns);
+    expect(stepSummary(rule)).toContain('successes <= attempts');
+    expect(qualityStageErrors(columns, [rule, select]).size).toBe(0);
+    expect(qualityStageErrors(columns, [select, rule]).get(1)).toContain('attempts');
+    expect(qualityStageErrors([], [rule]).size).toBe(0);
+    expect(qualityStageErrors([], [select, rule]).get(1)).toContain('attempts');
+    expect(qualityStageErrors(columns, [rule, rule]).get(1)).toContain('重复');
   });
   it('基于实际返回行显示空值和去重数，区分数字和文本', () => {
     expect(columnProfile([[null], [0], [0], ['0'], [''], [null]], 0)).toEqual({ distinct: 3, missing: 2 });

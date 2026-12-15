@@ -213,7 +213,8 @@ public final class EngineeringRoutes
         requireUser(auth, ctx);
         JsonNode body = parseBody(ctx);
         var purpose = PrepSqlCompiler.purpose(body);
-        ctx.json(Map.of("compiledSql", PrepSqlCompiler.compile(body, purpose), "purpose", purpose.name()));
+        var plan = PrepSqlCompiler.plan(body, purpose);
+        ctx.json(Map.of("compiledSql", plan.sql(), "purpose", purpose.name(), "qualityChecks", plan.qualityChecks()));
     }
 
     private void previewPrepFlow(Context ctx)

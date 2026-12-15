@@ -441,9 +441,31 @@ public final class TrinoStatementBridge
             int requestedLimit,
             long timeoutMs)
     {
+        return executeSync(tenant, account, bearerToken, clientIp, dedicatedEndpoint, queryId, queryName, cid, engine,
+                catalog, schema, sql, readOnly, requestedLimit, timeoutMs, false);
+    }
+
+    public ExecutionSession executeSync(
+            String tenant,
+            String account,
+            String bearerToken,
+            String clientIp,
+            String dedicatedEndpoint,
+            String queryId,
+            String queryName,
+            String cid,
+            String engine,
+            String catalog,
+            String schema,
+            String sql,
+            boolean readOnly,
+            int requestedLimit,
+            long timeoutMs,
+            boolean bypassCache)
+    {
         ExecutionSession session = submit(
                 tenant, account, bearerToken, clientIp, dedicatedEndpoint,
-                queryId, queryName, cid, engine, catalog, schema, sql, readOnly, requestedLimit);
+                queryId, queryName, cid, engine, catalog, schema, sql, readOnly, requestedLimit, bypassCache);
         long deadline = System.currentTimeMillis() + Math.max(5_000L, timeoutMs);
         while ("RUNNING".equals(session.status) && System.currentTimeMillis() < deadline) {
             try {
