@@ -1,5 +1,6 @@
 package io.uqp.workspace.domain.governance;
 
+import com.fasterxml.jackson.annotation.JsonInclude;
 import io.uqp.workspace.WorkspaceApiException;
 import io.uqp.workspace.WorkspaceJson;
 
@@ -12,8 +13,16 @@ import static io.uqp.workspace.support.StoreSupport.str;
 /** Allowlisted metadata plus the preflight-resolved tasks from a verified shared-runner approval. */
 public record HostedRelease(String tenant, String jobId, String approvalId, String payloadSha256,
         String servicePrincipalId, String servicePrincipalClientId, String dagId, boolean enabled,
-        String scheduleCron, String timezone, int maxRetries, int timeoutSec, List<Map<String, Object>> tasks)
+        String scheduleCron, String timezone, int maxRetries, int timeoutSec, int maxConcurrentRuns,
+        @JsonInclude(JsonInclude.Include.NON_EMPTY) Map<String, String> parameters,
+        @JsonInclude(JsonInclude.Include.NON_EMPTY) Map<String, Object> triggerConfig,
+        List<Map<String, Object>> tasks)
 {
+    public boolean hasAssetTrigger()
+    {
+        return triggerConfig != null && triggerConfig.get("assetInputs") instanceof List<?> list && !list.isEmpty();
+    }
+
     public static Optional<HostedRelease> verify(Map<String, Object> job, String raw, String client, String dag)
     {
         String sha = str(job.get("approvedPayloadSha256"));
@@ -29,6 +38,8 @@ public record HostedRelease(String tenant, String jobId, String approvalId, Stri
             return Optional.of(new HostedRelease(str(job.get("tenantId")), str(job.get("id")), release.approvalId(),
                     sha, principal, release.clientId(), release.dagId(), Boolean.TRUE.equals(job.get("enabled")),
                     cron, release.timezone(), payload.get("maxRetries").intValue(), payload.get("timeoutSec").intValue(),
+                    release.maxConcurrentRuns(), release.parameters(),
+                    release.assets().hasAssets() ? release.assets().toMap() : Map.of(),
                     release.tasks()));
         }
         catch (WorkspaceApiException | IllegalArgumentException invalid) {

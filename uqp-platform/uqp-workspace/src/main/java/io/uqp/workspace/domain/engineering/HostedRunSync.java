@@ -32,14 +32,21 @@ public final class HostedRunSync implements AutoCloseable
     private final Jdbi db;
     private final AirflowClient airflow;
     private final RunnerCredentials credentials;
+    private final JobNotificationDispatcher notifier;
     private final ScheduledExecutorService worker = Executors.newSingleThreadScheduledExecutor(
             Thread.ofPlatform().daemon().name("workspace-hosted-runs").factory());
 
     HostedRunSync(Jdbi db, AirflowClient airflow, RunnerCredentials credentials)
     {
+        this(db, airflow, credentials, null);
+    }
+
+    HostedRunSync(Jdbi db, AirflowClient airflow, RunnerCredentials credentials, JobNotificationDispatcher notifier)
+    {
         this.db = db;
         this.airflow = airflow;
         this.credentials = credentials;
+        this.notifier = notifier;
     }
 
     void start()
@@ -74,7 +81,7 @@ public final class HostedRunSync implements AutoCloseable
         return "run-" + ApprovalStore.sha256Hex(WorkspaceJson.write(List.of(tenant, job, dag, source))).substring(0, 36);
     }
 
-    record Run(String dag, String source, String state, Instant start, Instant end, Instant intervalEnd)
+    record Run(String dag, String source, String state, Instant start, Instant end, Instant intervalEnd, String triggerType)
     {
         String id(String tenant, String job)
         {
@@ -97,15 +104,30 @@ public final class HostedRunSync implements AutoCloseable
         String source = row.path("dag_run_id").asText("");
         String state = row.path("state").asText("");
         JsonNode conf = row.path("conf");
-        if (!dag.equals(row.path("dag_id").textValue()) || !source.matches("scheduled__[A-Za-z0-9_.~:+-]{1,239}")
-                || !"scheduled".equals(row.path("run_type").textValue()) || !"timetable".equals(row.path("triggered_by").textValue())
-                || !(conf.isNull() || conf.isObject() && conf.isEmpty()) || !List.of("running", "success", "failed").contains(state)) return null;
+        boolean scheduledRun = source.matches("scheduled__[A-Za-z0-9_.~:+-]{1,239}")
+                && "scheduled".equals(row.path("run_type").textValue())
+                && "timetable".equals(row.path("triggered_by").textValue());
+        boolean assetRun = source.matches("asset_triggered__[A-Za-z0-9_.~:+-]{1,239}")
+                && "asset_triggered".equals(row.path("run_type").textValue())
+                && "asset".equals(row.path("triggered_by").textValue());
+        if (!dag.equals(row.path("dag_id").textValue()) || (!scheduledRun && !assetRun)
+                || !(conf.isNull() || conf.isObject() && conf.isEmpty())
+                || !List.of("running", "success", "failed").contains(state)) return null;
         try {
             Instant start = Instant.parse(row.path("start_date").asText(""));
-            Instant interval = Instant.parse(row.path("data_interval_end").asText(""));
+            Instant interval;
+            if (row.path("data_interval_end").isTextual()) {
+                interval = Instant.parse(row.path("data_interval_end").asText(""));
+            }
+            else if (assetRun) {
+                interval = row.path("logical_date").isTextual() ? Instant.parse(row.path("logical_date").asText("")) : start;
+            }
+            else {
+                return null;
+            }
             Instant end = row.path("end_date").isNull() ? null : Instant.parse(row.path("end_date").asText(""));
             if ((end == null) != "running".equals(state) || (end != null && end.isBefore(start))) return null;
-            return new Run(dag, source, state, start, end, interval);
+            return new Run(dag, source, state, start, end, interval, assetRun ? "ASSET" : "SCHEDULED");
         }
         catch (DateTimeParseException invalid) {
             return null;
@@ -123,7 +145,9 @@ public final class HostedRunSync implements AutoCloseable
         for (var scope : credentials.principals()) {
             var releases = EngineeringStore.hostedReleases(db, scope.tenant(), scope.client(), airflow.defaultDagId());
             for (var release : releases) {
-                if (release.enabled() && !release.scheduleCron().isBlank()) safely(() -> discover(release));
+                if (release.enabled() && (!release.scheduleCron().isBlank() || release.hasAssetTrigger())) {
+                    safely(() -> discover(release));
+                }
             }
         }
     }
@@ -148,6 +172,7 @@ public final class HostedRunSync implements AutoCloseable
         }
         if (runs.isEmpty()) return;
         Integer shift = JobBusinessDate.offset(WorkspaceJson.MAPPER.valueToTree(release.tasks()));
+        var newlyRecorded = new ArrayList<Run>();
         db.useTransaction(h -> {
             var known = h.createQuery("SELECT id FROM ws_job_run WHERE tenant=:t AND job_id=:j AND id IN (<ids>)")
                     .bind("t", tenant).bind("j", job)
@@ -160,7 +185,7 @@ public final class HostedRunSync implements AutoCloseable
             if (current.size() != 1 || !release.equals(current.getFirst())) return;
             for (Run run : runs) {
                 Map<String, Object> task = new LinkedHashMap<>();
-                task.put("taskName", "Airflow 定时运行");
+                task.put("taskName", "ASSET".equals(run.triggerType()) ? "Airflow 表更新触发" : "Airflow 定时运行");
                 task.put("hosted", true);
                 task.put("scheduler", "AIRFLOW3");
                 task.put("status", run.status());
@@ -177,17 +202,33 @@ public final class HostedRunSync implements AutoCloseable
                 int created = h.createUpdate("""
                                 INSERT INTO ws_job_run (id,tenant,job_id,job_name,trigger_type,triggered_by,
                                     status,started_at,finished_at,duration_ms,task_results_json)
-                                SELECT :id,tenant,id,name,'SCHEDULED','airflow',:state,:start,:finish,:duration,:receipt
+                                SELECT :id,tenant,id,name,:trigger,'airflow',:state,:start,:finish,:duration,:receipt
                                 FROM ws_job WHERE tenant=:tenant AND id=:job
                                 ON CONFLICT (id) DO NOTHING
                                 """)
-                        .bind("tenant", tenant).bind("job", job).bind("id", id).bind("state", run.status())
+                        .bind("tenant", tenant).bind("job", job).bind("id", id).bind("trigger", run.triggerType())
+                        .bind("state", run.status())
                         .bind("start", run.start().atOffset(ZoneOffset.UTC))
                         .bind("finish", run.end() == null ? null : run.end().atOffset(ZoneOffset.UTC))
                         .bind("duration", run.duration()).bind("receipt", WorkspaceJson.write(List.of(task))).execute();
-                if (created == 1) EngineeringStore.refreshSummary(h, tenant, job, id);
+                if (created == 1) {
+                    EngineeringStore.refreshSummary(h, tenant, job, id);
+                    newlyRecorded.add(run);
+                }
             }
         });
+        if (notifier != null) {
+            for (Run run : newlyRecorded) {
+                String id = run.id(tenant, job);
+                if (run.end() != null) {
+                    notifier.onRunTerminal(tenant, job, id, run.status(), run.triggerType(), "AIRFLOW3", run.duration());
+                }
+                else if (run.start() != null) {
+                    long elapsed = Math.max(0L, Duration.between(run.start(), Instant.now()).toMillis());
+                    notifier.checkRunningDurationWarning(tenant, job, id, run.triggerType(), "AIRFLOW3", elapsed);
+                }
+            }
+        }
     }
 
     private void finish(Map<String, Object> row)
@@ -203,28 +244,40 @@ public final class HostedRunSync implements AutoCloseable
         var binding = db.withHandle(h -> HostedLogBinding.from(h, row, task, shared));
         var remote = airflow.hostedRun(binding);
         String state = (String) remote.get("state");
-        if (!"success".equals(state) && !"failed".equals(state)) return;
-        String status = "success".equals(state) ? "SUCCEEDED" : "FAILED";
         Instant start = toInstant(row.get("started_at"));
+        String runId = (String) row.get("id");
+        String triggerType = (String) row.get("trigger_type");
+        if (!"success".equals(state) && !"failed".equals(state)) {
+            if (notifier != null && start != null) {
+                long elapsed = Math.max(0L, Duration.between(start, Instant.now()).toMillis());
+                notifier.checkRunningDurationWarning(tenant, job, runId, triggerType, "AIRFLOW3", elapsed);
+            }
+            return;
+        }
+        String status = "success".equals(state) ? "SUCCEEDED" : "FAILED";
         Instant end = Instant.parse((String) remote.get("endDate"));
         if (start == null || end.isBefore(start)) return;
         long duration = Duration.between(start, end).toMillis();
         task.put("status", status).put("airflowState", state).put("durationMs", duration);
-        db.useTransaction(h -> {
+        int updated = db.inTransaction(h -> {
             // Match EngineeringStore.updateActiveRun: a synchronous poll can finish this same run concurrently.
             if (h.createQuery("SELECT id FROM ws_job WHERE tenant=:tenant AND id=:job FOR UPDATE")
-                    .bind("tenant", tenant).bind("job", job).mapTo(String.class).findOne().isEmpty()) return;
-            if (!binding.equals(HostedLogBinding.from(h, row, task, shared))) return;
+                    .bind("tenant", tenant).bind("job", job).mapTo(String.class).findOne().isEmpty()) return 0;
+            if (!binding.equals(HostedLogBinding.from(h, row, task, shared))) return 0;
             int changed = h.createUpdate("""
                             UPDATE ws_job_run SET status=:state, finished_at=:finish, duration_ms=:elapsed, task_results_json=:receipt
                             WHERE id=:id AND tenant=:tenant AND job_id=:job AND status='RUNNING' AND started_at=:start
                               AND trigger_type=:trigger AND triggered_by=:actor AND git_release_id IS NULL AND task_results_json=:prior
                             """)
-                    .bind("id", row.get("id")).bind("tenant", tenant).bind("job", job).bind("prior", raw)
-                    .bind("trigger", row.get("trigger_type")).bind("actor", row.get("triggered_by"))
+                    .bind("id", runId).bind("tenant", tenant).bind("job", job).bind("prior", raw)
+                    .bind("trigger", triggerType).bind("actor", row.get("triggered_by"))
                     .bind("start", start.atOffset(ZoneOffset.UTC)).bind("finish", end.atOffset(ZoneOffset.UTC))
                     .bind("state", status).bind("elapsed", duration).bind("receipt", WorkspaceJson.write(tasks)).execute();
-            if (changed == 1) EngineeringStore.refreshSummary(h, tenant, job, (String) row.get("id"));
+            if (changed == 1) EngineeringStore.refreshSummary(h, tenant, job, runId);
+            return changed;
         });
+        if (updated == 1 && notifier != null) {
+            notifier.onRunTerminal(tenant, job, runId, status, triggerType, "AIRFLOW3", duration);
+        }
     }
 }

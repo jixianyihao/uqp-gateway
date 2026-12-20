@@ -281,3 +281,85 @@ class WorkspaceRunnerTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Cyclic dependency"):
             self.hosted._manual()
         self.execute.assert_not_called()
+
+    def test_scheduled_dag_applies_approved_max_active_runs_and_safe_parameter_binding(self):
+        param_tasks = [{"name": "agg", "engine": "TRINO", "readOnly": True,
+                        "sql": "SELECT * FROM t WHERE region = '${region}' LIMIT ${limit}"}]
+        rel = {**self.release, "maxConcurrentRuns": 3, "parameters": {"region": "cn-east", "limit": "50"},
+               "tasks": param_tasks}
+        self.write_snapshot(rel)
+        self.hosted.scheduled_dag(rel)
+        self.assertEqual(self.dag.call_args.kwargs["max_active_runs"], 3)
+
+        # Scheduled run uses frozen defaults deterministically
+        dag_id = self.hosted.dag_name(self.binding)
+        self.run_context(dag_id, "scheduled__2026-12-14T17:00:00+00:00", {})
+        self.hosted._scheduled(self.binding, 0)
+        task, bound_rel = self.execute.call_args.args
+        self.assertEqual(task["sql"], "SELECT * FROM t WHERE region = 'cn-east' LIMIT  50 ")
+        self.assertEqual(bound_rel["parameters"], {"region": "cn-east", "limit": "50"})
+
+        # Manual run allows declared override with single-quote escaping, rejects undeclared override
+        self.execute.reset_mock()
+        manual_conf = {**self.binding, **self.principal, "runId": "run-1",
+                       "parameters": {"region": "o'hare", "limit": "10"}}
+        self.run_context("uqp_workspace_runner", "uqp_run-1", manual_conf)
+        self.hosted._manual()
+        self.assertEqual(self.execute.call_args.args[0]["sql"],
+                         "SELECT * FROM t WHERE region = 'o''hare' LIMIT  10 ")
+        bad_conf = {**self.binding, **self.principal, "runId": "run-1",
+                    "parameters": {"undeclared": "x"}}
+        self.run_context("uqp_workspace_runner", "uqp_run-1", bad_conf)
+        with self.assertRaises(ValueError):
+            self.hosted._manual()
+
+    def test_scheduled_dag_supports_airflow3_assets_outlets_and_asset_triggered_runs(self):
+        class FakeAsset:
+            def __init__(self, uri):
+                self.uri = uri
+            def __and__(self, other):
+                return ("AND", self, other)
+            def __or__(self, other):
+                return ("OR", self, other)
+
+        empties = []
+        def fake_empty(**kw):
+            node = MagicMock()
+            node.options = kw
+            empties.append(node)
+            return node
+
+        extra_modules = {
+            "airflow.sdk": SimpleNamespace(DAG=self.dag, get_current_context=self.context, Asset=FakeAsset),
+            "airflow.providers.standard.operators.empty": SimpleNamespace(EmptyOperator=fake_empty),
+            "airflow.timetables.assets": SimpleNamespace(AssetOrTimeSchedule=lambda timetable, assets: ("HYBRID", timetable, assets)),
+        }
+        meta = {
+            **self.release,
+            "scheduleCron": "0 6 * * *",
+            "assetInputUris": ["uqp://terminal/table/iceberg.ods.orders", "uqp://terminal/table/iceberg.ods.customers"],
+            "assetLogic": "ALL",
+            "assetOutputUris": ["uqp://terminal/table/iceberg.dwd.order_fact"],
+        }
+        with patch.dict(sys.modules, extra_modules):
+            self.hosted.scheduled_dag(meta)
+        sched = self.dag.call_args.kwargs["schedule"]
+        self.assertEqual(sched[0], "HYBRID")
+        self.assertEqual(sched[1], ("0 6 * * *", "Asia/Shanghai"))
+        self.assertEqual(sched[2][0], "AND")
+        self.assertEqual(len(empties), 1)
+        self.assertEqual(empties[0].options["task_id"], "emit_uqp_assets")
+        self.assertEqual(empties[0].options["trigger_rule"], "all_success")
+        self.assertEqual([a.uri for a in empties[0].options["outlets"]], ["uqp://terminal/table/iceberg.dwd.order_fact"])
+        self.nodes["report"].__rshift__.assert_called_with(empties[0])
+
+        # Verify asset_triggered__ run falls back to logical_date when data_interval_end is None
+        dag_id = self.hosted.dag_name(self.binding)
+        self.context.return_value = {
+            "dag_run": SimpleNamespace(dag_id=dag_id, run_id="asset_triggered__2026-12-14T17:00:00+00:00", conf={}),
+            "ti": SimpleNamespace(try_number=1),
+            "data_interval_end": None,
+            "logical_date": self.day_end,
+        }
+        self.hosted._scheduled(self.binding, 0)
+        self.assertEqual(self.execute.call_args.args[0]["sql"], "SELECT DATE '2026-12-14'")

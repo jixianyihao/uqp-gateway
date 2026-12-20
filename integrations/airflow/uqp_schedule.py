@@ -22,9 +22,9 @@ class ScheduledRunNotifier:
 
     def __call__(self, context: Mapping) -> str:
         run = context["dag_run"]
-        if (getattr(run.run_type, "value", run.run_type) != "scheduled"
+        if (getattr(run.run_type, "value", run.run_type) not in ("scheduled", "asset_triggered")
                 or context.get("run_id", run.run_id) != run.run_id):
-            raise QualityRejected("只接受父 DAG 的真实周期运行")
+            raise QualityRejected("只接受父 DAG 的真实周期或资产触发运行")
         return self.notify(dag_id=run.dag_id, source_run_id=run.run_id)
 
     def notify(self, *, dag_id: str, source_run_id: str) -> str:
@@ -37,7 +37,7 @@ class ScheduledRunNotifier:
                      and _text(self.job_id, 40) and _text(self.approval_id, 64)
                      and _matches(self.payload_sha256, r"[a-f0-9]{64}")
                      and dag_id == "uqp_" + _digest(self.tenant + "/" + self.job_id)[:32]
-                     and _matches(source_run_id, r"scheduled__[A-Za-z0-9_.~:+-]{1,239}"))
+                     and _matches(source_run_id, r"(?:scheduled|asset_triggered)__[A-Za-z0-9_.~:+-]{1,239}"))
             expected = _run_id(self.tenant, self.job_id, source_run_id)
             token = self.read_secret()
             _require(_matches(token, r"[A-Za-z0-9_-]{32,256}"))

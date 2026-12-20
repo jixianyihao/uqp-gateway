@@ -59,8 +59,13 @@ public final class EtlRunnerRoutes
 
     public HostedRunSync startHostedSync(AirflowClient airflow)
     {
+        return startHostedSync(airflow, null);
+    }
+
+    public HostedRunSync startHostedSync(AirflowClient airflow, JobNotificationDispatcher notifier)
+    {
         if (hostedDag == null || hostedDag.isBlank() || git.get() != null || credentials.principals().isEmpty()) return null;
-        var sync = new HostedRunSync(db, airflow, credentials);
+        var sync = new HostedRunSync(db, airflow, credentials, notifier);
         sync.start();
         return sync;
     }
@@ -132,7 +137,7 @@ public final class EtlRunnerRoutes
         if (source.matches("uqp_run-(?:fix-)?[0-9a-f]{12}")) {
             runId = source.substring(4);
         }
-        else if (source.startsWith("scheduled__") && git.get() != null) {
+        else if ((source.startsWith("scheduled__") || source.startsWith("asset_triggered__")) && git.get() != null) {
             runId = git.get().registerScheduledRun(tenant, job, body.get("approvalId").textValue(),
                     body.get("payloadSha256").textValue(), source, body.get("servicePrincipalClientId").textValue());
         }

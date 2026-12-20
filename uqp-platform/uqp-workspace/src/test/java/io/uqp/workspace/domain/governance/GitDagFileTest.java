@@ -472,19 +472,181 @@ class GitDagFileTest
         runPython(check, cases);
     }
 
+    @Test
+    void generatedDagEnforcesMaxActiveRunsAndSafeParameterBinding()
+            throws Exception
+    {
+        String check = """
+                import ast, json, sys
+                from contextlib import nullcontext
+                from types import SimpleNamespace
+
+                calls = []
+                class Operator:
+                    def __init__(self, task_id, **kw):
+                        self.task_id, self.kw = task_id, kw
+                        calls.append(self)
+                    def set_upstream(self, parent):
+                        pass
+
+                sys.modules["airflow.sdk"] = SimpleNamespace(DAG=lambda **kw: nullcontext(kw))
+                sys.modules["airflow.providers.standard.operators.trigger_dagrun"] = SimpleNamespace(TriggerDagRunOperator=Operator)
+                sys.modules["pendulum"] = SimpleNamespace(datetime=lambda y, m, d, tz: tz)
+
+                for source in json.load(sys.stdin):
+                    calls.clear()
+                    ns = {}
+                    exec(compile(ast.parse(source), "release.py", "exec"), ns)
+                    assert ns["dag"]["max_active_runs"] == 4
+                    op = calls[0]
+                    sched = SimpleNamespace(run_type="scheduled", conf={})
+                    ctx = {"dag_run": sched, "run_id": "scheduled__2026-12-19", "task": SimpleNamespace(task_id=op.task_id)}
+                    out = op.kw["conf"](context=ctx, jinja_env=None)
+                    assert out["parameters"] == {"limit": "50", "region": "cn-east"}
+                    assert out["tasks"][0]["sql"] == "SELECT * FROM orders WHERE region = 'cn-east' LIMIT  50 "
+
+                    # Scheduled run must reject runtime parameter overrides
+                    sched.conf = {"parameters": {"region": "other"}}
+                    try:
+                        op.kw["conf"](context=ctx, jinja_env=None)
+                        raise AssertionError("Scheduled override accepted")
+                    except ValueError:
+                        pass
+
+                    # Manual run accepts declared override with single-quote escaping
+                    manual = SimpleNamespace(run_type="manual", conf={"parameters": {"region": "o'hare", "limit": "10"}})
+                    ctx["dag_run"] = manual
+                    ctx["run_id"] = "uqp_run-0123456789ab"
+                    mout = op.kw["conf"](context=ctx, jinja_env=None)
+                    assert mout["parameters"] == {"limit": "10", "region": "o'hare"}
+                    assert mout["tasks"][0]["sql"] == "SELECT * FROM orders WHERE region = 'o''hare' LIMIT  10 "
+
+                    # Manual run rejects undeclared keys, Jinja, and non-numeric unquoted override
+                    for bad in [{"extra": "1"}, {"region": "{{ ds }}"}, {"limit": "1 OR 1=1"}]:
+                        manual.conf = {"parameters": bad}
+                        try:
+                            op.kw["conf"](context=ctx, jinja_env=None)
+                            raise AssertionError(f"Bad override accepted: {bad}")
+                        except ValueError:
+                            pass
+                """;
+        var cases = WorkspaceJson.MAPPER.createArrayNode();
+        for (ObjectNode plan : List.of(payload(), graphPayload())) {
+            plan.put("maxConcurrentRuns", 4);
+            plan.putObject("parameters").put("region", "cn-east").put("limit", "50");
+            ((ObjectNode) plan.at("/tasks/0")).put("sql", "SELECT * FROM orders WHERE region = '${region}' LIMIT ${limit}");
+            cases.add(render(plan));
+        }
+        runPython(check, cases);
+    }
+
+    @Test
+    void generatedDagSupportsAirflow3AssetsHybridScheduleOutletsAndNativeParams()
+            throws Exception
+    {
+        String check = """
+                import ast, json, sys
+                from contextlib import nullcontext
+                from datetime import datetime, timedelta, timezone
+                from types import SimpleNamespace
+
+                class FakeAsset:
+                    def __init__(self, uri):
+                        self.uri = uri
+                    def __and__(self, other):
+                        return ("AND", self, other)
+                    def __or__(self, other):
+                        return ("OR", self, other)
+
+                calls = []
+                empties = []
+                class Operator:
+                    def __init__(self, task_id, **kw):
+                        self.task_id, self.kw, self.parents = task_id, kw, []
+                        calls.append(self)
+                    def set_upstream(self, parent):
+                        self.parents.append(parent.task_id)
+
+                class FakeEmpty:
+                    def __init__(self, task_id, **kw):
+                        self.task_id, self.kw, self.parents = task_id, kw, []
+                        empties.append(self)
+                    def set_upstream(self, parent):
+                        self.parents.append(parent.task_id)
+
+                def instance(dt):
+                    return SimpleNamespace(in_timezone=lambda z: dt.astimezone(timezone(timedelta(hours=8))))
+
+                sys.modules["airflow.sdk"] = SimpleNamespace(DAG=lambda **kw: nullcontext(kw), Asset=FakeAsset)
+                sys.modules["airflow.providers.standard.operators.trigger_dagrun"] = SimpleNamespace(TriggerDagRunOperator=Operator)
+                sys.modules["airflow.providers.standard.operators.empty"] = SimpleNamespace(EmptyOperator=FakeEmpty)
+                sys.modules["airflow.timetables.trigger"] = SimpleNamespace(CronTriggerTimetable=lambda cron, timezone: ("CRON", cron, timezone))
+                sys.modules["airflow.timetables.assets"] = SimpleNamespace(AssetOrTimeSchedule=lambda timetable, assets: ("HYBRID", timetable, assets))
+                sys.modules["pendulum"] = SimpleNamespace(datetime=lambda y, m, d, tz: tz, instance=instance)
+
+                for source, mode in json.load(sys.stdin):
+                    calls.clear()
+                    empties.clear()
+                    ns = {}
+                    exec(compile(ast.parse(source), "asset_dag.py", "exec"), ns)
+                    dag = ns["dag"]
+                    assert dag["params"] == {"region": "cn-east"}
+                    assert len(empties) == 1
+                    emit = empties[0]
+                    assert emit.task_id == "emit_uqp_assets"
+                    assert emit.kw["trigger_rule"] == "all_success"
+                    assert [a.uri for a in emit.kw["outlets"]] == ["uqp://sales/table/iceberg.dwd.order_fact"]
+                    assert len(emit.parents) >= 1
+                    if mode == "HYBRID":
+                        assert dag["schedule"][0] == "HYBRID"
+                        assert dag["schedule"][1] == ("CRON", "0 6 * * *", "Asia/Shanghai")
+                        assert dag["schedule"][2][0] == "AND"
+                    else:
+                        assert dag["schedule"][0] == "OR"
+                        # Verify asset_triggered run falls back to logical_date when data_interval_end is None
+                        run = SimpleNamespace(run_type="asset_triggered", conf={}, start_date=datetime(2026, 12, 19, 1, tzinfo=timezone.utc))
+                        ctx = {"dag_run": run, "run_id": "asset_triggered__2026-12-19T01:00:00Z",
+                               "logical_date": datetime(2026, 12, 19, 1, tzinfo=timezone.utc),
+                               "task": SimpleNamespace(task_id=calls[0].task_id)}
+                        out = calls[0].kw["conf"](context=ctx, jinja_env=None)
+                        assert out["businessDate"] == "2026-12-18"
+                        assert out["parameters"] == {"region": "cn-east"}
+                """;
+        var cases = WorkspaceJson.MAPPER.createArrayNode();
+        ObjectNode hybrid = graphPayload().put("scheduleCron", "0 6 * * *");
+        hybrid.putObject("parameters").put("region", "cn-east");
+        var htc = hybrid.putObject("triggerConfig").put("type", "CRON_OR_TABLE_UPDATE").put("assetLogic", "ALL");
+        htc.putArray("assetInputs").add("iceberg.ods.orders").add("iceberg.ods.customers");
+        htc.putArray("assetOutputs").add("iceberg.dwd.order_fact");
+        cases.addArray().add(render(hybrid)).add("HYBRID");
+
+        ObjectNode pureAsset = payload().put("scheduleCron", "");
+        pureAsset.putObject("parameters").put("region", "cn-east");
+        ((ObjectNode) pureAsset.at("/tasks/0")).put("queryId", "").put("sql", "SELECT DATE '${business_date}'").put("businessDateOffsetDays", -1);
+        ((ObjectNode) pureAsset.at("/tasks/1")).put("queryId", "").put("sql", "INSERT INTO t SELECT DATE '${business_date}'").put("businessDateOffsetDays", -1);
+        var ptc = pureAsset.putObject("triggerConfig").put("type", "TABLE_UPDATE").put("assetLogic", "ANY");
+        ptc.putArray("assetInputs").add("iceberg.ods.orders").add("iceberg.ods.customers");
+        ptc.putArray("assetOutputs").add("iceberg.dwd.order_fact");
+        cases.addArray().add(render(pureAsset)).add("ASSET");
+
+        runPython(check, cases);
+    }
+
     private static void runPython(String check, JsonNode cases)
             throws Exception
     {
-        Process python;
+        java.nio.file.Path script = java.nio.file.Files.createTempFile("uqp-dag-check-", ".py");
+        java.nio.file.Files.writeString(script, check, StandardCharsets.UTF_8);
+        Process python = null;
         try {
-            String executable = File.separatorChar == '\\' ? "python" : "python3";
-            python = new ProcessBuilder(executable, "-I", "-S", "-B", "-c", check).redirectErrorStream(true).start();
-        }
-        catch (IOException e) {
-            abort("Python 3 unavailable for DAG syntax check");
-            return;
-        }
-        try {
+            try {
+                String executable = File.separatorChar == '\\' ? "python" : "python3";
+                python = new ProcessBuilder(executable, "-I", "-S", "-B", "-X", "utf8", script.toString()).redirectErrorStream(true).start();
+            }
+            catch (IOException e) {
+                abort("Python 3 unavailable for DAG syntax check");
+                return;
+            }
             try (var input = python.getOutputStream()) {
                 input.write(WorkspaceJson.MAPPER.writeValueAsBytes(cases));
             }
@@ -492,7 +654,8 @@ class GitDagFileTest
             assertEquals(0, python.exitValue(), new String(python.getInputStream().readAllBytes(), StandardCharsets.UTF_8));
         }
         finally {
-            if (python.isAlive()) python.destroyForcibly();
+            if (python != null && python.isAlive()) python.destroyForcibly();
+            java.nio.file.Files.deleteIfExists(script);
         }
     }
 }

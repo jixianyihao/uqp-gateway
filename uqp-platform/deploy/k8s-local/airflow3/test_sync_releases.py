@@ -158,6 +158,48 @@ class TestSyncReleases(unittest.TestCase):
                 sync.sync_once()
         self.http.request.assert_called_once()
 
+    def test_propagates_custom_concurrency_and_validates_parameters_without_leaking_values(self):
+        custom = release(maxConcurrentRuns=4, parameters={"region": "cn-east-secret", "limit": "50"})
+        self.serve(custom)
+        sync.sync_once()
+        data = self.script.read_text(encoding="ascii")
+        meta = ast.literal_eval(ast.parse(data).body[1].value.args[0])
+        self.assertEqual(meta["maxConcurrentRuns"], 4)
+        self.assertNotIn("cn-east-secret", data)
+        self.assertNotIn("parameters", meta)
+        for bad in ({"maxConcurrentRuns": 0}, {"maxConcurrentRuns": 21}, {"maxConcurrentRuns": True},
+                    {"parameters": {"token": "abc"}}, {"parameters": {"region": "{{ ds }}"}},
+                    {"parameters": {"bad-key": "ok"}}):
+            self.serve(release(**bad))
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                sync.sync_once()
+
+    def test_generates_hosted_dag_for_pure_asset_trigger_and_rejects_self_loop(self):
+        asset_rel = release(scheduleCron="", triggerConfig={
+            "type": "TABLE_UPDATE",
+            "assetInputs": ["iceberg.ods.orders", "iceberg.ods.customers"],
+            "assetLogic": "ALL",
+            "assetOutputs": ["iceberg.dwd.order_fact"],
+        })
+        self.serve(asset_rel)
+        sync.sync_once()
+        data = self.script.read_text(encoding="ascii")
+        meta = ast.literal_eval(ast.parse(data).body[1].value.args[0])
+        self.assertEqual(meta["assetInputUris"], [
+            "uqp://terminal/table/iceberg.ods.orders",
+            "uqp://terminal/table/iceberg.ods.customers",
+        ])
+        self.assertEqual(meta["assetLogic"], "ALL")
+        self.assertEqual(meta["assetOutputUris"], ["uqp://terminal/table/iceberg.dwd.order_fact"])
+        for bad_tc in (
+            {"assetInputs": ["iceberg.ods.orders"], "assetOutputs": ["iceberg.ods.orders"]},
+            {"assetInputs": ["bad;table"], "assetLogic": "ALL"},
+            {"assetInputs": ["iceberg.ods.orders"], "assetLogic": "XOR"},
+        ):
+            self.serve(release(scheduleCron="", triggerConfig=bad_tc))
+            with self.subTest(bad_tc=bad_tc), self.assertRaises(ValueError):
+                sync.sync_once()
+
 
 if __name__ == "__main__":
     unittest.main()

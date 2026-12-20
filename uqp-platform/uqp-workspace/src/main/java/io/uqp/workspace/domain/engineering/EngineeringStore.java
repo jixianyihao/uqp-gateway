@@ -62,8 +62,130 @@ public final class EngineeringStore
 
     public List<Map<String, Object>> listJobs(AuthenticatedUser user)
     {
-        return jdbi.withHandle(h -> JobAccess.jobs(h, user, " ORDER BY j.updated_at DESC, j.id DESC")
-                .mapToMap().map(EngineeringStore::jobRow).list());
+        return jdbi.withHandle(h -> {
+            List<Map<String, Object>> jobs = JobAccess.jobs(h, user, " ORDER BY j.updated_at DESC, j.id DESC")
+                    .mapToMap().map(EngineeringStore::jobRow).list();
+            attachRecentRuns(h, user.tenant(), jobs);
+            return jobs;
+        });
+    }
+
+    private static void attachRecentRuns(Handle h, String tenant, List<Map<String, Object>> jobs)
+    {
+        if (jobs.isEmpty()) {
+            return;
+        }
+        List<String> jobIds = jobs.stream().map(j -> str(j.get("id"))).toList();
+        Map<String, List<Map<String, Object>>> byJob = new LinkedHashMap<>();
+        h.createQuery("""
+                        SELECT id, job_id, status, trigger_type, duration_ms, started_at
+                        FROM (
+                            SELECT id, job_id, status, trigger_type, duration_ms, started_at,
+                                   ROW_NUMBER() OVER (PARTITION BY job_id ORDER BY started_at DESC, id DESC) AS rn
+                            FROM ws_job_run
+                            WHERE tenant = :t AND job_id IN (<ids>)
+                        ) ranked
+                        WHERE rn <= 5
+                        ORDER BY job_id, started_at DESC, id DESC
+                        """)
+                .bind("t", tenant)
+                .bindList("ids", jobIds)
+                .mapToMap()
+                .forEach(r -> {
+                    String jid = str(r.get("job_id"));
+                    Map<String, Object> item = new LinkedHashMap<>();
+                    item.put("id", r.get("id"));
+                    item.put("status", r.get("status"));
+                    item.put("triggerType", r.get("trigger_type"));
+                    item.put("durationMs", r.get("duration_ms"));
+                    item.put("startedAt", toInstant(r.get("started_at")));
+                    byJob.computeIfAbsent(jid, ignored -> new java.util.ArrayList<>()).add(item);
+                });
+        for (Map<String, Object> job : jobs) {
+            job.put("recentRuns", byJob.getOrDefault(str(job.get("id")), List.of()));
+        }
+    }
+
+    public Map<String, Object> cloneJob(AuthenticatedUser user, String id, String customName)
+    {
+        return jdbi.inTransaction(h -> {
+            Map<String, Object> src = jobRow(JobAccess.requireJob(h, user, id, Action.EDIT));
+            String baseName = str(src.get("name"));
+            String cloneName = (customName != null && !customName.isBlank()) ? customName.trim() : baseName + "（副本）";
+            if (cloneName.length() > 200) {
+                cloneName = cloneName.substring(0, 200);
+            }
+            var node = WorkspaceJson.MAPPER.createObjectNode();
+            node.put("name", cloneName);
+            node.put("description", str(src.get("description")));
+            node.put("scheduleCron", str(src.get("scheduleCron")));
+            node.put("timezone", nonBlank(str(src.get("timezone")), "Asia/Shanghai"));
+            node.put("enabled", false);
+            node.put("favorite", false);
+            node.put("maxRetries", src.get("maxRetries") instanceof Number n ? n.intValue() : 0);
+            node.put("timeoutSec", src.get("timeoutSec") instanceof Number n ? n.intValue() : 300);
+            node.put("maxConcurrentRuns", src.get("maxConcurrentRuns") instanceof Number n ? n.intValue() : 1);
+            node.put("queueEnabled", !Boolean.FALSE.equals(src.get("queueEnabled")));
+            if (src.get("durationThresholdSec") instanceof Number n) {
+                node.put("durationThresholdSec", n.intValue());
+            }
+            node.set("tags", WorkspaceJson.MAPPER.valueToTree(src.getOrDefault("tags", List.of())));
+            node.set("tasks", WorkspaceJson.MAPPER.valueToTree(src.getOrDefault("tasks", List.of())));
+            node.set("parameters", WorkspaceJson.MAPPER.valueToTree(src.getOrDefault("parameters", Map.of())));
+            node.set("notifications", WorkspaceJson.MAPPER.valueToTree(src.getOrDefault("notifications", Map.of())));
+            node.set("triggerConfig", WorkspaceJson.MAPPER.valueToTree(src.getOrDefault("triggerConfig", Map.of())));
+            return insertJob(h, user, node);
+        });
+    }
+
+    public List<Map<String, Object>> listUnifiedPipelines(AuthenticatedUser user)
+    {
+        List<Map<String, Object>> out = new java.util.ArrayList<>();
+        for (Map<String, Object> f : listPrepFlows(user)) {
+            Map<String, Object> p = new LinkedHashMap<>();
+            p.put("id", f.get("id"));
+            p.put("name", f.get("name"));
+            p.put("description", f.get("description"));
+            p.put("pipelineType", "ETL");
+            p.put("owner", f.get("owner"));
+            p.put("favorite", f.get("favorite"));
+            p.put("status", Boolean.TRUE.equals(f.get("certified")) ? "CERTIFIED" : "READY");
+            p.put("sourceSummary", String.join(".", java.util.stream.Stream.of(
+                    str(f.get("sourceCatalog")), str(f.get("sourceSchema")), str(f.get("sourceTable")))
+                    .filter(s -> !s.isBlank()).toList()));
+            p.put("targetSummary", "");
+            p.put("scheduleCron", "");
+            p.put("stepCount", f.get("steps") instanceof JsonNode n && n.isArray() ? n.size() : 0);
+            p.put("compiledSql", f.get("compiledSql"));
+            p.put("steps", f.get("steps"));
+            p.put("updatedAt", f.get("updatedAt"));
+            out.add(p);
+        }
+        for (Map<String, Object> ing : listIngestionPipelines(user)) {
+            Map<String, Object> p = new LinkedHashMap<>();
+            p.put("id", ing.get("id"));
+            p.put("name", ing.get("name"));
+            p.put("description", ing.get("description"));
+            p.put("pipelineType", "INGESTION");
+            p.put("connectorType", ing.get("connectorType"));
+            p.put("owner", ing.get("owner"));
+            p.put("favorite", false);
+            p.put("status", ing.getOrDefault("status", "READY"));
+            p.put("sourceSummary", str(ing.get("connectorType")));
+            p.put("targetSummary", String.join(".", java.util.stream.Stream.of(
+                    str(ing.get("targetCatalog")), str(ing.get("targetSchema")), str(ing.get("targetTable")))
+                    .filter(s -> !s.isBlank()).toList()));
+            p.put("scheduleCron", ing.getOrDefault("scheduleCron", ""));
+            p.put("lastRunAt", ing.get("lastRunAt"));
+            p.put("lastAirflowDagId", ing.getOrDefault("lastAirflowDagId", ""));
+            p.put("lastAirflowRunId", ing.getOrDefault("lastAirflowRunId", ""));
+            p.put("approvedApprovalId", ing.get("approvedApprovalId"));
+            p.put("servicePrincipalId", ing.get("servicePrincipalId"));
+            p.put("updatedAt", ing.get("updatedAt"));
+            out.add(p);
+        }
+        out.sort((a, b) -> str(b.get("updatedAt")).compareTo(str(a.get("updatedAt"))));
+        return out;
     }
 
     public Map<String, Object> getJob(AuthenticatedUser user, String id, Action action)
@@ -173,6 +295,33 @@ public final class EngineeringStore
         return WorkspaceJson.write(tasks);
     }
 
+    private static String normalizedNotificationsJson(JsonNode node)
+    {
+        if (node == null || node.isNull() || node.isMissingNode()) {
+            return "{}";
+        }
+        if (!node.isObject()) {
+            throw WorkspaceApiException.badRequest("INVALID_JOB_NOTIFICATIONS", "告警通知配置必须是 JSON 对象");
+        }
+        String webhook = node.path("webhookUrl").asText("").trim();
+        if (!webhook.isEmpty()) {
+            if (webhook.length() > 1024) {
+                throw WorkspaceApiException.badRequest("INVALID_WEBHOOK_URL", "告警 Webhook URL 长度不能超过 1024 字符");
+            }
+            try {
+                var uri = java.net.URI.create(webhook);
+                String scheme = uri.getScheme() == null ? "" : uri.getScheme().toLowerCase(Locale.ROOT);
+                if ((!"http".equals(scheme) && !"https".equals(scheme)) || uri.getHost() == null || uri.getHost().isBlank() || uri.getUserInfo() != null) {
+                    throw WorkspaceApiException.badRequest("INVALID_WEBHOOK_URL", "告警 Webhook URL 须为合法的 http/https 地址且不含凭据");
+                }
+            }
+            catch (IllegalArgumentException invalid) {
+                throw WorkspaceApiException.badRequest("INVALID_WEBHOOK_URL", "告警 Webhook URL 格式不合法");
+            }
+        }
+        return WorkspaceJson.write(node);
+    }
+
     private static Map<String, Object> insertJob(Handle h, AuthenticatedUser user, JsonNode body)
     {
         String tenant = user.tenant();
@@ -180,20 +329,38 @@ public final class EngineeringStore
         String name = requireName(body.path("name").asText(""), "作业名称");
         String id = newId("job");
         Instant now = Instant.now();
+        Integer durThreshold = body.hasNonNull("durationThresholdSec")
+                ? clamp(body.path("durationThresholdSec").asInt(0), 10, 86400) : null;
+        Map<String, String> normalizedParams = JobParameters.normalize(body.get("parameters"));
+        String tasksJson = jobTasks(body.get("tasks"));
+        JobParameters.validateTasks(body.get("tasks"), normalizedParams);
+        String cron = jobCron(body);
+        JobAssets.Spec assetSpec = JobAssets.parse(body.get("triggerConfig"));
+        JobAssets.validateWithSchedule(assetSpec, cron);
+        String notifsJson = normalizedNotificationsJson(body.get("notifications"));
         h.createUpdate("""
-                        INSERT INTO ws_job (id, tenant, name, description, owner, schedule_cron, timezone, enabled, favorite, max_retries, timeout_sec, tags_json, tasks_json, created_at, updated_at)
-                        VALUES (:id, :t, :name, :desc, :owner, :cron, :tz, :en, :fav, :ret, :to, :tags, :tasks, :now, :now)
+                        INSERT INTO ws_job (id, tenant, name, description, owner, schedule_cron, timezone, enabled, favorite, max_retries, timeout_sec,
+                                            tags_json, tasks_json, parameters_json, notifications_json, trigger_config_json,
+                                            max_concurrent_runs, queue_enabled, duration_threshold_sec, created_at, updated_at)
+                        VALUES (:id, :t, :name, :desc, :owner, :cron, :tz, :en, :fav, :ret, :to,
+                                :tags, :tasks, :params, :notifs, :trig, :maxConc, :qEn, :durTh, :now, :now)
                         """)
                 .bind("id", id).bind("t", tenant).bind("name", name)
                 .bind("desc", body.path("description").asText("")).bind("owner", owner)
-                .bind("cron", jobCron(body))
+                .bind("cron", cron)
                 .bind("tz", nonBlank(body.path("timezone").asText(""), "Asia/Shanghai"))
                 .bind("en", body.path("enabled").asBoolean(true))
                 .bind("fav", body.path("favorite").asBoolean(false))
                 .bind("ret", clamp(body.path("maxRetries").asInt(0), 0, 5))
                 .bind("to", clamp(body.path("timeoutSec").asInt(300), 10, 3600))
                 .bind("tags", toJsonArray(body.get("tags")))
-                .bind("tasks", jobTasks(body.get("tasks")))
+                .bind("tasks", tasksJson)
+                .bind("params", WorkspaceJson.write(normalizedParams))
+                .bind("notifs", notifsJson)
+                .bind("trig", WorkspaceJson.write(assetSpec.toMap()))
+                .bind("maxConc", clamp(body.path("maxConcurrentRuns").asInt(1), 1, 20))
+                .bind("qEn", body.path("queueEnabled").asBoolean(true))
+                .bind("durTh", durThreshold)
                 .bind("now", ts(now)).execute();
         return jobRow(JobAccess.requireJob(h, user, id, Action.EDIT));
     }
@@ -277,7 +444,28 @@ public final class EngineeringStore
             if (tasks != null && body.get("tasks").equals(parseJsonOr(existing.get("tasks_json"), null))) {
                 tasks = null;
             }
+            Integer maxConc = body.has("maxConcurrentRuns") ? clamp(body.path("maxConcurrentRuns").asInt(1), 1, 20) : null;
+            Boolean queueEnabled = body.has("queueEnabled") ? body.path("queueEnabled").asBoolean(true) : null;
+            boolean hasDurThreshold = body.has("durationThresholdSec");
+            Integer durThreshold = (hasDurThreshold && !body.get("durationThresholdSec").isNull())
+                    ? clamp(body.path("durationThresholdSec").asInt(0), 10, 86400) : null;
+            Map<String, String> existingParams = JobParameters.fromMap(parseJsonOr(existing.get("parameters_json"), Map.of()));
+            Map<String, String> nextParams = body.has("parameters") ? JobParameters.normalize(body.get("parameters")) : null;
+            String paramsJson = (nextParams != null && !nextParams.equals(existingParams)) ? WorkspaceJson.write(nextParams) : null;
+            JsonNode effectiveTasks = body.has("tasks") ? body.get("tasks") : WorkspaceJson.tryParse(str(existing.get("tasks_json")));
+            JobParameters.validateTasks(effectiveTasks, nextParams != null ? nextParams : existingParams);
+            String notifsJson = body.has("notifications") ? normalizedNotificationsJson(body.get("notifications")) : null;
+            JobAssets.Spec existingAssets = JobAssets.fromObject(parseJsonOr(existing.get("trigger_config_json"), Map.of()));
+            JobAssets.Spec nextAssets = body.has("triggerConfig") ? JobAssets.parse(body.get("triggerConfig")) : null;
+            String effectiveCron = cron != null ? cron : str(existing.get("schedule_cron"));
+            JobAssets.validateWithSchedule(nextAssets != null ? nextAssets : existingAssets, effectiveCron);
+            String trigJson = (nextAssets != null && !nextAssets.toMap().equals(existingAssets.toMap()))
+                    ? WorkspaceJson.write(nextAssets.toMap()) : null;
+            int existingMaxConc = existing.get("max_concurrent_runs") instanceof Number n ? n.intValue() : 1;
             boolean invalidateApproval = !publishedGit && (tasks != null
+                    || paramsJson != null
+                    || trigJson != null
+                    || (maxConc != null && maxConc != existingMaxConc)
                     || (cron != null && !cron.equals(existing.get("schedule_cron")))
                     || (timezone != null && !timezone.equals(existing.get("timezone")))
                     || (retries != null && !retries.equals(existing.get("max_retries")))
@@ -295,6 +483,12 @@ public final class EngineeringStore
                               timeout_sec = COALESCE(:to, timeout_sec),
                               tags_json = COALESCE(:tags, tags_json),
                               tasks_json = COALESCE(:tasks, tasks_json),
+                              parameters_json = COALESCE(:params, parameters_json),
+                              notifications_json = COALESCE(:notifs, notifications_json),
+                              trigger_config_json = COALESCE(:trig, trigger_config_json),
+                              max_concurrent_runs = COALESCE(:maxConc, max_concurrent_runs),
+                              queue_enabled = COALESCE(:qEn, queue_enabled),
+                              duration_threshold_sec = CASE WHEN :hasDurTh THEN :durTh ELSE duration_threshold_sec END,
                               service_principal_id = COALESCE(:spId, service_principal_id),
                               approved_approval_id = CASE WHEN :inv THEN NULL ELSE approved_approval_id END,
                               approved_payload_sha256 = CASE WHEN :inv THEN NULL ELSE approved_payload_sha256 END,
@@ -311,6 +505,13 @@ public final class EngineeringStore
                     .bind("to", timeout)
                     .bind("tags", body.has("tags") ? toJsonArray(body.get("tags")) : null)
                     .bind("tasks", tasks)
+                    .bind("params", paramsJson)
+                    .bind("notifs", notifsJson)
+                    .bind("trig", trigJson)
+                    .bind("maxConc", maxConc)
+                    .bind("qEn", queueEnabled)
+                    .bind("hasDurTh", hasDurThreshold)
+                    .bind("durTh", durThreshold)
                     .bind("spId", principal)
                     .bind("inv", invalidateApproval)
                     .bind("id", id).bind("t", tenant).execute();
@@ -352,6 +553,12 @@ public final class EngineeringStore
     String insertJobRunStart(AuthenticatedUser user, String jobId, Map<String, Object> prepared, String triggerType,
             boolean released, String gitReleaseId, LocalDate businessDate, EtlRelease hosted)
     {
+        return insertJobRunStart(user, jobId, prepared, triggerType, released, gitReleaseId, businessDate, hosted, Map.of());
+    }
+
+    String insertJobRunStart(AuthenticatedUser user, String jobId, Map<String, Object> prepared, String triggerType,
+            boolean released, String gitReleaseId, LocalDate businessDate, EtlRelease hosted, Map<String, String> runParameters)
+    {
         String tenant = user.tenant();
         String runId = newId("run");
         jdbi.useTransaction(h -> {
@@ -362,15 +569,29 @@ public final class EngineeringStore
                     throw new WorkspaceApiException(409, "JOB_CHANGED", "作业或授权已变化，请刷新后重新运行");
                 }
             }
+            int maxConcurrent = current.get("maxConcurrentRuns") instanceof Number n ? clamp(n.intValue(), 1, 20) : 1;
+            boolean queueAllowed = !Boolean.FALSE.equals(current.get("queueEnabled"));
+            if (!queueAllowed) {
+                long activeRuns = h.createQuery("""
+                                SELECT COUNT(*) FROM ws_job_run
+                                WHERE tenant = :t AND job_id = :job AND status IN ('QUEUED', 'RUNNING')
+                                """).bind("t", tenant).bind("job", jobId).mapTo(Long.class).one();
+                if (activeRuns >= maxConcurrent) {
+                    throw new WorkspaceApiException(409, "JOB_CONCURRENCY_LIMIT",
+                            "当前活跃运行数（" + activeRuns + "）已达最大并发上限（" + maxConcurrent + "），且未开启并发排队");
+                }
+            }
             String initial = "[]";
             if (businessDate != null || gitReleaseId != null) {
                 RepairStore.requireAvailable(h, tenant, jobId, businessDate == null ? "" : businessDate.toString(), false);
             }
-            if (businessDate != null || hosted != null) {
+            boolean hasParams = runParameters != null && !runParameters.isEmpty();
+            if (businessDate != null || hosted != null || hasParams) {
                 Map<String, Object> task = new LinkedHashMap<>();
                 task.put("taskName", current.get("name"));
                 task.put("status", "RUNNING");
                 if (businessDate != null) task.put("businessDate", businessDate.toString());
+                if (hasParams) task.put("parameters", runParameters);
                 if (hosted != null) {
                     // Persist the identity before POST so a process restart can only reconcile, never re-submit.
                     HostedLogBinding.bindManual(task, runId, hosted);
@@ -416,22 +637,87 @@ public final class EngineeringStore
 
     public void finishGitJobRun(String tenant, String jobId, String runId, String releaseId, String airflowState)
     {
+        finishGitJobRunWithStats(tenant, jobId, runId, releaseId, airflowState);
+    }
+
+    public record FinishedRunStats(String status, long durationMs, String triggerType) {}
+
+    public FinishedRunStats finishGitJobRunWithStats(String tenant, String jobId, String runId, String releaseId, String airflowState)
+    {
         String status = switch (airflowState) {
             case "success" -> "SUCCEEDED";
             case "failed", "release_changed", "dispatch_rejected" -> "FAILED";
             default -> throw new IllegalArgumentException("Expected a terminal Airflow state");
         };
-        updateActiveRun(tenant, jobId, runId, h -> h.createUpdate("""
-                        UPDATE ws_job_run SET status=:status, finished_at=clock_timestamp(),
-                            duration_ms=GREATEST(duration_ms,CAST(EXTRACT(EPOCH FROM (clock_timestamp()-started_at))*1000 AS BIGINT)),
-                            task_results_json=COALESCE((
-                                SELECT CAST(jsonb_agg((task - 'error') || jsonb_build_object(
-                                    'status',CAST(:status AS TEXT),'airflowState',CAST(:state AS TEXT)) ORDER BY ord) AS TEXT)
-                                FROM jsonb_array_elements(CAST(task_results_json AS jsonb)) WITH ORDINALITY AS tasks(task,ord)
-                            ),'[]')
-                        WHERE tenant=:t AND job_id=:job AND id=:id AND git_release_id=:release AND status='RUNNING'
-                        """).bind("t", tenant).bind("job", jobId).bind("id", runId)
-                .bind("release", releaseId).bind("state", airflowState).bind("status", status).execute());
+        return jdbi.inTransaction(h -> {
+            if (h.createQuery("SELECT id FROM ws_job WHERE tenant=:t AND id=:job FOR UPDATE")
+                    .bind("t", tenant).bind("job", jobId).mapTo(String.class).findOne().isEmpty()) {
+                return null;
+            }
+            int updated = h.createUpdate("""
+                            UPDATE ws_job_run SET status=:status, finished_at=clock_timestamp(),
+                                duration_ms=GREATEST(duration_ms,CAST(EXTRACT(EPOCH FROM (clock_timestamp()-started_at))*1000 AS BIGINT)),
+                                task_results_json=COALESCE((
+                                    SELECT CAST(jsonb_agg((task - 'error') || jsonb_build_object(
+                                        'status',CAST(:status AS TEXT),'airflowState',CAST(:state AS TEXT)) ORDER BY ord) AS TEXT)
+                                    FROM jsonb_array_elements(CAST(task_results_json AS jsonb)) WITH ORDINALITY AS tasks(task,ord)
+                                ),'[]')
+                            WHERE tenant=:t AND job_id=:job AND id=:id AND git_release_id=:release AND status='RUNNING'
+                            """).bind("t", tenant).bind("job", jobId).bind("id", runId)
+                    .bind("release", releaseId).bind("state", airflowState).bind("status", status).execute();
+            if (updated != 1) {
+                return null;
+            }
+            refreshSummary(h, tenant, jobId, runId);
+            return h.createQuery("SELECT duration_ms, trigger_type FROM ws_job_run WHERE tenant=:t AND job_id=:job AND id=:id")
+                    .bind("t", tenant).bind("job", jobId).bind("id", runId)
+                    .map((rs, ctx) -> new FinishedRunStats(status, rs.getLong(1), rs.getString(2)))
+                    .findOne().orElse(new FinishedRunStats(status, 0L, "MANUAL"));
+        });
+    }
+
+    public record JobAlertTarget(String jobName, JsonNode notifications, Integer durationThresholdSec) {}
+
+    public JobAlertTarget loadAlertTarget(String tenant, String jobId)
+    {
+        return jdbi.withHandle(h -> h.createQuery("""
+                        SELECT name, notifications_json, duration_threshold_sec FROM ws_job
+                        WHERE tenant = :t AND id = :job
+                        """).bind("t", tenant).bind("job", jobId)
+                .map((rs, ctx) -> new JobAlertTarget(
+                        rs.getString(1),
+                        WorkspaceJson.tryParse(rs.getString(2)),
+                        rs.getObject(3) == null ? null : rs.getInt(3)))
+                .findOne().orElse(null));
+    }
+
+    public boolean claimDurationWarning(String tenant, String jobId, String runId)
+    {
+        return jdbi.withHandle(h -> h.createUpdate("""
+                        UPDATE ws_job_run SET duration_warning_sent = TRUE
+                        WHERE tenant = :t AND job_id = :job AND id = :id AND duration_warning_sent = FALSE
+                        """).bind("t", tenant).bind("job", jobId).bind("id", runId).execute() == 1);
+    }
+
+    public Map<String, Object> recordIngestionAirflowRun(AuthenticatedUser user, String id, String dagId, String runId, String status, String message)
+    {
+        Map<String, Object> response = requirePipeline(user, id, "VIEWER");
+        Instant now = Instant.now();
+        jdbi.useHandle(h -> h.createUpdate("""
+                        UPDATE ws_ingestion_pipeline
+                        SET status = :st, last_airflow_dag_id = :dag, last_airflow_run_id = :run, last_run_at = :now, updated_at = :now
+                        WHERE id = :id AND tenant = :t
+                        """)
+                .bind("st", status).bind("dag", nonBlank(dagId, "")).bind("run", nonBlank(runId, ""))
+                .bind("now", ts(now)).bind("id", id).bind("t", user.tenant()).execute());
+        response.put("status", status);
+        response.put("lastAirflowDagId", nonBlank(dagId, ""));
+        response.put("lastAirflowRunId", nonBlank(runId, ""));
+        response.put("lastRunAt", now);
+        response.put("updatedAt", now);
+        response.put("lastRows", 0L);
+        response.put("lastMessage", message);
+        return response;
     }
 
     private void updateActiveRun(String tenant, String jobId, String runId, ToIntFunction<Handle> update)
@@ -530,7 +816,8 @@ public final class EngineeringStore
         if (!"AIRFLOW3".equals(task.path("scheduler").textValue())
                 || !approval.equals(task.path("approvalId").textValue())
                 || !str(run.get("id")).matches("[a-zA-Z0-9_-]{1,40}")
-                || (!("uqp_" + run.get("id")).equals(dagRun) && !("SCHEDULED".equals(run.get("trigger_type"))
+                || (!("uqp_" + run.get("id")).equals(dagRun)
+                    && !(("SCHEDULED".equals(run.get("trigger_type")) || "ASSET".equals(run.get("trigger_type")))
                     && ScheduledRunRegistry.matches(user.tenant(), job, str(run.get("id")), dagRun)))
                 || !Set.of("queued", "running", "success", "failed").contains(state)
                 // Legacy pre-submission failures used "failed" without recording a scheduler receipt.
@@ -942,7 +1229,15 @@ public final class EngineeringStore
         m.put("favorite", Boolean.TRUE.equals(r.get("favorite")));
         m.put("maxRetries", r.get("max_retries"));
         m.put("timeoutSec", r.get("timeout_sec"));
+        m.put("maxConcurrentRuns", r.get("max_concurrent_runs") instanceof Number n ? n.intValue() : 1);
+        m.put("queueEnabled", !Boolean.FALSE.equals(r.get("queue_enabled")));
+        if (r.get("duration_threshold_sec") instanceof Number n) {
+            m.put("durationThresholdSec", n.intValue());
+        }
         m.put("tags", parseJsonOr(r.get("tags_json"), List.of()));
+        m.put("parameters", parseJsonOr(r.get("parameters_json"), Map.of()));
+        m.put("notifications", parseJsonOr(r.get("notifications_json"), Map.of()));
+        m.put("triggerConfig", parseJsonOr(r.get("trigger_config_json"), Map.of()));
         m.put("projectId", r.get("project_id"));
         m.put("canEdit", r.get("edit_allowed"));
         m.put("canRun", canDispatch(r));
@@ -1069,6 +1364,8 @@ public final class EngineeringStore
         m.put("approvedApprovalId", r.get("approved_approval_id"));
         m.put("approvedPayloadSha256", r.get("approved_payload_sha256"));
         m.put("status", r.get("status"));
+        m.put("lastAirflowDagId", str(r.get("last_airflow_dag_id")));
+        m.put("lastAirflowRunId", str(r.get("last_airflow_run_id")));
         m.put("lastRunAt", toInstant(r.get("last_run_at")));
         m.put("lastRows", null);
         m.put("lastMessage", null);

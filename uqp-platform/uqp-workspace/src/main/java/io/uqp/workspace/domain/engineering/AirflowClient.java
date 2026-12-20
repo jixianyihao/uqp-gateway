@@ -253,7 +253,7 @@ public final class AirflowClient
     private static String hostedPath(String dagId, String scheduledRunId, int offset)
     {
         if (!dagId.matches("uqp_[0-9a-f]{32}") || offset < 0 ||
-                (scheduledRunId != null && !scheduledRunId.matches("scheduled__[A-Za-z0-9_.~:+-]{1,239}"))) {
+                (scheduledRunId != null && !scheduledRunId.matches("(?:scheduled|asset_triggered)__[A-Za-z0-9_.~:+-]{1,239}"))) {
             throw WorkspaceApiException.badRequest("INVALID_SCHEDULED_RUN", "无效的托管调度标识");
         }
         return "/api/v2/dags/" + dagId + "/dagRuns" + (scheduledRunId == null

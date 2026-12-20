@@ -6,16 +6,21 @@ import io.uqp.workspace.WorkspaceJson;
 import io.uqp.workspace.auth.WorkspaceAuth.AuthenticatedUser;
 import io.uqp.workspace.domain.engineering.Airflow3Client;
 import io.uqp.workspace.domain.engineering.EngineeringStore;
+import io.uqp.workspace.domain.engineering.JobAssets;
+import io.uqp.workspace.domain.engineering.JobNotificationDispatcher;
 import org.jdbi.v3.core.Jdbi;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.time.Duration;
+import java.time.Instant;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 
 import static io.uqp.workspace.support.StoreSupport.newId;
 import static io.uqp.workspace.support.StoreSupport.str;
+import static io.uqp.workspace.support.StoreSupport.toInstant;
 
 /** One open request per job. Leases cover remote calls without holding a JDBC connection. */
 final class GitReleaseLedger
@@ -55,9 +60,11 @@ final class GitReleaseLedger
                 throw WorkspaceApiException.forbidden("JOB_FORBIDDEN", "发布作业需要编辑及运行权限");
             }
             String cron = str(payload.get("scheduleCron"));
-            GitReleaseService.requireEnabledSchedule(cron, Boolean.TRUE.equals(row.get("enabled")));
-            if (!cron.equals(str(row.get("schedule_cron"))) || !str(payload.get("timezone")).equals(str(row.get("timezone")))) {
-                throw new WorkspaceApiException(409, "JOB_CHANGED", "作业调度已变化，请刷新后重新提交");
+            JobAssets.Spec payloadAssets = JobAssets.fromObject(payload.get("triggerConfig"));
+            GitReleaseService.requireEnabledSchedule(cron, Boolean.TRUE.equals(row.get("enabled")), payloadAssets.hasAssetTrigger());
+            if (!cron.equals(str(row.get("schedule_cron"))) || !str(payload.get("timezone")).equals(str(row.get("timezone")))
+                    || !payloadAssets.toMap().equals(JobAssets.parse(WorkspaceJson.tryParse(str(row.get("trigger_config_json")))).toMap())) {
+                throw new WorkspaceApiException(409, "JOB_CHANGED", "作业调度或表资产触发已变化，请刷新后重新提交");
             }
             if (!str(row.get("project_id")).equals(str(payload.get("projectId")))) {
                 throw new WorkspaceApiException(409, "JOB_CHANGED", "作业归属已变化，请刷新后重新提交");
@@ -129,13 +136,19 @@ final class GitReleaseLedger
 
     void refreshRuns(Airflow3Client airflow, EngineeringStore jobs)
     {
-        record ActiveRun(String tenant, String job, String id, String release, String payload, String sha, String tasks, boolean scheduled) {}
+        refreshRuns(airflow, jobs, null);
+    }
+
+    void refreshRuns(Airflow3Client airflow, EngineeringStore jobs, JobNotificationDispatcher notifier)
+    {
+        record ActiveRun(String tenant, String job, String id, String release, String payload, String sha,
+                String tasks, boolean scheduled, String triggerType, Instant startedAt) {}
 
         // The single refresh worker advances past slow or unreachable runs, then wraps at the end.
         int batchSize = 40;
         List<ActiveRun> runs = db.withHandle(h -> h.createQuery("""
                         SELECT r.tenant,r.job_id,r.id,r.git_release_id,a.payload_json,a.payload_sha256,
-                               r.task_results_json, r.trigger_type='SCHEDULED'
+                               r.task_results_json, r.trigger_type IN ('SCHEDULED','ASSET'), r.trigger_type, r.started_at
                         FROM ws_job_run r
                         JOIN ws_job j ON j.tenant=r.tenant AND j.id=r.job_id
                         JOIN ws_approval a ON a.tenant=r.tenant AND a.id=r.git_release_id AND a.git_job_id=r.job_id
@@ -146,7 +159,8 @@ final class GitReleaseLedger
                         ORDER BY r.id LIMIT :limit
                         """).bind("after", afterRunId).bind("limit", batchSize)
                 .map((rs, ctx) -> new ActiveRun(rs.getString(1), rs.getString(2), rs.getString(3),
-                        rs.getString(4), rs.getString(5), rs.getString(6), rs.getString(7), rs.getBoolean(8))).list());
+                        rs.getString(4), rs.getString(5), rs.getString(6), rs.getString(7), rs.getBoolean(8),
+                        rs.getString(9), toInstant(rs.getObject(10)))).list());
         afterRunId = runs.size() == batchSize ? runs.getLast().id() : "";
         for (ActiveRun run : runs) {
             if (Thread.currentThread().isInterrupted()) return;
@@ -182,8 +196,18 @@ final class GitReleaseLedger
                     if (!("uqp_" + run.id()).equals(source)) continue;
                     state = airflow.getDagRun(dagId, source, bundle, version).state();
                 }
-                if (!state.equals("success") && !state.equals("failed")) continue;
-                jobs.finishGitJobRun(run.tenant(), run.job(), run.id(), run.release(), state);
+                if (!state.equals("success") && !state.equals("failed")) {
+                    if (notifier != null && run.startedAt() != null) {
+                        long elapsed = Math.max(0L, Duration.between(run.startedAt(), Instant.now()).toMillis());
+                        notifier.checkRunningDurationWarning(run.tenant(), run.job(), run.id(), run.triggerType(), "AIRFLOW3", elapsed);
+                    }
+                    continue;
+                }
+                var finished = jobs.finishGitJobRunWithStats(run.tenant(), run.job(), run.id(), run.release(), state);
+                if (finished != null && notifier != null) {
+                    notifier.onRunTerminal(run.tenant(), run.job(), run.id(), finished.status(),
+                            finished.triggerType(), "AIRFLOW3", finished.durationMs());
+                }
             }
             catch (RuntimeException error) {
                 log.warn("Airflow run refresh failed for {} ({})", run.id(), error.getClass().getSimpleName());

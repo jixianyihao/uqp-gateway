@@ -190,12 +190,14 @@ public final class Airflow3Client
         return parseRun(send(dagId + "/dagRuns/" + dagRunId, null), dagId, dagRunId, new Dag(dagId, bundleName, version, false));
     }
 
-    /** Airflow, not a caller-supplied run ID prefix, must attest the timetable and the deployed bundle. */
+    /** Airflow, not a caller-supplied run ID prefix, must attest the timetable/asset trigger and the deployed bundle. */
     public ScheduledRun getScheduledRun(String dagId, String bundle, String version, String sourceRunId)
     {
         validateDagId(dagId);
         validateRunId(sourceRunId);
-        if (!sourceRunId.startsWith("scheduled__") || bundle == null || bundle.isBlank()
+        boolean scheduledPrefix = sourceRunId.startsWith("scheduled__");
+        boolean assetPrefix = sourceRunId.startsWith("asset_triggered__");
+        if ((!scheduledPrefix && !assetPrefix) || bundle == null || bundle.isBlank()
                 || version == null || version.isBlank()) throw scheduledUnverified();
 
         var response = send(dagId + "/dagRuns/" + sourceRunId, null);
@@ -205,10 +207,23 @@ public final class Airflow3Client
         JsonNode versions = body.path("dag_versions");
         Instant started = timestamp(body.path("start_date"));
         Instant intervalEnd = timestamp(body.path("data_interval_end"));
-        if (!"scheduled".equals(body.path("run_type").textValue())
-                || !"timetable".equals(body.path("triggered_by").textValue())
-                || !(conf.isNull() || (conf.isObject() && conf.isEmpty()))
-                || !versions.isArray() || versions.isEmpty() || started == null || intervalEnd == null) {
+        boolean validKind;
+        if (scheduledPrefix) {
+            validKind = "scheduled".equals(body.path("run_type").textValue())
+                    && "timetable".equals(body.path("triggered_by").textValue())
+                    && intervalEnd != null;
+        }
+        else {
+            if (intervalEnd == null) {
+                Instant logical = timestamp(body.path("logical_date"));
+                intervalEnd = logical != null ? logical : started;
+            }
+            validKind = "asset_triggered".equals(body.path("run_type").textValue())
+                    && "asset".equals(body.path("triggered_by").textValue())
+                    && intervalEnd != null;
+        }
+        if (!validKind || !(conf.isNull() || (conf.isObject() && conf.isEmpty()))
+                || !versions.isArray() || versions.isEmpty() || started == null) {
             throw scheduledUnverified();
         }
         return new ScheduledRun(run.state(), started, intervalEnd, timestamp(body.path("end_date")));

@@ -88,11 +88,27 @@ describe('手动作业业务日期', () => {
   });
 
   it('仅提交触发模式和选定日期，默认运行不传空参数', async () => {
-    const fetch = vi.fn().mockResolvedValueOnce(Response.json(run)).mockResolvedValueOnce(Response.json(run));
+    const fetch = vi.fn()
+      .mockResolvedValueOnce(Response.json(run))
+      .mockResolvedValueOnce(Response.json(run))
+      .mockResolvedValueOnce(Response.json(run));
     vi.stubGlobal('fetch', fetch);
     await engineeringApi.runJob(job.id, 'MANUAL');
     await engineeringApi.runJob(job.id, 'RERUN', recordedBusinessDate(run.taskResults) ?? undefined);
+    await engineeringApi.runJob(job.id, 'MANUAL', undefined, { region: 'cn-east' });
     expect(JSON.parse(fetch.mock.calls[0][1].body)).toEqual({ triggerType: 'MANUAL' });
     expect(JSON.parse(fetch.mock.calls[1][1].body)).toEqual({ triggerType: 'RERUN', businessDate: '2024-02-29' });
+    expect(JSON.parse(fetch.mock.calls[2][1].body)).toEqual({ triggerType: 'MANUAL', parameters: { region: 'cn-east' } });
+  });
+
+  it('作业声明默认参数时显示带参运行入口与参数覆盖输入框', () => {
+    const paramJob: RunnableJob = { ...job, businessDateOffsetDays: undefined, parameters: { region: 'cn-east' } };
+    expect(renderToStaticMarkup(<ManualJobRun job={paramJob} onRun={vi.fn()} />)).toContain('带参运行');
+    const dialog = renderToStaticMarkup(
+      <RunDateDialog name={paramJob.name} timezone={paramJob.timezone} declaredParams={paramJob.parameters}
+        rerun={false} onClose={vi.fn()} onRun={vi.fn()} />,
+    );
+    expect(dialog).toContain('运行时作业参数覆盖');
+    expect(dialog).toContain('region');
   });
 });

@@ -20,7 +20,7 @@ const WORKSPACE_ROOT_GROUP: NavGroup = {
     { id: 'recents', label: '最近访问', icon: 'nav-recents' },
     { id: 'catalog', label: '数据目录', icon: 'nav-catalog' },
     { id: 'notebooks', label: '交互式笔记本', icon: 'notebook' },
-    { id: 'jobs', label: '作业调度', icon: 'nav-jobs' },
+    { id: 'jobs', label: '作业与流水线', icon: 'nav-jobs' },
     { id: 'compute', label: '计算资源', icon: 'nav-compute' },
     { id: 'discover', label: '资产发现', icon: 'nav-discover' },
     { id: 'marketplace', label: '数据与模板集市', icon: 'nav-marketplace' },

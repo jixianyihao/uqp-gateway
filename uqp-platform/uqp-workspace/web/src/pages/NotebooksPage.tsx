@@ -17,6 +17,7 @@ import {
   Tag,
   Textarea,
   toast,
+  type TagTone,
 } from '../components';
 import { formatDateTime } from '../lib/format';
 import { useAppStore } from '../store/appStore';
@@ -43,6 +44,51 @@ print("Python 版本:", sys.version.split()[0])
 print("运行容器:", platform.node())
 print("当前 UTC 时间:", datetime.datetime.now(datetime.timezone.utc).isoformat())
 `;
+
+function describeJupyterState(status: JupyterStatus | null): {
+  label: string;
+  kpiValue: string;
+  tone: TagTone;
+  running: boolean;
+  transitioning: boolean;
+} {
+  if (!status?.enabled) {
+    return { label: '未配置', kpiValue: '未配置', tone: 'neutral', running: false, transitioning: false };
+  }
+  if (!status.healthy || status.state === 'ERROR' || status.state === 'UNAVAILABLE') {
+    return {
+      label: status.state === 'UNAVAILABLE' ? '不可用' : '连接异常',
+      kpiValue: '异常',
+      tone: 'danger',
+      running: false,
+      transitioning: false,
+    };
+  }
+  switch (status.state) {
+    case 'RUNNING':
+      return { label: '运行中', kpiValue: '运行中', tone: 'success', running: true, transitioning: false };
+    case 'STARTING':
+      return { label: '容器启动中…', kpiValue: '启动中', tone: 'warning', running: false, transitioning: true };
+    case 'STOPPING':
+      return { label: '容器停止中…', kpiValue: '停止中', tone: 'warning', running: false, transitioning: true };
+    case 'STOPPED':
+      return {
+        label: status.userProvisioned === false ? '未开通（首次启动自动建号）' : '未启动',
+        kpiValue: '未启动',
+        tone: 'neutral',
+        running: false,
+        transitioning: false,
+      };
+    default:
+      return {
+        label: status.state || '未知',
+        kpiValue: status.state || '未知',
+        tone: 'neutral',
+        running: false,
+        transitioning: false,
+      };
+  }
+}
 
 export const NotebooksPage: React.FC = () => {
   const navParams = useAppStore((s) => s.navParams);
@@ -114,6 +160,19 @@ export const NotebooksPage: React.FC = () => {
     }
   }, [navParams.filter, navParams.tab, defaultDs, setNavParam]);
 
+  useEffect(() => {
+    if (modeTab !== 'jupyter') return;
+    if (jpStatus?.state !== 'STARTING' && jpStatus?.state !== 'STOPPING') return;
+    const timer = window.setInterval(() => {
+      void loadJupyter();
+    }, 4000);
+    return () => window.clearInterval(timer);
+  }, [modeTab, jpStatus?.state, loadJupyter]);
+
+  const isHubMode = jpStatus?.mode === 'hub';
+  const jpMeta = useMemo(() => describeJupyterState(jpStatus), [jpStatus]);
+  const canExecuteJupyter = Boolean(jpStatus?.enabled && jpStatus.healthy && jpStatus.state === 'RUNNING');
+
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase();
     if (!q) return notebooks;
@@ -181,7 +240,7 @@ export const NotebooksPage: React.FC = () => {
         <div className="db-page__title-group">
           <h1 className="db-page__title">交互式笔记本与 Jupyter 实例</h1>
           <p className="db-page__subtitle">
-            支持轻量 Trino SQL + Markdown 协同笔记本，以及真实容器化 JupyterLab 4（内置 PySpark 4.0.5 与 Trino 客户端）交互开发。
+            支持轻量 Trino SQL + Markdown 协同笔记本，以及对接企业 JupyterHub（同源 OAuth2/OIDC 多账号隔离）或容器化 JupyterLab 4 的 Python / PySpark 交互开发。
           </p>
         </div>
         <div className="db-page__actions">
@@ -211,7 +270,7 @@ export const NotebooksPage: React.FC = () => {
               icon="arrow-up-right"
               onClick={() => window.open(jpStatus.publicUrl, '_blank', 'noopener,noreferrer')}
             >
-              新窗口打开完整 JupyterLab
+              {isHubMode ? '新窗口打开我的 JupyterLab' : '新窗口打开完整 JupyterLab'}
             </Button>
           ) : null}
         </div>
@@ -223,11 +282,13 @@ export const NotebooksPage: React.FC = () => {
             { label: '轻量 SQL 笔记本', value: notebooks.length, sub: 'Trino 联邦分析 · 租户隔离' },
             { label: '累计 SQL 单元', value: notebooks.reduce((s, n) => s + (n.cellCount ?? 0), 0), sub: 'SQL / Markdown 混合单元' },
             {
-              label: '真实 Jupyter 实例',
-              value: jpStatus?.healthy ? '运行中' : jpStatus?.enabled ? jpStatus.state : '未配置',
-              sub: jpStatus?.healthy
-                ? `活跃内核 ${jpStatus.kernels?.length ?? 0} 个 · 工作文件 ${jpStatus.files?.length ?? 0} 个`
-                : 'JupyterLab 4 + PySpark 4.0.5',
+              label: isHubMode ? '企业 JupyterHub 个人实例' : '真实 Jupyter 实例',
+              value: jpMeta.kpiValue,
+              sub: jpMeta.running
+                ? `活跃内核 ${jpStatus?.kernels?.length ?? 0} 个 · 工作文件 ${jpStatus?.files?.length ?? 0} 个`
+                : isHubMode && jpStatus?.enabled
+                  ? `账号 ${jpStatus.account || '当前用户'} · 企业同源 OAuth2 隔离`
+                  : 'JupyterHub 多用户 / JupyterLab 4 + PySpark',
             },
           ]}
         />
@@ -239,7 +300,7 @@ export const NotebooksPage: React.FC = () => {
             </FilterChip>
             <FilterChip active={modeTab === 'jupyter'} onClick={() => setModeTab('jupyter')}>
               我的 Jupyter 实例（Python / PySpark）
-              {jpStatus?.healthy ? ' · 在线' : ''}
+              {jpMeta.running ? ' · 运行中' : jpMeta.transitioning ? ` · ${jpMeta.kpiValue}` : ''}
             </FilterChip>
           </div>
           {modeTab === 'sql' ? (
@@ -259,17 +320,16 @@ export const NotebooksPage: React.FC = () => {
               <EmptyState
                 icon="notebook"
                 title="尚未配置真实 Jupyter 服务"
-                description="请平台管理员在工作台部署参数中配置 UQP_JUPYTER_URL 与 UQP_JUPYTER_TOKEN。"
+                description="请平台管理员在工作台 Chart #2 部署参数中配置 jupyter.mode=hub（推荐对接企业多用户 JupyterHub）、jupyter.url、jupyter.publicUrl 与 jupyter.tokenSecretName（对应环境变量 UQP_JUPYTER_MODE / UQP_JUPYTER_URL / UQP_JUPYTER_PUBLIC_URL / UQP_JUPYTER_TOKEN）。"
               />
             ) : (
               <>
                 <div className="lh-card" style={{ padding: 16 }}>
                   <div className="row" style={{ justifyContent: 'space-between', flexWrap: 'wrap', gap: 10 }}>
                     <div className="row gap-2">
-                      <strong>真实容器化 JupyterLab 4 实例</strong>
-                      <Tag tone={jpStatus.healthy ? 'success' : 'danger'}>
-                        {jpStatus.healthy ? '运行中（健康）' : jpStatus.state}
-                      </Tag>
+                      <strong>{isHubMode ? '企业 JupyterHub 个人实例' : '真实容器化 JupyterLab 4 实例'}</strong>
+                      <Tag tone={jpMeta.tone}>{jpMeta.label}</Tag>
+                      {isHubMode && jpStatus.account ? <Tag tone="accent">账号：{jpStatus.account}</Tag> : null}
                       <Tag>PySpark 4.0.5 (Spark Connect)</Tag>
                       <Tag>Trino Python Client</Tag>
                     </div>
@@ -278,36 +338,56 @@ export const NotebooksPage: React.FC = () => {
                         size="small"
                         loading={jpBusy}
                         onClick={async () => {
+                          if (isHubMode && jpStatus.state === 'STARTING') {
+                            await loadJupyter();
+                            return;
+                          }
                           setJpBusy(true);
                           try {
-                            setJpStatus(await analyticsApi.jupyterStart());
-                            toast.success('已就绪 Python 3 / PySpark 内核');
+                            const next = await analyticsApi.jupyterStart();
+                            setJpStatus(next);
+                            if (isHubMode) {
+                              if (next.state === 'RUNNING') {
+                                toast.success('个人 JupyterHub 实例已就绪', next.account ? `账号：${next.account}` : undefined);
+                              } else {
+                                toast.success('已向 JupyterHub 提交启动请求', 'KubeSpawner 正在拉起个人容器，页面将自动刷新状态');
+                              }
+                            } else {
+                              toast.success('已就绪 Python 3 / PySpark 内核');
+                            }
                           } catch (err) {
-                            toast.error('启动 Jupyter 内核失败', safeErrMsg(err));
+                            toast.error(isHubMode ? '启动个人 JupyterHub 实例失败' : '启动 Jupyter 内核失败', safeErrMsg(err));
                           } finally {
                             setJpBusy(false);
                           }
                         }}
                       >
-                        启动/唤醒内核
+                        {isHubMode ? (jpStatus.state === 'STARTING' ? '刷新启动状态' : '启动我的实例') : '启动/唤醒内核'}
                       </Button>
                       <Button
                         size="small"
                         variant="ghost"
                         loading={jpBusy}
+                        disabled={
+                          isHubMode
+                            ? jpStatus.state === 'STOPPED' || jpStatus.state === 'STOPPING'
+                            : (jpStatus.kernels?.length ?? 0) === 0
+                        }
                         onClick={async () => {
                           setJpBusy(true);
                           try {
-                            setJpStatus(await analyticsApi.jupyterStop());
-                            toast.success('已释放空闲内核进程');
+                            const targetKernelId = isHubMode ? undefined : jpStatus.kernels?.[0]?.id;
+                            const next = await analyticsApi.jupyterStop(targetKernelId);
+                            setJpStatus(next);
+                            toast.success(isHubMode ? '已停止个人 JupyterHub 实例' : '已释放活跃内核进程');
                           } catch (err) {
-                            toast.error('停止内核失败', safeErrMsg(err));
+                            toast.error(isHubMode ? '停止个人实例失败' : '停止内核失败', safeErrMsg(err));
                           } finally {
                             setJpBusy(false);
                           }
                         }}
                       >
-                        释放内核
+                        {isHubMode ? '停止我的实例' : '释放内核'}
                       </Button>
                       {jpStatus.publicUrl ? (
                         <Button
@@ -316,7 +396,7 @@ export const NotebooksPage: React.FC = () => {
                           icon="arrow-up-right"
                           onClick={() => window.open(jpStatus.publicUrl, '_blank', 'noopener,noreferrer')}
                         >
-                          打开完整 JupyterLab
+                          {isHubMode ? '打开我的 JupyterLab' : '打开完整 JupyterLab'}
                         </Button>
                       ) : null}
                     </div>
@@ -327,19 +407,37 @@ export const NotebooksPage: React.FC = () => {
                         {jpStatus.error}
                       </Alert>
                     </div>
+                  ) : isHubMode && jpStatus.healthy && jpStatus.state === 'STARTING' ? (
+                    <div style={{ marginTop: 10 }}>
+                      <Alert tone="warning" title="个人容器启动中">
+                        JupyterHub 正在为账号 {jpStatus.account || '当前用户'} 调度个人容器（KubeSpawner），就绪后将自动切换为运行中。
+                      </Alert>
+                    </div>
+                  ) : isHubMode && jpStatus.healthy && jpStatus.state === 'STOPPED' ? (
+                    <div style={{ marginTop: 10 }}>
+                      <Alert tone="info" title={jpStatus.userProvisioned === false ? '首次使用自动开通个人空间' : '个人实例当前未启动'}>
+                        {jpStatus.userProvisioned === false
+                          ? `点击「启动我的实例」后，工作台将以当前企业账号（${jpStatus.account || '当前用户'}）在 JupyterHub 自动登记并拉起独立容器。`
+                          : '点击右上角「启动我的实例」拉起专属容器后，即可在此在线执行代码或新窗口打开完整 JupyterLab。'}
+                      </Alert>
+                    </div>
                   ) : null}
                   <div className="row gap-3" style={{ marginTop: 12, fontSize: 12.5, flexWrap: 'wrap' }}>
                     <span className="muted">
                       活跃内核：
                       {(jpStatus.kernels ?? []).length > 0
                         ? (jpStatus.kernels ?? []).map((k) => `${k.name}(${k.executionState})`).join('、')
-                        : '暂无活跃内核（点击执行或启动将自动拉起）'}
+                        : canExecuteJupyter
+                          ? '暂无活跃内核（点击运行将自动拉起）'
+                          : '实例未就绪'}
                     </span>
                     <span className="muted">
                       工作区文件：
                       {(jpStatus.files ?? []).length > 0
                         ? (jpStatus.files ?? []).map((f) => f.name).join('、')
-                        : '默认空目录'}
+                        : canExecuteJupyter
+                          ? '默认空目录'
+                          : '启动个人实例后加载'}
                     </span>
                   </div>
                 </div>
@@ -348,13 +446,25 @@ export const NotebooksPage: React.FC = () => {
                   <div className="row" style={{ justifyContent: 'space-between', marginBottom: 10, flexWrap: 'wrap', gap: 8 }}>
                     <strong>Python / PySpark 实时内核演练（直连真实 Jupyter Kernel WebSocket）</strong>
                     <div className="row gap-2">
+                      {isHubMode && !canExecuteJupyter ? (
+                        <span className="muted" style={{ fontSize: 12 }}>
+                          请先启动个人实例
+                        </span>
+                      ) : null}
                       <Button size="small" variant="ghost" onClick={() => setJpCode(PYSPARK_SAMPLE)}>
                         加载 PySpark ETL 示例
                       </Button>
                       <Button size="small" variant="ghost" onClick={() => setJpCode(PYTHON_SAMPLE)}>
                         加载 Python 环境探针
                       </Button>
-                      <Button size="small" variant="primary" icon="play" loading={jpBusy} onClick={() => void runJupyterCode()}>
+                      <Button
+                        size="small"
+                        variant="primary"
+                        icon="play"
+                        loading={jpBusy}
+                        disabled={!canExecuteJupyter}
+                        onClick={() => void runJupyterCode()}
+                      >
                         在真实内核中运行
                       </Button>
                     </div>

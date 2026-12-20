@@ -7,6 +7,7 @@ import io.uqp.workspace.WorkspaceJson;
 import io.uqp.workspace.auth.WorkspaceAuth;
 import io.uqp.workspace.auth.WorkspaceAuth.AuthenticatedUser;
 import io.uqp.workspace.domain.engineering.EngineeringStore;
+import io.uqp.workspace.domain.engineering.JobAssets;
 import io.uqp.workspace.domain.engineering.JobTaskPreflight;
 import io.uqp.workspace.domain.engineering.SparkEtlClient;
 import io.uqp.workspace.gateway.TrinoStatementBridge;
@@ -504,7 +505,8 @@ public final class ApprovalService
                     throw new WorkspaceApiException(503, "GIT_REVIEW_NOT_CONFIGURED", "尚未启用 Git 发布");
                 }
                 if (gitReleases != null) {
-                    GitReleaseService.requireEnabledSchedule(str(job.get("scheduleCron")), Boolean.TRUE.equals(job.get("enabled")));
+                    GitReleaseService.requireEnabledSchedule(str(job.get("scheduleCron")), Boolean.TRUE.equals(job.get("enabled")),
+                            JobAssets.fromObject(job.get("triggerConfig")).hasAssetTrigger());
                     gitReleases.requireAdapter();
                 }
                 List<Map<String, Object>> checked = preflight.check(user, clientIp, job, gitReleases != null).tasks();

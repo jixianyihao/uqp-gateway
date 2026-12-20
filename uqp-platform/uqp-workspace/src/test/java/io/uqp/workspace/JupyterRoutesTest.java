@@ -32,7 +32,9 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 class JupyterRoutesTest
 {
     private final HttpClient http = HttpClient.newHttpClient();
+    private final AtomicBoolean provisioned = new AtomicBoolean();
     private final AtomicBoolean running = new AtomicBoolean();
+    private final AtomicReference<String> pendingState = new AtomicReference<>("");
     private final AtomicReference<JsonNode> execution = new AtomicReference<>();
     private Javalin upstream;
     private Javalin app;
@@ -60,6 +62,28 @@ class JupyterRoutesTest
         app = WorkspaceApp.createServer(auth, null, null, console, null, null, null, "", "",
                 List.of(routes::register), null).start("127.0.0.1", 0);
 
+        // First-time enterprise OAuth2 user: not yet provisioned in JupyterHub (404 -> STOPPED, healthy=true).
+        JsonNode initial = request("status", null);
+        assertTrue(initial.path("enabled").asBoolean());
+        assertTrue(initial.path("healthy").asBoolean());
+        assertEquals("STOPPED", initial.path("state").asText());
+        assertFalse(initial.path("userProvisioned").asBoolean());
+        assertEquals("hub", initial.path("mode").asText());
+
+        // Executing before server starts must return crisp 409 JUPYTER_SERVER_NOT_RUNNING.
+        JsonNode notRunning = requestExpect("execute", Map.of("code", "print(1)"), 409);
+        assertEquals("JUPYTER_SERVER_NOT_RUNNING", notRunning.path("code").asText());
+
+        // Starting auto-provisions the user (POST /hub/api/users/alice) and handles async 202 STARTING state.
+        pendingState.set("spawn");
+        JsonNode starting = request("start", Map.of());
+        assertTrue(provisioned.get());
+        assertEquals("STARTING", starting.path("state").asText());
+        assertEquals("JUPYTER_SERVER_STARTING", requestExpect("execute", Map.of("code", "print(1)"), 409).path("code").asText());
+
+        // Idempotent start while already spawning/running succeeds even if Hub returns 400.
+        pendingState.set("");
+        running.set(true);
         JsonNode started = request("start", Map.of());
         assertTrue(running.get());
         assertEquals("RUNNING", started.path("state").asText());
@@ -93,15 +117,46 @@ class JupyterRoutesTest
             var routes = cfg.routes;
             routes.get("/internal/v1/workspace/identity/alice", ctx ->
                     ctx.json(Map.of("account", "alice", "tenant", "sales")));
+            routes.post("/hub/api/users/alice", ctx -> {
+                provisioned.set(true);
+                ctx.status(201).json(Map.of("name", "alice"));
+            });
             routes.post("/hub/api/users/alice/server", ctx -> {
+                if (!provisioned.get()) {
+                    ctx.status(404).json(Map.of("status", 404, "message", "No such user: alice"));
+                    return;
+                }
+                if (running.get()) {
+                    ctx.status(400).json(Map.of("status", 400, "message", "alice is already running"));
+                    return;
+                }
+                if ("spawn".equals(pendingState.get())) {
+                    ctx.status(202);
+                    return;
+                }
                 running.set(true);
                 ctx.status(201);
             });
             routes.delete("/hub/api/users/alice/server", ctx -> {
                 running.set(false);
+                pendingState.set("");
                 ctx.status(204);
             });
-            routes.get("/hub/api/users/alice", ctx -> ctx.json(Map.of("server", running.get() ? "/user/alice/" : "")));
+            routes.get("/hub/api/users/alice", ctx -> {
+                if (!provisioned.get()) {
+                    ctx.status(404).json(Map.of("status", 404, "message", "No such user: alice"));
+                    return;
+                }
+                String pending = pendingState.get();
+                Map<String, Object> serverObj = running.get()
+                        ? Map.of("ready", true, "pending", "", "url", "/user/alice/")
+                        : Map.of("ready", false, "pending", pending, "url", "");
+                ctx.json(Map.of(
+                        "name", "alice",
+                        "server", running.get() ? "/user/alice/" : "",
+                        "pending", pending,
+                        "servers", Map.of("", serverObj)));
+            });
             routes.get("/user/alice/api/kernels", ctx -> ctx.json(List.of(Map.of("id", "kernel-1", "name", "python3"))));
             routes.get("/user/alice/api/contents", ctx -> ctx.json(Map.of("content", List.of())));
             routes.get("/user/alice/api/contents/reports", ctx -> ctx.json(Map.of("content", List.of(
@@ -121,6 +176,11 @@ class JupyterRoutesTest
 
     private JsonNode request(String path, Map<String, ?> body) throws Exception
     {
+        return requestExpect(path, body, 200);
+    }
+
+    private JsonNode requestExpect(String path, Map<String, ?> body, int expectedStatus) throws Exception
+    {
         var request = HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + app.port() + "/ws/api/v1/jupyter/" + path))
                 .timeout(Duration.ofSeconds(15))
                 .header("Cookie", WorkspaceAuth.COOKIE_NAME + "=" + cookie);
@@ -128,7 +188,7 @@ class JupyterRoutesTest
             request.header("Content-Type", "application/json").POST(HttpRequest.BodyPublishers.ofString(WorkspaceJson.write(body)));
         }
         var reply = http.send(request.build(), HttpResponse.BodyHandlers.ofString());
-        assertEquals(200, reply.statusCode(), reply.body());
+        assertEquals(expectedStatus, reply.statusCode(), reply.body());
         return WorkspaceJson.MAPPER.readTree(reply.body());
     }
 }

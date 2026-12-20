@@ -91,3 +91,12 @@ class ScheduledRunTests(unittest.TestCase):
             self.notifier(dict(dag_run=ParentRun()))
         self.assertNotIn(self.secret.return_value, str(error.exception))
         self.assertEqual(self.connect.call_count, 3)
+
+    def test_accepts_airflow3_asset_triggered_parent_runs(self):
+        asset_source = "asset_triggered__2026-12-19T08:00:00+00:00"
+        asset_run_id = "run-" + sha256(f'["terminal","job-123456789abc","{asset_source}"]'.encode()).hexdigest()[:36]
+        self.http.getresponse.return_value = self.reply(200, {"runId": asset_run_id})
+        run = SimpleNamespace(dag_id=DAG, run_id=asset_source, run_type=SimpleNamespace(value="asset_triggered"))
+        self.assertEqual(self.notifier(dict(dag_run=run, run_id=asset_source)), asset_run_id)
+        body = json.loads(self.http.request.call_args.args[2])
+        self.assertEqual(body["sourceRunId"], asset_source)

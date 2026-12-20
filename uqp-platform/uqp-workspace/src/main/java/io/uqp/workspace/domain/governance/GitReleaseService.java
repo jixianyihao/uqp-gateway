@@ -6,7 +6,10 @@ import io.uqp.workspace.WorkspaceJson;
 import io.uqp.workspace.auth.WorkspaceAuth.AuthenticatedUser;
 import io.uqp.workspace.domain.engineering.Airflow3Client;
 import io.uqp.workspace.domain.engineering.EngineeringStore;
+import io.uqp.workspace.domain.engineering.JobAssets;
 import io.uqp.workspace.domain.engineering.JobGraph;
+import io.uqp.workspace.domain.engineering.JobNotificationDispatcher;
+import io.uqp.workspace.domain.engineering.JobParameters;
 import io.uqp.workspace.store.WorkspaceStore;
 import io.uqp.workspace.support.JobAccess;
 import org.jdbi.v3.core.Jdbi;
@@ -42,16 +45,25 @@ public final class GitReleaseService implements AutoCloseable
     private final Map<String, GitTarget> targets;
     private final GitReviewAdapter git;
     private final Airflow3Client airflow;
+    private final JobNotificationDispatcher notifier;
     private final ScheduledExecutorService worker = Executors.newSingleThreadScheduledExecutor(
             Thread.ofPlatform().daemon().name("workspace-git-releases").factory());
 
     public GitReleaseService(Jdbi db, PrincipalStore principals, ApprovalStore approvals, EngineeringStore jobs,
             WorkspaceStore audit, HttpClient http, String jsonConfig, GitReviewAdapter adapter, String airflowToken)
     {
+        this(db, principals, approvals, jobs, audit, http, jsonConfig, adapter, airflowToken, null);
+    }
+
+    public GitReleaseService(Jdbi db, PrincipalStore principals, ApprovalStore approvals, EngineeringStore jobs,
+            WorkspaceStore audit, HttpClient http, String jsonConfig, GitReviewAdapter adapter, String airflowToken,
+            JobNotificationDispatcher notifier)
+    {
         this.principals = principals;
         this.approvals = approvals;
         this.jobs = jobs;
         this.audit = audit;
+        this.notifier = notifier;
         this.ledger = new GitReleaseLedger(db);
         this.backfills = new GitBackfillDispatcher(db, jobs);
         JsonNode config = WorkspaceJson.tryParse(jsonConfig);
@@ -142,12 +154,17 @@ public final class GitReleaseService implements AutoCloseable
         return approvals.get(user, id);
     }
 
-    // A merged DAG activates its cron. Local draft approvals and manual-only DAGs
+    // A merged DAG activates its cron or asset trigger. Local draft approvals and manual-only DAGs
     // have no automatic trigger and do not use this production Git guard.
     static void requireEnabledSchedule(String cron, boolean enabled)
     {
-        if (!enabled && !cron.isBlank()) {
-            throw new WorkspaceApiException(409, "SCHEDULE_PAUSED", "计划已停用，请先启用计划或移除定时配置后再提交 Git 发布");
+        requireEnabledSchedule(cron, enabled, false);
+    }
+
+    static void requireEnabledSchedule(String cron, boolean enabled, boolean hasAssetTrigger)
+    {
+        if (!enabled && (!cron.isBlank() || hasAssetTrigger)) {
+            throw new WorkspaceApiException(409, "SCHEDULE_PAUSED", "计划已停用，请先启用计划或移除自动触发配置后再提交 Git 发布");
         }
     }
 
@@ -171,7 +188,7 @@ public final class GitReleaseService implements AutoCloseable
                     log.warn("Git release reconciliation failed for {} ({})", row.get("id"), error.getClass().getSimpleName());
                 }
             }
-            ledger.refreshRuns(airflow, jobs);
+            ledger.refreshRuns(airflow, jobs, notifier);
             backfills.dispatch(this);
         }
         catch (RuntimeException error) {
@@ -193,7 +210,8 @@ public final class GitReleaseService implements AutoCloseable
                     throw WorkspaceApiException.forbidden("RELEASE_REQUESTER_REQUIRED", "仅原申请人可重试 Git 提交");
                 }
                 Map<String, Object> job = jobs.requirePublishableJob(actor, item.job());
-                requireEnabledSchedule(item.payload().path("scheduleCron").asText(""), Boolean.TRUE.equals(job.get("enabled")));
+                requireEnabledSchedule(item.payload().path("scheduleCron").asText(""), Boolean.TRUE.equals(job.get("enabled")),
+                        JobAssets.parse(item.payload().get("triggerConfig")).hasAssetTrigger());
                 // A retry may recover an already pushed branch. Resend only the frozen file, never a later draft.
                 if (!str(job.get("projectId")).equals(item.payload().path("projectId").asText(""))) {
                     throw new WorkspaceApiException(409, "PROJECT_CHANGED", "发布期间项目已变更，请核对作业归属");
@@ -283,9 +301,12 @@ public final class GitReleaseService implements AutoCloseable
         if (!str(job.get("projectId")).equals(payload.path("projectId").asText(""))) {
             throw WorkspaceApiException.forbidden("PROJECT_CHANGED", "已发布版本的项目已变化");
         }
+        int maxConc = payload.has("maxConcurrentRuns") ? Math.max(1, Math.min(20, payload.path("maxConcurrentRuns").asInt(1))) : 1;
+        Map<String, String> params = payload.has("parameters") ? JobParameters.normalize(payload.get("parameters")) : Map.of();
+        JobAssets.Spec assets = payload.has("triggerConfig") ? JobAssets.parse(payload.get("triggerConfig")) : JobAssets.Spec.EMPTY;
         return new EtlRelease(id, digest, payload.path("servicePrincipalClientId").asText(),
                 WorkspaceJson.MAPPER.convertValue(payload.get("tasks"), new com.fasterxml.jackson.core.type.TypeReference<>() {}),
-                payload.path("dagId").asText(), t.bundle(), payload.path("timezone").asText());
+                payload.path("dagId").asText(), t.bundle(), payload.path("timezone").asText(), maxConc, params, assets);
     }
 
     public String registerScheduledRun(String tenant, String jobId, String approvalId, String sha, String sourceRunId, String clientId)
@@ -327,12 +348,19 @@ public final class GitReleaseService implements AutoCloseable
 
     public Airflow3Client.Run trigger(EtlRelease release, String runId, LocalDate businessDate, Consumer<String> onPinned)
     {
+        return trigger(release, runId, businessDate, Map.of(), onPinned);
+    }
+
+    public Airflow3Client.Run trigger(EtlRelease release, String runId, LocalDate businessDate,
+            Map<String, String> parameters, Consumer<String> onPinned)
+    {
         String externalId = "uqp_" + runId;
         Map<String, Object> conf = new LinkedHashMap<>();
         conf.put("approvalId", release.approvalId());
         conf.put("payloadSha256", release.payloadSha256());
         conf.put("runId", runId);
         if (businessDate != null) conf.put("businessDate", businessDate.toString());
+        if (parameters != null && !parameters.isEmpty()) conf.put("parameters", parameters);
         var accepted = airflow.triggerDagRun(release.dagId(), release.bundle(), release.payloadSha256(), externalId, conf, version -> {
             ledger.pinRun(release, runId, version);
             onPinned.accept(version);

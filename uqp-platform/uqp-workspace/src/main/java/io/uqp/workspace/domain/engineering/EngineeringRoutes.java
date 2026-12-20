@@ -51,7 +51,11 @@ public final class EngineeringRoutes
         app.get("/ws/api/v1/jobs/{id}", this::getJob);
         app.put("/ws/api/v1/jobs/{id}", this::updateJob);
         app.delete("/ws/api/v1/jobs/{id}", this::deleteJob);
+        app.post("/ws/api/v1/jobs/{id}/clone", this::cloneJob);
+        app.get("/ws/api/v1/jobs/{id}/code", this::exportJobCode);
+        app.post("/ws/api/v1/jobs/{id}/test-notification", this::testJobNotification);
         app.post("/ws/api/v1/jobs/{id}/run", this::runJob);
+        app.get("/ws/api/v1/pipelines", this::listUnifiedPipelines);
         app.get("/ws/api/v1/jobs/{id}/runs", this::listJobRuns);
         app.post("/ws/api/v1/jobs/{id}/backfills/preview", ctx ->
                 ctx.json(service.backfill(requireUser(auth, ctx), clientIp(ctx), ctx.pathParam("id"), parseBody(ctx), true)));
@@ -92,6 +96,8 @@ public final class EngineeringRoutes
         app.post("/ws/api/v1/ingestion/pipelines", this::createIngestionPipeline);
         app.post("/ws/api/v1/ingestion/pipelines/{id}/probe", this::probeIngestionPipeline);
         app.post("/ws/api/v1/ingestion/pipelines/{id}/trigger", this::triggerIngestionPipeline);
+        app.post("/ws/api/v1/ingestion/pipelines/{id}/sync-status", this::syncIngestionPipelineStatus);
+        app.get("/ws/api/v1/ingestion/pipelines/{id}/code", this::exportPipelineCode);
         app.delete("/ws/api/v1/ingestion/pipelines/{id}", this::deleteIngestionPipeline);
     }
 
@@ -128,6 +134,33 @@ public final class EngineeringRoutes
         ctx.status(204);
     }
 
+    private void cloneJob(Context ctx)
+    {
+        AuthenticatedUser u = requireUser(auth, ctx);
+        JsonNode body = parseBody(ctx);
+        String customName = body.path("name").asText("");
+        ctx.status(201).json(store.cloneJob(u, ctx.pathParam("id"), customName));
+    }
+
+    private void exportJobCode(Context ctx)
+    {
+        AuthenticatedUser u = requireUser(auth, ctx);
+        Map<String, Object> job = store.getJob(u, ctx.pathParam("id"), JobAccess.Action.EDIT);
+        ctx.json(JobCodeExporter.export(job, ctx.queryParam("format")));
+    }
+
+    private void listUnifiedPipelines(Context ctx)
+    {
+        AuthenticatedUser u = requireUser(auth, ctx);
+        ctx.json(Map.of("pipelines", store.listUnifiedPipelines(u)));
+    }
+
+    private void testJobNotification(Context ctx)
+    {
+        AuthenticatedUser u = requireUser(auth, ctx);
+        ctx.json(service.testJobNotification(u, clientIp(ctx), ctx.pathParam("id")));
+    }
+
     private void runJob(Context ctx)
     {
         AuthenticatedUser u = requireUser(auth, ctx);
@@ -135,7 +168,7 @@ public final class EngineeringRoutes
         var body = parseBody(ctx);
         String trigger = body.path("triggerType").asText("MANUAL");
         var date = body.has("businessDate") ? JobBusinessDate.parse(body.path("businessDate").asText("")) : null;
-        ctx.json(service.runJob(u, clientIp(ctx), id, trigger, date));
+        ctx.json(service.runJob(u, clientIp(ctx), id, trigger, date, body.get("parameters")));
     }
 
     private void getRunAirflowLogs(Context ctx)
@@ -260,6 +293,19 @@ public final class EngineeringRoutes
     {
         AuthenticatedUser u = requireUser(auth, ctx);
         ctx.json(service.triggerApprovedPipeline(u, clientIp(ctx), ctx.pathParam("id")));
+    }
+
+    private void syncIngestionPipelineStatus(Context ctx)
+    {
+        AuthenticatedUser u = requireUser(auth, ctx);
+        ctx.json(service.syncIngestionPipelineStatus(u, ctx.pathParam("id")));
+    }
+
+    private void exportPipelineCode(Context ctx)
+    {
+        AuthenticatedUser u = requireUser(auth, ctx);
+        Map<String, Object> pipeline = store.requirePipeline(u, ctx.pathParam("id"), "VIEWER");
+        ctx.json(JobCodeExporter.exportPipeline(pipeline, ctx.queryParam("format")));
     }
 
     private void deleteIngestionPipeline(Context ctx)

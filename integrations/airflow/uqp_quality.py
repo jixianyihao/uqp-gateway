@@ -41,7 +41,7 @@ def _digest(value):
 def _run_id(tenant, job, source):
     if _matches(source, r"uqp_run-(?:fix-)?[a-f0-9]{12}"):
         return source.removeprefix("uqp_")
-    _require(_matches(source, r"scheduled__[A-Za-z0-9_.~:+-]{1,239}"))
+    _require(_matches(source, r"(?:scheduled|asset_triggered)__[A-Za-z0-9_.~:+-]{1,239}"))
     key = json.dumps([tenant, job, source], ensure_ascii=False, separators=(",", ":"))
     return "run-" + _digest(key)[:36]
 

@@ -5,6 +5,7 @@ import {
   Button,
   Drawer,
   EmptyState,
+  Input,
   KeyValueList,
   SearchInput,
   Select,
@@ -28,7 +29,8 @@ function showBusinessDate(run: JobRunItem) {
   return date === null ? '日期异常' : date ?? '—';
 }
 
-const triggerLabel = (cause: string) => cause === 'REPAIR' ? '局部重跑' : cause === 'BACKFILL' ? '区间补数' : cause;
+const triggerLabel = (cause: string) =>
+  cause === 'REPAIR' ? '局部重跑' : cause === 'BACKFILL' ? '区间补数' : cause === 'ASSET' ? '表更新触发 (Asset)' : cause;
 
 /** SVG 作业运行时长直方图（吸收原 M4 RunHistogram 视觉范式，展示最近 30 次真实运行耗时）。 */
 const RunHistogram: React.FC<{
@@ -90,6 +92,9 @@ function RunBrowser({ tenantId, userAccount, jobFilter }: {
   const byId = useMemo(() => new Map(jobs.map((job) => [job.id, job])), [jobs]);
   const [loading, setLoading] = useState(true);
   const [statusFilter, setStatusFilter] = useState<string>('');
+  const [triggerFilter, setTriggerFilter] = useState<string>('');
+  const [dateFrom, setDateFrom] = useState<string>('');
+  const [dateTo, setDateTo] = useState<string>('');
   const [search, setSearch] = useState('');
   const [selectedRun, setSelectedRun] = useState<JobRunItem | null>(null);
   const [timeline, setTimeline] = useState<TimelineSnapshot>();
@@ -181,19 +186,22 @@ function RunBrowser({ tenantId, userAccount, jobFilter }: {
     const q = search.trim().toLowerCase();
     return runs.filter((r) => {
       if (statusFilter && r.status !== statusFilter) return false;
+      if (triggerFilter && r.triggerType !== triggerFilter) return false;
+      if (dateFrom && r.startedAt && r.startedAt.slice(0, 10) < dateFrom) return false;
+      if (dateTo && r.startedAt && r.startedAt.slice(0, 10) > dateTo) return false;
       if (!q) return true;
       return r.jobName.toLowerCase().includes(q) || r.id.toLowerCase().includes(q) ||
         r.triggeredBy.toLowerCase().includes(q) || recordedBusinessDate(r.taskResults)?.includes(q);
     });
-  }, [runs, statusFilter, search]);
+  }, [runs, statusFilter, triggerFilter, dateFrom, dateTo, search]);
 
-  const rerunJob = async (row: JobRunItem, businessDate?: string) => {
+  const rerunJob = async (row: JobRunItem, businessDate?: string, parameters?: Record<string, string>) => {
     if (!row.canRun || row.tenantId !== tenantId || rerunning || row.triggerType === 'REPAIR' || unconfirmed.has(row.id)) return;
     closeDetail();
     const ticket = detailRequest.current;
     setRerunning(true);
     try {
-      const run = await engineeringApi.runJob(row.jobId, 'RERUN', businessDate);
+      const run = await engineeringApi.runJob(row.jobId, 'RERUN', businessDate, parameters);
       if (ticket !== detailRequest.current) return;
       toast.success('已重新触发运行', `${run.jobName} · 状态 ${run.status}`);
       const pending = loadAll();
@@ -242,17 +250,39 @@ function RunBrowser({ tenantId, userAccount, jobFilter }: {
 
         <RunHistogram runs={finished} onSelect={(r) => void openRunDetail(r)} />
 
-        <div className="lh-filterbar">
-          <div style={{ width: 260 }}>
+        <div className="lh-filterbar" style={{ flexWrap: 'wrap' }}>
+          <div style={{ width: 240 }}>
             <SearchInput value={search} placeholder="作业名、运行 ID、业务日期或触发人…" onChange={setSearch} />
           </div>
-          <div style={{ width: 220 }}>
+          <div style={{ width: 190 }}>
             <Select
               aria-label="按作业筛选"
               value={jobFilter}
               options={[{ value: '', label: '全部作业' }, ...jobs.map((j) => ({ value: j.id, label: j.name }))]}
               onChange={(value) => setNavParam('id', value || undefined)}
             />
+          </div>
+          <div style={{ width: 140 }}>
+            <Select
+              aria-label="按触发方式筛选"
+              value={triggerFilter}
+              options={[
+                { value: '', label: '全部触发方式' },
+                { value: 'MANUAL', label: '手动触发' },
+                { value: 'SCHEDULED', label: '定时计划' },
+                { value: 'ASSET', label: '表更新触发 (Asset)' },
+                { value: 'BACKFILL', label: '区间补数' },
+                { value: 'REPAIR', label: '局部重跑' },
+                { value: 'RERUN', label: '整单重跑' },
+              ]}
+              onChange={setTriggerFilter}
+            />
+          </div>
+          <div style={{ width: 140 }}>
+            <Input aria-label="开始日期" type="date" value={dateFrom} onChange={(e) => setDateFrom(e.target.value)} />
+          </div>
+          <div style={{ width: 140 }}>
+            <Input aria-label="截止日期" type="date" value={dateTo} onChange={(e) => setDateTo(e.target.value)} />
           </div>
           <FilterChip active={statusFilter === ''} onClick={() => setStatusFilter('')}>
             全部状态
@@ -333,7 +363,7 @@ function RunBrowser({ tenantId, userAccount, jobFilter }: {
                         run={r}
                         variant="ghost"
                         disabled={rerunning || unconfirmed.has(r.id)}
-                        onRun={(date) => void rerunJob(r, date)}
+                        onRun={(date, params) => void rerunJob(r, date, params)}
                       >
                         整单重跑
                       </ManualJobRun>
@@ -369,7 +399,7 @@ function RunBrowser({ tenantId, userAccount, jobFilter }: {
                 variant="primary"
                 loading={rerunning}
                 disabled={unconfirmed.has(selectedRun.id)}
-                onRun={(date) => void rerunJob(selectedRun, date)}
+                onRun={(date, params) => void rerunJob(selectedRun, date, params)}
               >
                 整单重跑
               </ManualJobRun>

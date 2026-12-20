@@ -56,7 +56,7 @@ record HostedLogBinding(String runId, String dag, String source, Instant start, 
                 || !client.equals(snapshot.path("servicePrincipalClientId").textValue())
                 || snapshot.path("servicePrincipalId").asText("").isBlank()) throw invalid();
         String source = task.path("airflowRunId").asText("");
-        if ("SCHEDULED".equals(row.get("trigger_type"))) {
+        if ("SCHEDULED".equals(row.get("trigger_type")) || "ASSET".equals(row.get("trigger_type"))) {
             String dag = HostedRunSync.dagId(tenant, job, approval, sha);
             if (!"airflow".equals(row.get("triggered_by")) || !"AIRFLOW3".equals(task.path("scheduler").textValue())
                     || !dag.equals(task.path("airflowDagId").textValue())
@@ -69,6 +69,9 @@ record HostedLogBinding(String runId, String dag, String source, Instant start, 
                 .put("approvalId", approval).put("payloadSha256", sha).put("servicePrincipalClientId", client)
                 .put("servicePrincipalId", snapshot.path("servicePrincipalId").textValue());
         if (task.has("businessDate")) conf.set("businessDate", task.get("businessDate"));
+        if (task.has("parameters") && task.get("parameters").isObject() && !task.get("parameters").isEmpty()) {
+            conf.set("parameters", task.get("parameters"));
+        }
         return new HostedLogBinding(id, shared, source, null, null, conf);
     }
 

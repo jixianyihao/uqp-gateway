@@ -5,6 +5,7 @@ import io.uqp.workspace.WorkspaceApiException;
 import io.uqp.workspace.WorkspaceJson;
 import io.uqp.workspace.domain.engineering.Airflow3Client;
 import io.uqp.workspace.domain.engineering.EngineeringStore;
+import io.uqp.workspace.domain.engineering.JobAssets;
 import io.uqp.workspace.domain.engineering.JobBusinessDate;
 import org.jdbi.v3.core.Handle;
 import org.jdbi.v3.core.Jdbi;
@@ -18,10 +19,10 @@ import java.util.regex.Pattern;
 
 import static io.uqp.workspace.support.StoreSupport.str;
 
-/** Register a timetable run only when called by the trusted runner for a known Git release. */
+/** Register a timetable or Asset-triggered run only when called by the trusted runner for a known Git release. */
 public final class ScheduledRunRegistry
 {
-    private static final Pattern SCHEDULED = Pattern.compile("scheduled__[A-Za-z0-9_.~:+-]{1,239}");
+    private static final Pattern SCHEDULED = Pattern.compile("(?:scheduled|asset_triggered)__[A-Za-z0-9_.~:+-]{1,239}");
     private final Jdbi db;
     private final Airflow3Client airflow;
 
@@ -58,11 +59,16 @@ public final class ScheduledRunRegistry
         Binding bound = db.withHandle(h -> binding(h, tenant, jobId, approvalId, sha, id, false));
         if (clientId == null || clientId.isBlank() || !clientId.equals(bound.client())) throw changed();
         JsonNode payload = WorkspaceJson.tryParse(bound.payload());
+        boolean assetRun = sourceRunId.startsWith("asset_triggered__");
+        boolean triggerAllowed = payload != null && (assetRun
+                ? JobAssets.parse(payload.get("triggerConfig")).hasAssetTrigger()
+                : !payload.path("scheduleCron").asText("").isBlank());
         if (!ApprovalStore.sha256Hex(bound.payload()).equals(sha) || payload == null
                 || !EtlRelease.VERSION.equals(payload.path("version").textValue())
-                || payload.path("scheduleCron").asText("").isBlank()
+                || !triggerAllowed
                 || !bound.principal().equals(payload.path("servicePrincipalId").textValue())
                 || !bound.client().equals(payload.path("servicePrincipalClientId").textValue())) throw changed();
+        String triggerType = assetRun ? "ASSET" : "SCHEDULED";
         // Verify the deployed DAG only on first registration. A later node may run after a new
         // release has changed the job's pointer, service principal and current Airflow bundle.
         String dagId = EtlRelease.gitDagId(tenant, jobId);
@@ -121,15 +127,15 @@ public final class ScheduledRunRegistry
             int inserted = current.receipt() != null ? 0 : h.createUpdate("""
                             INSERT INTO ws_job_run (id,tenant,job_id,job_name,git_release_id,
                                 trigger_type,triggered_by,status,started_at,task_results_json)
-                            VALUES (:id,:t,:j,:name,:release,'SCHEDULED','airflow','RUNNING',:start,:tasks)
+                            VALUES (:id,:t,:j,:name,:release,:trigger,'airflow','RUNNING',:start,:tasks)
                             ON CONFLICT (id) DO NOTHING
-                            """).bind("id", id).bind("t", tenant).bind("j", jobId)
+                            """).bind("id", id).bind("t", tenant).bind("j", jobId).bind("trigger", triggerType)
                     .bind("name", current.name()).bind("release", approvalId)
                     .bind("start", remote.startedAt().atOffset(ZoneOffset.UTC))
                     .bind("tasks", WorkspaceJson.write(List.of(task))).execute();
             if (inserted == 0 && !h.createQuery("""
                             SELECT EXISTS (SELECT 1 FROM ws_job_run WHERE id=:id AND tenant=:t AND job_id=:j
-                               AND trigger_type='SCHEDULED' AND git_release_id=:release
+                               AND trigger_type=:trigger AND git_release_id=:release
                                AND (status='RUNNING' OR status=:status)
                                AND triggered_by='airflow' AND started_at=:start
                                AND jsonb_array_length(CAST(task_results_json AS jsonb))=1
@@ -140,6 +146,7 @@ public final class ScheduledRunRegistry
                                    =(CAST(:task AS jsonb) - 'taskName' - 'status' - 'airflowState')
                                FOR UPDATE)
                             """).bind("id", id).bind("t", tenant).bind("j", jobId).bind("release", approvalId)
+                    .bind("trigger", triggerType)
                     .bind("start", remote.startedAt().atOffset(ZoneOffset.UTC))
                     .bind("status", status).bind("state", remote.state())
                     .bind("task", WorkspaceJson.write(task)).mapTo(Boolean.class).one()) {

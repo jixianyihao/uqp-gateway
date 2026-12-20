@@ -707,6 +707,10 @@ public final class TrinoStatementBridge
                 row.put("name", n.path("name").asText(""));
                 row.put("engine", n.path("engine").asText("TRINO").toUpperCase(Locale.ROOT));
                 row.put("dialect", n.path("dialect").asText("trino").toLowerCase(Locale.ROOT));
+                String perm = n.path("permissionName").asText("");
+                if (!perm.isBlank()) {
+                    row.put("permissionName", perm);
+                }
                 out.add(row);
             }
         }
@@ -881,6 +885,74 @@ public final class TrinoStatementBridge
         m.put("statementIndex", 0);
         m.put("statementText", sql);
         return m;
+    }
+
+    public record QueryProbe(List<ColumnInfo> columns, List<List<Object>> rows) {}
+
+    /** Executes a bounded, read-only SQL metadata or profile probe through uqp-gateway using the caller's SSO token. */
+    public QueryProbe probeReadOnly(
+            String bearerToken,
+            String clientIp,
+            String dedicatedEndpoint,
+            String cid,
+            String catalog,
+            String schema,
+            String sql,
+            int maxRows)
+    {
+        int cap = Math.max(1, Math.min(maxRows, 1000));
+        ProbeResult res = runSyncStatement(bearerToken, clientIp, dedicatedEndpoint, cid, catalog, schema, sql, true, cap);
+        return new QueryProbe(res.columns(), res.rows());
+    }
+
+    /**
+     * Checks whether the current user has effective READ and WRITE permissions on a specific table via
+     * {@code uqp-gateway}'s {@code /uqp/v1/authorize} endpoint without executing any query on Trino.
+     */
+    public Map<String, Object> checkTableReadWrite(
+            String tenant,
+            String account,
+            String bearerToken,
+            String clientIp,
+            String dedicatedEndpoint,
+            String cid,
+            String catalog,
+            String schema,
+            String table)
+    {
+        String safeSchema = validateSafeIdent(schema, "schema");
+        String safeTable = validateSafeIdent(table, "table");
+        String fqn = (catalog != null && !catalog.isBlank() ? quoteTrinoIdent(catalog) + "." : "")
+                + quoteTrinoIdent(safeSchema) + "." + quoteTrinoIdent(safeTable);
+        ResultReader reader = new ResultReader(tenant, account, bearerToken, clientIp, dedicatedEndpoint);
+        boolean canRead = false;
+        boolean canWrite = false;
+        String readReason = "";
+        String writeReason = "";
+        try {
+            authorize(reader, new Statement(cid, catalog == null ? "" : catalog.trim(), safeSchema, "SELECT 1 FROM " + fqn + " LIMIT 1", true));
+            canRead = true;
+        }
+        catch (WorkspaceApiException ex) {
+            readReason = ex.getMessage();
+        }
+        try {
+            authorize(reader, new Statement(cid, catalog == null ? "" : catalog.trim(), safeSchema, "INSERT INTO " + fqn + " SELECT * FROM " + fqn + " WHERE 1=0", false));
+            canWrite = true;
+        }
+        catch (WorkspaceApiException ex) {
+            writeReason = ex.getMessage();
+        }
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("canRead", canRead);
+        out.put("canWrite", canWrite);
+        if (!readReason.isBlank()) {
+            out.put("readReason", readReason);
+        }
+        if (!writeReason.isBlank()) {
+            out.put("writeReason", writeReason);
+        }
+        return out;
     }
 
     private record ProbeResult(List<ColumnInfo> columns, List<List<Object>> rows) {}
@@ -1814,13 +1886,13 @@ public final class TrinoStatementBridge
         return "string";
     }
 
-    private static String quoteTrinoIdent(String ident)
+    public static String quoteTrinoIdent(String ident)
     {
         String safe = validateSafeIdent(ident, "identifier");
         return "\"" + safe.replace("\"", "\"\"") + "\"";
     }
 
-    private static String validateSafeIdent(String raw, String field)
+    public static String validateSafeIdent(String raw, String field)
     {
         if (raw == null || raw.isBlank()) {
             throw WorkspaceApiException.badRequest("INVALID_" + field.toUpperCase(Locale.ROOT), field + " 不能为空");

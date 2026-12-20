@@ -46,6 +46,7 @@ public final class EngineeringService
     private final ApprovalService approvalService;
     private final PrincipalStore principalStore;
     private final JobRunPolicy jobRunPolicy;
+    private final JobNotificationDispatcher notifier;
     private final boolean localTrinoOnly;
 
     public EngineeringService(
@@ -82,6 +83,22 @@ public final class EngineeringService
             ApprovalService approvalService,
             PrincipalStore principalStore)
     {
+        this(store, workspaceStore, auth, bridge, airflow, sparkEtl, metrics, preflight, approvalService, principalStore, null);
+    }
+
+    public EngineeringService(
+            EngineeringStore store,
+            WorkspaceStore workspaceStore,
+            WorkspaceAuth auth,
+            TrinoStatementBridge bridge,
+            AirflowClient airflow,
+            SparkEtlClient sparkEtl,
+            WorkspaceMetrics metrics,
+            JobTaskPreflight preflight,
+            ApprovalService approvalService,
+            PrincipalStore principalStore,
+            JobNotificationDispatcher notifier)
+    {
         this.store = store;
         this.workspaceStore = workspaceStore;
         this.auth = auth;
@@ -93,6 +110,16 @@ public final class EngineeringService
         this.localTrinoOnly = preflight.localTrinoOnly();
         this.approvalService = approvalService;
         this.principalStore = principalStore;
+        this.notifier = notifier;
+    }
+
+    public Map<String, Object> testJobNotification(AuthenticatedUser user, String clientIp, String jobId)
+    {
+        store.getJob(user, jobId, io.uqp.workspace.support.JobAccess.Action.EDIT);
+        if (notifier == null) {
+            throw new WorkspaceApiException(503, "NOTIFIER_UNAVAILABLE", "当前环境未启用作业告警通知服务");
+        }
+        return notifier.sendTest(user.tenant(), jobId, user.account(), clientIp);
     }
 
     public Map<String, Object> airflowStatus()
@@ -208,11 +235,18 @@ public final class EngineeringService
     /** Hosted execution resolves the approved tasks independently. No operator or task data crosses this boundary. */
     static Map<String, Object> releaseTrigger(Map<String, Object> job, String runId, LocalDate businessDate, EtlRelease release)
     {
+        return releaseTrigger(job, runId, businessDate, release, Map.of());
+    }
+
+    static Map<String, Object> releaseTrigger(Map<String, Object> job, String runId, LocalDate businessDate,
+            EtlRelease release, Map<String, String> parameters)
+    {
         Map<String, Object> conf = new LinkedHashMap<>();
         conf.put("runId", runId);
         conf.put("jobId", job.get("id"));
         conf.put("tenant", job.get("tenantId"));
         if (businessDate != null) conf.put("businessDate", businessDate.toString());
+        if (parameters != null && !parameters.isEmpty()) conf.put("parameters", parameters);
         if (release != null) {
             conf.put("approvalId", release.approvalId());
             conf.put("payloadSha256", release.payloadSha256());
@@ -224,6 +258,12 @@ public final class EngineeringService
 
     public Map<String, Object> runJob(AuthenticatedUser user, String clientIp, String jobId, String triggerType,
             LocalDate requestedDate)
+    {
+        return runJob(user, clientIp, jobId, triggerType, requestedDate, null);
+    }
+
+    public Map<String, Object> runJob(AuthenticatedUser user, String clientIp, String jobId, String triggerType,
+            LocalDate requestedDate, JsonNode requestedParams)
     {
         String normalizedTrigger = nonBlank(triggerType, "MANUAL");
         if ("REPAIR".equalsIgnoreCase(normalizedTrigger.strip())
@@ -253,20 +293,30 @@ public final class EngineeringService
         if (hosted && (!dispatch || !airflowEnabled || !release.dagId().equals(airflow.defaultDagId()))) {
             throw EtlRelease.approvalRequired();
         }
+        Map<String, String> declaredParams = dispatch ? release.parameters() : JobParameters.fromMap(job.get("parameters"));
+        Map<String, String> runParameters = JobParameters.mergeOverrides(declaredParams, requestedParams);
+        // Only pass overrides in Airflow conf when caller supplied parameters or declared defaults exist
+        Map<String, String> airflowRunParams = (requestedParams != null && requestedParams.isObject() && !requestedParams.isEmpty())
+                ? runParameters : (declaredParams.isEmpty() ? Map.of() : runParameters);
         JsonNode templates = WorkspaceJson.MAPPER.valueToTree(plan.tasks());
         JobGraph graph = JobGraph.parse(templates);
         LocalDate businessDate = resolveDate(dispatch ? release.timezone() : str(job.get("timezone")), templates, requestedDate);
-        // Only a derived execution copy may change. The Git DAG binds its own approved templates.
-        List<Map<String, Object>> resolvedTasks = businessDate == null || gitRun || hosted ? plan.tasks()
-                : plan.tasks().stream().map(task -> bindDate(task, businessDate)).toList();
+        // Only a derived execution copy may change. The Git/Hosted DAG binds its own approved templates.
+        List<Map<String, Object>> resolvedTasks = (gitRun || hosted) ? plan.tasks()
+                : plan.tasks().stream().map(task -> bindDirectTask(task, businessDate, runParameters)).toList();
 
         List<Map<String, Object>> taskResults = new ArrayList<>();
         long t0Ns = System.nanoTime();
         boolean allOk = true;
         String firstErr = null;
         String runId = store.insertJobRunStart(user, jobId, job, normalizedTrigger, dispatch,
-                gitRun ? release.approvalId() : null, businessDate, hosted ? release : null);
+                gitRun ? release.approvalId() : null, businessDate, hosted ? release : null,
+                hosted ? airflowRunParams : Map.of());
         boolean useAirflow = airflowEnabled || gitRun;
+        String schedulerName = gitRun ? "AIRFLOW3" : (useAirflow ? "AIRFLOW" : "DIRECT");
+        if (notifier != null) {
+            notifier.onRunStarted(user.tenant(), jobId, runId, normalizedTrigger, schedulerName);
+        }
         boolean stillRunning = false;
         if (gitRun) {
             Map<String, Object> task = new LinkedHashMap<>();
@@ -278,7 +328,7 @@ public final class EngineeringService
             task.put("airflowRunId", "uqp_" + runId);
             try {
                 // Keep the durable pin even when the POST response is lost and progress replaces the task JSON.
-                Airflow3Client.Run remote = approvalService.gitReleases().trigger(release, runId, businessDate,
+                Airflow3Client.Run remote = approvalService.gitReleases().trigger(release, runId, businessDate, airflowRunParams,
                         version -> task.put("bundleVersion", version));
                 String state = remote.state();
                 task.put("airflowState", state);
@@ -303,7 +353,7 @@ public final class EngineeringService
             String dagId = airflow.defaultDagId();
             String airflowRunId = "uqp_" + runId;
             try {
-                Map<String, Object> conf = releaseTrigger(job, runId, businessDate, release);
+                Map<String, Object> conf = releaseTrigger(job, runId, businessDate, release, airflowRunParams);
                 if (!hosted) {
                     conf.put("jobName", jobName);
                     conf.put("account", user.account());
@@ -416,11 +466,14 @@ public final class EngineeringService
             }
         }
 
-        if (businessDate != null || hosted) {
+        if (businessDate != null || hosted || !airflowRunParams.isEmpty()) {
             taskResults.replaceAll(result -> {
                 Map<String, Object> dated = new LinkedHashMap<>(result);
                 if (businessDate != null) dated.put("businessDate", businessDate.toString());
-                if (hosted) HostedLogBinding.bindManual(dated, runId, release);
+                if (hosted) {
+                    HostedLogBinding.bindManual(dated, runId, release);
+                    if (!airflowRunParams.isEmpty()) dated.put("parameters", airflowRunParams);
+                }
                 return dated;
             });
         }
@@ -431,6 +484,9 @@ public final class EngineeringService
         }
         else {
             store.finishJobRun(user.tenant(), jobId, runId, finalStatus, totalDur, taskResults, firstErr);
+            if (notifier != null) {
+                notifier.onRunTerminal(user.tenant(), jobId, runId, finalStatus, normalizedTrigger, schedulerName, totalDur);
+            }
         }
         workspaceStore.audit(user.tenant(), user.account(), "JOB_RUN", "job", jobId, clientIp,
                 Map.of("runId", runId, "status", finalStatus, "scheduler", useAirflow ? "AIRFLOW" : "DIRECT", "durationMs", totalDur));
@@ -453,10 +509,20 @@ public final class EngineeringService
         }
     }
 
-    private static Map<String, Object> bindDate(Map<String, Object> template, LocalDate businessDate)
+    private static Map<String, Object> bindDirectTask(Map<String, Object> template, LocalDate businessDate, Map<String, String> parameters)
     {
+        String sql = str(template.get("sql"));
+        if (businessDate != null) {
+            sql = JobBusinessDate.bind(sql, businessDate);
+        }
+        else if (parameters != null && !parameters.isEmpty()) {
+            sql = JobParameters.bind(sql, parameters);
+        }
+        if (sql.equals(template.get("sql"))) {
+            return template;
+        }
         Map<String, Object> task = new LinkedHashMap<>(template);
-        task.put("sql", JobBusinessDate.bind(str(task.get("sql")), businessDate));
+        task.put("sql", sql);
         return task;
     }
 
@@ -721,13 +787,14 @@ public final class EngineeringService
             conf.put("targetTable", str(p.get("targetTable")));
             conf.put("tasks", List.of());
             Map<String, Object> triggered = airflow.triggerDagRun(dagId, runId, conf);
+            String effectiveRunId = str(triggered.getOrDefault("dagRunId", runId));
             workspaceStore.audit(user.tenant(), user.account(), "INGESTION_TRIGGER", "ingestion", pipelineId, clientIp,
-                    Map.of("airflowDagId", dagId, "airflowRunId", runId, "servicePrincipalId", spId),
+                    Map.of("airflowDagId", dagId, "airflowRunId", effectiveRunId, "servicePrincipalId", spId),
                     principalStore == null ? null : principalStore.findPrincipalIdForAccount(user.tenant(), user.account()),
                     user.account(),
                     str(p.get("approvedApprovalId")));
-            return store.updateIngestionProbeResult(user, pipelineId, "RUNNING", 0,
-                    "已按服务主体 " + spClientId + " 下发企业 Airflow 运行：" + triggered.getOrDefault("dagRunId", runId));
+            return store.recordIngestionAirflowRun(user, pipelineId, dagId, effectiveRunId, "RUNNING",
+                    "已按服务主体 " + spClientId + " 下发企业 Airflow 运行：" + effectiveRunId);
         }
         workspaceStore.audit(user.tenant(), user.account(), "INGESTION_TRIGGER", "ingestion", pipelineId, clientIp,
                 Map.of("mode", "PROBE_SYNC", "servicePrincipalId", spId),
@@ -735,5 +802,25 @@ public final class EngineeringService
                 user.account(),
                 str(p.get("approvedApprovalId")));
         return probeIngestionPipeline(user, clientIp, pipelineId);
+    }
+
+    public Map<String, Object> syncIngestionPipelineStatus(AuthenticatedUser user, String pipelineId)
+    {
+        Map<String, Object> p = store.requirePipeline(user, pipelineId, "VIEWER");
+        String dagId = str(p.get("lastAirflowDagId"));
+        String runId = str(p.get("lastAirflowRunId"));
+        if (airflow == null || !airflow.isEnabled() || dagId.isBlank() || runId.isBlank()) {
+            return p;
+        }
+        Map<String, Object> remote = airflow.getDagRun(dagId, runId);
+        String state = str(remote.get("state")).toLowerCase();
+        String nextStatus = switch (state) {
+            case "success" -> "HEALTHY";
+            case "failed" -> "ERROR";
+            case "queued", "running", "up_for_retry", "up_for_reschedule" -> "RUNNING";
+            default -> str(p.get("status"));
+        };
+        String message = "Airflow 3 运行 " + runId + " 当前状态：" + state;
+        return store.recordIngestionAirflowRun(user, pipelineId, dagId, runId, nextStatus, message);
     }
 }

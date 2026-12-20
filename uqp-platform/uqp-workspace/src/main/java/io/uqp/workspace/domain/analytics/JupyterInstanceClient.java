@@ -67,11 +67,41 @@ public final class JupyterInstanceClient
         }
         try {
             if (config.isHub()) {
+                if (account == null || account.isBlank()) {
+                    throw WorkspaceApiException.badRequest("INVALID_ACCOUNT", "JupyterHub 模式缺少用户账号");
+                }
                 HttpResponse<String> resp = send("GET", "/hub/api/users/" + encode(account), null);
+                int code = resp.statusCode();
+                if (code == 404) {
+                    out.put("healthy", true);
+                    out.put("state", "STOPPED");
+                    out.put("userProvisioned", false);
+                    out.put("kernels", List.of());
+                    out.put("files", List.of());
+                    return out;
+                }
+                if (code == 401 || code == 403) {
+                    out.put("healthy", false);
+                    out.put("state", "ERROR");
+                    out.put("error", "JupyterHub API 鉴权失败（HTTP " + code + "），请核对 UQP_JUPYTER_TOKEN 及其 RBAC 作用域（admin:users、servers、access:servers）");
+                    out.put("kernels", List.of());
+                    out.put("files", List.of());
+                    return out;
+                }
+                if (code < 200 || code >= 300) {
+                    out.put("healthy", false);
+                    out.put("state", "ERROR");
+                    out.put("error", "查询 JupyterHub 用户状态失败（HTTP " + code + "）");
+                    out.put("kernels", List.of());
+                    out.put("files", List.of());
+                    return out;
+                }
                 JsonNode userNode = WorkspaceJson.tryParse(resp.body());
-                boolean running = resp.statusCode() == 200 && userNode != null && !userNode.path("server").asText("").isEmpty();
-                out.put("healthy", resp.statusCode() == 200 || resp.statusCode() == 404);
-                out.put("state", running ? "RUNNING" : "STOPPED");
+                String state = resolveHubServerState(userNode);
+                boolean running = "RUNNING".equals(state);
+                out.put("healthy", true);
+                out.put("state", state);
+                out.put("userProvisioned", true);
                 out.put("kernels", running ? listKernels(account) : List.of());
                 out.put("files", running ? listFiles(account, "") : List.of());
                 return out;
@@ -106,7 +136,28 @@ public final class JupyterInstanceClient
     {
         requireEnabled();
         if (config.isHub()) {
-            HttpResponse<String> resp = send("POST", "/hub/api/users/" + encode(account) + "/server", "{}");
+            if (account == null || account.isBlank()) {
+                throw WorkspaceApiException.badRequest("INVALID_ACCOUNT", "JupyterHub 模式缺少用户账号");
+            }
+            String userPath = "/hub/api/users/" + encode(account);
+            HttpResponse<String> resp = send("POST", userPath + "/server", "{}");
+            if (resp.statusCode() == 404) {
+                // First-time enterprise OAuth2 user: provision the matching account record in JupyterHub, then spawn.
+                HttpResponse<String> created = send("POST", userPath, "{}");
+                if (created.statusCode() >= 400 && created.statusCode() != 409) {
+                    throw new WorkspaceApiException(502, "JUPYTER_USER_PROVISION_FAILED",
+                            "在 JupyterHub 自动登记用户账号失败（HTTP " + created.statusCode() + "），请确认服务 Token 具备 admin:users 权限");
+                }
+                resp = send("POST", userPath + "/server", "{}");
+            }
+            if (resp.statusCode() == 400) {
+                // JupyterHub returns 400 when the user's server is already running or pending spawn.
+                Map<String, Object> current = status(tenant, account);
+                String st = String.valueOf(current.get("state"));
+                if ("RUNNING".equals(st) || "STARTING".equals(st)) {
+                    return current;
+                }
+            }
             if (resp.statusCode() >= 400) {
                 throw new WorkspaceApiException(502, "JUPYTER_START_FAILED", "拉起 JupyterHub 实例失败（HTTP " + resp.statusCode() + "）");
             }
@@ -124,11 +175,20 @@ public final class JupyterInstanceClient
     {
         requireEnabled();
         if (config.isHub()) {
+            if (account == null || account.isBlank()) {
+                throw WorkspaceApiException.badRequest("INVALID_ACCOUNT", "JupyterHub 模式缺少用户账号");
+            }
             if (kernelId != null && !kernelId.isBlank()) {
-                send("DELETE", apiPrefix(account) + "/api/kernels/" + encode(kernelId.trim()), null);
+                HttpResponse<String> resp = send("DELETE", apiPrefix(account) + "/api/kernels/" + encode(kernelId.trim()), null);
+                if (resp.statusCode() >= 400 && resp.statusCode() != 404) {
+                    throw new WorkspaceApiException(502, "JUPYTER_STOP_FAILED", "停止 Jupyter Kernel 失败（HTTP " + resp.statusCode() + "）");
+                }
             }
             else {
-                send("DELETE", "/hub/api/users/" + encode(account) + "/server", null);
+                HttpResponse<String> resp = send("DELETE", "/hub/api/users/" + encode(account) + "/server", null);
+                if (resp.statusCode() >= 400 && resp.statusCode() != 400 && resp.statusCode() != 404) {
+                    throw new WorkspaceApiException(502, "JUPYTER_STOP_FAILED", "停止 JupyterHub 实例失败（HTTP " + resp.statusCode() + "）");
+                }
             }
             return status(tenant, account);
         }
@@ -181,6 +241,16 @@ public final class JupyterInstanceClient
         requireEnabled();
         if (code == null || code.isBlank()) {
             throw WorkspaceApiException.badRequest("EMPTY_CODE", "执行代码不能为空");
+        }
+        if (config.isHub()) {
+            Map<String, Object> hubStatus = status(tenant, account);
+            String state = String.valueOf(hubStatus.get("state"));
+            if ("STARTING".equals(state)) {
+                throw new WorkspaceApiException(409, "JUPYTER_SERVER_STARTING", "你的 JupyterHub 个人容器正在启动中，请稍候刷新状态就绪后再运行代码");
+            }
+            if (!"RUNNING".equals(state)) {
+                throw new WorkspaceApiException(409, "JUPYTER_SERVER_NOT_RUNNING", "你的 JupyterHub 个人实例尚未启动，请先点击「启动我的实例」待容器就绪后再运行代码");
+            }
         }
         String activeKernel = (kernelId != null && !kernelId.isBlank()) ? kernelId.trim() : ensureKernelId(account);
         long t0 = System.currentTimeMillis();
@@ -457,8 +527,33 @@ public final class JupyterInstanceClient
         }
     }
 
+    private static String resolveHubServerState(JsonNode userNode)
+    {
+        if (userNode == null) {
+            return "STOPPED";
+        }
+        JsonNode defaultServer = userNode.path("servers").path("");
+        String pending = defaultServer.path("pending").asText("");
+        if (pending.isEmpty()) {
+            pending = userNode.path("pending").asText("");
+        }
+        if ("spawn".equalsIgnoreCase(pending)) {
+            return "STARTING";
+        }
+        if ("stop".equalsIgnoreCase(pending)) {
+            return "STOPPING";
+        }
+        if (defaultServer.path("ready").asBoolean(false)) {
+            return "RUNNING";
+        }
+        if (!userNode.path("server").asText("").isEmpty() && pending.isEmpty()) {
+            return "RUNNING";
+        }
+        return "STOPPED";
+    }
+
     private static String encode(String s)
     {
-        return URLEncoder.encode(s, StandardCharsets.UTF_8);
+        return URLEncoder.encode(s, StandardCharsets.UTF_8).replace("+", "%20");
     }
 }

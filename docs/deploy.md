@@ -14,7 +14,7 @@
 | 命名空间示例 | `uqp-core` / `uqp-prod` | `uqp-workspace` |
 | PostgreSQL 隔离 | **`uqp_gateway`**（账号 `uqp_app`/`uqp_admin`）+ **`trino_rg`**（`uqp_console_rg`） | **`uqp_workspace`**（独立账号 `uqp_workspace_app`，支持独立 PG 实例） |
 | 缓存与凭据边界 | `uqp-redis-secret`、签名私钥与主密钥 | 独立 `uqp-workspace-redis-secret` 与工作台专用 Secret（Chart 拒绝核心 Secret 名称） |
-| 外部依赖 | PG、Redis Sentinel（1 主 2 从 + 3 Sentinel）、Kafka、Trino、企业 SSO/HR/AuthZ | 分析核心（`console.url`/`gateway.url`）、按需直连 Spark Connect / JupyterLab / 企业 Airflow |
+| 外部依赖 | PG、Redis Sentinel（1 主 2 从 + 3 Sentinel）、Kafka、Trino、企业 SSO/HR/AuthZ | 分析核心（`console.url`/`gateway.url`）、按需直连 Spark Connect / 企业 JupyterHub / 企业 Airflow |
 
 ### 1.1 PostgreSQL 严格库隔离与最小权限
 
@@ -247,6 +247,65 @@ helm upgrade --install uqp-workspace ./chart --kube-context "$CTX" -n uqp-worksp
 - **接入 Spark Connect**：在 `values.workspace.yaml` 配置 `sparkConnect.url`、`sparkConnect.tokenSecretName`（键 `token`）、`authz.url` 与 `sparkConnect.catalogPermissions`（与网关 `permissionName` 完全一致），并双验有权/无权表。
 - **接入企业 Airflow 3.4.1**：按 [Workspace Helm 部署说明](../uqp-platform/deploy/k8s-workspace-production/chart/README.md) 配置受控 HTTPS 地址、API 身份与执行器。仅配置 API 地址不会产生周期 DAG，共享托管（`airflow.hostedDags=true`）与企业 Git（`gitRelease.enabled=true`）二选一；任务使用租户服务主体，禁止透传个人令牌和会话。注意托管同步器强制通过 HTTPS 回调 `/ws/api/v1/internal/etl/hosted/releases`，若 Workspace 使用默认内网 HTTP `8080`，同步器应经由对外 HTTPS Ingress 访问（或显式开启 `tls.enabled: true` 切为 Pod HTTPS `8443`）。
 - **平台内置审批与可选 OA 回调**：Workspace 启动时自动执行 `V5__principals_and_approvals.sql`、`V6__git_etl_releases.sql`、`V7__quality_observations.sql` 与 `V8__job_repair.sql` 迁移（对应表 `ws_principal`、`ws_approval`、`ws_quality_observation`、`ws_job_repair`）。默认使用[平台内置审批](contracts/README.md#built-in-approvals)，无需部署独立审批服务；若现场需对接企业 OA，可在 `governance.oaWebhookUrl` / `oaWebhookSecretName` 配置（Secret 键 `webhook-secret`），由 OA 携带 `X-Uqp-Signature: sha256=<hex>` 回调 `POST /ws/api/v1/approvals/oa-callback`。
+
+<a id="jupyterhub-integration"></a>
+
+### 接入企业 JupyterHub（同源 OAuth2/OIDC 多账号隔离）
+
+生产环境默认推荐使用 **JupyterHub 模式（`jupyter.mode: "hub"`）**，由 JupyterHub（如 Zero-to-JupyterHub on K8s）对接与 UQP 完全相同的企业 OAuth2/OIDC 账号体系，每个登录用户按主账号（`sub`）拥有独立 KubeSpawner 容器与 PVC，互不干扰。
+
+1. **JupyterHub 侧配置（Zero-to-JupyterHub `values.yaml` 关键片段）**：
+   - 将 `GenericOAuthenticator.username_claim` 对齐为 UQP 令牌内省/OIDC 返回的主账号 `sub`，确保浏览器跳转 `${publicUrl}/user/${account}/lab` 时由企业 SSO 自动单点免登。
+   - 为 Workspace 分配独立服务账号 `uqp-workspace` 及最小权限 RBAC 角色（`admin:users` 用于首次使用自动建档、`servers` 用于按账号启停容器、`access:servers` 用于代理内核 REST 与 WebSocket）：
+
+```yaml
+hub:
+  config:
+    JupyterHub:
+      authenticator_class: generic-oauth
+    GenericOAuthenticator:
+      client_id: "jupyterhub"
+      client_secret: "<OIDC_CLIENT_SECRET>"
+      oauth_callback_url: "https://jupyter.corp.internal/hub/oauth_callback"
+      authorize_url: "https://idp.corp.internal/oauth2/authorize"
+      token_url: "https://idp.corp.internal/oauth2/token"
+      userdata_url: "https://idp.corp.internal/oauth2/userinfo"
+      username_claim: "sub"                 # 必须与 UQP 的主账号 sub 严格一致
+      scope: ["openid", "profile", "email"]
+      allow_all: true
+  services:
+    uqp-workspace:
+      api_token: "<STRONG_64HEX_TOKEN>"     # 与 Chart #2 Secret（键 token）保持一致
+  loadRoles:
+    uqp-workspace-controller:
+      scopes:
+        - "admin:users"                     # 首次启动时自动登记未登录过的企业账号
+        - "servers"                         # 按当前用户账号启停 KubeSpawner 个人容器
+        - "access:servers"                  # 访问该用户 /api/kernels、/api/contents 与 WebSocket
+      services:
+        - "uqp-workspace"
+singleuser:
+  image:
+    name: registry.corp.internal/uqp/jupyter-pyspark   # 预装 PySpark 4.0.5 与 trino 客户端
+    tag: "4.0.5"
+  extraEnv:
+    UQP_GATEWAY_URL: "https://gateway.corp.internal"
+    UQP_SPARK_CONNECT_URL: "sc://spark-connect.uqp-etl.svc.cluster.local:15002"
+```
+
+2. **Workspace Chart #2 侧配置**（NetworkPolicy 已默认放行 JupyterHub `8000` / `443` / `8888` 出站端口）：
+   - 在 `uqp-workspace` 命名空间预建 Secret `ws-jupyter-token`（单键 `token` 填入上面的 `api_token`）；
+   - 在 `values.workspace.yaml` 追加以下 4 行并滚动更新即可消除前端「尚未配置真实 Jupyter 服务」提示：
+
+```yaml
+jupyter:
+  mode: "hub"
+  url: "http://proxy-public.jupyterhub.svc.cluster.local:8000"   # 集群内 JupyterHub Proxy 地址（或 HTTPS Ingress）
+  publicUrl: "https://jupyter.corp.internal"                      # 浏览器可达地址（新窗口按 /user/<account>/lab 打开）
+  tokenSecretName: "ws-jupyter-token"                             # 键名固定为 token
+```
+
+3. **运行与验收要点**：首次进入的账号若尚未登录过 JupyterHub，页面会显示「未开通（首次启动自动建号）」；点击「启动我的实例」后 Workspace 自动调用 `POST /hub/api/users/{account}` 与 `/server` 异步拉起个人容器并自动轮询就绪态。上线前用两个不同企业账号（如 `alice`、`bob`）分别启停容器与执行 Python 代码，确认容器名、工作文件与内核彼此完全隔离。
 
 <a id="git-airflow3"></a>
 

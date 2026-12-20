@@ -36,6 +36,10 @@ export interface JobTaskDef {
   businessDateOffsetDays?: number;
   taskKey?: string;
   dependsOn?: string[];
+  taskType?: 'SQL' | 'SPARK_SQL' | 'QUERY_REF' | 'PREP_FLOW' | 'NOTEBOOK' | 'CONDITION';
+  prepFlowId?: string;
+  notebookId?: string;
+  description?: string;
   name: string;
   queryId?: string;
   // A saved-query reference can omit all three. The server resolves them together.
@@ -45,6 +49,30 @@ export interface JobTaskDef {
   catalog?: string;
   schema?: string;
   readOnly?: boolean;
+}
+
+export interface JobRecentRun {
+  id: string;
+  status: string;
+  triggerType: string;
+  durationMs: number;
+  startedAt: string;
+}
+
+export interface JobNotificationsConfig {
+  webhookUrl?: string;
+  email?: string;
+  onStart?: boolean;
+  onSuccess?: boolean;
+  onFailure?: boolean;
+  onDurationWarning?: boolean;
+}
+
+export interface JobTriggerConfig {
+  type?: 'MANUAL' | 'CRON' | 'TABLE_UPDATE' | 'CRON_OR_TABLE_UPDATE';
+  assetInputs?: string[];
+  assetLogic?: 'ALL' | 'ANY';
+  assetOutputs?: string[];
 }
 
 export interface JobItem {
@@ -69,7 +97,14 @@ export interface JobItem {
   favorite: boolean;
   maxRetries: number;
   timeoutSec: number;
+  maxConcurrentRuns?: number;
+  queueEnabled?: boolean;
+  durationThresholdSec?: number | null;
   tags: string[];
+  parameters?: Record<string, string>;
+  notifications?: JobNotificationsConfig;
+  triggerConfig?: JobTriggerConfig;
+  recentRuns?: JobRecentRun[];
   tasks: JobTaskDef[];
   lastRunStatus?: string | null;
   lastRunAt?: string | null;
@@ -78,6 +113,29 @@ export interface JobItem {
   scheduleLocked?: boolean;
   approvedPayloadSha256?: string | null;
   createdAt: string;
+  updatedAt: string;
+}
+
+export interface UnifiedPipelineItem {
+  id: string;
+  name: string;
+  description: string;
+  pipelineType: 'ETL' | 'INGESTION';
+  connectorType?: string;
+  owner: string;
+  favorite?: boolean;
+  status: string;
+  sourceSummary: string;
+  targetSummary: string;
+  scheduleCron?: string;
+  stepCount?: number;
+  compiledSql?: string;
+  steps?: PrepStep[];
+  lastRunAt?: string | null;
+  lastAirflowDagId?: string;
+  lastAirflowRunId?: string;
+  approvedApprovalId?: string | null;
+  servicePrincipalId?: string | null;
   updatedAt: string;
 }
 
@@ -355,8 +413,21 @@ export const engineeringApi = {
   createJob: (body: Record<string, unknown>) => lhRequest<JobItem>('POST', '/ws/api/v1/jobs', body),
   updateJob: (id: string, body: Record<string, unknown>) => lhRequest<JobItem>('PUT', `/ws/api/v1/jobs/${enc(id)}`, body),
   deleteJob: (id: string) => lhRequest<void>('DELETE', `/ws/api/v1/jobs/${enc(id)}`),
-  runJob: (id: string, triggerType = 'MANUAL', businessDate?: string) =>
-    lhRequest<JobRunItem>('POST', `/ws/api/v1/jobs/${enc(id)}/run`, { triggerType, businessDate }),
+  cloneJob: (id: string, name?: string) => lhRequest<JobItem>('POST', `/ws/api/v1/jobs/${enc(id)}/clone`, name ? { name } : {}),
+  exportJobCode: (id: string, format: 'yaml' | 'json' | 'airflow' = 'yaml') =>
+    lhRequest<{ format: string; filename: string; code: string }>('GET', `/ws/api/v1/jobs/${enc(id)}/code?format=${enc(format)}`),
+  testJobNotification: (id: string) =>
+    lhRequest<{ delivered: boolean; httpStatus: number; targetHost: string; event: string }>(
+      'POST', `/ws/api/v1/jobs/${enc(id)}/test-notification`, {},
+    ),
+  listUnifiedPipelines: async () =>
+    (await lhRequest<{ pipelines?: UnifiedPipelineItem[] }>('GET', '/ws/api/v1/pipelines')).pipelines ?? [],
+  runJob: (id: string, triggerType = 'MANUAL', businessDate?: string, parameters?: Record<string, string>) =>
+    lhRequest<JobRunItem>('POST', `/ws/api/v1/jobs/${enc(id)}/run`, {
+      triggerType,
+      businessDate,
+      parameters: parameters && Object.keys(parameters).length > 0 ? parameters : undefined,
+    }),
   previewBackfill: (id: string, body: BackfillRange) =>
     lhRequest<BackfillBatch>('POST', `/ws/api/v1/jobs/${enc(id)}/backfills/preview`, body),
   submitBackfill: (id: string, body: BackfillSubmission) =>
@@ -402,5 +473,11 @@ export const engineeringApi = {
     lhRequest<IngestionPipelineItem>('POST', `/ws/api/v1/ingestion/pipelines/${enc(id)}/probe`, {}),
   triggerIngestionPipeline: (id: string) =>
     lhRequest<Record<string, unknown>>('POST', `/ws/api/v1/ingestion/pipelines/${enc(id)}/trigger`, {}),
+  syncIngestionPipelineStatus: (id: string) =>
+    lhRequest<IngestionPipelineItem>('POST', `/ws/api/v1/ingestion/pipelines/${enc(id)}/sync-status`, {}),
+  exportPipelineCode: (id: string, format: 'airflow' | 'yaml' | 'json' = 'airflow') =>
+    lhRequest<{ format: string; filename: string; code: string }>(
+      'GET', `/ws/api/v1/ingestion/pipelines/${enc(id)}/code?format=${enc(format)}`,
+    ),
   deleteIngestionPipeline: (id: string) => lhRequest<void>('DELETE', `/ws/api/v1/ingestion/pipelines/${enc(id)}`),
 };

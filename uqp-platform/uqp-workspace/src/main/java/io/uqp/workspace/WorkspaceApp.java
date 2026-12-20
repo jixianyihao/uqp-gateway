@@ -22,11 +22,15 @@ import io.uqp.workspace.domain.analytics.AnalyticsRoutes;
 import io.uqp.workspace.domain.analytics.AnalyticsService;
 import io.uqp.workspace.domain.analytics.AnalyticsStore;
 import io.uqp.workspace.domain.analytics.JupyterInstanceClient;
+import io.uqp.workspace.domain.catalog.CatalogGovernanceRoutes;
+import io.uqp.workspace.domain.catalog.CatalogGovernanceService;
+import io.uqp.workspace.domain.catalog.CatalogGovernanceStore;
 import io.uqp.workspace.domain.engineering.AirflowClient;
 import io.uqp.workspace.domain.engineering.EngineeringRoutes;
 import io.uqp.workspace.domain.engineering.EtlRunnerRoutes;
 import io.uqp.workspace.domain.engineering.EngineeringService;
 import io.uqp.workspace.domain.engineering.EngineeringStore;
+import io.uqp.workspace.domain.engineering.JobNotificationDispatcher;
 import io.uqp.workspace.domain.engineering.JobTaskPreflight;
 import io.uqp.workspace.domain.engineering.RunnerCredentials;
 import io.uqp.workspace.domain.engineering.SparkEtlClient;
@@ -191,15 +195,16 @@ public final class WorkspaceApp
         ApprovalService approvalService = new ApprovalService(
                 principalStore, approvalStore, workspaceStore, engineeringStore, preflight,
                 auth, bridge, sparkEtlClient, tlsHttp, config.governance(), defaultOidcIssuer);
+        JobNotificationDispatcher jobNotifier = new JobNotificationDispatcher(engineeringStore, workspaceStore, tlsHttp);
         EngineeringService engineeringService = new EngineeringService(
                 engineeringStore, workspaceStore, auth, bridge, airflowClient, sparkEtlClient, metrics,
-                preflight, approvalService, principalStore);
+                preflight, approvalService, principalStore, jobNotifier);
         if (gitConfig != null) {
             var adapters = java.util.ServiceLoader.load(GitReviewAdapter.class).stream().toList();
             if (adapters.size() > 1) throw new IllegalStateException("Configure exactly one GitReviewAdapter");
             GitReviewAdapter adapter = adapters.isEmpty() ? null : adapters.getFirst().get();
             approvalService.enableGitReleases(new GitReleaseService(jdbi, principalStore, approvalStore, engineeringStore,
-                    workspaceStore, tlsHttp, gitConfig, adapter, System.getenv("UQP_AIRFLOW3_TOKEN")));
+                    workspaceStore, tlsHttp, gitConfig, adapter, System.getenv("UQP_AIRFLOW3_TOKEN"), jobNotifier));
             if (adapter == null) log.warn("GitReviewAdapter not installed. Git submissions are disabled.");
         }
         GitReleaseService gitReleases = approvalService.gitReleases();
@@ -208,6 +213,9 @@ public final class WorkspaceApp
                 runnerCredentials, hostedDag);
         MlService mlService = new MlService(mlStore, auth, bridge, tlsHttp);
         HubService hubService = new HubService(hubStore, workspaceStore, analyticsStore, engineeringStore, aiStore, mlStore, auth, bridge, consoleClient);
+        CatalogGovernanceStore catalogStore = new CatalogGovernanceStore(jdbi);
+        CatalogGovernanceService catalogService = new CatalogGovernanceService(
+                catalogStore, workspaceStore, engineeringStore, auth, bridge, config.authzUrl(), tlsHttp);
 
         List<Consumer<JavalinDefaultRoutingApi>> domainRoutes = new ArrayList<>(List.of(
                 new AnalyticsRoutes(auth, analyticsStore, analyticsService, jupyterClient, aclService, metrics)::register,
@@ -216,7 +224,8 @@ public final class WorkspaceApp
                 new AiRoutes(auth, aiStore, aiService)::register,
                 new MlRoutes(auth, mlStore, mlService)::register,
                 new HubRoutes(auth, hubStore, hubService)::register,
-                new GovernanceRoutes(auth, principalStore, approvalStore, approvalService, consoleClient, defaultOidcIssuer)::register));
+                new GovernanceRoutes(auth, principalStore, approvalStore, approvalService, consoleClient, defaultOidcIssuer)::register,
+                new CatalogGovernanceRoutes(auth, catalogService)::register));
         if (config.security().cliQueriesEnabled()) {
             domainRoutes.add(new CliQueryRoutes(workspaceStore, bridge, consoleClient)::register);
         }
@@ -247,12 +256,13 @@ public final class WorkspaceApp
             log.info("uqp-workspace listening on HTTP port {} (pod={}, TLS offloaded to ingress)", config.port(), config.podName());
         }
         if (gitReleases != null && gitReleases.connected()) gitReleases.start();
-        var hostedSync = runnerRoutes.startHostedSync(airflowClient);
+        var hostedSync = runnerRoutes.startHostedSync(airflowClient, jobNotifier);
 
         Runtime.getRuntime().addShutdownHook(new Thread(() -> {
             server.stop();
             if (hostedSync != null) hostedSync.close();
             if (gitReleases != null) gitReleases.close();
+            jobNotifier.close();
             retentionCleaner.close();
             sparkEtlClient.close();
             bridge.shutdown();

@@ -145,7 +145,8 @@ class WorkspaceProductionHelmTest(unittest.TestCase):
         np = objs[("NetworkPolicy", "uqp-workspace")]
         self.assertEqual(np["spec"]["policyTypes"], ["Ingress", "Egress"])
         self.assertEqual(np["spec"]["ingress"][0]["ports"], [{"port": 8080, "protocol": "TCP"}])
-        self.assertTrue(any(p["port"] == 53 for r in np["spec"]["egress"] for p in r["ports"]))
+        egress_ports = {p["port"] for r in np["spec"]["egress"] for p in r.get("ports", [])}
+        self.assertTrue({53, 443, 5432, 6379, 8000, 8080, 8888, 15002}.issubset(egress_ports))
         pm = objs[("PodMonitor", "uqp-workspace")]
         self.assertEqual(pm["spec"]["podMetricsEndpoints"][0]["scheme"], "http")
         self.assertNotIn("tlsConfig", pm["spec"]["podMetricsEndpoints"][0])

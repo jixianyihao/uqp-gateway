@@ -22,6 +22,12 @@ DAGS = Path("/opt/airflow/dags")
 MARKER = b"# airflow DAG\nfrom hosted import scheduled_dag\ndag = scheduled_dag("
 DAG_FILE = re.compile(r"uqp_[a-f0-9]{32}\.py")
 TASK_KEY = re.compile(r"[a-zA-Z][a-zA-Z0-9_]{0,63}")
+PARAM_KEY = re.compile(r"[a-zA-Z][a-zA-Z0-9_]{0,63}")
+TABLE_FQN = re.compile(r"[a-z0-9_]{1,64}(?:\.[a-z0-9_]{1,64}){1,2}")
+FORBIDDEN_PARAM_KEYS = frozenset({
+    "business_date", "token", "bearertoken", "sessioncookie", "cookie",
+    "authorization", "ssotoken", "accesstoken", "password", "secret", "apikey",
+})
 META = ("tenant", "jobId", "approvalId", "payloadSha256", "scheduleCron", "timezone", "maxRetries", "timeoutSec")
 
 
@@ -73,6 +79,53 @@ def _dependencies(tasks):
     return [{"taskKey": key, "dependsOn": parents} for key, parents in graph.items()]
 
 
+def _validate_parameters(params):
+    if params is None:
+        return
+    if not isinstance(params, dict) or len(params) > 32:
+        raise ValueError("invalid release parameters")
+    for k, v in params.items():
+        if (not isinstance(k, str) or not PARAM_KEY.fullmatch(k) or k.lower() in FORBIDDEN_PARAM_KEYS
+                or not isinstance(v, str) or len(v) > 256
+                or any(ord(ch) < 0x20 or ord(ch) == 0x7f for ch in v)
+                or any(tok in v for tok in ("{{", "{%", "{#", "${"))):
+            raise ValueError("invalid release parameter entry")
+
+
+def _validate_assets(trigger_config, tenant):
+    if trigger_config is None or trigger_config == {}:
+        return None
+    if not isinstance(trigger_config, dict):
+        raise ValueError("invalid triggerConfig")
+    inputs = trigger_config.get("assetInputs") or []
+    outputs = trigger_config.get("assetOutputs") or []
+    logic = trigger_config.get("assetLogic", "ALL")
+    if (not isinstance(inputs, list) or not isinstance(outputs, list)
+            or len(inputs) > 16 or len(outputs) > 16 or logic not in ("ALL", "ANY")):
+        raise ValueError("invalid triggerConfig assets")
+    clean_in = []
+    for fqn in inputs:
+        if not isinstance(fqn, str) or not TABLE_FQN.fullmatch(fqn):
+            raise ValueError("invalid asset input table")
+        clean_in.append(f"uqp://{tenant}/table/{fqn}")
+    clean_out = []
+    for fqn in outputs:
+        if not isinstance(fqn, str) or not TABLE_FQN.fullmatch(fqn):
+            raise ValueError("invalid asset output table")
+        clean_out.append(f"uqp://{tenant}/table/{fqn}")
+    if set(inputs) & set(outputs):
+        raise ValueError("self-referencing asset trigger")
+    if not clean_in and not clean_out:
+        return None
+    out = {}
+    if clean_in:
+        out["assetInputUris"] = clean_in
+        out["assetLogic"] = logic
+    if clean_out:
+        out["assetOutputUris"] = clean_out
+    return out
+
+
 def _render(snapshot, scope):
     if not isinstance(snapshot, dict) or snapshot.keys() != {"releases"} or not isinstance(snapshot["releases"], list):
         raise ValueError("invalid snapshot")
@@ -83,22 +136,31 @@ def _render(snapshot, scope):
                 or any(release.get(key) != value for key, value in scope.items())):
             raise ValueError("release principal mismatch")
         job = release["jobId"]
+        max_conc = release.get("maxConcurrentRuns", 1)
         if (not re.fullmatch(r"[a-zA-Z0-9_-]{1,40}", job) or job in seen
                 or not re.fullmatch(r"[a-zA-Z0-9_-]{1,64}", release["approvalId"])
                 or not re.fullmatch(r"[a-f0-9]{64}", release["payloadSha256"])
                 or type(release["enabled"]) is not bool or not isinstance(release["scheduleCron"], str)
                 or not isinstance(release["timezone"], str) or not release["timezone"].strip()
                 or type(release["maxRetries"]) is not int or not 0 <= release["maxRetries"] <= 5
-                or type(release["timeoutSec"]) is not int or not 10 <= release["timeoutSec"] <= 3600):
+                or type(release["timeoutSec"]) is not int or not 10 <= release["timeoutSec"] <= 3600
+                or type(max_conc) is not int or not 1 <= max_conc <= 20):
             raise ValueError("invalid release metadata")
+        _validate_parameters(release.get("parameters"))
+        assets = _validate_assets(release.get("triggerConfig"), scope["tenant"])
         seen.add(job)
         meta = {key: release[key] for key in META}
+        if max_conc != 1:
+            meta["maxConcurrentRuns"] = max_conc
+        if assets:
+            meta.update(assets)
         meta["tasks"] = _dependencies(release["tasks"])
         # Project only an explicit read-only guarantee. SQL and credentials stay out of the DAG.
         for node, task in zip(meta["tasks"], release["tasks"], strict=True):
             if task.get("readOnly") is True:
                 node["readOnly"] = True
-        if not release["enabled"] or not release["scheduleCron"].strip():
+        has_asset_trigger = bool(assets and assets.get("assetInputUris"))
+        if not release["enabled"] or (not release["scheduleCron"].strip() and not has_asset_trigger):
             continue
         key = "/".join(meta[field] for field in ("tenant", "jobId", "approvalId", "payloadSha256"))
         dag_id = "uqp_" + hashlib.sha256(key.encode()).hexdigest()[:32]

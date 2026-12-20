@@ -102,21 +102,24 @@ public final class JobTaskPreflight
     public CheckedTasks check(AuthenticatedUser user, String clientIp, Map<String, Object> job, boolean gitMode)
     {
         JsonNode tasks = WorkspaceJson.MAPPER.valueToTree(job.get("tasks"));
-        List<Map<String, Object>> resolved = resolveJobTasks(user, job, tasks);
+        Map<String, String> parameters = JobParameters.fromMap(job.get("parameters"));
+        List<Map<String, Object>> resolved = resolveJobTasks(user, job, tasks, parameters);
         String ssoToken = auth.requireUserSsoToken(user);
-        preflightResolvedTasks(user, clientIp, str(job.get("id")), resolved, ssoToken, gitMode);
+        preflightResolvedTasks(user, clientIp, str(job.get("id")), resolved, parameters, ssoToken, gitMode);
         // A flow can be edited or unshared while the gateway is checking its tables.
         if (tasks.path(0).has("qualitySource")) QualityBinding.verifyDraft(engineeringStore, user, tasks);
         return new CheckedTasks(resolved, ssoToken);
     }
 
-    private List<Map<String, Object>> resolveJobTasks(AuthenticatedUser user, Map<String, Object> job, JsonNode tasksNode)
+    private List<Map<String, Object>> resolveJobTasks(AuthenticatedUser user, Map<String, Object> job, JsonNode tasksNode,
+            Map<String, String> parameters)
     {
         if (tasksNode == null || !tasksNode.isArray() || tasksNode.isEmpty()) {
             throw WorkspaceApiException.badRequest("EMPTY_JOB_TASKS", "该作业尚未配置任何 SQL 任务节点");
         }
         JobGraph.parse(tasksNode);
         JobBusinessDate.offset(tasksNode);
+        JobParameters.validateTasks(tasksNode, parameters);
         QualityBinding.verifyDraft(engineeringStore, user, tasksNode);
         List<Map<String, Object>> resolved = new ArrayList<>();
         int idx = 0;
@@ -180,6 +183,7 @@ public final class JobTaskPreflight
             String clientIp,
             String jobId,
             List<Map<String, Object>> resolvedTasks,
+            Map<String, String> parameters,
             String ssoToken,
             boolean gitMode)
     {
@@ -190,9 +194,12 @@ public final class JobTaskPreflight
             var task = resolvedTasks.get(index);
             String engine = str(task.get("engine"));
             String sql = str(task.get("sql"));
-            // Only the permission probe receives a concrete date. Approval freezes the template.
+            // Only the permission probe receives concrete date/parameter values. Approval freezes the template.
             if (task.containsKey("businessDateOffsetDays")) {
                 sql = JobBusinessDate.bind(sql, LocalDate.of(2000, 1, 1));
+            }
+            else if (parameters != null && !parameters.isEmpty()) {
+                sql = JobParameters.bind(sql, parameters);
             }
             String schema = str(task.get("schema"));
             boolean readOnly = Boolean.TRUE.equals(task.get("readOnly"));

@@ -87,6 +87,205 @@
   white-space: nowrap;
 }
 
+/* Databricks-style Catalog Explorer Sidebar Controls & Two-Column Detail Layout */
+.db-cat-tree-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 10px 10px 6px;
+  border-bottom: 1px solid var(--db-border-base);
+}
+
+.db-cat-tree-head__title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--db-text-primary);
+}
+
+.db-cat-tree-switch {
+  display: flex;
+  gap: 4px;
+  padding: 6px 8px 0;
+}
+
+.db-cat-focus-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  margin: 6px 8px 0;
+  padding: 4px 8px;
+  border-radius: var(--db-radius-sm);
+  background: var(--db-surface-subtle, rgba(34, 114, 180, 0.08));
+  font-size: 12px;
+  color: var(--db-text-secondary);
+}
+
+.db-cat-two-col {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 290px;
+  gap: 20px;
+  align-items: start;
+}
+
+.db-cat-aside {
+  border: 1px solid var(--db-border-base);
+  border-radius: var(--db-radius-md, 8px);
+  padding: 14px;
+  background: var(--db-surface-elevated, var(--db-bg-canvas));
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.db-cat-aside__section {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-top: 10px;
+  border-top: 1px solid var(--db-border-base);
+}
+
+.db-cat-aside__section:first-child {
+  padding-top: 0;
+  border-top: none;
+}
+
+.db-cat-aside__title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--db-text-secondary);
+  text-transform: uppercase;
+  letter-spacing: 0.02em;
+}
+
+.db-cat-kv {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12.5px;
+  line-height: 18px;
+}
+
+.db-cat-kv__label {
+  color: var(--db-text-subtle);
+  flex: none;
+}
+
+.db-cat-kv__val {
+  color: var(--db-text-primary);
+  text-align: right;
+  word-break: break-all;
+}
+
+.db-cat-insights-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 12px;
+}
+
+.db-cat-prop-group {
+  border: 1px solid var(--db-border-base);
+  border-radius: var(--db-radius-sm, 6px);
+  overflow: hidden;
+  margin-bottom: 10px;
+}
+
+.db-cat-prop-group__head {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 8px 12px;
+  background: var(--db-surface-subtle, rgba(0, 0, 0, 0.025));
+  border: none;
+  cursor: pointer;
+  font-weight: 600;
+  font-size: 12.5px;
+  color: var(--db-text-primary);
+  text-align: left;
+}
+
+.db-cat-lineage-canvas {
+  border: 1px solid var(--db-border-base);
+  border-radius: 8px;
+  background: radial-gradient(circle, var(--db-border-base) 1px, transparent 1px);
+  background-size: 18px 18px;
+  overflow: auto;
+  min-height: 360px;
+  position: relative;
+}
+
+.db-cat-profile-bar {
+  height: 8px;
+  border-radius: 4px;
+  background: var(--db-border-base);
+  overflow: hidden;
+  display: flex;
+}
+
+.db-cat-profile-bar__fill {
+  background: #1b8a4b;
+  height: 100%;
+}
+
+/* Jobs & Pipelines Full-Page DAG Workbench & Mini Runs Bar */
+.db-runs-mini {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+}
+
+.db-runs-mini__dot {
+  width: 8px;
+  height: 18px;
+  border-radius: 2px;
+  border: none;
+  padding: 0;
+  cursor: pointer;
+  transition: transform 0.12s ease;
+}
+
+.db-runs-mini__dot:hover {
+  transform: scaleY(1.2);
+}
+
+.db-job-detail-layout {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 310px;
+  gap: 16px;
+  align-items: start;
+}
+
+.db-dag-canvas-wrap {
+  border: 1px solid var(--db-border-base);
+  border-radius: 8px;
+  background: radial-gradient(circle, var(--db-border-base) 1px, transparent 1px);
+  background-size: 20px 20px;
+  overflow: auto;
+  min-height: 290px;
+  position: relative;
+}
+
+.db-dag-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--db-border-base);
+  background: var(--db-bg-canvas);
+}
+
+@media (max-width: 1080px) {
+  .db-cat-two-col,
+  .db-job-detail-layout {
+    grid-template-columns: 1fr;
+  }
+}
+
 /* ---------- Workspace ---------- */
 
 .db-workspace__path {

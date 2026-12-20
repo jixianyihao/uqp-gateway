@@ -214,7 +214,10 @@ export interface JupyterStatus {
   enabled: boolean;
   healthy: boolean;
   mode?: string;
+  tenant?: string;
+  account?: string;
   state: string;
+  userProvisioned?: boolean;
   publicUrl?: string;
   connections?: number;
   started?: string;

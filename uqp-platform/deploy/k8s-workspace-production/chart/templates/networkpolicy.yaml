@@ -45,7 +45,7 @@ spec:
         - port: 53
           protocol: TCP
     # Strictly scoped upstream ports: HTTPS/ControlPlane/Gateway/OIDC/S3 (443, 8443), PostgreSQL (5432),
-    # Redis/Sentinel (6379, 26379), Spark Connect (15002), Airflow/Jupyter/AuthZ (8080, 8888, 9000)
+    # Redis/Sentinel (6379, 26379), Spark Connect (15002), JupyterHub proxy (8000), Airflow/JupyterLab/AuthZ (8080, 8888, 9000)
     - ports:
         - port: 443
           protocol: TCP
@@ -58,6 +58,8 @@ spec:
         - port: 26379
           protocol: TCP
         - port: 15002
+          protocol: TCP
+        - port: 8000
           protocol: TCP
         - port: 8080
           protocol: TCP
