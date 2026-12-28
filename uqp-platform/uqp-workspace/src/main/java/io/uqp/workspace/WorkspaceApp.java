@@ -210,7 +210,7 @@ public final class WorkspaceApp
         GitReleaseService gitReleases = approvalService.gitReleases();
         String hostedDag = hostedDags ? preflight.releaseDagId() : "";
         var runnerRoutes = new EtlRunnerRoutes(auth, jdbi, approvalService::gitReleases,
-                runnerCredentials, hostedDag);
+                runnerCredentials, hostedDag, jobNotifier);
         MlService mlService = new MlService(mlStore, auth, bridge, tlsHttp);
         HubService hubService = new HubService(hubStore, workspaceStore, analyticsStore, engineeringStore, aiStore, mlStore, auth, bridge, consoleClient);
         CatalogGovernanceStore catalogStore = new CatalogGovernanceStore(jdbi);

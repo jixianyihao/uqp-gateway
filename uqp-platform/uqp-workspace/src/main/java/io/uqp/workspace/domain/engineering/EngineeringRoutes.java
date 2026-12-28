@@ -48,10 +48,13 @@ public final class EngineeringRoutes
 
         app.get("/ws/api/v1/jobs", this::listJobs);
         app.post("/ws/api/v1/jobs", this::createJob);
+        app.post("/ws/api/v1/jobs/bind-airflow-dag", this::bindExternalAirflowDag);
         app.get("/ws/api/v1/jobs/{id}", this::getJob);
         app.put("/ws/api/v1/jobs/{id}", this::updateJob);
         app.delete("/ws/api/v1/jobs/{id}", this::deleteJob);
         app.post("/ws/api/v1/jobs/{id}/clone", this::cloneJob);
+        app.post("/ws/api/v1/jobs/{id}/sync-external-dag", this::syncExternalAirflowDag);
+        app.post("/ws/api/v1/jobs/{id}/pause", this::pauseJob);
         app.get("/ws/api/v1/jobs/{id}/code", this::exportJobCode);
         app.post("/ws/api/v1/jobs/{id}/test-notification", this::testJobNotification);
         app.post("/ws/api/v1/jobs/{id}/run", this::runJob);
@@ -62,7 +65,10 @@ public final class EngineeringRoutes
         app.post("/ws/api/v1/jobs/{id}/backfills", ctx ->
                 ctx.json(service.backfill(requireUser(auth, ctx), clientIp(ctx), ctx.pathParam("id"), parseBody(ctx), false)));
         app.get("/ws/api/v1/jobs/{id}/backfills", ctx ->
-                ctx.json(Map.of("batches", store.backfills().list(requireUser(auth, ctx), ctx.pathParam("id")))));
+                ctx.json(Map.of("batches", service.listBackfills(requireUser(auth, ctx), ctx.pathParam("id")))));
+        app.post("/ws/api/v1/jobs/{id}/backfills/{backfillId}/control", ctx ->
+                ctx.json(service.controlBackfill(requireUser(auth, ctx), clientIp(ctx), ctx.pathParam("id"),
+                        ctx.pathParam("backfillId"), parseBody(ctx))));
         app.get("/ws/api/v1/runs", this::listAllRuns);
         app.get("/ws/api/v1/runs/{runId}", this::getRun);
         app.post("/ws/api/v1/runs/{runId}/repair-preview", ctx ->
@@ -78,6 +84,7 @@ public final class EngineeringRoutes
         /* ---- Real Apache Airflow Scheduler Control ---- */
         app.get("/ws/api/v1/airflow/status", this::airflowStatus);
         app.get("/ws/api/v1/airflow/dags", this::listAirflowDags);
+        app.get("/ws/api/v1/airflow/external-dags", this::listExternalAirflowDags);
         app.post("/ws/api/v1/airflow/dags/{dagId}/pause", this::pauseAirflowDag);
 
         /* ---- Direct Spark Connect ETL Channel (3-Layer AuthN/AuthZ) ---- */
@@ -187,6 +194,30 @@ public final class EngineeringRoutes
     private void listAirflowDags(Context ctx)
     {
         ctx.json(Map.of("dags", service.listAirflowDags(requireUser(auth, ctx))));
+    }
+
+    private void listExternalAirflowDags(Context ctx)
+    {
+        AuthenticatedUser u = requireUser(auth, ctx);
+        ctx.json(Map.of("dags", service.listExternalAirflowDags(u, ctx.queryParam("search"), intParam(ctx, "limit", 100))));
+    }
+
+    private void bindExternalAirflowDag(Context ctx)
+    {
+        AuthenticatedUser u = requireUser(auth, ctx);
+        ctx.status(201).json(service.bindExternalAirflowDag(u, clientIp(ctx), parseBody(ctx)));
+    }
+
+    private void syncExternalAirflowDag(Context ctx)
+    {
+        AuthenticatedUser u = requireUser(auth, ctx);
+        ctx.json(service.syncExternalAirflowDag(u, ctx.pathParam("id")));
+    }
+
+    private void pauseJob(Context ctx)
+    {
+        AuthenticatedUser u = requireUser(auth, ctx);
+        ctx.json(service.setJobPaused(u, clientIp(ctx), ctx.pathParam("id"), parseBody(ctx)));
     }
 
     private void pauseAirflowDag(Context ctx)

@@ -29,7 +29,7 @@ flowchart LR
 
   subgraph WB["Chart #2: 湖仓工作台 (ns: uqp-workspace)"]
     WS["uqp-workspace (默认内网 HTTP 8080)"]
-    PG_WS[("独立 PG: uqp_workspace (Flyway V1-V9)")]
+    PG_WS[("独立 PG: uqp_workspace (Flyway V1-V10)")]
     REDIS_WS[("独立 Redis DB / 实例 (明文单密码 db1)")]
   end
 
@@ -113,7 +113,7 @@ flowchart LR
 | --- | --- | --- |
 | **企业 Trino 集群** | ① 安装网关转发公钥 `<forward-kid>.pem` 验签转发 JWT；② 开放 `trino_rg` 原生资源组库最小权限账号给 Console；③ 配置 Trino Event Listener 投递查询完成事件至 Kafka `uqp-audit-trino` | [生产部署手册](deploy.md) |
 | **Spark Connect（可选）** | Workspace `values.yaml` 填 `sparkConnect.url`、`tokenSecretName`（键 `token`）、`catalogPermissions` 与 `authz.url`；无需经过 Trino Gateway | [values.yaml](../uqp-platform/deploy/k8s-workspace-production/chart/values.yaml) |
-| **Airflow 3.4.1（可选）** | 仅填 `airflow.url` + `authSecretName` 接通 `/api/v2/*` 状态查询、作业触发与入湖管道运行状态同步；如需周期调度，在 **共享托管（`airflow.hostedDags=true`）** 与 **企业 Git 发布（`gitRelease.enabled=true`）** 二选一。作业已全链路支持 Airflow 3 原生 **Asset 表更新触发（`TABLE_UPDATE` / `AssetOrTimeSchedule` + `EmptyOperator(outlets=...)`，URI 强制租户隔离为 `uqp://<tenant>/table/<fqn>`）**、`asset_triggered__` 对账、`maxConcurrentRuns`（`max_active_runs`）、`parameters`（原生 `DAG(params=...)` + 安全字面量/数值绑定）、`notifications`（经 `UQP_OUTBOUND_ALLOWLIST` SSRF 校验的 Webhook 告警）与 `durationThresholdSec`（多副本幂等耗时预警）。注意同步器/回调强制 HTTPS：若 Chart #2 用默认内网 HTTP `8080`，同步器应指向 Workspace HTTPS Ingress（或开启 `tls.enabled=true`） | [chart/README.md](../uqp-platform/deploy/k8s-workspace-production/chart/README.md) · [Airflow 回调说明](../integrations/airflow/README.md) |
+| **Airflow 3.4.1（可选）** | 仅填 `airflow.url` + `authSecretName` 即可接通 `/api/v2/*` 状态查询、作业触发、**存量外部 Airflow 3 DAG 发现与单租户纳管**（`airflow.allowExternalDagBinding`，默认 `true`）及 **Airflow 3 原生区间补数**（`/api/v2/backfills`）；如需周期/数据资产驱动调度，在 **共享托管（`airflow.hostedDags=true`）** 与 **企业 Git 发布（`gitRelease.enabled=true`）** 二选一。**推荐自建 Airflow 3.4.1 采用零 Sidecar 两文件方案**：将 `integrations/airflow/uqp_dag_factory.py` 放入 `dags/`（按 `ETag` 304 增量拉取并自动生成按作业隔离的动态 DAG，统一承载手动/定时/Asset/补数 4 类运行）且将 `integrations/airflow/uqp_listener.py` 放入 `plugins/`（实时推送 `DAG_RUN`/`TASK_INSTANCE` 状态到 `/ws/api/v1/internal/etl/events`，Workspace 60s 兜底对账）。作业全链路支持 Airflow 3 原生 **Asset 表更新触发（`TABLE_UPDATE` / `AssetOrTimeSchedule` + `EmptyOperator(outlets=...)`，URI 强制租户隔离为 `uqp://<tenant>/table/<fqn>`）**、`maxConcurrentRuns`（`max_active_runs`）、`parameters`（原生 `DAG(params=...)` + 安全字面量/数值绑定）、`notifications`（经 `UQP_OUTBOUND_ALLOWLIST` SSRF 校验的 Webhook 告警）与 `durationThresholdSec`（多副本幂等耗时预警）。注意 Factory/Listener 回调强制 HTTPS：若 Chart #2 用默认内网 HTTP `8080`，应指向 Workspace HTTPS Ingress（或开启 `tls.enabled=true`） | [chart/README.md](../uqp-platform/deploy/k8s-workspace-production/chart/README.md) · [Airflow 集成说明](../integrations/airflow/README.md) |
 | **企业 JupyterHub（推荐，可选）** | 对接与 UQP 同源企业 OAuth2/OIDC 账号体系（`username_claim: sub`）的 Zero-to-JupyterHub 服务；配置独立服务 Token + RBAC 角色（`admin:users`、`servers`、`access:servers`）并在 Chart #2 填 `jupyter.mode="hub"`、`url`、`publicUrl`、`tokenSecretName`（键 `token`），自动按登录账号建号并隔离个人容器 | [JupyterHub 同源对接蓝图](deploy.md#jupyterhub-integration) |
 | **企业 Git 审核（Git 模式必填）** | 实现 Java SPI `io.uqp.workspace.domain.governance.GitReviewAdapter` 并通过 `META-INF/services/` 随 Workspace 打包 | [GitReviewAdapter.java](../uqp-platform/uqp-workspace/src/main/java/io/uqp/workspace/domain/governance/GitReviewAdapter.java) |
 | **企业 OA 审批联动（可选）** | Workspace 默认使用平台内置审批（`#/approvals`）；若需联动企业 OA，配 `governance.oaWebhookUrl` + 独立 Secret `oaWebhookSecretName`（键 `webhook-secret`），OA 携 `X-Uqp-Signature: sha256=<hex>` 回调 `POST /ws/api/v1/approvals/oa-callback` | [生产部署手册](deploy.md) |
@@ -263,7 +263,7 @@ mvn -B -f uqp-platform/pom.xml -pl bd-cli -am clean package
      | kubectl --context "$CTX" -n uqp-workspace apply --dry-run=server -f -
    helm upgrade --install uqp-workspace ./chart --kube-context "$CTX" -n uqp-workspace -f values.workspace.yaml --wait
    ```
-4. **启动检查**：Workspace 启动自动执行 Flyway `V1`–`V8`，核对 `/readyz`（PG + Redis）返回 `200` 且日志零异常。
+4. **启动检查**：Workspace 启动自动执行 Flyway `V1`–`V10`，核对 `/readyz`（PG + Redis）返回 `200` 且日志零异常。
 
 ---
 
@@ -285,7 +285,7 @@ mvn -B -f uqp-platform/pom.xml -pl bd-cli -am clean package
 | 5 | 跨端与资产隔离 | `bd-cli save --workspace` 与网页端闭环；分享链接仅共享定义，无权同事不能借链接查表；作业/运行/脱敏日志按 ACL 隔离 |
 | 6 | 生产数据审批闭环 | 沙箱库建表直通；生产库 DDL/Iceberg 返回 `403 DDL_APPROVAL_REQUIRED`；超阈值导出返回 `403 EXPORT_APPROVAL_REQUIRED`；SoD 禁自批；票据一次性核销重放 `409` |
 | 7 | Spark Connect（若启用） | Workspace `/ws/api/v1/spark/execute` 验证同源 `TableAuthorizer` 有权/无权表与并发上限 |
-| 8 | Airflow 与 JupyterHub（若启用） | Airflow 已发布作业由租户服务主体执行（不依赖个人 Token），未审批草稿无法触发正式运行；JupyterHub 两名不同企业账号分别自动建号、启停各自独立容器且内核/文件互不可见 |
+| 8 | Airflow 与 JupyterHub（若启用） | Airflow 已发布作业由租户服务主体执行（不依赖个人 Token），未审批草稿无法触发正式运行；存量外部 DAG 发现/绑定遵守单租户排他与 Workspace ACL 且日志脱敏；原生区间补数可创建/暂停/恢复/取消；JupyterHub 两名不同企业账号分别自动建号、启停各自独立容器且内核/文件互不可见 |
 | 9 | 切主与计量闭环 | Redis 主从切换后准入与 Meter 计量自动恢复；同一 `queryId` 对齐 Trino 终态、Kafka 事件与 Redis 1d/7d 用量 |
 | 10 | 监控、备份与回滚闸门 | Prometheus 抓取与告警规则加载正常；已异地加密备份 PG、`uqp-console-master-key` 全版本、`release.yaml` 与镜像 `@sha256` 清单 |
 

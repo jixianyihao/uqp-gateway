@@ -31,6 +31,7 @@ public final class EtlRunnerRoutes
     private final RunnerCredentials credentials;
     private final Jdbi db;
     private final String hostedDag;
+    private final JobNotificationDispatcher notifier;
 
     public EtlRunnerRoutes(WorkspaceAuth auth, Jdbi db, Supplier<GitReleaseService> git, String credentialConfig)
     {
@@ -39,10 +40,16 @@ public final class EtlRunnerRoutes
 
     public EtlRunnerRoutes(WorkspaceAuth auth, Jdbi db, Supplier<GitReleaseService> git, String credentialConfig, String hostedDag)
     {
-        this(auth, db, git, new RunnerCredentials(credentialConfig), hostedDag);
+        this(auth, db, git, new RunnerCredentials(credentialConfig), hostedDag, null);
     }
 
     public EtlRunnerRoutes(WorkspaceAuth auth, Jdbi db, Supplier<GitReleaseService> git, RunnerCredentials credentials, String hostedDag)
+    {
+        this(auth, db, git, credentials, hostedDag, null);
+    }
+
+    public EtlRunnerRoutes(WorkspaceAuth auth, Jdbi db, Supplier<GitReleaseService> git, RunnerCredentials credentials,
+            String hostedDag, JobNotificationDispatcher notifier)
     {
         this.auth = auth;
         this.db = db;
@@ -50,6 +57,7 @@ public final class EtlRunnerRoutes
         this.hostedDag = hostedDag;
         this.quality = new QualityObservationStore(db);
         this.credentials = credentials;
+        this.notifier = notifier;
     }
 
     boolean configured(String tenant, String client)
@@ -90,8 +98,42 @@ public final class EtlRunnerRoutes
             if (hostedDag == null || hostedDag.isBlank() || git.get() != null) {
                 throw new WorkspaceApiException(503, "HOSTED_RELEASES_UNAVAILABLE", "未启用共享执行器托管发布");
             }
-            ctx.json(Map.of("releases", EngineeringStore.hostedReleases(db, body.get("tenant").textValue(),
-                    body.get("servicePrincipalClientId").textValue(), hostedDag)));
+            var releases = EngineeringStore.hostedReleases(db, body.get("tenant").textValue(),
+                    body.get("servicePrincipalClientId").textValue(), hostedDag);
+            String payloadJson = io.uqp.workspace.WorkspaceJson.write(Map.of("releases", releases));
+            String etag = "\"" + ApprovalStore.sha256Hex(payloadJson).substring(0, 32) + "\"";
+            ctx.header("ETag", etag);
+            String ifNoneMatch = ctx.header("If-None-Match");
+            if (ifNoneMatch != null && etag.equals(ifNoneMatch.trim())) {
+                ctx.status(304);
+                return;
+            }
+            ctx.contentType("application/json; charset=utf-8").result(payloadJson);
+        });
+        app.post(BASE + "events", ctx -> {
+            ctx.header("Cache-Control", "no-store");
+            var body = credentials.authenticate(ctx);
+            String tenant = body.path("tenant").textValue();
+            String dagId = body.path("dagId").asText("").trim();
+            String dagRunId = body.path("dagRunId").asText("").trim();
+            String eventType = body.path("eventType").asText("DAG_RUN").trim();
+            String runType = body.path("runType").asText("").trim();
+            String state = body.path("state").asText("").trim();
+            if (!AirflowClient.isValidDagId(dagId) || dagRunId.isBlank() || dagRunId.length() > 250 || state.isBlank()) {
+                throw WorkspaceApiException.badRequest("INVALID_ETL_EVENT", "请提供有效的 Airflow 生命周期事件字段");
+            }
+            java.time.Instant start = parseOptionalInstant(body.path("startDate").asText(""));
+            java.time.Instant end = parseOptionalInstant(body.path("endDate").asText(""));
+            java.time.Instant intervalEnd = parseOptionalInstant(body.path("dataIntervalEnd").asText(""));
+            if (intervalEnd == null) {
+                intervalEnd = parseOptionalInstant(body.path("logicalDate").asText(""));
+            }
+            ctx.json(HostedRunSync.ingestListenerEvent(
+                    db, notifier, tenant, dagId, dagRunId, eventType, runType, state,
+                    body.path("taskId").asText(""),
+                    body.path("tryNumber").asInt(1),
+                    body.path("durationSec").asDouble(0.0),
+                    start, end, intervalEnd));
         });
         app.post(BASE + "scheduled/runs", ctx -> {
             var body = credentials.authenticate(ctx);
@@ -152,5 +194,16 @@ public final class EtlRunnerRoutes
                 "ruleSha256", rule.get("ruleSha256").textValue(), "policy", rule.get("policy").textValue(),
                 "countSql", QualityBinding.countSql(task), "engine", task.get("engine").textValue(),
                 "cid", task.path("cid").asText(""), "catalog", task.path("catalog").asText(""), "schema", task.path("schema").asText(""));
+    }
+
+    private static java.time.Instant parseOptionalInstant(String text)
+    {
+        if (text == null || text.isBlank()) return null;
+        try {
+            return java.time.Instant.parse(text.trim());
+        }
+        catch (java.time.format.DateTimeParseException ignored) {
+            return null;
+        }
     }
 }

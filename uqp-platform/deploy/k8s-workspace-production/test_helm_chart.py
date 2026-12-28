@@ -299,6 +299,7 @@ class WorkspaceProductionHelmTest(unittest.TestCase):
         self.assertEqual(env["UQP_TLS_ENABLED"]["value"], "true")
         self.assertEqual(env["UQP_WORKSPACE_PORT"]["value"], "8443")
         self.assertEqual(env["UQP_AIRFLOW_URL"]["value"], "https://airflow.uqp-etl.svc:8080")
+        self.assertEqual(env["UQP_AIRFLOW_ALLOW_EXTERNAL_DAG_BINDING"]["value"], "true")
         for variable, key in (("UQP_AIRFLOW_USER", "api-user"), ("UQP_AIRFLOW_PASSWORD", "api-password")):
             self.assertEqual(env[variable]["valueFrom"]["secretKeyRef"], {"name": "ws-airflow-auth", "key": key})
         self.assertNotIn("UQP_AIRFLOW_HOSTED_DAGS", env)
@@ -372,6 +373,7 @@ class WorkspaceProductionHelmTest(unittest.TestCase):
             {"airflow": {**api, "hostedDags": True}},
             {"airflow": {**hosted, "url": ""}},
             {"airflow": {**hosted, "hostedDags": "true"}},
+            {"airflow": {**api, "allowExternalDagBinding": "true"}},
             {"airflow": {**hosted, "runnerCredentials": []}},
             {"airflow": hosted, "gitRelease": {"enabled": True, "secretName": "ws-git-release"}},
         ]

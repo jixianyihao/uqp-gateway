@@ -1,6 +1,22 @@
-# Airflow 3.4.1 定时运行登记、质量检查与节点修复
+# Airflow 3.4.1 自建集成（动态 DAG Factory + Listener）与企业回调
 
-本目录提供企业 Git 发布后的回调接口。共享托管与企业 Git 模式配置见 [Workspace Helm 部署说明](../../uqp-platform/deploy/k8s-workspace-production/chart/README.md)。
+## 自建 Airflow 3.4.1 极简集成（推荐：2 文件、零 Sidecar）
+
+针对自建 Apache Airflow 3.4.1，直接将本目录的两个标准文件放入 Airflow 即可，**无需额外 Sidecar 容器，也无需往磁盘批量生成 `uqp_*.py`**：
+
+1. **`dags/` 目录放入 [uqp_dag_factory.py](uqp_dag_factory.py)**：
+   - 按 `ETag` / `If-None-Match`（默认每 30s）从 Workspace `POST /ws/api/v1/internal/etl/hosted/releases` 拉取本租户已审批快照并在内存中动态注册**每作业独立 DAG**；Workspace 短暂重启时自动容错沿用本地缓存（默认 `UQP_FACTORY_MAX_STALE_SEC=600`）。
+   - 同一独立 DAG 统一支持 **手动（`uqp_run-*` / `manual__`，含参数覆盖与下游 `Asset` 触发）、定时（`scheduled__`）、表更新（`asset_triggered__`）与 Airflow 3 原生补数（`backfill__`）** 四种运行方式。
+2. **`plugins/` 目录放入 [uqp_listener.py](uqp_listener.py)**：
+   - 监听 Airflow 3 `DAG Run` 与 `Task Instance` 状态变化，仅提取标量元数据（不含 SQL、日志或个人凭据），以 3 秒短超时秒级推送到 `POST /ws/api/v1/internal/etl/events`，驱动 Workspace 实时刷新进度与 Webhook 告警（推送失败绝不影响 Airflow 执行，Workspace 后台 `HostedRunSync` 提供 60s 低频兜底对账）。
+   - 如需同步回推被 Workspace 纳管的团队既有原生外部 DAG，设置 `UQP_LISTENER_ALL_DAGS=true`。
+3. **环境变量**：`UQP_WORKSPACE_URL`、`UQP_RUNNER_TOKEN_FILE`（对应 Workspace `UQP_ETL_RUNNER_CREDENTIALS` 中的 SHA-256 摘要）、`UQP_RUNNER_SCOPE_DIR`（含 `tenant`/`principal-id`/`client-id`/`token`）、`UQP_GATEWAY_ANALYTIC_URL`（+ 可选 `UQP_CA_CERT_FILE`）。
+
+---
+
+## 企业 Git 发布回调接口（质量检查、定时登记与节点修复）
+
+本目录同时提供企业 Git 发布后的回调接口。共享托管与企业 Git 模式配置见 [Workspace Helm 部署说明](../../uqp-platform/deploy/k8s-workspace-production/chart/README.md)。
 
 [uqp_quality.py](uqp_quality.py) 处理由 Workspace 数据准备流程生成、审批发布后带有 `quality` 的只读节点。父 DAG 用 `TriggerDagRunOperator` 等待企业执行 DAG。检查未通过或回执未确认时，执行 DAG 必须失败，后续 `all_success` 节点才会被阻断。
 

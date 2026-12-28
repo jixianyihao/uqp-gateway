@@ -105,9 +105,11 @@ airflow:
   authSecretName: ""
   defaultDagId: "uqp_workspace_runner"
   publicUrl: ""
-  # Opt in only after installing the enterprise release mirror and DAG runner (see README.md).
+  # Opt in only after installing the enterprise release mirror or uqp_dag_factory.py (see README.md).
   # Airflow owns the timetable. This mode is mutually exclusive with gitRelease.enabled.
   hostedDags: false
+  # Allow tenant/platform admins to discover and bind existing native Airflow 3 DAGs under Workspace ACLs.
+  allowExternalDagBinding: true
   # Required for hostedDags. Dedicated Secret key runner-credentials contains scoped digests only.
   runnerSecretName: ""
 

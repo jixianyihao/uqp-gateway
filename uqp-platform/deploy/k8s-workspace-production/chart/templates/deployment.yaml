@@ -26,11 +26,14 @@
   {{- $sparkTokenSecret = include "uqp-workspace.assertIsolatedSecret" $spark.tokenSecretName -}}
 {{- end -}}
 {{- $airflow := .Values.airflow | default dict -}}
-{{- if omit $airflow "url" "authSecretName" "defaultDagId" "publicUrl" "hostedDags" "runnerSecretName" -}}
+{{- if omit $airflow "url" "authSecretName" "defaultDagId" "publicUrl" "hostedDags" "allowExternalDagBinding" "runnerSecretName" -}}
   {{- fail "Unknown airflow setting. Store API credentials and runner digests in Secrets" -}}
 {{- end -}}
 {{- if and (hasKey $airflow "hostedDags") (not (kindIs "bool" $airflow.hostedDags)) -}}
   {{- fail "airflow.hostedDags must be a boolean" -}}
+{{- end -}}
+{{- if and (hasKey $airflow "allowExternalDagBinding") (not (kindIs "bool" $airflow.allowExternalDagBinding)) -}}
+  {{- fail "airflow.allowExternalDagBinding must be a boolean" -}}
 {{- end -}}
 {{- range $name := list "url" "publicUrl" -}}
   {{- $value := get $airflow $name -}}
@@ -340,6 +343,12 @@ spec:
             - name: UQP_AIRFLOW_PUBLIC_URL
               value: {{ $airflow.publicUrl | quote }}
             {{- end }}
+            {{- $allowExternalDagBinding := true }}
+            {{- if hasKey $airflow "allowExternalDagBinding" }}
+            {{- $allowExternalDagBinding = $airflow.allowExternalDagBinding }}
+            {{- end }}
+            - name: UQP_AIRFLOW_ALLOW_EXTERNAL_DAG_BINDING
+              value: {{ ternary "true" "false" $allowExternalDagBinding | quote }}
             - name: UQP_AIRFLOW_USER
               valueFrom:
                 secretKeyRef:

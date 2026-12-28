@@ -75,6 +75,70 @@ export interface JobTriggerConfig {
   assetOutputs?: string[];
 }
 
+export interface ExternalAirflowDagTask {
+  taskKey: string;
+  name: string;
+  operatorName?: string;
+  triggerRule?: string;
+  retries?: number;
+  dependsOn?: string[];
+  downstreamTaskIds?: string[];
+  outlets?: string[];
+}
+
+export interface ExternalAirflowDagMeta {
+  dagId?: string;
+  dagDisplayName?: string;
+  description?: string;
+  isPaused?: boolean;
+  isActive?: boolean;
+  hasImportErrors?: boolean;
+  schedule?: string;
+  nextDagrunLogicalDate?: string;
+  maxActiveRuns?: number;
+  tags?: string[];
+  owners?: string[];
+  airflowUiUrl?: string;
+  tasks?: ExternalAirflowDagTask[];
+}
+
+export interface ExternalAirflowDagItem extends ExternalAirflowDagMeta {
+  dagId: string;
+  bound: boolean;
+  boundInCurrentTenant: boolean;
+  boundJobId?: string;
+}
+
+export interface NativeBackfillRequest {
+  from: string;
+  to: string;
+  reprocessBehavior: 'none' | 'failed' | 'completed';
+  maxActiveRuns: number;
+  runBackwards?: boolean;
+}
+
+export interface NativeBackfillBatch {
+  batchId?: string;
+  mode?: 'AIRFLOW3_NATIVE';
+  jobId: string;
+  airflowDagId?: string;
+  airflowBackfillId?: number;
+  timezone: string;
+  from: string;
+  to: string;
+  reprocessBehavior?: 'none' | 'failed' | 'completed';
+  failedOnly: boolean;
+  maxActiveRuns?: number;
+  parallelism: number;
+  runBackwards?: boolean;
+  status?: string;
+  isPaused?: boolean;
+  completedAt?: string;
+  triggeredBy?: string;
+  createdAt?: string;
+  days?: BackfillDay[];
+}
+
 export interface JobItem {
   runBusinessDateOffsetDays?: number;
   runTimezone?: string;
@@ -112,6 +176,9 @@ export interface JobItem {
   approvedApprovalId?: string | null;
   scheduleLocked?: boolean;
   approvedPayloadSha256?: string | null;
+  jobSource?: 'WORKSPACE' | 'AIRFLOW_EXTERNAL';
+  externalDagId?: string;
+  externalDagMeta?: ExternalAirflowDagMeta;
   createdAt: string;
   updatedAt: string;
 }
@@ -411,6 +478,14 @@ export const engineeringApi = {
       entries: entries.map(({ granteeKind, granteeId, permission, actions }) => ({ granteeKind, granteeId, permission, actions })),
     }),
   createJob: (body: Record<string, unknown>) => lhRequest<JobItem>('POST', '/ws/api/v1/jobs', body),
+  bindExternalAirflowDag: (body: { dagId: string; name?: string; description?: string; projectId?: string }) =>
+    lhRequest<JobItem>('POST', '/ws/api/v1/jobs/bind-airflow-dag', body),
+  syncExternalAirflowDag: (id: string) =>
+    lhRequest<JobItem & { syncedRuns?: number }>('POST', `/ws/api/v1/jobs/${enc(id)}/sync-external-dag`, {}),
+  pauseJob: (id: string, paused: boolean) =>
+    lhRequest<{ jobId: string; dagId: string; isPaused: boolean; enabled: boolean }>(
+      'POST', `/ws/api/v1/jobs/${enc(id)}/pause`, { paused },
+    ),
   updateJob: (id: string, body: Record<string, unknown>) => lhRequest<JobItem>('PUT', `/ws/api/v1/jobs/${enc(id)}`, body),
   deleteJob: (id: string) => lhRequest<void>('DELETE', `/ws/api/v1/jobs/${enc(id)}`),
   cloneJob: (id: string, name?: string) => lhRequest<JobItem>('POST', `/ws/api/v1/jobs/${enc(id)}/clone`, name ? { name } : {}),
@@ -432,8 +507,16 @@ export const engineeringApi = {
     lhRequest<BackfillBatch>('POST', `/ws/api/v1/jobs/${enc(id)}/backfills/preview`, body),
   submitBackfill: (id: string, body: BackfillSubmission) =>
     lhRequest<BackfillBatch>('POST', `/ws/api/v1/jobs/${enc(id)}/backfills`, body),
+  previewNativeBackfill: (id: string, body: NativeBackfillRequest) =>
+    lhRequest<NativeBackfillBatch>('POST', `/ws/api/v1/jobs/${enc(id)}/backfills/preview`, body),
+  submitNativeBackfill: (id: string, body: NativeBackfillRequest) =>
+    lhRequest<NativeBackfillBatch>('POST', `/ws/api/v1/jobs/${enc(id)}/backfills`, body),
   listBackfills: async (id: string) =>
     (await lhRequest<{ batches: BackfillBatch[] }>('GET', `/ws/api/v1/jobs/${enc(id)}/backfills`)).batches,
+  listAllBackfills: async (id: string) =>
+    (await lhRequest<{ batches: NativeBackfillBatch[] }>('GET', `/ws/api/v1/jobs/${enc(id)}/backfills`)).batches ?? [],
+  controlBackfill: (jobId: string, backfillId: string | number, action: 'pause' | 'unpause' | 'cancel') =>
+    lhRequest<NativeBackfillBatch>('POST', `/ws/api/v1/jobs/${enc(jobId)}/backfills/${enc(String(backfillId))}/control`, { action }),
   getJobQuality: (id: string, limit: 10 | 30 | 100 = 30) =>
     lhRequest<JobQualityReport>('GET', `/ws/api/v1/jobs/${enc(id)}/quality?limit=${limit}`),
   listRuns: async (jobId?: string, limit = 100) => {
@@ -451,6 +534,10 @@ export const engineeringApi = {
   getRunAirflowLogs: (runId: string) => lhRequest<AirflowLogsResp>('GET', `/ws/api/v1/runs/${enc(runId)}/airflow-logs`),
   airflowStatus: () => lhRequest<AirflowStatus>('GET', '/ws/api/v1/airflow/status'),
   listAirflowDags: async () => (await lhRequest<{ dags?: AirflowDagItem[] }>('GET', '/ws/api/v1/airflow/dags')).dags ?? [],
+  listExternalAirflowDags: async (search = '', limit = 100) => {
+    const qs = `?search=${enc(search)}&limit=${limit}`;
+    return (await lhRequest<{ dags?: ExternalAirflowDagItem[] }>('GET', `/ws/api/v1/airflow/external-dags${qs}`)).dags ?? [];
+  },
   pauseAirflowDag: (dagId: string, paused: boolean) =>
     lhRequest<{ dagId: string; isPaused: boolean }>('POST', `/ws/api/v1/airflow/dags/${enc(dagId)}/pause`, { paused }),
   sparkStatus: () => lhRequest<SparkStatus>('GET', '/ws/api/v1/spark/status'),

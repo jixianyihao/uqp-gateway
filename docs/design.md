@@ -162,9 +162,9 @@ Workspace 按本次请求解析出的租户判断管理资格。[身份快照](.
 - [JobRunPolicy](../uqp-platform/uqp-workspace/src/main/java/io/uqp/workspace/domain/governance/JobRunPolicy.java) 区分个人执行和租户发布。触发企业已发布版本仍须有作业运行权，并核对审批绑定、内容摘要和租户服务主体。核对失败会拒绝触发。Airflow 已受理的排队、定时执行与重试不依赖个人登录或个人表权限。
 - [EngineeringStore](../uqp-platform/uqp-workspace/src/main/java/io/uqp/workspace/domain/engineering/EngineeringStore.java) 在事务内先锁作业再更新运行记录。按启动时间和运行 ID 降序选出最新一次运行，只有它可以更新作业摘要。旧运行迟到时只更新自己的历史记录，终态不会被重复回调覆盖。外部调度请求不持有数据库锁。
 
-### 3.3 Workspace 统一数据审批门禁、企业 OAuth2.0 主体台账与治理扩展（Flyway V5–V9）
+### 3.3 Workspace 统一数据审批门禁、企业 OAuth2.0 主体台账与治理扩展（Flyway V5–V10）
 
-遵循企业统一身份认证原则，工作台**不维护任何独立本地密码体系**，通过 [V5 迁移](../uqp-platform/uqp-workspace/src/main/resources/db/migration/V5__principals_and_approvals.sql) 新增两张核心治理表，并在 [V6](../uqp-platform/uqp-workspace/src/main/resources/db/migration/V6__git_etl_releases.sql) / [V7](../uqp-platform/uqp-workspace/src/main/resources/db/migration/V7__quality_observations.sql) / [V8](../uqp-platform/uqp-workspace/src/main/resources/db/migration/V8__job_repair.sql) / [V9](../uqp-platform/uqp-workspace/src/main/resources/db/migration/V9__catalog_governance_and_job_enhancements.sql) 依次扩展 Git 发布、作业质量回执（`ws_quality_observation`）、局部修复记录（`ws_job_repair`）、目录治理元数据（注释/标签/认证/血缘）与 Airflow 3.4.1 Asset 积木编排（参数、并发控制、触发策略、Webhook 告警及管道调度追踪）：
+遵循企业统一身份认证原则，工作台**不维护任何独立本地密码体系**，通过 [V5 迁移](../uqp-platform/uqp-workspace/src/main/resources/db/migration/V5__principals_and_approvals.sql) 新增两张核心治理表，并在 [V6](../uqp-platform/uqp-workspace/src/main/resources/db/migration/V6__git_etl_releases.sql) / [V7](../uqp-platform/uqp-workspace/src/main/resources/db/migration/V7__quality_observations.sql) / [V8](../uqp-platform/uqp-workspace/src/main/resources/db/migration/V8__job_repair.sql) / [V9](../uqp-platform/uqp-workspace/src/main/resources/db/migration/V9__catalog_governance_and_job_enhancements.sql) / [V10](../uqp-platform/uqp-workspace/src/main/resources/db/migration/V10__airflow_external_dags_and_backfills.sql) 依次扩展 Git 发布、作业质量回执（`ws_quality_observation`）、局部修复记录（`ws_job_repair`）、目录治理元数据、Airflow 3.4.1 Asset 积木编排，以及外部既有 Airflow DAG 单租户纳管与原生 `/api/v2/backfills` 补数台账：
 
 1. **`ws_principal`（统一 OAuth2.0 账号主体台账）**：个人用户（`USER`）随企业 OAuth2.0 / OIDC 登录（解析 `id_token` + `/userinfo` + HR `deptPath`）自动同步 `iss`/`sub`/`email`；服务主体（`SERVICE_PRINCIPAL`）通过内部只读接口 `GET /internal/v1/workspace/service-accounts` 自动同步自 Console 权威表 `uqp_service_account`，支持管理员登记企业 OAuth2 `client_id`、离职一键交接责任人（`owner_principal_id`）及状态管控；`ws_audit_log` 同步落账 `principal_id`/`oauth_sub`/`approval_id`。
 2. **`ws_approval`（四类数据操作统一审批门禁）**：Workspace 默认在[平台内置审批](contracts/README.md#built-in-approvals)中处理申请、审核、执行和审计（可选通过 `POST /ws/api/v1/approvals/oa-callback` 与企业 OA 双向签名联动）。使用规范化载荷摘要 `payload_sha256` 校验内容，支持职责分离（`enforceSoD` 禁自申自批）、有效期限（默认 24h）和原子一次性执行核销（`APPROVED → EXECUTING → EXECUTED`）。
@@ -226,11 +226,11 @@ Workspace 按本次请求解析出的租户判断管理资格。[身份快照](.
 | --- | --- | --- |
 | 1. 保护共享 DAG 暂停态 | **已完成** | 触发路径零次 PATCH；禁止 `SYNC_LOCAL` 绕过已配置调度器 |
 | 2. 作业/运行/日志统一授权 | **已完成** | 分页前过滤、项目成员校验、独立 `LOG` 权限与日志脱敏 |
-| 3. 企业 DAG 只读绑定 | 规划中 | 绑定既有 DAG 并按 `jobId → dagRunId → taskId → submitId` 追踪 |
-| 4. 不可变版本与执行身份 | 本地验证通过 | 冻结提交版本和服务主体，企业 Git 适配器与执行 DAG 待现场联调 |
-| 5. 持久化台账与异步对账 | 本地托管与 Asset 触发已验证 | 托管模式与 Git 模式均支持 `scheduled__` 与 Airflow 3.4.1 `asset_triggered__`（`Asset` / `AssetOrTimeSchedule` / `outlets`）对账、参数冻结与 Webhook 告警，复用 `ws_approval` 和 `ws_job_run`。Git 模式的企业事件桥接、迁移与下线需现场接入 |
+| 3. 企业既有 DAG 纳管 | **已完成** | 自建 Airflow 3 既有 DAG 发现与单租户独占绑定（`AIRFLOW_EXTERNAL`），统一套用 Workspace ACL（查看/触发/补数/脱敏日志）、节点时间线与 Asset 血缘 |
+| 4. 不可变版本与执行身份 | 本地验证通过 | 冻结提交版本和服务主体，自建 Airflow 3 推荐零 Sidecar [动态 DAG Factory](../integrations/airflow/uqp_dag_factory.py) + [Listener 秒级回推](../integrations/airflow/uqp_listener.py) |
+| 5. 持久化台账与异步对账 | **已完成** | 托管/Factory 与 Git 模式均支持 `manual` / `scheduled__` / `asset_triggered__` / `backfill__` 对账、ETag 304 缓存刷新与 Listener 秒级事件推送（`HostedRunSync` 60s 兜底） |
 | 6. 原生 K8s Spark 占额与取消 | 规划中 | 资源规格映射、写入幂等键、Driver/Executor 释放核验与账单对账 |
-| 7. 周期补数（按需） | 规划中 | 如业务有自助批量补数需求，在 Workspace 网页端以 `RUN` 权 + 天数上限调用 Airflow 3 `/api/v2/backfills`（不再扩展 `bd-cli job`；平台运维直接使用 Airflow 3 UI / `airflowctl`） |
+| 7. 原生区间补数（Backfill） | **已完成** | Workspace 网页端校验 `RUN` 权限、31 天上限与并发 ≤ 5，直调 Airflow 3 原生 `/api/v2/backfills`（支持 `none`/`failed`/`completed` 与暂停/恢复/取消）；`bd-cli` 专注只读查数 |
 
 <a id="failure-matrix"></a>
 

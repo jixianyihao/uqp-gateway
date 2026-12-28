@@ -90,9 +90,20 @@ public record WorkspaceConfig(
         }
     }
 
-    public record AirflowConfig(String url, String user, String password, String defaultDagId, String publicUrl)
+    public record AirflowConfig(
+            String url,
+            String user,
+            String password,
+            String defaultDagId,
+            String publicUrl,
+            boolean allowExternalDagBinding)
     {
-        public static final AirflowConfig DISABLED = new AirflowConfig("", "", "", "uqp_workspace_runner", "");
+        public static final AirflowConfig DISABLED = new AirflowConfig("", "", "", "uqp_workspace_runner", "", false);
+
+        public AirflowConfig(String url, String user, String password, String defaultDagId, String publicUrl)
+        {
+            this(url, user, password, defaultDagId, publicUrl, true);
+        }
 
         public AirflowConfig
         {
@@ -105,7 +116,7 @@ public record WorkspaceConfig(
         @Override
         public String toString()
         {
-            return "AirflowConfig[enabled=" + enabled() + "]";
+            return "AirflowConfig[enabled=" + enabled() + ", allowExternalDagBinding=" + allowExternalDagBinding + "]";
         }
 
         public boolean enabled()
@@ -335,7 +346,8 @@ public record WorkspaceConfig(
                 get(env, "UQP_AIRFLOW_USER", "uqp_airflow"),
                 get(env, "UQP_AIRFLOW_PASSWORD", ""),
                 get(env, "UQP_AIRFLOW_DEFAULT_DAG_ID", "uqp_workspace_runner"),
-                trimSlash(get(env, "UQP_AIRFLOW_PUBLIC_URL", airflowUrl)));
+                trimSlash(get(env, "UQP_AIRFLOW_PUBLIC_URL", airflowUrl)),
+                Boolean.parseBoolean(get(env, "UQP_AIRFLOW_ALLOW_EXTERNAL_DAG_BINDING", "true")));
 
         String jupyterUrl = trimSlash(get(env, "UQP_JUPYTER_URL", ""));
         JupyterConfig jupyter = new JupyterConfig(

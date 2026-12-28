@@ -51,7 +51,7 @@ public final class HostedRunSync implements AutoCloseable
 
     void start()
     {
-        worker.scheduleWithFixedDelay(() -> safely(this::refresh), 5, 20, TimeUnit.SECONDS);
+        worker.scheduleWithFixedDelay(() -> safely(this::refresh), 10, 60, TimeUnit.SECONDS);
     }
 
     @Override
@@ -110,8 +110,10 @@ public final class HostedRunSync implements AutoCloseable
         boolean assetRun = source.matches("asset_triggered__[A-Za-z0-9_.~:+-]{1,239}")
                 && "asset_triggered".equals(row.path("run_type").textValue())
                 && "asset".equals(row.path("triggered_by").textValue());
-        if (!dag.equals(row.path("dag_id").textValue()) || (!scheduledRun && !assetRun)
-                || !(conf.isNull() || conf.isObject() && conf.isEmpty())
+        boolean backfillRun = source.matches("backfill__[A-Za-z0-9_.~:+-]{1,239}")
+                && "backfill".equals(row.path("run_type").textValue());
+        if (!dag.equals(row.path("dag_id").textValue()) || (!scheduledRun && !assetRun && !backfillRun)
+                || (!backfillRun && !(conf.isNull() || conf.isObject() && conf.isEmpty()))
                 || !List.of("running", "success", "failed").contains(state)) return null;
         try {
             Instant start = Instant.parse(row.path("start_date").asText(""));
@@ -119,7 +121,7 @@ public final class HostedRunSync implements AutoCloseable
             if (row.path("data_interval_end").isTextual()) {
                 interval = Instant.parse(row.path("data_interval_end").asText(""));
             }
-            else if (assetRun) {
+            else if (assetRun || backfillRun) {
                 interval = row.path("logical_date").isTextual() ? Instant.parse(row.path("logical_date").asText("")) : start;
             }
             else {
@@ -127,11 +129,207 @@ public final class HostedRunSync implements AutoCloseable
             }
             Instant end = row.path("end_date").isNull() ? null : Instant.parse(row.path("end_date").asText(""));
             if ((end == null) != "running".equals(state) || (end != null && end.isBefore(start))) return null;
-            return new Run(dag, source, state, start, end, interval, assetRun ? "ASSET" : "SCHEDULED");
+            String trigger = assetRun ? "ASSET" : (backfillRun ? "BACKFILL" : "SCHEDULED");
+            return new Run(dag, source, state, start, end, interval, trigger);
         }
         catch (DateTimeParseException invalid) {
             return null;
         }
+    }
+
+    /**
+     * Ingests a real-time scalar lifecycle event pushed by {@code integrations/airflow/uqp_listener.py}.
+     * Supports both UQP-managed per-job DAGs and tenant-bound external Airflow 3 DAGs, updating
+     * {@code ws_job_run} idempotently and firing terminal Webhook notifications immediately.
+     */
+    static Map<String, Object> ingestListenerEvent(
+            Jdbi db,
+            JobNotificationDispatcher notifier,
+            String tenant,
+            String dagId,
+            String dagRunId,
+            String eventType,
+            String runType,
+            String state,
+            String taskId,
+            int tryNumber,
+            double durationSec,
+            Instant start,
+            Instant end,
+            Instant intervalEnd)
+    {
+        if (db == null || tenant == null || tenant.isBlank() || dagId == null || dagId.isBlank() || dagRunId == null || dagRunId.isBlank()) {
+            return Map.of("accepted", false, "reason", "invalid_event");
+        }
+        String normalizedState = state == null ? "" : state.trim().toLowerCase();
+        String runStatus = switch (normalizedState) {
+            case "success" -> "SUCCEEDED";
+            case "failed" -> "FAILED";
+            case "queued", "running", "up_for_retry", "restarting" -> "RUNNING";
+            default -> "";
+        };
+        if (runStatus.isEmpty()) {
+            return Map.of("accepted", false, "reason", "ignored_state");
+        }
+        String triggerType = classifyTrigger(dagRunId, runType);
+        Instant effectiveStart = start != null ? start : Instant.now();
+        Instant effectiveEnd = ("SUCCEEDED".equals(runStatus) || "FAILED".equals(runStatus))
+                ? (end != null ? end : Instant.now()) : null;
+        long durationMs = effectiveEnd != null ? Math.max(0L, Duration.between(effectiveStart, effectiveEnd).toMillis()) : 0L;
+
+        // Locate matching job in this tenant: either an external bound DAG or an approved managed DAG.
+        var target = db.withHandle(h -> {
+            var ext = h.createQuery("""
+                            SELECT id, name, 'EXTERNAL' AS kind, approved_approval_id, approved_payload_sha256,
+                                   '' AS sp_client
+                            FROM ws_job
+                            WHERE tenant = :t AND job_source = 'AIRFLOW_EXTERNAL' AND external_dag_id = :dag
+                            """).bind("t", tenant).bind("dag", dagId).mapToMap().findOne();
+            if (ext.isPresent()) return ext.get();
+            var jobs = h.createQuery("""
+                            SELECT j.id, j.name, 'HOSTED' AS kind, j.approved_approval_id, j.approved_payload_sha256,
+                                   COALESCE(p.oauth_client_id, '') AS sp_client
+                            FROM ws_job j
+                            LEFT JOIN ws_principal p ON p.tenant = j.tenant AND p.id = j.service_principal_id
+                            WHERE j.tenant = :t AND j.approved_approval_id IS NOT NULL AND j.approved_payload_sha256 IS NOT NULL
+                            """).bind("t", tenant).mapToMap().list();
+            for (var row : jobs) {
+                String expected = dagId(tenant, String.valueOf(row.get("id")),
+                        String.valueOf(row.get("approved_approval_id")),
+                        String.valueOf(row.get("approved_payload_sha256")));
+                if (dagId.equals(expected)) {
+                    return row;
+                }
+            }
+            return null;
+        });
+        if (target == null) {
+            return Map.of("accepted", false, "reason", "unmatched_dag");
+        }
+        String jobId = String.valueOf(target.get("id"));
+        String jobName = String.valueOf(target.get("name"));
+        boolean isExternal = "EXTERNAL".equals(target.get("kind"));
+        String localRunId = dagRunId.startsWith("uqp_run-")
+                ? dagRunId.substring(4)
+                : runId(tenant, jobId, dagId, dagRunId);
+
+        if ("TASK_INSTANCE".equalsIgnoreCase(eventType)) {
+            if (taskId == null || taskId.isBlank()) {
+                return Map.of("accepted", false, "reason", "missing_task_id");
+            }
+            db.useTransaction(h -> {
+                var existing = h.createQuery("SELECT task_results_json FROM ws_job_run WHERE tenant=:t AND job_id=:j AND id=:id FOR UPDATE")
+                        .bind("t", tenant).bind("j", jobId).bind("id", localRunId)
+                        .mapTo(String.class).findOne().orElse(null);
+                if (existing == null) return;
+                JsonNode arr = WorkspaceJson.tryParse(existing);
+                List<Map<String, Object>> tasks = new ArrayList<>();
+                boolean updatedTask = false;
+                if (arr != null && arr.isArray()) {
+                    for (JsonNode n : arr) {
+                        @SuppressWarnings("unchecked")
+                        Map<String, Object> m = WorkspaceJson.MAPPER.convertValue(n, LinkedHashMap.class);
+                        if (taskId.equals(m.get("taskKey")) || taskId.equals(m.get("taskName"))) {
+                            m.put("status", runStatus);
+                            m.put("airflowState", normalizedState);
+                            m.put("attempts", Math.max(1, tryNumber));
+                            m.put("durationMs", Math.max(0L, Math.round(durationSec * 1000.0)));
+                            updatedTask = true;
+                        }
+                        tasks.add(m);
+                    }
+                }
+                if (!updatedTask) {
+                    Map<String, Object> item = new LinkedHashMap<>();
+                    item.put("taskKey", taskId.startsWith("node_") ? taskId.substring(5) : taskId);
+                    item.put("taskName", taskId);
+                    item.put("scheduler", isExternal ? "AIRFLOW_EXTERNAL" : "AIRFLOW3");
+                    item.put("airflowDagId", dagId);
+                    item.put("airflowRunId", dagRunId);
+                    item.put("airflowState", normalizedState);
+                    item.put("status", runStatus);
+                    item.put("attempts", Math.max(1, tryNumber));
+                    item.put("durationMs", Math.max(0L, Math.round(durationSec * 1000.0)));
+                    tasks.add(item);
+                }
+                h.createUpdate("UPDATE ws_job_run SET task_results_json=:tr WHERE tenant=:t AND job_id=:j AND id=:id")
+                        .bind("tr", WorkspaceJson.write(tasks)).bind("t", tenant).bind("j", jobId).bind("id", localRunId).execute();
+            });
+            return Map.of("accepted", true, "runId", localRunId, "eventType", "TASK_INSTANCE");
+        }
+
+        boolean[] becameTerminal = {false};
+        db.useTransaction(h -> {
+            if (h.createQuery("SELECT id FROM ws_job WHERE tenant=:t AND id=:j FOR UPDATE")
+                    .bind("t", tenant).bind("j", jobId).mapTo(String.class).findOne().isEmpty()) {
+                return;
+            }
+            var prevStatus = h.createQuery("SELECT status FROM ws_job_run WHERE tenant=:t AND job_id=:j AND id=:id")
+                    .bind("t", tenant).bind("j", jobId).bind("id", localRunId).mapTo(String.class).findOne().orElse(null);
+
+            Map<String, Object> receipt = new LinkedHashMap<>();
+            receipt.put("taskName", isExternal ? "外部 Airflow DAG" : ("BACKFILL".equals(triggerType) ? "Airflow 原生补数"
+                    : "ASSET".equals(triggerType) ? "Airflow 表更新触发" : "Airflow 定时运行"));
+            receipt.put("scheduler", isExternal ? "AIRFLOW_EXTERNAL" : "AIRFLOW3");
+            if (!isExternal) {
+                receipt.put("hosted", true);
+                receipt.put("approvalId", String.valueOf(target.get("approved_approval_id")));
+                receipt.put("payloadSha256", String.valueOf(target.get("approved_payload_sha256")));
+                receipt.put("servicePrincipalClientId", String.valueOf(target.get("sp_client")));
+            }
+            receipt.put("airflowDagId", dagId);
+            receipt.put("airflowRunId", dagRunId);
+            receipt.put("airflowState", normalizedState);
+            receipt.put("status", runStatus);
+            receipt.put("durationMs", durationMs);
+            if (intervalEnd != null) {
+                receipt.put("intervalEnd", intervalEnd.toString());
+            }
+
+            if (prevStatus == null) {
+                h.createUpdate("""
+                                INSERT INTO ws_job_run (id, tenant, job_id, job_name, trigger_type, triggered_by,
+                                    status, started_at, finished_at, duration_ms, task_results_json)
+                                VALUES (:id, :t, :j, :name, :trig, 'airflow', :st, :start, :finish, :dur, :tr)
+                                ON CONFLICT (id) DO NOTHING
+                                """)
+                        .bind("id", localRunId).bind("t", tenant).bind("j", jobId).bind("name", jobName)
+                        .bind("trig", triggerType).bind("st", runStatus)
+                        .bind("start", effectiveStart.atOffset(ZoneOffset.UTC))
+                        .bind("finish", effectiveEnd == null ? null : effectiveEnd.atOffset(ZoneOffset.UTC))
+                        .bind("dur", durationMs).bind("tr", WorkspaceJson.write(List.of(receipt))).execute();
+                EngineeringStore.refreshSummary(h, tenant, jobId, localRunId);
+                becameTerminal[0] = effectiveEnd != null;
+            }
+            else if ("RUNNING".equals(prevStatus) && effectiveEnd != null) {
+                int updated = h.createUpdate("""
+                                UPDATE ws_job_run
+                                SET status = :st, finished_at = :finish,
+                                    duration_ms = GREATEST(duration_ms, :dur),
+                                    task_results_json = :tr
+                                WHERE tenant = :t AND job_id = :j AND id = :id AND status = 'RUNNING'
+                                """)
+                        .bind("st", runStatus).bind("finish", effectiveEnd.atOffset(ZoneOffset.UTC))
+                        .bind("dur", durationMs).bind("tr", WorkspaceJson.write(List.of(receipt)))
+                        .bind("t", tenant).bind("j", jobId).bind("id", localRunId).execute();
+                if (updated == 1) {
+                    EngineeringStore.refreshSummary(h, tenant, jobId, localRunId);
+                    becameTerminal[0] = true;
+                }
+            }
+        });
+        if (becameTerminal[0] && notifier != null) {
+            notifier.onRunTerminal(tenant, jobId, localRunId, runStatus, triggerType, isExternal ? "AIRFLOW_EXTERNAL" : "AIRFLOW3", durationMs);
+        }
+        return Map.of("accepted", true, "runId", localRunId, "status", runStatus, "eventType", "DAG_RUN");
+    }
+
+    private static String classifyTrigger(String dagRunId, String runType)
+    {
+        if (dagRunId.startsWith("backfill__") || "backfill".equalsIgnoreCase(runType)) return "BACKFILL";
+        if (dagRunId.startsWith("asset_triggered__") || "asset_triggered".equalsIgnoreCase(runType)) return "ASSET";
+        if (dagRunId.startsWith("scheduled__") || "scheduled".equalsIgnoreCase(runType)) return "SCHEDULED";
+        return "MANUAL";
     }
 
     void refresh()

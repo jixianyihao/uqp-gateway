@@ -41,12 +41,14 @@ import { useAppStore } from '../../store/appStore';
 import { isCurrentTenantAdmin } from '../access/tenantAccess';
 import { AssetLegoCanvas } from './AssetLegoCanvas';
 import { BackfillJob } from './BackfillJob';
+import { BindAirflowDagModal } from './BindAirflowDagModal';
 import { JobAclModal } from './JobAclModal';
 import { JobCodeModal } from './JobCodeModal';
 import { JobDetailView } from './JobDetailView';
 import { JobEditorModal } from './JobEditorModal';
 import { JobProjectMembersModal } from './JobProjectMembersModal';
 import { ManualJobRun } from './ManualJobRun';
+import { NativeBackfillButton } from './NativeBackfillModal';
 import { PipelineDetailView } from './PipelineDetailView';
 import { loadReleaseJob, ReleaseJobSummary } from './ReleaseJobSummary';
 import { RunsPage } from './RunsPage';
@@ -133,6 +135,7 @@ export const JobsPage: React.FC = () => {
   const [acl, setAcl] = useState<{ job: JobItem; initial: JobAcl } | null>(null);
   const [codeTarget, setCodeTarget] = useState<{ id: string; name: string } | null>(null);
   const [membersOpen, setMembersOpen] = useState(false);
+  const [bindDagOpen, setBindDagOpen] = useState(false);
   const [releaseDialog, setReleaseDialog] = useState<{ tenantId: string; userAccount: string; job: JobItem | null } | null>(null);
   const releaseOpen = releaseDialog?.tenantId === tenantId && releaseDialog.userAccount === userAccount;
   const releaseTarget = releaseOpen ? releaseDialog.job : null;
@@ -489,6 +492,11 @@ export const JobsPage: React.FC = () => {
           </p>
         </div>
         <div className="db-page__actions" style={{ flexWrap: 'wrap' }}>
+          {canManageProjects && afStatus?.enabled ? (
+            <Button icon="link" onClick={() => setBindDagOpen(true)}>
+              纳管 Airflow DAG
+            </Button>
+          ) : null}
           {canManageProjects && (
             <Button
               icon="users"
@@ -521,6 +529,9 @@ export const JobsPage: React.FC = () => {
           >
             <Menu>
               <MenuItem icon="workflow" label="多任务编排作业 (Job)" description="编排 Trino SQL、Spark ETL、查询与数据流 DAG" onSelect={openCreate} />
+              {canManageProjects && afStatus?.enabled ? (
+                <MenuItem icon="link" label="纳管既有 Airflow 3 DAG" description="发现并绑定自建 Airflow 3 中的存量 Python/Spark/dbt DAG" onSelect={() => setBindDagOpen(true)} />
+              ) : null}
               <MenuItem icon="sparkles" label="ETL 流水线 (数据准备)" description="可视化清洗转换、质量校验与表产出" onSelect={() => navigate('visual-data-prep')} />
               <MenuItem icon="data-ingestion" label="数据入湖管道 (Ingestion)" description="从关系库、对象存储或文件接入湖仓表" onSelect={() => navigate('data-ingestion')} />
             </Menu>
@@ -731,9 +742,21 @@ export const JobsPage: React.FC = () => {
                           </div>
                         </div>
                       </td>
-                      <td className="db-nowrap"><Tag tone="accent">编排作业</Tag></td>
-                      {cols.id ? <td className="db-nowrap"><code>{j.id}</code></td> : null}
-                      {cols.tasks ? <td className="db-nowrap">{j.canEdit ? `${j.tasks.length} 个任务` : '—'}</td> : null}
+                      <td className="db-nowrap">
+                        {j.jobSource === 'AIRFLOW_EXTERNAL' ? (
+                          <Tag tone="warning">Airflow 外部 DAG</Tag>
+                        ) : (
+                          <Tag tone="accent">编排作业</Tag>
+                        )}
+                      </td>
+                      {cols.id ? <td className="db-nowrap"><code>{j.externalDagId || j.id}</code></td> : null}
+                      {cols.tasks ? (
+                        <td className="db-nowrap">
+                          {j.jobSource === 'AIRFLOW_EXTERNAL'
+                            ? `${j.externalDagMeta?.tasks?.length ?? 0} 个节点`
+                            : j.canEdit ? `${j.tasks.length} 个任务` : '—'}
+                        </td>
+                      ) : null}
                       {cols.trigger ? (
                         <td className="db-nowrap">
                           {j.triggerConfig?.assetInputs && j.triggerConfig.assetInputs.length > 0 ? (
@@ -792,14 +815,19 @@ export const JobsPage: React.FC = () => {
                           onRun={(date, params) => void triggerRun(j, date, params)}
                         />
                         {j.tenantId === tenantId ? (
-                          <BackfillJob
-                            key={JSON.stringify([userAccount, tenantId, j.id, j.approvedApprovalId, j.approvedPayloadSha256, j.canRun])}
-                            job={j}
-                            onDenied={() => {
-                              toast.error('补数权限已变化，已刷新作业列表');
-                              refreshAccess();
-                            }}
-                          />
+                          <>
+                            <BackfillJob
+                              key={JSON.stringify([userAccount, tenantId, j.id, j.approvedApprovalId, j.approvedPayloadSha256, j.canRun])}
+                              job={j}
+                              onDenied={() => {
+                                toast.error('补数权限已变化，已刷新作业列表');
+                                refreshAccess();
+                              }}
+                            />
+                            {afStatus?.enabled && (j.jobSource === 'AIRFLOW_EXTERNAL' || (Boolean(j.approvedApprovalId) && j.runBusinessDateOffsetDays === undefined)) ? (
+                              <NativeBackfillButton job={j} onChanged={() => void loadJobs()} />
+                            ) : null}
+                          </>
                         ) : null}
                         <Dropdown
                           align="end"
@@ -808,7 +836,22 @@ export const JobsPage: React.FC = () => {
                           <Menu>
                             <MenuItem icon="workflow" label="打开全页 DAG 编排详情" onSelect={() => void openJob(j.id, 'detail')} />
                             <MenuItem icon="nav-runs" label="查看运行记录与日志" onSelect={() => navigate('runs', { id: j.id })} />
-                            {j.canEdit ? <MenuItem icon="code" label="查看 / 导出代码 (YAML/JSON/Airflow)" onSelect={() => setCodeTarget({ id: j.id, name: j.name })} /> : null}
+                            {j.jobSource === 'AIRFLOW_EXTERNAL' ? (
+                              <MenuItem
+                                icon="refresh"
+                                label="同步外部 Airflow DAG"
+                                onSelect={async () => {
+                                  try {
+                                    const synced = await engineeringApi.syncExternalAirflowDag(j.id);
+                                    toast.success('已同步外部 Airflow DAG', `同步 ${synced.syncedRuns ?? 0} 条运行记录`);
+                                    await loadJobs();
+                                  } catch (err) {
+                                    reportError('同步外部 DAG 失败', err);
+                                  }
+                                }}
+                              />
+                            ) : null}
+                            {j.canEdit && j.jobSource !== 'AIRFLOW_EXTERNAL' ? <MenuItem icon="code" label="查看 / 导出代码 (YAML/JSON/Airflow)" onSelect={() => setCodeTarget({ id: j.id, name: j.name })} /> : null}
                             {j.canEdit ? (
                               <MenuItem
                                 icon="copy"
@@ -1075,6 +1118,16 @@ export const JobsPage: React.FC = () => {
           </Field>
         </div>
       </Modal>
+
+      <BindAirflowDagModal
+        open={bindDagOpen}
+        onClose={() => setBindDagOpen(false)}
+        onBound={(boundJob) => {
+          void loadJobs();
+          setSelectedJob(boundJob);
+          setNavParam('id', boundJob.id);
+        }}
+      />
     </div>
   );
 };

@@ -233,7 +233,7 @@ def _retries(meta, index):
 def _scheduled(binding, index):
     context = get_current_context()
     run = context["dag_run"]
-    if run.dag_id != dag_name(binding) or not run.run_id.startswith(("scheduled__", "asset_triggered__")):
+    if run.dag_id != dag_name(binding) or not run.run_id.startswith(("scheduled__", "asset_triggered__", "backfill__")):
         raise RuntimeError("Only a scheduler-created run may execute this timetable")
     release = _release(binding, True)
     # Queued tasks may still carry retry settings from a previously serialized DAG.
@@ -241,7 +241,7 @@ def _scheduled(binding, index):
     if type(attempt) is not int or not 1 <= attempt <= 1 + _retries(release, index):
         raise RuntimeError("Scheduled attempt exceeds the approved retry policy")
     when = context.get("data_interval_end")
-    if when is None and run.run_id.startswith("asset_triggered__"):
+    if when is None and run.run_id.startswith(("asset_triggered__", "backfill__")):
         when = context.get("logical_date") or getattr(run, "start_date", None)
     _run(_bind_params(_bind(release, when)), index)
 

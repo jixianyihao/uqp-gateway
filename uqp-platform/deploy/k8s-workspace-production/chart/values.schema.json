@@ -148,6 +148,7 @@
         "defaultDagId": {"type": "string", "pattern": "^[A-Za-z0-9_.-]{1,250}$", "not": {"enum": [".", ".."]}},
         "publicUrl": {"$ref": "#/definitions/airflowUrl"},
         "hostedDags": {"type": "boolean"},
+        "allowExternalDagBinding": {"type": "boolean"},
         "runnerSecretName": {"oneOf": [{"const": ""}, {"$ref": "#/definitions/isolatedSecretName"}]}
       },
       "allOf": [

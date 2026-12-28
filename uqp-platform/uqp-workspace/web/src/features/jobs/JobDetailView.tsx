@@ -44,6 +44,7 @@ import { editTask, isQualityGraph, isQueryReference, jobDraft, jobDraftErrors, n
 import { inspectTaskGraph, linkSequentialTasks, nextTaskKey } from './jobGraph';
 import { JobRunMatrix } from './JobRunMatrix';
 import { ManualJobRun } from './ManualJobRun';
+import { NativeBackfillButton } from './NativeBackfillModal';
 
 interface Props {
   job: JobItem;
@@ -133,8 +134,54 @@ export const JobDetailView: React.FC<Props> = ({
   const [pendingKey, setPendingKey] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const [testingWebhook, setTestingWebhook] = useState(false);
+  const [syncingExternal, setSyncingExternal] = useState(false);
+  const [togglingPause, setTogglingPause] = useState(false);
   const [cloning, setCloning] = useState(false);
   const [codeModalOpen, setCodeModalOpen] = useState(false);
+
+  const isExternalDag = job.jobSource === 'AIRFLOW_EXTERNAL';
+  const externalTasksAsDag: JobTaskDef[] = useMemo(() => {
+    if (!isExternalDag) return [];
+    return (job.externalDagMeta?.tasks ?? []).map((t) => ({
+      taskKey: t.taskKey,
+      name: t.name || t.taskKey,
+      engine: t.operatorName || 'AIRFLOW',
+      dependsOn: t.dependsOn ?? [],
+      readOnly: true,
+      sql: '',
+    }));
+  }, [isExternalDag, job.externalDagMeta]);
+
+  const handleSyncExternal = async () => {
+    if (!isExternalDag || syncingExternal) return;
+    setSyncingExternal(true);
+    try {
+      const next = await engineeringApi.syncExternalAirflowDag(job.id);
+      onUpdated(next);
+      toast.success('已同步外部 Airflow 3 DAG', `同步 ${next.syncedRuns ?? 0} 条运行记录`);
+      void loadRuns();
+    } catch (err) {
+      toast.error('同步外部 DAG 失败', safeErrMsg(err));
+    } finally {
+      setSyncingExternal(false);
+    }
+  };
+
+  const handleTogglePause = async () => {
+    if (togglingPause) return;
+    const nextPaused = draft.enabled;
+    setTogglingPause(true);
+    try {
+      const res = await engineeringApi.pauseJob(job.id, nextPaused);
+      setDraft((d) => ({ ...d, enabled: res.enabled }));
+      onUpdated({ ...job, enabled: res.enabled });
+      toast.success(res.isPaused ? '已暂停 Airflow 调度' : '已恢复 Airflow 调度', res.dagId || job.name);
+    } catch (err) {
+      toast.error('切换调度状态失败', safeErrMsg(err));
+    } finally {
+      setTogglingPause(false);
+    }
+  };
 
   // Linked assets for Databricks-style multi-task authoring (Prep Flows & Notebooks)
   const [prepFlows, setPrepFlows] = useState<PrepFlowItem[]>([]);
@@ -375,9 +422,13 @@ export const JobDetailView: React.FC<Props> = ({
                 }}
               />
             ) : null}
-            <Tag tone={job.approvedApprovalId ? 'success' : 'neutral'}>
-              {job.approvedApprovalId ? '已获批生产发布' : '工作台草稿'}
-            </Tag>
+            {isExternalDag ? (
+              <Tag tone="warning">Airflow 外部 DAG · {job.externalDagId}</Tag>
+            ) : (
+              <Tag tone={job.approvedApprovalId ? 'success' : 'neutral'}>
+                {job.approvedApprovalId ? '已获批生产发布' : '工作台草稿'}
+              </Tag>
+            )}
             <Tag tone={draft.enabled ? 'success' : 'neutral'}>{draft.enabled ? '计划启用' : '计划暂停'}</Tag>
             {!job.canEdit ? <Tag>只读视图</Tag> : null}
           </div>
@@ -387,6 +438,24 @@ export const JobDetailView: React.FC<Props> = ({
           <Button icon="arrow-left" onClick={onBack}>
             返回列表
           </Button>
+          {isExternalDag ? (
+            <Button icon="refresh" loading={syncingExternal} onClick={() => void handleSyncExternal()}>
+              同步 Airflow 结构与运行
+            </Button>
+          ) : null}
+          {(isExternalDag || job.approvedApprovalId) && job.canManageAcl ? (
+            <Button loading={togglingPause} onClick={() => void handleTogglePause()}>
+              {draft.enabled ? '暂停调度' : '恢复调度'}
+            </Button>
+          ) : null}
+          {isExternalDag && job.externalDagMeta?.airflowUiUrl ? (
+            <Button
+              icon="arrow-up-right"
+              onClick={() => window.open(job.externalDagMeta?.airflowUiUrl, '_blank', 'noopener,noreferrer')}
+            >
+              打开 Airflow DAG
+            </Button>
+          ) : null}
           <Dropdown
             align="end"
             trigger={(props) => (
@@ -396,13 +465,13 @@ export const JobDetailView: React.FC<Props> = ({
             )}
           >
             <Menu>
-              {job.canEdit ? (
+              {job.canEdit && !isExternalDag ? (
                 <MenuItem icon="code" label="查看 / 导出代码 (YAML / JSON / Airflow)" onSelect={() => setCodeModalOpen(true)} />
               ) : null}
-              {job.canEdit ? (
+              {job.canEdit && !isExternalDag ? (
                 <MenuItem icon="copy" label={cloning ? '正在克隆…' : '克隆作业 (Clone Job)'} onSelect={() => void handleCloneJob()} />
               ) : null}
-              {job.canEdit && job.canRun ? (
+              {job.canEdit && job.canRun && !isExternalDag ? (
                 <MenuItem icon="shield" label="提交生产发布审批" onSelect={() => onOpenRelease(job)} />
               ) : null}
               {job.canManageAcl ? (
@@ -411,18 +480,23 @@ export const JobDetailView: React.FC<Props> = ({
               {job.canDelete ? (
                 <>
                   <MenuSeparator />
-                  <MenuItem icon="trash" danger label="删除作业" onSelect={() => void handleDeleteJob()} />
+                  <MenuItem icon="trash" danger label={isExternalDag ? '解除绑定' : '删除作业'} onSelect={() => void handleDeleteJob()} />
                 </>
               ) : null}
             </Menu>
           </Dropdown>
 
           {job.tenantId === tenantId ? (
-            <BackfillJob
-              key={JSON.stringify([userAccount, tenantId, job.id, job.approvedApprovalId, job.approvedPayloadSha256, job.canRun])}
-              job={job}
-              onDenied={onAccessLost}
-            />
+            <>
+              <BackfillJob
+                key={JSON.stringify([userAccount, tenantId, job.id, job.approvedApprovalId, job.approvedPayloadSha256, job.canRun])}
+                job={job}
+                onDenied={onAccessLost}
+              />
+              {(isExternalDag || (Boolean(job.approvedApprovalId) && job.runBusinessDateOffsetDays === undefined)) ? (
+                <NativeBackfillButton job={job} size="medium" onChanged={() => void loadRuns()} />
+              ) : null}
+            </>
           ) : null}
           <ManualJobRun
             job={job}
@@ -431,7 +505,7 @@ export const JobDetailView: React.FC<Props> = ({
             disabled={running}
             onRun={(date, params) => onRun(job, date, params)}
           />
-          {job.canEdit ? (
+          {job.canEdit && !isExternalDag ? (
             <Button variant="primary" icon="save" loading={saving} disabled={!canSave} onClick={() => void saveAll()}>
               保存更改
             </Button>
@@ -452,7 +526,60 @@ export const JobDetailView: React.FC<Props> = ({
       </div>
 
       <div className="db-page__body">
-        {activeTab === 'tasks' ? (
+        {activeTab === 'tasks' && isExternalDag ? (
+          <div className="db-form-stack" style={{ gap: 16 }}>
+            <Alert tone="info" title={`外部纳管 Airflow 3 DAG：${job.externalDagId}`}>
+              该 DAG 的代码与依赖关系由自建 Airflow 3 维护，工作台提供只读拓扑浏览、租户 ACL 权限隔离、受控触发、原生区间补数、脱敏日志与 Catalog Asset 血缘纳管。
+            </Alert>
+            {externalTasksAsDag.length > 0 ? (
+              <JobDagCanvas
+                tasks={externalTasksAsDag}
+                selectedIndex={Math.min(selectedIdx, Math.max(0, externalTasksAsDag.length - 1))}
+                disabled
+                controlled={false}
+                latestRunTasks={runs[0]?.taskResults}
+                onSelect={setSelectedIdx}
+                onAddRoot={() => {}}
+                onAddDownstream={() => {}}
+                onCloneSelected={() => {}}
+                onDeleteSelected={() => {}}
+                canDeleteSelected={false}
+                onEnableGraphMode={() => {}}
+              />
+            ) : (
+              <EmptyState
+                icon="workflow"
+                title="暂未拉取到 DAG 节点列表"
+                description="点击右上角「同步 Airflow 结构与运行」从自建 Airflow 3 拉取最新任务图。"
+              />
+            )}
+            <div className="lh-card" style={{ padding: 14 }}>
+              <strong style={{ fontSize: 13 }}>外部 DAG 节点明细（{job.externalDagMeta?.tasks?.length ?? 0}）</strong>
+              <table className="db-table" style={{ marginTop: 10 }}>
+                <thead>
+                  <tr>
+                    <th>Task ID</th>
+                    <th>Operator</th>
+                    <th>Trigger Rule</th>
+                    <th>上游依赖</th>
+                    <th>产出 Assets (Outlets)</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {(job.externalDagMeta?.tasks ?? []).map((t) => (
+                    <tr key={t.taskKey}>
+                      <td><code>{t.taskKey}</code></td>
+                      <td><Tag>{t.operatorName || 'Operator'}</Tag></td>
+                      <td><code>{t.triggerRule || 'all_success'}</code></td>
+                      <td>{(t.dependsOn ?? []).length ? (t.dependsOn ?? []).map((d) => <code key={d} style={{ marginRight: 4 }}>{d}</code>) : '—'}</td>
+                      <td>{(t.outlets ?? []).length ? (t.outlets ?? []).map((o) => <Tag key={o} tone="success">{o}</Tag>) : '—'}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        ) : activeTab === 'tasks' ? (
           <div className="db-job-detail-layout">
             {/* 左侧主区：可视交互 DAG 画布 + 当前选中任务配置表单 */}
             <div className="db-form-stack" style={{ gap: 16 }}>

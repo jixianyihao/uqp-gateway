@@ -143,6 +143,130 @@ public final class EngineeringService
         return airflow == null ? List.of() : airflow.listDags();
     }
 
+    public List<Map<String, Object>> listExternalAirflowDags(AuthenticatedUser user, String search, int limit)
+    {
+        if (!io.uqp.workspace.support.RouteSupport.isTenantAdmin(user)) {
+            throw WorkspaceApiException.forbidden("TENANT_ADMIN_REQUIRED", "仅租户管理员或平台管理员可发现外部 Airflow DAG");
+        }
+        if (airflow == null || !airflow.isEnabled()) {
+            throw new WorkspaceApiException(503, "AIRFLOW_NOT_CONFIGURED", "未配置 Apache Airflow 调度服务");
+        }
+        List<Map<String, Object>> remote = airflow.listExternalDags(search, limit);
+        Map<String, Map<String, String>> bound = store != null ? store.listBoundExternalDags() : Map.of();
+        List<Map<String, Object>> out = new ArrayList<>(remote.size());
+        for (Map<String, Object> item : remote) {
+            Map<String, Object> copy = new LinkedHashMap<>(item);
+            String dagId = str(item.get("dagId"));
+            Map<String, String> owner = bound.get(dagId);
+            if (owner != null) {
+                copy.put("bound", true);
+                boolean sameTenant = user.tenant().equals(owner.get("tenant"));
+                copy.put("boundInCurrentTenant", sameTenant);
+                if (sameTenant) {
+                    copy.put("boundJobId", owner.get("jobId"));
+                }
+            }
+            else {
+                copy.put("bound", false);
+                copy.put("boundInCurrentTenant", false);
+            }
+            out.add(copy);
+        }
+        return out;
+    }
+
+    public Map<String, Object> bindExternalAirflowDag(AuthenticatedUser user, String clientIp, JsonNode body)
+    {
+        if (!io.uqp.workspace.support.RouteSupport.isTenantAdmin(user)) {
+            throw WorkspaceApiException.forbidden("TENANT_ADMIN_REQUIRED", "仅租户管理员或平台管理员可纳管外部 Airflow DAG");
+        }
+        if (airflow == null || !airflow.isEnabled()) {
+            throw new WorkspaceApiException(503, "AIRFLOW_NOT_CONFIGURED", "未配置 Apache Airflow 调度服务");
+        }
+        String dagId = body.path("dagId").asText("").trim();
+        if (!AirflowClient.isValidDagId(dagId) || airflow.isInternalUqpDag(dagId)) {
+            throw WorkspaceApiException.badRequest("INVALID_EXTERNAL_DAG_ID", "请提供有效的外部 Airflow DAG ID");
+        }
+        Map<String, Object> detail = airflow.getExternalDagDetail(dagId);
+        String name = body.path("name").asText("").trim();
+        String desc = body.has("description") ? body.path("description").asText("") : str(detail.get("description"));
+        String projectId = body.path("projectId").asText("").trim();
+        Map<String, Object> bound = store.bindExternalAirflowDag(user, dagId, name, desc, projectId, detail);
+        try {
+            List<Map<String, Object>> runs = airflow.listExternalDagRuns(dagId, 20);
+            store.syncExternalDagRuns(user.tenant(), str(bound.get("id")), str(bound.get("name")), dagId, runs);
+        }
+        catch (RuntimeException ignored) {
+            // Initial run history sync is best-effort.
+        }
+        if (workspaceStore != null) {
+            workspaceStore.audit(user.tenant(), user.account(), "AIRFLOW_DAG_BIND", "job", str(bound.get("id")), clientIp,
+                    Map.of("externalDagId", dagId, "projectId", projectId));
+        }
+        return store.getJob(user, str(bound.get("id")), io.uqp.workspace.support.JobAccess.Action.VIEW);
+    }
+
+    public Map<String, Object> syncExternalAirflowDag(AuthenticatedUser user, String jobId)
+    {
+        Map<String, Object> job = store.getJob(user, jobId, io.uqp.workspace.support.JobAccess.Action.VIEW);
+        if (!"AIRFLOW_EXTERNAL".equals(job.get("jobSource")) || str(job.get("externalDagId")).isBlank()) {
+            throw WorkspaceApiException.badRequest("NOT_EXTERNAL_DAG_JOB", "该作业未绑定外部 Airflow DAG");
+        }
+        if (airflow == null || !airflow.isEnabled()) {
+            throw new WorkspaceApiException(503, "AIRFLOW_NOT_CONFIGURED", "未配置 Apache Airflow 调度服务");
+        }
+        String dagId = str(job.get("externalDagId"));
+        Map<String, Object> detail = airflow.getExternalDagDetail(dagId);
+        Map<String, Object> updated = store.updateExternalDagMeta(user, jobId, detail);
+        int syncedRuns = 0;
+        try {
+            syncedRuns = store.syncExternalDagRuns(user.tenant(), jobId, str(updated.get("name")), dagId,
+                    airflow.listExternalDagRuns(dagId, 30));
+        }
+        catch (RuntimeException ignored) {
+            // Keep metadata sync successful even if runs endpoint temporarily fails.
+        }
+        Map<String, Object> out = new LinkedHashMap<>(updated);
+        out.put("syncedRuns", syncedRuns);
+        return out;
+    }
+
+    public Map<String, Object> setJobPaused(AuthenticatedUser user, String clientIp, String jobId, JsonNode body)
+    {
+        Map<String, Object> job = store.getJob(user, jobId, io.uqp.workspace.support.JobAccess.Action.VIEW);
+        boolean canControl = Boolean.TRUE.equals(job.get("canManageAcl")) || io.uqp.workspace.support.RouteSupport.isTenantAdmin(user);
+        if (!canControl) {
+            throw WorkspaceApiException.forbidden("JOB_FORBIDDEN", "仅作业所有者或租户管理员可暂停或恢复调度");
+        }
+        if (!body.path("paused").isBoolean()) {
+            throw WorkspaceApiException.badRequest("INVALID_PAUSED", "paused 必须是布尔值 true 或 false");
+        }
+        boolean paused = body.get("paused").booleanValue();
+        String targetDagId = resolveTargetAirflowDagId(job);
+        if (airflow != null && airflow.isEnabled() && !targetDagId.isBlank()) {
+            airflow.setManagedOrExternalDagPaused(targetDagId, paused);
+        }
+        store.updateJobEnabledFlag(user, jobId, !paused);
+        if (workspaceStore != null) {
+            workspaceStore.audit(user.tenant(), user.account(), "JOB_PAUSE_TOGGLE", "job", jobId, clientIp,
+                    Map.of("paused", paused, "airflowDagId", targetDagId));
+        }
+        return Map.of("jobId", jobId, "dagId", targetDagId, "isPaused", paused, "enabled", !paused);
+    }
+
+    private String resolveTargetAirflowDagId(Map<String, Object> job)
+    {
+        if ("AIRFLOW_EXTERNAL".equals(job.get("jobSource"))) {
+            return str(job.get("externalDagId"));
+        }
+        String apr = str(job.get("approvedApprovalId"));
+        String sha = str(job.get("approvedPayloadSha256"));
+        if (!apr.isBlank() && sha.matches("[0-9a-f]{64}")) {
+            return HostedRunSync.dagId(str(job.get("tenantId")), str(job.get("id")), apr, sha);
+        }
+        return "";
+    }
+
     public Map<String, Object> setAirflowDagPaused(AuthenticatedUser user, String dagId, JsonNode paused)
     {
         requireAirflowAdmin(user);
@@ -210,21 +334,167 @@ public final class EngineeringService
 
     public Map<String, Object> backfill(AuthenticatedUser user, String clientIp, String jobId, JsonNode request, boolean preview)
     {
+        if (jobRunPolicy.gitEnabled()) {
+            Map<String, Object> job = store.prepareRun(user, jobId, true);
+            // A backfill is always a dispatch of the published version. No path into personal preflight.
+            if (job.get("approvedApprovalId") == null) throw EtlRelease.approvalRequired();
+            if (!approvalService.gitReleases().connected()) {
+                throw new WorkspaceApiException(503, "GIT_REVIEW_NOT_CONFIGURED", "尚未接入企业 Git，无法提交区间补数");
+            }
+            EtlRelease release = jobRunPolicy.authorize(user, clientIp, job).dispatch();
+            if (release == null || !release.gitManaged()) throw EtlRelease.approvalRequired();
+            var result = store.backfills().submit(user, job, release, request, preview);
+            if (!preview && result.get("batchId") != null) {
+                workspaceStore.audit(user.tenant(), user.account(), "JOB_BACKFILL", "job", jobId, clientIp,
+                        Map.of("batchId", result.get("batchId"), "approvalId", release.approvalId(),
+                                "from", result.get("from"), "to", result.get("to"), "failedOnly", result.get("failedOnly")));
+            }
+            return result;
+        }
+        return nativeAirflowBackfill(user, clientIp, jobId, request, preview);
+    }
+
+    private Map<String, Object> nativeAirflowBackfill(
+            AuthenticatedUser user, String clientIp, String jobId, JsonNode body, boolean preview)
+    {
+        if (airflow == null || !airflow.isEnabled()) {
+            throw new WorkspaceApiException(503, "AIRFLOW_NOT_CONFIGURED", "未配置 Apache Airflow 3.4.1 调度服务，无法发起原生补数");
+        }
         Map<String, Object> job = store.prepareRun(user, jobId, true);
-        // A backfill is always a dispatch of the published version. No path into personal preflight.
-        if (!jobRunPolicy.gitEnabled() || job.get("approvedApprovalId") == null) throw EtlRelease.approvalRequired();
-        if (!approvalService.gitReleases().connected()) {
-            throw new WorkspaceApiException(503, "GIT_REVIEW_NOT_CONFIGURED", "尚未接入企业 Git，无法提交区间补数");
+        boolean external = "AIRFLOW_EXTERNAL".equals(job.get("jobSource"));
+        String dagId = resolveTargetAirflowDagId(job);
+        if (dagId.isBlank()) {
+            throw EtlRelease.approvalRequired();
         }
-        EtlRelease release = jobRunPolicy.authorize(user, clientIp, job).dispatch();
-        if (release == null || !release.gitManaged()) throw EtlRelease.approvalRequired();
-        var result = store.backfills().submit(user, job, release, request, preview);
-        if (!preview && result.get("batchId") != null) {
+        if (!external) {
+            // Ensure approved release & active service principal for managed jobs.
+            EtlRelease release = jobRunPolicy.authorize(user, clientIp, job).dispatch();
+            if (release == null) throw EtlRelease.approvalRequired();
+        }
+        LocalDate from = JobBusinessDate.tryParse(body.path("from").textValue());
+        LocalDate to = JobBusinessDate.tryParse(body.path("to").textValue());
+        if (from == null || to == null || to.isBefore(from) || to.isAfter(from.plusDays(30))) {
+            throw WorkspaceApiException.badRequest("INVALID_BACKFILL_RANGE", "请使用 YYYY-MM-DD 格式，补跑起止日均包含在内，单次最多 31 天");
+        }
+        String reprocess = body.path("reprocessBehavior").asText("").trim().toLowerCase();
+        if (reprocess.isEmpty()) {
+            reprocess = body.path("failedOnly").asBoolean(false) ? "failed" : "none";
+        }
+        if (!List.of("none", "failed", "completed").contains(reprocess)) {
+            throw WorkspaceApiException.badRequest("INVALID_REPROCESS_BEHAVIOR", "重跑策略仅支持 none、failed 或 completed");
+        }
+        int jobMaxConc = job.get("maxConcurrentRuns") instanceof Number n ? Math.max(1, n.intValue()) : 1;
+        int requestedConc = body.path("maxActiveRuns").asInt(1);
+        int maxActiveRuns = Math.max(1, Math.min(Math.min(requestedConc, 5), Math.max(1, jobMaxConc)));
+        boolean runBackwards = body.path("runBackwards").asBoolean(false);
+        String tzName = nonBlank(str(job.get("timezone")), "Asia/Shanghai");
+        ZoneId zone;
+        try {
+            zone = ZoneId.of(tzName);
+        }
+        catch (DateTimeException invalid) {
+            zone = ZoneId.of("Asia/Shanghai");
+        }
+        List<Map<String, Object>> days = new ArrayList<>();
+        for (LocalDate d = from; !d.isAfter(to); d = d.plusDays(1)) {
+            Map<String, Object> day = new LinkedHashMap<>();
+            day.put("businessDate", d.toString());
+            day.put("status", "READY");
+            days.add(day);
+        }
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("mode", "AIRFLOW3_NATIVE");
+        out.put("jobId", jobId);
+        out.put("airflowDagId", dagId);
+        out.put("timezone", zone.getId());
+        out.put("from", from.toString());
+        out.put("to", to.toString());
+        out.put("reprocessBehavior", reprocess);
+        out.put("failedOnly", "failed".equals(reprocess));
+        out.put("maxActiveRuns", maxActiveRuns);
+        out.put("parallelism", maxActiveRuns);
+        out.put("runBackwards", runBackwards);
+        out.put("days", days);
+        if (preview) {
+            return out;
+        }
+        String fromIso = from.atStartOfDay(zone).toInstant().toString();
+        String toIso = to.plusDays(1).atStartOfDay(zone).minusSeconds(1).toInstant().toString();
+        Map<String, Object> conf = new LinkedHashMap<>();
+        conf.put("uqpJobId", jobId);
+        conf.put("uqpTenant", user.tenant());
+        Map<String, String> params = JobParameters.mergeOverrides(
+                JobParameters.fromMap(job.get("parameters")), body.get("parameters"));
+        if (!params.isEmpty()) {
+            conf.put("parameters", params);
+        }
+        Map<String, Object> created = airflow.createBackfill(dagId, fromIso, toIso, reprocess, maxActiveRuns, runBackwards, conf);
+        long afBackfillId = created.get("airflowBackfillId") instanceof Number n ? n.longValue() : 0L;
+        Map<String, Object> saved = store.insertAirflowBackfill(
+                user, jobId, dagId, afBackfillId, from, to, reprocess, maxActiveRuns, runBackwards,
+                str(created.get("status")), conf);
+        if (workspaceStore != null) {
             workspaceStore.audit(user.tenant(), user.account(), "JOB_BACKFILL", "job", jobId, clientIp,
-                    Map.of("batchId", result.get("batchId"), "approvalId", release.approvalId(),
-                            "from", result.get("from"), "to", result.get("to"), "failedOnly", result.get("failedOnly")));
+                    Map.of("mode", "AIRFLOW3_NATIVE", "batchId", saved.get("batchId"), "airflowDagId", dagId,
+                            "airflowBackfillId", afBackfillId, "from", from.toString(), "to", to.toString(),
+                            "reprocessBehavior", reprocess, "maxActiveRuns", maxActiveRuns));
         }
-        return result;
+        out.putAll(saved);
+        out.put("airflowBackfill", created);
+        return out;
+    }
+
+    public List<Map<String, Object>> listBackfills(AuthenticatedUser user, String jobId)
+    {
+        List<Map<String, Object>> merged = new ArrayList<>();
+        List<Map<String, Object>> nativeBatches = store.listAirflowBackfills(user, jobId);
+        for (Map<String, Object> batch : nativeBatches) {
+            Map<String, Object> item = new LinkedHashMap<>(batch);
+            if (airflow != null && airflow.isEnabled() && batch.get("airflowBackfillId") instanceof Number n
+                    && !"COMPLETED".equals(batch.get("status"))) {
+                try {
+                    Map<String, Object> live = airflow.getBackfill(n.longValue());
+                    String liveStatus = str(live.get("status"));
+                    if (!liveStatus.isBlank() && !liveStatus.equals(batch.get("status"))) {
+                        store.updateAirflowBackfillStatus(user.tenant(), str(batch.get("batchId")), liveStatus);
+                    }
+                    item.put("status", liveStatus.isBlank() ? batch.get("status") : liveStatus);
+                    item.put("isPaused", Boolean.TRUE.equals(live.get("isPaused")));
+                    item.put("completedAt", live.get("completedAt"));
+                }
+                catch (RuntimeException ignored) {
+                    // Best-effort live progress enrichment.
+                }
+            }
+            merged.add(item);
+        }
+        if (jobRunPolicy.gitEnabled()) {
+            merged.addAll(store.backfills().list(user, jobId));
+        }
+        return merged;
+    }
+
+    public Map<String, Object> controlBackfill(AuthenticatedUser user, String clientIp, String jobId, String backfillId, JsonNode body)
+    {
+        if (airflow == null || !airflow.isEnabled()) {
+            throw new WorkspaceApiException(503, "AIRFLOW_NOT_CONFIGURED", "未配置 Apache Airflow 调度服务");
+        }
+        store.prepareRun(user, jobId, true);
+        Map<String, Object> batch = store.requireAirflowBackfill(user, jobId, backfillId);
+        String action = body.path("action").asText("").trim().toLowerCase();
+        long afId = batch.get("airflowBackfillId") instanceof Number n ? n.longValue() : 0L;
+        Map<String, Object> remote = airflow.controlBackfill(afId, action);
+        String nextStatus = "cancel".equals(action) ? "CANCELLED" : str(remote.get("status"));
+        store.updateAirflowBackfillStatus(user.tenant(), str(batch.get("batchId")), nextStatus);
+        if (workspaceStore != null) {
+            workspaceStore.audit(user.tenant(), user.account(), "JOB_BACKFILL_CONTROL", "job", jobId, clientIp,
+                    Map.of("batchId", batch.get("batchId"), "airflowBackfillId", afId, "action", action, "status", nextStatus));
+        }
+        Map<String, Object> out = new LinkedHashMap<>(batch);
+        out.put("status", nextStatus);
+        out.put("isPaused", Boolean.TRUE.equals(remote.get("isPaused")));
+        out.put("completedAt", remote.get("completedAt"));
+        return out;
     }
 
     public Map<String, Object> runJob(AuthenticatedUser user, String clientIp, String jobId, String triggerType)
@@ -278,6 +548,9 @@ public final class EngineeringService
             throw WorkspaceApiException.badRequest("INVALID_TRIGGER", "已启用 Airflow，作业不能指定本地直连执行");
         }
         Map<String, Object> job = store.prepareRun(user, jobId, jobRunPolicy.enterprise());
+        if ("AIRFLOW_EXTERNAL".equals(job.get("jobSource"))) {
+            return runExternalAirflowJob(user, clientIp, jobId, job, normalizedTrigger, requestedDate, requestedParams);
+        }
         String jobName = str(job.get("name"));
         int maxRetries = job.get("maxRetries") instanceof Number n ? n.intValue() : 0;
         long timeoutMs = (job.get("timeoutSec") instanceof Number n ? n.longValue() : 300L) * 1000L;
@@ -363,8 +636,19 @@ public final class EngineeringService
 
                 long waitMs = Math.min(timeoutMs, 90_000L);
                 Map<String, Object> polled;
+                boolean triggeredPerJob = false;
+                String effectiveDagId = dagId;
                 if (hosted) {
-                    polled = airflow.submitHosted(dagId, airflowRunId, conf, waitMs);
+                    String perJobDagId = HostedRunSync.dagId(user.tenant(), jobId, release.approvalId(), release.payloadSha256());
+                    Map<String, Object> factoryTriggered = airflow.tryTriggerHostedPerJobDag(perJobDagId, airflowRunId, conf);
+                    if (factoryTriggered != null) {
+                        polled = factoryTriggered;
+                        effectiveDagId = perJobDagId;
+                        triggeredPerJob = true;
+                    }
+                    else {
+                        polled = airflow.submitHosted(dagId, airflowRunId, conf, waitMs);
+                    }
                 }
                 else {
                     airflow.triggerDagRun(dagId, airflowRunId, conf);
@@ -405,8 +689,9 @@ public final class EngineeringService
                     Map<String, Object> tr = new LinkedHashMap<>();
                     tr.put("taskName", rt.get("name"));
                     if (rt.containsKey("engine")) tr.put("engine", rt.get("engine"));
-                    tr.put("scheduler", "AIRFLOW");
-                    tr.put("airflowDagId", dagId);
+                    tr.put("scheduler", triggeredPerJob ? "AIRFLOW3" : "AIRFLOW");
+                    if (triggeredPerJob) tr.put("perJobHosted", true);
+                    tr.put("airflowDagId", effectiveDagId);
                     tr.put("airflowRunId", airflowRunId);
                     tr.put("airflowUiUrl", uiUrl);
                     tr.put("airflowState", state);
@@ -470,8 +755,15 @@ public final class EngineeringService
             taskResults.replaceAll(result -> {
                 Map<String, Object> dated = new LinkedHashMap<>(result);
                 if (businessDate != null) dated.put("businessDate", businessDate.toString());
-                if (hosted) {
+                if (hosted && !Boolean.TRUE.equals(result.get("perJobHosted"))) {
                     HostedLogBinding.bindManual(dated, runId, release);
+                    if (!airflowRunParams.isEmpty()) dated.put("parameters", airflowRunParams);
+                }
+                else if (hosted && Boolean.TRUE.equals(result.get("perJobHosted"))) {
+                    dated.put("hosted", true);
+                    dated.put("approvalId", release.approvalId());
+                    dated.put("payloadSha256", release.payloadSha256());
+                    dated.put("servicePrincipalClientId", release.clientId());
                     if (!airflowRunParams.isEmpty()) dated.put("parameters", airflowRunParams);
                 }
                 return dated;
@@ -594,24 +886,146 @@ public final class EngineeringService
                 binding.origin(), binding.taskKeys());
     }
 
+    private Map<String, Object> runExternalAirflowJob(
+            AuthenticatedUser user,
+            String clientIp,
+            String jobId,
+            Map<String, Object> job,
+            String triggerType,
+            LocalDate requestedDate,
+            JsonNode requestedParams)
+    {
+        if (airflow == null || !airflow.isEnabled()) {
+            throw new WorkspaceApiException(503, "AIRFLOW_NOT_CONFIGURED", "未配置 Apache Airflow 调度服务");
+        }
+        String externalDagId = str(job.get("externalDagId"));
+        if (externalDagId.isBlank()) {
+            throw WorkspaceApiException.badRequest("INVALID_EXTERNAL_DAG_ID", "外部 Airflow DAG 标识缺失");
+        }
+        Map<String, String> runParameters = JobParameters.mergeOverrides(
+                JobParameters.fromMap(job.get("parameters")), requestedParams);
+        String runId = store.insertJobRunStart(user, jobId, job, triggerType, false, null, requestedDate, null, runParameters);
+        String airflowRunId = "uqp_" + runId;
+        if (notifier != null) {
+            notifier.onRunStarted(user.tenant(), jobId, runId, triggerType, "AIRFLOW_EXTERNAL");
+        }
+        Map<String, Object> conf = new LinkedHashMap<>();
+        conf.put("uqpRunId", runId);
+        conf.put("uqpJobId", jobId);
+        conf.put("uqpTenant", user.tenant());
+        if (requestedDate != null) conf.put("businessDate", requestedDate.toString());
+        if (!runParameters.isEmpty()) conf.put("parameters", runParameters);
+        String logicalDateIso = requestedDate == null ? null
+                : requestedDate.atStartOfDay(ZoneId.of(nonBlank(str(job.get("timezone")), "Asia/Shanghai"))).toInstant().toString();
+        long t0Ns = System.nanoTime();
+        Map<String, Object> tr = new LinkedHashMap<>();
+        tr.put("taskName", str(job.get("name")));
+        tr.put("scheduler", "AIRFLOW_EXTERNAL");
+        tr.put("airflowDagId", externalDagId);
+        tr.put("airflowRunId", airflowRunId);
+        if (requestedDate != null) tr.put("businessDate", requestedDate.toString());
+        try {
+            Map<String, Object> remote = airflow.triggerExternalDagRun(externalDagId, airflowRunId, logicalDateIso, conf);
+            String state = str(remote.getOrDefault("state", "queued")).toLowerCase();
+            tr.put("airflowState", state);
+            if (!str(remote.get("airflowUiUrl")).isBlank()) tr.put("airflowUiUrl", remote.get("airflowUiUrl"));
+            boolean terminalOk = "success".equals(state);
+            boolean terminalFail = "failed".equals(state);
+            String status = terminalOk ? "SUCCEEDED" : (terminalFail ? "FAILED" : "RUNNING");
+            tr.put("status", status);
+            long dur = Math.max(0L, (System.nanoTime() - t0Ns) / 1_000_000L);
+            tr.put("durationMs", dur);
+            if ("RUNNING".equals(status)) {
+                store.updateJobRunProgress(user.tenant(), jobId, runId, dur, List.of(tr));
+            }
+            else {
+                store.finishJobRun(user.tenant(), jobId, runId, status, dur, List.of(tr), terminalFail ? "外部 Airflow DAG 执行失败" : null);
+                if (notifier != null) {
+                    notifier.onRunTerminal(user.tenant(), jobId, runId, status, triggerType, "AIRFLOW_EXTERNAL", dur);
+                }
+            }
+            workspaceStore.audit(user.tenant(), user.account(), "JOB_RUN", "job", jobId, clientIp,
+                    Map.of("runId", runId, "status", status, "scheduler", "AIRFLOW_EXTERNAL", "externalDagId", externalDagId));
+            return store.getJobRun(user, runId);
+        }
+        catch (RuntimeException e) {
+            long dur = Math.max(0L, (System.nanoTime() - t0Ns) / 1_000_000L);
+            tr.put("status", "FAILED");
+            tr.put("durationMs", dur);
+            tr.put("error", JobLogRedactor.redact(nonBlank(e.getMessage(), "外部 Airflow DAG 触发失败")));
+            store.finishJobRun(user.tenant(), jobId, runId, "FAILED", dur, List.of(tr), str(tr.get("error")));
+            if (notifier != null) {
+                notifier.onRunTerminal(user.tenant(), jobId, runId, "FAILED", triggerType, "AIRFLOW_EXTERNAL", dur);
+            }
+            throw e;
+        }
+    }
+
     Map<String, Object> getRunTimeline(AuthenticatedUser user, String runId)
     {
         var binding = store.timelineBinding(user, runId);
-        if (binding == null) return Map.of("tasks", List.of());
-        var releases = approvalService == null ? null : approvalService.gitReleases();
-        if (releases == null) {
-            throw new WorkspaceApiException(503, "TIMELINE_UNAVAILABLE", "未配置 Airflow 3 节点查询");
+        if (binding != null) {
+            var releases = approvalService == null ? null : approvalService.gitReleases();
+            if (releases == null) {
+                throw new WorkspaceApiException(503, "TIMELINE_UNAVAILABLE", "未配置 Airflow 3 节点查询");
+            }
+            var tasks = releases.taskTimeline(binding.dagId(), binding.dagRunId(), binding.origin(), binding.taskKeys());
+            if (!binding.equals(store.timelineBinding(user, runId))) {
+                throw new WorkspaceApiException(404, "RUN_NOT_FOUND", "运行记录不存在");
+            }
+            return Map.of("tasks", tasks);
         }
-        var tasks = releases.taskTimeline(binding.dagId(), binding.dagRunId(), binding.origin(), binding.taskKeys());
-        // Never hold the DB connection while waiting on Airflow. A viewer can lose access during the call.
-        if (!binding.equals(store.timelineBinding(user, runId))) {
+        var direct = store.directAirflowRunTarget(user, runId, false);
+        if (direct == null || airflow == null || !airflow.isEnabled()) {
+            return Map.of("tasks", List.of());
+        }
+        List<Map<String, Object>> instances = airflow.getAnyDagTaskInstances(direct.dagId(), direct.dagRunId());
+        if (store.directAirflowRunTarget(user, runId, false) == null) {
             throw new WorkspaceApiException(404, "RUN_NOT_FOUND", "运行记录不存在");
         }
-        return Map.of("tasks", tasks);
+        List<Map<String, Object>> timeline = new ArrayList<>(instances.size());
+        for (Map<String, Object> ti : instances) {
+            String tid = str(ti.get("taskId"));
+            String st = switch (str(ti.get("state")).toLowerCase()) {
+                case "success" -> "SUCCEEDED";
+                case "failed" -> "FAILED";
+                case "skipped", "upstream_failed", "removed" -> "SKIPPED";
+                case "running", "restarting" -> "RUNNING";
+                default -> "QUEUED";
+            };
+            Map<String, Object> item = new LinkedHashMap<>();
+            item.put("taskKey", tid.startsWith("node_") ? tid.substring(5) : tid);
+            item.put("status", st);
+            item.put("attempts", ti.getOrDefault("tryNumber", 1));
+            if (ti.get("durationSec") instanceof Number d) {
+                item.put("durationMs", Math.max(0L, Math.round(d.doubleValue() * 1000.0)));
+            }
+            String startStr = str(ti.get("startDate"));
+            if (!startStr.isBlank() && direct.origin() != null) {
+                try {
+                    long offsetMs = java.time.Duration.between(direct.origin(), java.time.Instant.parse(startStr)).toMillis();
+                    if (offsetMs >= 0) item.put("offsetMs", offsetMs);
+                }
+                catch (Exception ignored) { }
+            }
+            timeline.add(item);
+        }
+        return Map.of("tasks", timeline);
     }
 
     public Map<String, Object> getRunAirflowLogs(AuthenticatedUser user, String runId)
     {
+        var direct = store.directAirflowRunTarget(user, runId, true);
+        if (direct != null) {
+            if (airflow == null || !airflow.isEnabled()) {
+                return Map.of("runId", runId, "enabled", false, "dagId", direct.dagId(),
+                        "dagRunId", direct.dagRunId(), "cachedLog", "", "taskInstances", List.of());
+            }
+            Map<String, Object> logs = airflow.getAnyDagRunLogs(runId, direct.dagId(), direct.dagRunId());
+            // Re-verify LOG permission after slow upstream fetch.
+            store.directAirflowRunTarget(user, runId, true);
+            return logs;
+        }
         String dagId = airflow != null ? airflow.defaultDagId() : "uqp_workspace_runner";
         String hostedDag = jobRunPolicy.hosted() ? dagId : null;
         var receipt = store.logTasks(user, runId, hostedDag);

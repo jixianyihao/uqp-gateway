@@ -272,6 +272,367 @@ public final class EngineeringStore
         return job;
     }
 
+    public Map<String, Object> bindExternalAirflowDag(
+            AuthenticatedUser user,
+            String dagId,
+            String name,
+            String description,
+            String projectId,
+            Map<String, Object> dagDetail)
+    {
+        if (!RouteSupport.isTenantAdmin(user)) {
+            throw WorkspaceApiException.forbidden("TENANT_ADMIN_REQUIRED", "仅租户管理员或平台管理员可纳管外部 Airflow DAG");
+        }
+        if (!AirflowClient.isValidDagId(dagId)) {
+            throw WorkspaceApiException.badRequest("INVALID_EXTERNAL_DAG_ID", "外部 Airflow DAG ID 无效");
+        }
+        String displayName = requireName((name == null || name.isBlank()) ? dagId : name, "作业名称");
+        String desc = description == null ? String.valueOf(dagDetail.getOrDefault("description", "")) : description;
+        String rawSchedule = String.valueOf(dagDetail.getOrDefault("schedule", ""));
+        String schedule = rawSchedule.length() > 64 ? rawSchedule.substring(0, 64) : rawSchedule;
+        boolean enabled = !Boolean.TRUE.equals(dagDetail.get("isPaused"));
+        int maxConc = dagDetail.get("maxActiveRuns") instanceof Number n ? clamp(n.intValue(), 1, 20) : 1;
+        Map<String, Object> extractedAssets = extractExternalAssetTriggerConfig(user.tenant(), dagDetail);
+        String id = newId("job");
+        Instant now = Instant.now();
+        try {
+            return jdbi.inTransaction(h -> {
+                if (projectId != null && !projectId.isBlank()) {
+                    boolean exists = h.createQuery("SELECT EXISTS (SELECT 1 FROM ws_project WHERE tenant=:t AND id=:pid)")
+                            .bind("t", user.tenant()).bind("pid", projectId.trim()).mapTo(Boolean.class).one();
+                    if (!exists) {
+                        throw WorkspaceApiException.notFound("指定的项目不存在或不属于当前租户");
+                    }
+                }
+                boolean taken = h.createQuery("SELECT EXISTS (SELECT 1 FROM ws_job WHERE external_dag_id = :dag)")
+                        .bind("dag", dagId).mapTo(Boolean.class).one();
+                if (taken) {
+                    throw new WorkspaceApiException(409, "EXTERNAL_DAG_ALREADY_BOUND",
+                            "外部 Airflow DAG [" + dagId + "] 已被纳管，禁止重复绑定");
+                }
+                @SuppressWarnings("unchecked")
+                List<String> tags = dagDetail.get("tags") instanceof List<?> rawTags
+                        ? rawTags.stream().map(String::valueOf).filter(s -> !s.isBlank()).limit(20).toList()
+                        : List.of("airflow-external");
+                h.createUpdate("""
+                                INSERT INTO ws_job (id, tenant, name, description, owner, schedule_cron, timezone, enabled, favorite,
+                                                    max_retries, timeout_sec, tags_json, tasks_json, parameters_json, notifications_json,
+                                                    trigger_config_json, max_concurrent_runs, queue_enabled, project_id,
+                                                    job_source, external_dag_id, external_dag_meta_json, created_at, updated_at)
+                                VALUES (:id, :t, :name, :desc, :owner, :cron, 'Asia/Shanghai', :en, false,
+                                        0, 3600, :tags, '[]', '{}', '{}',
+                                        :trig, :maxConc, true, :pid,
+                                        'AIRFLOW_EXTERNAL', :extDag, :extMeta, :now, :now)
+                                """)
+                        .bind("id", id).bind("t", user.tenant()).bind("name", displayName)
+                        .bind("desc", desc).bind("owner", user.account())
+                        .bind("cron", schedule).bind("en", enabled)
+                        .bind("tags", WorkspaceJson.write(tags))
+                        .bind("trig", WorkspaceJson.write(extractedAssets))
+                        .bind("maxConc", maxConc)
+                        .bind("pid", (projectId == null || projectId.isBlank()) ? null : projectId.trim())
+                        .bind("extDag", dagId)
+                        .bind("extMeta", WorkspaceJson.write(dagDetail))
+                        .bind("now", ts(now)).execute();
+                return jobRow(JobAccess.requireJob(h, user, id, Action.EDIT));
+            });
+        }
+        catch (org.jdbi.v3.core.statement.UnableToExecuteStatementException dup) {
+            if (dup.getCause() != null && dup.getCause().getMessage() != null
+                    && dup.getCause().getMessage().contains("uq_ws_job_external_dag")) {
+                throw new WorkspaceApiException(409, "EXTERNAL_DAG_ALREADY_BOUND",
+                        "外部 Airflow DAG [" + dagId + "] 已被纳管，禁止重复绑定");
+            }
+            throw dup;
+        }
+    }
+
+    public Map<String, Object> updateExternalDagMeta(AuthenticatedUser user, String jobId, Map<String, Object> dagDetail)
+    {
+        return jdbi.inTransaction(h -> {
+            Map<String, Object> existing = JobAccess.lockJob(h, user, jobId, Action.VIEW);
+            if (!"AIRFLOW_EXTERNAL".equals(existing.get("job_source"))) {
+                throw WorkspaceApiException.badRequest("NOT_EXTERNAL_DAG_JOB", "该作业不是外部 Airflow DAG 绑定作业");
+            }
+            String schedule = String.valueOf(dagDetail.getOrDefault("schedule", str(existing.get("schedule_cron"))));
+            if (schedule.length() > 64) schedule = schedule.substring(0, 64);
+            boolean enabled = !Boolean.TRUE.equals(dagDetail.get("isPaused"));
+            Map<String, Object> assets = extractExternalAssetTriggerConfig(user.tenant(), dagDetail);
+            h.createUpdate("""
+                            UPDATE ws_job
+                            SET schedule_cron = :cron,
+                                enabled = :en,
+                                external_dag_meta_json = :meta,
+                                trigger_config_json = CASE WHEN :hasAssets THEN :trig ELSE trigger_config_json END,
+                                updated_at = GREATEST(clock_timestamp(), updated_at + INTERVAL '1 microsecond')
+                            WHERE tenant = :t AND id = :id
+                            """)
+                    .bind("cron", schedule).bind("en", enabled)
+                    .bind("meta", WorkspaceJson.write(dagDetail))
+                    .bind("hasAssets", !assets.isEmpty())
+                    .bind("trig", WorkspaceJson.write(assets))
+                    .bind("t", user.tenant()).bind("id", jobId).execute();
+            return jobRow(JobAccess.requireJob(h, user, jobId, Action.VIEW));
+        });
+    }
+
+    public void updateJobEnabledFlag(AuthenticatedUser user, String jobId, boolean enabled)
+    {
+        jdbi.useTransaction(h -> {
+            JobAccess.lockJob(h, user, jobId, Action.VIEW);
+            h.createUpdate("""
+                            UPDATE ws_job SET enabled = :en,
+                                updated_at = GREATEST(clock_timestamp(), updated_at + INTERVAL '1 microsecond')
+                            WHERE tenant = :t AND id = :id
+                            """).bind("en", enabled).bind("t", user.tenant()).bind("id", jobId).execute();
+        });
+    }
+
+    /** Returns map of bound externalDagId -> tenant/jobId (callers MUST hide other tenants' jobId). */
+    public Map<String, Map<String, String>> listBoundExternalDags()
+    {
+        return jdbi.withHandle(h -> {
+            Map<String, Map<String, String>> out = new LinkedHashMap<>();
+            h.createQuery("SELECT id, tenant, external_dag_id FROM ws_job WHERE external_dag_id IS NOT NULL")
+                    .mapToMap().forEach(r -> out.put(
+                            str(r.get("external_dag_id")),
+                            Map.of("jobId", str(r.get("id")), "tenant", str(r.get("tenant")))));
+            return out;
+        });
+    }
+
+    public int syncExternalDagRuns(String tenant, String jobId, String jobName, String externalDagId, List<Map<String, Object>> remoteRuns)
+    {
+        if (remoteRuns == null || remoteRuns.isEmpty()) {
+            return 0;
+        }
+        int[] synced = {0};
+        jdbi.useTransaction(h -> {
+            if (h.createQuery("SELECT id FROM ws_job WHERE tenant=:t AND id=:j FOR UPDATE")
+                    .bind("t", tenant).bind("j", jobId).mapTo(String.class).findOne().isEmpty()) {
+                return;
+            }
+            for (Map<String, Object> r : remoteRuns) {
+                String dagRunId = str(r.get("dagRunId"));
+                String afState = str(r.get("state")).toLowerCase(Locale.ROOT);
+                if (dagRunId.isBlank() || afState.isBlank()) continue;
+                String status = switch (afState) {
+                    case "success" -> "SUCCEEDED";
+                    case "failed" -> "FAILED";
+                    case "queued", "running", "up_for_retry", "restarting" -> "RUNNING";
+                    default -> "RUNNING";
+                };
+                String runType = str(r.get("runType"));
+                String trigger = dagRunId.startsWith("backfill__") || "backfill".equalsIgnoreCase(runType) ? "BACKFILL"
+                        : dagRunId.startsWith("asset_triggered__") || "asset_triggered".equalsIgnoreCase(runType) ? "ASSET"
+                        : dagRunId.startsWith("scheduled__") || "scheduled".equalsIgnoreCase(runType) ? "SCHEDULED" : "MANUAL";
+                Instant start = parseInstantSafe(str(r.get("startDate")), Instant.now());
+                Instant end = ("SUCCEEDED".equals(status) || "FAILED".equals(status))
+                        ? parseInstantSafe(str(r.get("endDate")), start) : null;
+                long durMs = end != null ? Math.max(0L, java.time.Duration.between(start, end).toMillis()) : 0L;
+                String localRunId = dagRunId.startsWith("uqp_run-")
+                        ? dagRunId.substring(4)
+                        : HostedRunSync.runId(tenant, jobId, externalDagId, dagRunId);
+                Map<String, Object> tr = new LinkedHashMap<>();
+                tr.put("taskName", jobName);
+                tr.put("scheduler", "AIRFLOW_EXTERNAL");
+                tr.put("airflowDagId", externalDagId);
+                tr.put("airflowRunId", dagRunId);
+                tr.put("airflowState", afState);
+                tr.put("status", status);
+                tr.put("durationMs", durMs);
+                if (!str(r.get("airflowUiUrl")).isBlank()) tr.put("airflowUiUrl", str(r.get("airflowUiUrl")));
+                String receiptJson = WorkspaceJson.write(List.of(tr));
+                var existing = h.createQuery("SELECT status FROM ws_job_run WHERE tenant=:t AND job_id=:j AND id=:id")
+                        .bind("t", tenant).bind("j", jobId).bind("id", localRunId).mapTo(String.class).findOne().orElse(null);
+                if (existing == null) {
+                    h.createUpdate("""
+                                    INSERT INTO ws_job_run (id, tenant, job_id, job_name, trigger_type, triggered_by,
+                                        status, started_at, finished_at, duration_ms, task_results_json)
+                                    VALUES (:id, :t, :j, :name, :trig, 'airflow', :st, :start, :finish, :dur, :tr)
+                                    ON CONFLICT (id) DO NOTHING
+                                    """)
+                            .bind("id", localRunId).bind("t", tenant).bind("j", jobId).bind("name", jobName)
+                            .bind("trig", trigger).bind("st", status)
+                            .bind("start", ts(start)).bind("finish", end == null ? null : ts(end))
+                            .bind("dur", durMs).bind("tr", receiptJson).execute();
+                    refreshSummary(h, tenant, jobId, localRunId);
+                    synced[0]++;
+                }
+                else if ("RUNNING".equals(existing) && end != null) {
+                    h.createUpdate("""
+                                    UPDATE ws_job_run SET status=:st, finished_at=:finish, duration_ms=:dur, task_results_json=:tr
+                                    WHERE tenant=:t AND job_id=:j AND id=:id AND status='RUNNING'
+                                    """)
+                            .bind("st", status).bind("finish", ts(end)).bind("dur", durMs).bind("tr", receiptJson)
+                            .bind("t", tenant).bind("j", jobId).bind("id", localRunId).execute();
+                    refreshSummary(h, tenant, jobId, localRunId);
+                    synced[0]++;
+                }
+            }
+        });
+        return synced[0];
+    }
+
+    private static Instant parseInstantSafe(String text, Instant fallback)
+    {
+        if (text == null || text.isBlank()) return fallback;
+        try {
+            return Instant.parse(text.trim());
+        }
+        catch (Exception ignored) {
+            return fallback;
+        }
+    }
+
+    private static Map<String, Object> extractExternalAssetTriggerConfig(String tenant, Map<String, Object> dagDetail)
+    {
+        Set<String> outputs = new LinkedHashSet<>();
+        String prefix = "uqp://" + tenant + "/table/";
+        if (dagDetail.get("tasks") instanceof List<?> tasks) {
+            for (Object obj : tasks) {
+                if (obj instanceof Map<?, ?> tm && tm.get("outlets") instanceof List<?> outlets) {
+                    for (Object o : outlets) {
+                        String uri = String.valueOf(o).trim();
+                        if (uri.startsWith(prefix)) {
+                            String fqn = uri.substring(prefix.length()).trim();
+                            if (fqn.matches("[a-z0-9_]{1,64}(?:\\.[a-z0-9_]{1,64}){1,2}")) {
+                                outputs.add(fqn);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if (outputs.isEmpty()) return Map.of();
+        Map<String, Object> cfg = new LinkedHashMap<>();
+        cfg.put("assetOutputs", List.copyOf(outputs));
+        return cfg;
+    }
+
+    /* ==================== Native Airflow 3 Backfill Ledger ==================== */
+
+    public Map<String, Object> insertAirflowBackfill(
+            AuthenticatedUser user,
+            String jobId,
+            String airflowDagId,
+            long airflowBackfillId,
+            LocalDate fromDate,
+            LocalDate toDate,
+            String reprocessBehavior,
+            int maxActiveRuns,
+            boolean runBackwards,
+            String status,
+            Map<String, Object> conf)
+    {
+        String id = newId("abf");
+        Instant now = Instant.now();
+        jdbi.useHandle(h -> h.createUpdate("""
+                        INSERT INTO ws_airflow_backfill (id, tenant, job_id, airflow_dag_id, airflow_backfill_id,
+                            from_date, to_date, reprocess_behavior, max_active_runs, run_backwards, status,
+                            triggered_by, conf_json, created_at, updated_at)
+                        VALUES (:id, :t, :job, :dag, :afId, :from, :to, :rep, :conc, :back, :st, :by, :conf, :now, :now)
+                        """)
+                .bind("id", id).bind("t", user.tenant()).bind("job", jobId).bind("dag", airflowDagId)
+                .bind("afId", airflowBackfillId).bind("from", fromDate).bind("to", toDate)
+                .bind("rep", reprocessBehavior).bind("conc", clamp(maxActiveRuns, 1, 5))
+                .bind("back", runBackwards).bind("st", nonBlank(status, "RUNNING"))
+                .bind("by", user.account()).bind("conf", WorkspaceJson.write(conf == null ? Map.of() : conf))
+                .bind("now", ts(now)).execute());
+        return requireAirflowBackfill(user, jobId, id);
+    }
+
+    public List<Map<String, Object>> listAirflowBackfills(AuthenticatedUser user, String jobId)
+    {
+        return jdbi.withHandle(h -> {
+            JobAccess.requireJob(h, user, jobId, Action.VIEW);
+            return h.createQuery("""
+                            SELECT * FROM ws_airflow_backfill
+                            WHERE tenant = :t AND job_id = :job
+                            ORDER BY created_at DESC LIMIT 30
+                            """).bind("t", user.tenant()).bind("job", jobId)
+                    .mapToMap().map(EngineeringStore::airflowBackfillRow).list();
+        });
+    }
+
+    public Map<String, Object> requireAirflowBackfill(AuthenticatedUser user, String jobId, String idOrAfId)
+    {
+        return jdbi.withHandle(h -> {
+            JobAccess.requireJob(h, user, jobId, Action.VIEW);
+            var byId = h.createQuery("SELECT * FROM ws_airflow_backfill WHERE tenant=:t AND job_id=:job AND id=:id")
+                    .bind("t", user.tenant()).bind("job", jobId).bind("id", idOrAfId)
+                    .mapToMap().map(EngineeringStore::airflowBackfillRow).findOne();
+            if (byId.isPresent()) return byId.get();
+            if (idOrAfId != null && idOrAfId.matches("\\d+")) {
+                return h.createQuery("SELECT * FROM ws_airflow_backfill WHERE tenant=:t AND job_id=:job AND airflow_backfill_id=:afId")
+                        .bind("t", user.tenant()).bind("job", jobId).bind("afId", Long.parseLong(idOrAfId))
+                        .mapToMap().map(EngineeringStore::airflowBackfillRow).findOne()
+                        .orElseThrow(() -> WorkspaceApiException.notFound("未找到该原生补数批次"));
+            }
+            throw WorkspaceApiException.notFound("未找到该原生补数批次");
+        });
+    }
+
+    public void updateAirflowBackfillStatus(String tenant, String id, String status)
+    {
+        jdbi.useHandle(h -> h.createUpdate("""
+                        UPDATE ws_airflow_backfill SET status = :st, updated_at = NOW()
+                        WHERE tenant = :t AND id = :id
+                        """).bind("st", status).bind("t", tenant).bind("id", id).execute());
+    }
+
+    record DirectAirflowRunTarget(String runId, String dagId, String dagRunId, Instant origin, boolean external) {}
+
+    DirectAirflowRunTarget directAirflowRunTarget(AuthenticatedUser user, String runId, boolean requireLogGrant)
+    {
+        return jdbi.withHandle(h -> {
+            var row = visibleRun(h, user, runId);
+            if (requireLogGrant && !Boolean.TRUE.equals(row.get("log_allowed"))) {
+                throw WorkspaceApiException.forbidden("JOB_LOG_FORBIDDEN", "未获授权查看此作业的日志");
+            }
+            String jobId = str(row.get("job_id"));
+            var jobRow = h.createQuery("SELECT job_source, external_dag_id FROM ws_job WHERE tenant=:t AND id=:j")
+                    .bind("t", user.tenant()).bind("j", jobId).mapToMap().findOne().orElse(Map.of());
+            boolean external = "AIRFLOW_EXTERNAL".equals(jobRow.get("job_source"));
+            String boundDag = str(jobRow.get("external_dag_id"));
+            JsonNode tasks = taskResults(row);
+            for (JsonNode task : tasks) {
+                String dagId = task.path("airflowDagId").asText("");
+                String dagRunId = task.path("airflowRunId").asText("");
+                if (dagId.isBlank() || dagRunId.isBlank()) continue;
+                if (external && boundDag.equals(dagId)) {
+                    return new DirectAirflowRunTarget(runId, dagId, dagRunId, toInstant(row.get("started_at")), true);
+                }
+                if (!external && task.path("perJobHosted").booleanValue() && dagId.matches("uqp_[0-9a-f]{32}")) {
+                    return new DirectAirflowRunTarget(runId, dagId, dagRunId, toInstant(row.get("started_at")), false);
+                }
+            }
+            return null;
+        });
+    }
+
+    private static Map<String, Object> airflowBackfillRow(Map<String, Object> r)
+    {
+        Map<String, Object> m = new LinkedHashMap<>();
+        m.put("batchId", r.get("id"));
+        m.put("mode", "AIRFLOW3_NATIVE");
+        m.put("jobId", r.get("job_id"));
+        m.put("airflowDagId", r.get("airflow_dag_id"));
+        m.put("airflowBackfillId", r.get("airflow_backfill_id"));
+        m.put("from", String.valueOf(r.get("from_date")));
+        m.put("to", String.valueOf(r.get("to_date")));
+        m.put("reprocessBehavior", r.get("reprocess_behavior"));
+        m.put("failedOnly", "failed".equals(r.get("reprocess_behavior")));
+        m.put("maxActiveRuns", r.get("max_active_runs"));
+        m.put("parallelism", r.get("max_active_runs"));
+        m.put("runBackwards", Boolean.TRUE.equals(r.get("run_backwards")));
+        m.put("status", r.get("status"));
+        m.put("triggeredBy", r.get("triggered_by"));
+        m.put("createdAt", toInstant(r.get("created_at")));
+        m.put("updatedAt", toInstant(r.get("updated_at")));
+        return m;
+    }
+
     public Map<String, Object> createJob(AuthenticatedUser user, JsonNode body)
     {
         return jdbi.inTransaction(h -> insertJob(h, user, body));
@@ -1262,6 +1623,12 @@ public final class EngineeringStore
             m.put("scheduleLocked", r.get("schedule_locked"));
         }
         m.put("approvedPayloadSha256", r.get("approved_payload_sha256"));
+        m.put("jobSource", nonBlank(str(r.get("job_source")), "WORKSPACE"));
+        String extDagId = str(r.get("external_dag_id"));
+        if (!extDagId.isBlank()) {
+            m.put("externalDagId", extDagId);
+            m.put("externalDagMeta", parseJsonOr(r.get("external_dag_meta_json"), Map.of()));
+        }
         m.put("lastRunStatus", r.get("last_run_status"));
         m.put("lastRunAt", toInstant(r.get("last_run_at")));
         m.put("createdAt", toInstant(r.get("created_at")));
