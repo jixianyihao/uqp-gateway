@@ -47,6 +47,9 @@ DEFAULT_RUNNER_DIR = "/etc/uqp/runner"
 DEFAULT_CACHE_FILE = "/tmp/uqp_releases_cache.json"
 DEFAULT_REFRESH_SEC = 30
 DEFAULT_MAX_STALE_SEC = 600
+MAX_RELEASES_BYTES = 16 * 1024 * 1024
+MAX_TRINO_PAGE_BYTES = 16 * 1024 * 1024
+QUERY_ID_RE = re.compile(r"[a-zA-Z0-9_-]{1,128}")
 
 BINDING_FIELDS = ("tenant", "jobId", "approvalId", "payloadSha256")
 TASK_KEY_RE = re.compile(r"[a-zA-Z][a-zA-Z0-9_]{0,63}")
@@ -72,14 +75,28 @@ def _ssl_context() -> ssl.SSLContext | None:
     return ssl.create_default_context(cafile=ca) if ca else ssl.create_default_context()
 
 
-def _http_connection(base_url: str, timeout: int = 8) -> tuple[http.client.HTTPConnection, str]:
-    parts = urlsplit(base_url.strip())
-    if parts.scheme not in ("http", "https") or not parts.hostname or parts.username is not None or parts.password is not None:
+def _parse_origin(url: str, *, require_https: bool = False) -> tuple[tuple[str, int], object]:
+    raw = (url or "").strip()
+    if not raw or not raw.isascii() or "\\" in raw or "#" in raw:
         raise ValueError("Invalid UQP service URL")
+    parts = urlsplit(raw)
+    allowed_schemes = ("https",) if require_https else ("http", "https")
+    if (parts.scheme not in allowed_schemes
+            or not parts.hostname
+            or parts.username is not None
+            or parts.password is not None
+            or parts.port == 0):
+        raise ValueError("Invalid UQP service URL" + (" (HTTPS required)" if require_https else ""))
+    default_port = 443 if parts.scheme == "https" else 80
+    return (parts.hostname, parts.port or default_port), parts
+
+
+def _http_connection(base_url: str, timeout: int = 8, *, require_https: bool = False) -> tuple[http.client.HTTPConnection, str]:
+    (host, port), parts = _parse_origin(base_url, require_https=require_https)
     if parts.scheme == "https":
-        conn = http.client.HTTPSConnection(parts.hostname, parts.port or 443, timeout=timeout, context=_ssl_context())
+        conn = http.client.HTTPSConnection(host, port, timeout=timeout, context=_ssl_context())
     else:
-        conn = http.client.HTTPConnection(parts.hostname, parts.port or 80, timeout=timeout)
+        conn = http.client.HTTPConnection(host, port, timeout=timeout)
     return conn, parts.path.rstrip("/")
 
 
@@ -107,10 +124,10 @@ def _read_service_jwt(release: dict, runner_dir: Path | None = None) -> str:
     snap = root / "..data"
     resolved = snap.resolve(strict=True) if snap.is_symlink() else root
     for key, fname in (("tenant", "tenant"), ("servicePrincipalId", "principal-id"), ("servicePrincipalClientId", "client-id")):
-        val = (resolved / fname).read_text(encoding="utf-8").removesuffix("\n")
+        val = (resolved / fname).read_text(encoding="utf-8").strip()
         if not val or val != release.get(key):
             raise RuntimeError("UQP release identity mismatch")
-    jwt_token = (resolved / "token").read_text(encoding="ascii").removesuffix("\n")
+    jwt_token = (resolved / "token").read_text(encoding="ascii").strip()
     if not re.fullmatch(r"[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+", jwt_token):
         raise RuntimeError("UQP runner requires a valid Console ETL service JWT")
     payload = jwt_token.split(".")[1]
@@ -155,42 +172,71 @@ def load_releases_cached(
     max_stale = DEFAULT_MAX_STALE_SEC if max_stale_sec is None else max(refresh, int(max_stale_sec))
     now = float(now_fn())
 
+    ws_url = (workspace_url if workspace_url is not None else os.environ.get("UQP_WORKSPACE_URL", "")).strip()
+    effective_scope = scope
+    if effective_scope is None and ws_url:
+        try:
+            effective_scope = _read_scope()
+        except Exception:
+            effective_scope = None
+
+    def _cache_matches_scope(entry: dict | None) -> bool:
+        if not isinstance(entry, dict) or not isinstance(entry.get("releases"), list):
+            return False
+        if ws_url and entry.get("workspaceUrl") and entry.get("workspaceUrl") != ws_url:
+            return False
+        if effective_scope is not None:
+            if entry.get("tenant") != effective_scope.get("tenant"):
+                return False
+            if entry.get("servicePrincipalClientId") != effective_scope.get("servicePrincipalClientId"):
+                return False
+        return True
+
     cached = None
     if cache_path.is_file():
         try:
-            cached = json.loads(cache_path.read_text(encoding="utf-8"))
+            raw_cached = json.loads(cache_path.read_text(encoding="utf-8"))
+            if _cache_matches_scope(raw_cached):
+                cached = raw_cached
         except Exception:
             cached = None
 
-    if cached and isinstance(cached.get("releases"), list):
+    if cached is not None:
         age = now - float(cached.get("fetchedAt", 0))
         if 0 <= age < refresh:
             return cached["releases"]
 
-    ws_url = (workspace_url if workspace_url is not None else os.environ.get("UQP_WORKSPACE_URL", "")).strip()
     if not ws_url:
-        return cached["releases"] if cached and isinstance(cached.get("releases"), list) else []
+        return cached["releases"] if cached is not None else []
 
     etag = cached.get("etag", "") if isinstance(cached, dict) else ""
     try:
-        effective_scope = scope if scope is not None else _read_scope()
+        if effective_scope is None:
+            effective_scope = _read_scope()
         effective_token = token if token is not None else _read_runner_token()
         if fetcher is not None:
             status, new_etag, body = fetcher(ws_url, effective_scope, effective_token, etag)
         else:
             status, new_etag, body = _fetch_remote_releases(ws_url, effective_scope, effective_token, etag)
-        if status == 304 and cached and isinstance(cached.get("releases"), list):
+        if status == 304 and cached is not None:
             cached["fetchedAt"] = now
             _atomic_write_json(cache_path, cached)
             return cached["releases"]
         if status == 200 and isinstance(body, dict) and isinstance(body.get("releases"), list):
             validated = [r for r in body["releases"] if _is_valid_release(r, effective_scope)]
-            entry = {"fetchedAt": now, "etag": new_etag or "", "releases": validated}
+            entry = {
+                "fetchedAt": now,
+                "etag": new_etag or "",
+                "workspaceUrl": ws_url,
+                "tenant": effective_scope.get("tenant", ""),
+                "servicePrincipalClientId": effective_scope.get("servicePrincipalClientId", ""),
+                "releases": validated,
+            }
             _atomic_write_json(cache_path, entry)
             return validated
         raise RuntimeError(f"Unexpected Workspace releases response HTTP {status}")
     except Exception as exc:
-        if cached and isinstance(cached.get("releases"), list):
+        if cached is not None:
             age = now - float(cached.get("fetchedAt", 0))
             if 0 <= age <= max_stale:
                 log.warning("Workspace releases refresh failed (%s); using cached snapshot (age=%.1fs)", exc, age)
@@ -215,7 +261,9 @@ def _fetch_remote_releases(ws_url: str, scope: dict[str, str], token: str, etag:
         }).encode("utf-8")
         conn.request("POST", base_path + RELEASES_PATH, body=payload, headers=headers)
         resp = conn.getresponse()
-        raw = resp.read()
+        raw = resp.read(MAX_RELEASES_BYTES + 1)
+        if len(raw) > MAX_RELEASES_BYTES:
+            raise ValueError("Workspace releases payload exceeded size limit")
         resp_etag = resp.getheader("ETag") or ""
         if resp.status == 304:
             return 304, resp_etag or etag, None
@@ -257,6 +305,13 @@ def validate_release(release: dict, scope: dict[str, str] | None = None) -> None
     tasks = release.get("tasks")
     if not isinstance(tasks, list) or not tasks or not all(isinstance(t, dict) for t in tasks):
         raise ValueError("invalid tasks")
+    for task in tasks:
+        if task.get("engine") != "TRINO":
+            raise ValueError(f"unsupported task engine for DAG factory: {task.get('engine')}")
+        if "quality" in task:
+            raise ValueError("quality callback tasks are not supported by direct DAG factory")
+        if not isinstance(task.get("sql"), str) or not task["sql"].strip():
+            raise ValueError("task missing sql")
     _resolve_parents(tasks)
     _validate_parameters(release.get("parameters"))
     _extract_assets(release.get("triggerConfig"), release["tenant"])
@@ -407,7 +462,8 @@ def render_task_sql(release: dict, index: int, *, run_type: str, when, conf: dic
     task = release["tasks"][index]
     sql = task["sql"]
     offset = task.get("businessDateOffsetDays")
-    requested_date = conf.get("businessDate")
+    # Never let a single conf.businessDate pin all runs in a multi-day Airflow backfill.
+    requested_date = None if run_type == "BACKFILL" else conf.get("businessDate")
     if offset is not None or requested_date is not None:
         if offset is None:
             raise ValueError("businessDate provided for non-dated job")
@@ -460,7 +516,14 @@ def execute_trino_sql(task: dict, sql: str, release: dict, *, deadline: float) -
     gw_url = os.environ.get("UQP_GATEWAY_ANALYTIC_URL", "").strip()
     if not gw_url:
         raise RuntimeError("UQP_GATEWAY_ANALYTIC_URL is not configured")
-    headers = {
+    require_https = os.environ.get("UQP_ALLOW_INSECURE_GATEWAY_HTTP", "").strip().lower() != "true"
+    gw_origin, gw_parts = _parse_origin(gw_url, require_https=require_https)
+    if gw_parts.query:
+        raise ValueError("Invalid UQP gateway address")
+    base_path = gw_parts.path.rstrip("/")
+    statement_prefix = base_path + "/v1/statement/"
+
+    post_headers = {
         "Authorization": "Bearer " + jwt_token,
         "Content-Type": "text/plain; charset=utf-8",
         "X-Trino-Client-Tags": "uqp.wl=ETL",
@@ -469,37 +532,98 @@ def execute_trino_sql(task: dict, sql: str, release: dict, *, deadline: float) -
     for key, hdr in TARGET_HEADERS.items():
         val = str(task.get(key, "")).strip()
         if val:
-            headers[hdr] = val
+            post_headers[hdr] = val
+    auth_headers = {"Authorization": "Bearer " + jwt_token}
+
+    def _open_conn(timeout_sec: float) -> http.client.HTTPConnection:
+        host, port = gw_origin
+        if gw_parts.scheme == "https":
+            return http.client.HTTPSConnection(host, port, timeout=timeout_sec, context=_ssl_context())
+        return http.client.HTTPConnection(host, port, timeout=timeout_sec)
+
+    def _cancel_query(cancel_path: str | None) -> None:
+        if not cancel_path:
+            return
+        try:
+            conn = _open_conn(3.0)
+            try:
+                conn.request("DELETE", cancel_path, headers=auth_headers)
+                resp = conn.getresponse()
+                resp.read(4096)
+            finally:
+                conn.close()
+        except Exception:
+            log.warning("Failed to send DELETE cancel for Trino statement on timeout/error")
 
     def _call(method: str, path: str, body: bytes | None = None) -> dict:
-        rem = deadline - time.monotonic()
-        if rem <= 0:
-            raise TimeoutError("Approved UQP job timeout exceeded")
-        conn, base_path = _http_connection(gw_url, timeout=max(1, int(min(30, rem))))
-        try:
-            req_path = path if path.startswith(base_path + "/") else base_path + path
-            conn.request(method, req_path, body=body, headers=headers if body is not None else {"Authorization": "Bearer " + jwt_token})
-            resp = conn.getresponse()
-            raw = resp.read()
-            if resp.status != 200:
-                raise RuntimeError(f"UQP gateway returned HTTP {resp.status}")
-            page = json.loads(raw.decode("utf-8"))
-            if page.get("error") is not None:
-                raise RuntimeError("UQP Trino query execution failed")
-            return page
-        finally:
-            conn.close()
+        for backoff in (0.0, 0.2, 0.5, 1.0):
+            if backoff > 0:
+                rem_sleep = deadline - time.monotonic()
+                if rem_sleep <= 0:
+                    raise TimeoutError("Approved UQP job timeout exceeded")
+                time.sleep(min(backoff, rem_sleep))
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                raise TimeoutError("Approved UQP job timeout exceeded")
+            conn = _open_conn(max(0.05, min(30.0, rem)))
+            try:
+                req_path = path if (base_path and path.startswith(base_path + "/")) else base_path + path
+                conn.request(method, req_path, body=body, headers=post_headers if body is not None else auth_headers)
+                resp = conn.getresponse()
+                raw = resp.read(MAX_TRINO_PAGE_BYTES + 1)
+                if len(raw) > MAX_TRINO_PAGE_BYTES:
+                    raise RuntimeError("UQP Trino response page exceeded maximum size limit")
+                if resp.status == 503:
+                    continue
+                if resp.status != 200:
+                    raise RuntimeError(f"UQP gateway returned HTTP {resp.status}")
+                page = json.loads(raw.decode("utf-8"))
+                if not isinstance(page, dict):
+                    raise RuntimeError("Invalid UQP Trino response page")
+                if page.get("error") is not None:
+                    raise RuntimeError("UQP Trino query execution failed")
+                return page
+            finally:
+                conn.close()
+        raise RuntimeError("UQP gateway returned HTTP 503 after retries")
 
     page = _call("POST", "/v1/statement", sql.encode("utf-8"))
-    query_id = page.get("id", "")
-    rows = len(page.get("data") or [])
-    while page.get("nextUri"):
-        next_parts = urlsplit(page["nextUri"])
-        page = _call("GET", next_parts.path + (f"?{next_parts.query}" if next_parts.query else ""))
-        rows += len(page.get("data") or [])
-        if page.get("nextUri"):
-            time.sleep(0.2)
-    return {"status": "SUCCEEDED", "queryId": query_id, "rows": rows}
+    query_id = page.get("id")
+    if not isinstance(query_id, str) or not QUERY_ID_RE.fullmatch(query_id):
+        raise RuntimeError("Missing or invalid Trino query ID")
+    rows = 0
+    prev_uri: str | None = None
+    active_next_path: str | None = None
+    try:
+        while True:
+            if page.get("id") != query_id:
+                raise RuntimeError("Trino query ID changed during pagination")
+            data = page.get("data")
+            if data is not None:
+                if not isinstance(data, list):
+                    raise RuntimeError("Invalid Trino data page")
+                rows += len(data)
+            next_uri = page.get("nextUri")
+            if not next_uri:
+                return {"status": "SUCCEEDED", "queryId": query_id, "rows": rows}
+            next_origin, next_parts = _parse_origin(str(next_uri), require_https=require_https)
+            if (next_origin != gw_origin
+                    or not next_parts.path.startswith(statement_prefix)
+                    or ".." in next_parts.path
+                    or str(next_uri) == prev_uri):
+                raise RuntimeError("Invalid Trino pagination nextUri")
+            prev_uri = str(next_uri)
+            active_next_path = next_parts.path + (f"?{next_parts.query}" if next_parts.query else "")
+            if deadline - time.monotonic() <= 0:
+                raise TimeoutError("Approved UQP job timeout exceeded")
+            page = _call("GET", active_next_path)
+            if page.get("nextUri"):
+                rem_pause = deadline - time.monotonic()
+                if rem_pause > 0:
+                    time.sleep(min(0.2, rem_pause))
+    except Exception:
+        _cancel_query(active_next_path)
+        raise
 
 
 def _execute_factory_task(binding: dict, index: int) -> None:
@@ -535,14 +659,35 @@ def _execute_factory_task(binding: dict, index: int) -> None:
     log.info("UQP job=%s task=%s kind=%s queryId=%s rows=%s", release["jobId"], index, run_kind, result["queryId"], result["rows"])
 
 
+CRON_PRESETS = {
+    "@hourly": "0 * * * *",
+    "@daily": "0 0 * * *",
+    "@weekly": "0 0 * * 0",
+    "@monthly": "0 0 1 * *",
+    "@quarterly": "0 0 1 1,4,7,10 *",
+    "@yearly": "0 0 1 1 *",
+    "@annually": "0 0 1 1 *",
+}
+
+
+def _normalize_cron(cron: str) -> str:
+    clean = (cron or "").strip()
+    return CRON_PRESETS.get(clean.lower(), clean)
+
+
 def _build_schedule(cron: str, tz: str, assets_meta: dict):
     from airflow.timetables.trigger import CronTriggerTimetable
 
-    cron_clean = (cron or "").strip()
+    cron_clean = _normalize_cron(cron)
+    input_uris = assets_meta.get("assetInputUris") or []
     timetable = None
     if cron_clean:
-        timetable = cron_clean if cron_clean in {"@once", "@continuous"} else CronTriggerTimetable(cron_clean, timezone=tz)
-    input_uris = assets_meta.get("assetInputUris") or []
+        if cron_clean.lower() in {"@once", "@continuous"}:
+            if input_uris:
+                raise ValueError(f"Schedule preset {cron_clean} cannot be combined with Asset triggers")
+            timetable = cron_clean.lower()
+        else:
+            timetable = CronTriggerTimetable(cron_clean, timezone=tz)
     if not input_uris:
         return timetable
     from airflow.sdk import Asset

@@ -91,9 +91,10 @@ export function queryContextChanged(
   return query.cid ? current.cid !== query.cid : current.id !== saved?.id;
 }
 
-/** 与 bd-cli 的 BdSqlText.PLACEHOLDER 保持一致，只识别变量名，实际绑定在服务端完成。 */
+/** 与 bd-cli 的 BdSqlText.PLACEHOLDER 保持一致，忽略注释与双引号/反引号标识符，只识别变量名，实际绑定在服务端完成。 */
 export function savedQueryParameters(sql: string): string[] {
   const names = new Set<string>();
-  for (const match of sql.matchAll(/\$\{([A-Za-z_][A-Za-z0-9_]*)\}/g)) names.add(match[1]);
+  const stripped = sql.replace(/--[^\r\n]*|\/\*[\s\S]*?\*\/|"(?:""|[^"])*"|`[^`]*`/g, ' ');
+  for (const match of stripped.matchAll(/\$\{([A-Za-z_][A-Za-z0-9_]*)\}/g)) names.add(match[1]);
   return [...names].sort();
 }

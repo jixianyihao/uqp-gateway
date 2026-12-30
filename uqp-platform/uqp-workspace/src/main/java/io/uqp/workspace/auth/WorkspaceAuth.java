@@ -72,7 +72,13 @@ public final class WorkspaceAuth
         }
     }
 
-    public record SsoIntrospection(boolean active, String account, Instant expiresAt) {}
+    public record SsoIntrospection(boolean active, String account, Instant expiresAt, Instant issuedAt)
+    {
+        public SsoIntrospection(boolean active, String account, Instant expiresAt)
+        {
+            this(active, account, expiresAt, null);
+        }
+    }
 
     private final byte[] sessionHmacKey;
     private final SecretKeySpec tokenAesKey;
@@ -135,7 +141,8 @@ public final class WorkspaceAuth
                 .build();
         HttpResponse<String> resp;
         try {
-            resp = plainHttp.send(req, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+            resp = plainHttp.send(req, HttpResponse.BodyHandlers.limiting(
+                    HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8), 256L * 1024));
         }
         catch (InterruptedException e) {
             Thread.currentThread().interrupt();
@@ -146,11 +153,11 @@ public final class WorkspaceAuth
         }
         JsonNode root = WorkspaceJson.tryParse(resp.body());
         if (root == null || !root.path("active").asBoolean(false)) {
-            return new SsoIntrospection(false, null, null);
+            return new SsoIntrospection(false, null, null, null);
         }
         String sub = root.path("sub").asText("").trim();
         if (sub.isEmpty()) {
-            return new SsoIntrospection(false, null, null);
+            return new SsoIntrospection(false, null, null, null);
         }
         // A configured audience is mandatory on all three login surfaces, including Workspace.
         if (ssoAudience != null && !ssoAudience.isBlank()) {
@@ -168,13 +175,16 @@ public final class WorkspaceAuth
                 }
             }
             if (!ok) {
-                return new SsoIntrospection(false, null, null);
+                return new SsoIntrospection(false, null, null, null);
             }
         }
         Instant exp = root.hasNonNull("exp") && root.get("exp").canConvertToLong()
                 ? Instant.ofEpochSecond(root.get("exp").asLong())
                 : clock.instant().plus(SESSION_TTL);
-        return new SsoIntrospection(true, sub, exp);
+        Instant iat = root.hasNonNull("iat") && root.get("iat").canConvertToLong()
+                ? Instant.ofEpochSecond(root.get("iat").asLong())
+                : null;
+        return new SsoIntrospection(true, sub, exp, iat);
     }
 
     public AuthenticatedUser loginWithSsoToken(String rawSsoToken)
@@ -187,20 +197,29 @@ public final class WorkspaceAuth
             log.warn("SSO introspection failed: {}", e.toString());
             throw new WorkspaceApiException(502, "SSO_UNAVAILABLE", "统一登录服务暂时连不上，请稍后再试");
         }
-        if (!intro.active()) {
+        Instant nowExact = clock.instant();
+        if (!intro.active() || (intro.expiresAt() != null && !intro.expiresAt().isAfter(nowExact))) {
             throw WorkspaceApiException.unauthorized("BAD_TOKEN", "该 SSO Token 无效或已过期，请重新获取后再登录");
         }
 
         IdentitySnapshot identity = fetchIdentityOrFail(intro.account());
-        Instant now = clock.instant().truncatedTo(ChronoUnit.SECONDS);
-        Instant maxExp = now.plus(SESSION_TTL);
+        if (identity.revokedBefore() != null && intro.issuedAt() != null
+                && !intro.issuedAt().isAfter(identity.revokedBefore())) {
+            throw WorkspaceApiException.unauthorized("TOKEN_REVOKED", "该 SSO Token 已被管理员紧急吊销，请重新获取新凭据后再登录");
+        }
+        Instant cookieIssuedAt = nowExact.truncatedTo(ChronoUnit.SECONDS);
+        if (identity.revokedBefore() != null && nowExact.isAfter(identity.revokedBefore())
+                && !cookieIssuedAt.isAfter(identity.revokedBefore())) {
+            cookieIssuedAt = identity.revokedBefore().truncatedTo(ChronoUnit.SECONDS).plusSeconds(1);
+        }
+        Instant maxExp = cookieIssuedAt.plus(SESSION_TTL);
         Instant exp = (intro.expiresAt() != null && intro.expiresAt().isBefore(maxExp)) ? intro.expiresAt() : maxExp;
-        long ttlSec = Math.max(60L, Duration.between(now, exp).getSeconds());
+        long ttlSec = Math.max(60L, Duration.between(nowExact, exp).getSeconds());
 
         String sid = UUID.randomUUID().toString().replace("-", "");
         storeSsoToken(sid, rawSsoToken.trim(), ttlSec);
 
-        SessionCookie cookie = new SessionCookie(intro.account(), sid, now, exp);
+        SessionCookie cookie = new SessionCookie(intro.account(), sid, cookieIssuedAt, exp);
         return new AuthenticatedUser(cookie, identity);
     }
 

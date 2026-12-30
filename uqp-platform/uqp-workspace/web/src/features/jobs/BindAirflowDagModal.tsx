@@ -52,6 +52,8 @@ export const BindAirflowDagModal: React.FC<Props> = ({ open, onClose, onBound })
 
   useEffect(() => {
     if (!open) return;
+    setSearch('');
+    setError('');
     setSelected(null);
     setName('');
     setDescription('');

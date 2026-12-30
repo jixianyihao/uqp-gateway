@@ -76,6 +76,7 @@ import io.trino.sql.tree.Table;
 import io.trino.sql.tree.TableExecute;
 import io.trino.sql.tree.TableFunctionInvocation;
 import io.trino.sql.tree.TruncateTable;
+import io.trino.sql.tree.Union;
 import io.trino.sql.tree.Unnest;
 import io.trino.sql.tree.Update;
 import io.trino.sql.tree.Use;
@@ -254,7 +255,7 @@ public final class TrinoSqlAnalyzer
             }
             else if (c == '-' && i + 1 < len && sql.charAt(i + 1) == '-') {
                 i += 2;
-                while (i < len && sql.charAt(i) != '\n') {
+                while (i < len && sql.charAt(i) != '\n' && sql.charAt(i) != '\r') {
                     i++;
                 }
             }
@@ -394,12 +395,23 @@ public final class TrinoSqlAnalyzer
         }
         // Statistics can include bounds derived from real data. Walk subqueries just as for SELECT.
         if (stmt instanceof ShowStats stats) {
-            ScopeVisitor visitor = new ScopeVisitor(sessionCatalog, sessionSchema);
+            ScopeVisitor visitor = new ScopeVisitor(sessionCatalog, sessionSchema, null);
             visitor.process(stats.getRelation(), null);
             if (visitor.errorCode != null) {
                 return err(visitor.errorCode, visitor.errorMessage);
             }
             return new AnalysisResult(true, null, null, "SHOWSTATS", true, false, null, null, List.copyOf(visitor.tables));
+        }
+        // DESCRIBE OUTPUT (<query>) executes query analysis over real tables; walk inline query children.
+        if (stmt instanceof DescribeOutput desc && !desc.getChildren().isEmpty()) {
+            ScopeVisitor visitor = new ScopeVisitor(sessionCatalog, sessionSchema, null);
+            for (Node child : desc.getChildren()) {
+                visitor.process(child, null);
+            }
+            if (visitor.errorCode != null) {
+                return err(visitor.errorCode, visitor.errorMessage);
+            }
+            return new AnalysisResult(true, null, null, "DESCRIBEOUTPUT", true, false, null, null, List.copyOf(visitor.tables), List.of(), false);
         }
         // Structural metadata browsing (SHOW / DESCRIBE) retains the existing discovery rules.
         if (stmt instanceof ShowCreate
@@ -443,6 +455,7 @@ public final class TrinoSqlAnalyzer
 
         QualifiedName writeTarget;
         QualifiedName extraWriteTarget = null;
+        Table ignoredWriteTargetNode = null;
         List<Property> properties = List.of();
         try {
             switch (target) {
@@ -459,10 +472,16 @@ public final class TrinoSqlAnalyzer
                 case CreateView cv -> writeTarget = cv.getName();
                 case DropTable dt -> writeTarget = dt.getTableName();
                 case DropView dv -> writeTarget = dv.getName();
-                case Delete del -> writeTarget = del.getTable().getName();
+                case Delete del -> {
+                    writeTarget = del.getTable().getName();
+                    ignoredWriteTargetNode = del.getTable();
+                }
                 case Update upd -> writeTarget = upd.getTable().getName();
                 // The target may be aliased (MERGE INTO t AS x ...); getTargetTable unwraps the alias
-                case Merge mrg -> writeTarget = mrg.getTargetTable().getName();
+                case Merge mrg -> {
+                    writeTarget = mrg.getTargetTable().getName();
+                    ignoredWriteTargetNode = mrg.getTargetTable();
+                }
                 case TruncateTable tt -> writeTarget = tt.getTableName();
                 case AddColumn ac -> writeTarget = ac.getName();
                 case DropColumn dc -> writeTarget = dc.getTable();
@@ -525,7 +544,7 @@ public final class TrinoSqlAnalyzer
             return err("UNSUPPORTED_STATEMENT", "表变更不能指定或修改存储路径属性（location / external_location / write.*.path）");
         }
 
-        ScopeVisitor visitor = new ScopeVisitor(sessionCatalog, sessionSchema);
+        ScopeVisitor visitor = new ScopeVisitor(sessionCatalog, sessionSchema, ignoredWriteTargetNode);
         if (writeTarget != null) {
             visitor.recordName(writeTarget, true);
         }
@@ -578,7 +597,7 @@ public final class TrinoSqlAnalyzer
             }
             if (c == '-' && i + 1 < len && sql.charAt(i + 1) == '-') {
                 i += 2;
-                while (i < len && sql.charAt(i) != '\n') {
+                while (i < len && sql.charAt(i) != '\n' && sql.charAt(i) != '\r') {
                     i++;
                 }
                 continue;
@@ -719,6 +738,7 @@ public final class TrinoSqlAnalyzer
     {
         private final String sessionCatalog;
         private final String sessionSchema;
+        private final @Nullable Table ignoredWriteTargetNode;
         private final Deque<Set<String>> cteScopes = new ArrayDeque<>();
         private final List<RawTableRef> tables = new ArrayList<>();
         private boolean nonTrivialCompute;
@@ -727,8 +747,14 @@ public final class TrinoSqlAnalyzer
 
         ScopeVisitor(String sessionCatalog, String sessionSchema)
         {
+            this(sessionCatalog, sessionSchema, null);
+        }
+
+        ScopeVisitor(String sessionCatalog, String sessionSchema, @Nullable Table ignoredWriteTargetNode)
+        {
             this.sessionCatalog = sessionCatalog;
             this.sessionSchema = sessionSchema;
+            this.ignoredWriteTargetNode = ignoredWriteTargetNode;
         }
 
         @Override
@@ -766,12 +792,25 @@ public final class TrinoSqlAnalyzer
                 try {
                     for (WithQuery wq : with.getQueries()) {
                         String cteName = wq.getName().getValue().toLowerCase(Locale.ENGLISH);
-                        if (with.isRecursive()) {
+                        Query cteQuery = wq.getQuery();
+                        if (with.isRecursive() && cteQuery.getQueryBody() instanceof Union union && union.getRelations().size() >= 2) {
+                            // Trino analyzes the anchor branch before binding the recursive CTE name in scope.
+                            if (cteQuery.getWith().isPresent()) {
+                                process(cteQuery.getWith().get(), null);
+                            }
+                            process(union.getRelations().getFirst(), null);
                             currentScope.add(cteName);
-                            process(wq.getQuery(), null);
+                            for (int ri = 1; ri < union.getRelations().size(); ri++) {
+                                process(union.getRelations().get(ri), null);
+                            }
+                            for (Node child : cteQuery.getChildren()) {
+                                if (!child.equals(union) && (cteQuery.getWith().isEmpty() || !child.equals(cteQuery.getWith().get()))) {
+                                    process(child, null);
+                                }
+                            }
                         }
                         else {
-                            process(wq.getQuery(), null);
+                            process(cteQuery, null);
                             currentScope.add(cteName);
                         }
                     }
@@ -790,11 +829,14 @@ public final class TrinoSqlAnalyzer
         }
 
         @Override
+        @SuppressWarnings("ReferenceEquality")
         protected Void visitTable(Table node, Void context)
         {
-            QualifiedName qn = node.getName();
-            if (!(qn.getParts().size() == 1 && isInCteScope(qn.getParts().getFirst()))) {
-                recordName(qn, false);
+            if (node != ignoredWriteTargetNode) {
+                QualifiedName qn = node.getName();
+                if (!(qn.getParts().size() == 1 && isInCteScope(qn.getParts().getFirst()))) {
+                    recordName(qn, false);
+                }
             }
             // Always traverse Table children (e.g. QueryPeriod FOR TIMESTAMP AS OF <subquery>)
             return visitNode(node, null);

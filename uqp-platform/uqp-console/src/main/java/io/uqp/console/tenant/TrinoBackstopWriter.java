@@ -727,12 +727,21 @@ public final class TrinoBackstopWriter
 
     private static void unlock(Handle h)
     {
+        boolean unlocked = false;
         try {
-            h.createQuery("SELECT pg_advisory_unlock(hashtext(:name))").bind("name", LOCK_NAME).mapTo(Boolean.class).findOne();
+            unlocked = h.createQuery("SELECT pg_advisory_unlock(hashtext(:name))").bind("name", LOCK_NAME).mapTo(Boolean.class).findOne().orElse(false);
         }
         catch (RuntimeException e) {
-            // The lock goes with the connection anyway.
             log.warn("Could not release {}: {}", LOCK_NAME, e.toString());
+        }
+        if (!unlocked) {
+            // Evict the connection from HikariCP so a session-level advisory lock never leaks back into the pool.
+            try {
+                h.getConnection().abort(Runnable::run);
+            }
+            catch (Exception abortEx) {
+                log.warn("Could not abort locked connection after failed {}: {}", LOCK_NAME, abortEx.toString());
+            }
         }
     }
 }

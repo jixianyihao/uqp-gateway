@@ -31,6 +31,69 @@ public final class SavedQueryParameters
         }
     }
 
+    /**
+     * Replaces unquoted numeric placeholders ({@code ${name}}) with a neutral numeric literal ({@code 0}) while
+     * preserving comments, identifiers, and quoted string literals verbatim so {@code SqlSafetyGuard.isReadOnlySql}
+     * can parse the template with the real Trino AST parser.
+     */
+    static String renderForReadOnlyCheck(String sql)
+    {
+        if (sql == null || !sql.contains("${")) {
+            return sql;
+        }
+        StringBuilder out = new StringBuilder(sql.length());
+        int i = 0;
+        int n = sql.length();
+        while (i < n) {
+            char c = sql.charAt(i);
+            if (c == '-' && i + 1 < n && sql.charAt(i + 1) == '-') {
+                int end = i + 2;
+                while (end < n && sql.charAt(end) != '\n' && sql.charAt(end) != '\r') {
+                    end++;
+                }
+                out.append(sql, i, end);
+                i = end;
+                continue;
+            }
+            if (c == '/' && i + 1 < n && sql.charAt(i + 1) == '*') {
+                int end = sql.indexOf("*/", i + 2);
+                int stop = end < 0 ? n : end + 2;
+                out.append(sql, i, stop);
+                i = stop;
+                continue;
+            }
+            if (c == '"' || c == '\'') {
+                int end = i + 1;
+                while (end < n) {
+                    if (sql.charAt(end) == c) {
+                        if (end + 1 < n && sql.charAt(end + 1) == c) {
+                            end += 2;
+                            continue;
+                        }
+                        end++;
+                        break;
+                    }
+                    end++;
+                }
+                out.append(sql, i, end);
+                i = end;
+                continue;
+            }
+            if (c == '$' && i + 1 < n && sql.charAt(i + 1) == '{') {
+                Matcher m = VARIABLE.matcher(sql);
+                m.region(i, n);
+                if (m.lookingAt()) {
+                    out.append(" 0 ");
+                    i = m.end();
+                    continue;
+                }
+            }
+            out.append(c);
+            i++;
+        }
+        return out.toString();
+    }
+
     static String bind(String sql, JsonNode parameters)
     {
         if (parameters != null && !parameters.isObject()) {

@@ -278,7 +278,7 @@ public class UqpAnalyticConfigStore
     }
 
     static final String OPTIONAL_ROUTING_POLICY_TABLE = "uqp_trino_routing_policy";
-    static final String OPTIONAL_ROUTING_POLICY_QUERY = "SELECT mode, canary_percent, external_url, timeout_ms FROM uqp_trino_routing_policy WHERE id = 1";
+    static final String OPTIONAL_ROUTING_POLICY_QUERY = "SELECT mode, canary_percent, external_url, timeout_ms, updated_by FROM uqp_trino_routing_policy WHERE id = 1";
     static final String OPTIONAL_TENANT_ALLOW_TABLE = "uqp_tenant_allow";
     static final String OPTIONAL_TENANT_ALLOW_QUERY = "SELECT tenant, kind, target FROM uqp_tenant_allow";
     static final String OPTIONAL_TENANT_QUERY_CEILING_TABLE = "uqp_tenant_query_ceiling";
@@ -706,7 +706,11 @@ public class UqpAnalyticConfigStore
                         throw new IllegalArgumentException("invalid external_url (must be an http or https URI): " + externalUrl);
                     }
                     int timeoutMs = toInt(row.get("timeout_ms"), 150);
-                    trinoRoutingPolicy = new TrinoRoutingPolicyMeta(parsedMode, canaryPercent, externalUrl, timeoutMs);
+                    String updatedBy = str(row.get("updated_by"));
+                    boolean operatorConfigured = parsedMode != TrinoRoutingSelectorMode.OFF
+                            || !externalUrl.isEmpty()
+                            || (!updatedBy.isEmpty() && !"system".equalsIgnoreCase(updatedBy));
+                    trinoRoutingPolicy = new TrinoRoutingPolicyMeta(parsedMode, canaryPercent, externalUrl, timeoutMs, operatorConfigured);
                 }
                 catch (RuntimeException e) {
                     b.problem(OPTIONAL_ROUTING_POLICY_TABLE, "1", "row skipped: " + e.getMessage());

@@ -147,6 +147,9 @@ describe('bd-cli saved queries', () => {
       'region',
     ]);
     expect(savedQueryParameters("SELECT '${1bad}', '${a-b}', '{{name}}', ':name'")).toEqual([]);
+    expect(
+      savedQueryParameters("-- ${in_line_comment}\n/* ${in_block_comment} */\nSELECT \"${in_ident}\", '${real}', ${limit_n}"),
+    ).toEqual(['limit_n', 'real']);
   });
 
   it('ignores an older refresh when the list has already changed', async () => {

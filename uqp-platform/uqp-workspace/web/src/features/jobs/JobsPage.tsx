@@ -333,7 +333,7 @@ export const JobsPage: React.FC = () => {
   const directoryValid = validEtlDirectory(destination.directory);
 
   const openReleaseModal = async (j: JobItem) => {
-    if (!j.canEdit || !j.canRun || j.tenantId !== tenantId) return;
+    if (j.jobSource === 'AIRFLOW_EXTERNAL' || !j.canEdit || !j.canRun || j.tenantId !== tenantId) return;
     ++opening.current;
     const ticket = ++releaseRequest.current;
     setReleaseDialog({ tenantId, userAccount, job: null });
@@ -852,7 +852,7 @@ export const JobsPage: React.FC = () => {
                               />
                             ) : null}
                             {j.canEdit && j.jobSource !== 'AIRFLOW_EXTERNAL' ? <MenuItem icon="code" label="查看 / 导出代码 (YAML/JSON/Airflow)" onSelect={() => setCodeTarget({ id: j.id, name: j.name })} /> : null}
-                            {j.canEdit ? (
+                            {j.canEdit && j.jobSource !== 'AIRFLOW_EXTERNAL' ? (
                               <MenuItem
                                 icon="copy"
                                 label="克隆作业"
@@ -867,7 +867,7 @@ export const JobsPage: React.FC = () => {
                                 }}
                               />
                             ) : null}
-                            {j.canEdit && j.canRun ? <MenuItem icon="shield" label="提交生产发布审批" onSelect={() => void openReleaseModal(j)} /> : null}
+                            {j.canEdit && j.canRun && j.jobSource !== 'AIRFLOW_EXTERNAL' ? <MenuItem icon="shield" label="提交生产发布审批" onSelect={() => void openReleaseModal(j)} /> : null}
                             {j.canManageAcl ? <MenuItem icon="users" label="权限管理 (ACL)" onSelect={() => void openJob(j.id, 'acl')} /> : null}
                             {j.canDelete ? (
                               <>

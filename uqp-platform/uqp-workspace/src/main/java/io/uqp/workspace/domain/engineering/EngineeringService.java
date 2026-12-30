@@ -246,12 +246,20 @@ public final class EngineeringService
         if (airflow != null && airflow.isEnabled() && !targetDagId.isBlank()) {
             airflow.setManagedOrExternalDagPaused(targetDagId, paused);
         }
-        store.updateJobEnabledFlag(user, jobId, !paused);
+        java.time.Instant updatedAt = store.updateJobEnabledFlag(user, jobId, !paused);
         if (workspaceStore != null) {
             workspaceStore.audit(user.tenant(), user.account(), "JOB_PAUSE_TOGGLE", "job", jobId, clientIp,
                     Map.of("paused", paused, "airflowDagId", targetDagId));
         }
-        return Map.of("jobId", jobId, "dagId", targetDagId, "isPaused", paused, "enabled", !paused);
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("jobId", jobId);
+        out.put("dagId", targetDagId);
+        out.put("isPaused", paused);
+        out.put("enabled", !paused);
+        if (updatedAt != null) {
+            out.put("updatedAt", updatedAt);
+        }
+        return out;
     }
 
     private String resolveTargetAirflowDagId(Map<String, Object> job)
@@ -334,8 +342,11 @@ public final class EngineeringService
 
     public Map<String, Object> backfill(AuthenticatedUser user, String clientIp, String jobId, JsonNode request, boolean preview)
     {
+        Map<String, Object> job = store.prepareRun(user, jobId, true);
+        if ("AIRFLOW_EXTERNAL".equals(job.get("jobSource"))) {
+            return nativeAirflowBackfill(user, clientIp, jobId, job, request, preview);
+        }
         if (jobRunPolicy.gitEnabled()) {
-            Map<String, Object> job = store.prepareRun(user, jobId, true);
             // A backfill is always a dispatch of the published version. No path into personal preflight.
             if (job.get("approvedApprovalId") == null) throw EtlRelease.approvalRequired();
             if (!approvalService.gitReleases().connected()) {
@@ -351,25 +362,29 @@ public final class EngineeringService
             }
             return result;
         }
-        return nativeAirflowBackfill(user, clientIp, jobId, request, preview);
+        return nativeAirflowBackfill(user, clientIp, jobId, job, request, preview);
     }
 
     private Map<String, Object> nativeAirflowBackfill(
-            AuthenticatedUser user, String clientIp, String jobId, JsonNode body, boolean preview)
+            AuthenticatedUser user, String clientIp, String jobId, Map<String, Object> job, JsonNode body, boolean preview)
     {
         if (airflow == null || !airflow.isEnabled()) {
             throw new WorkspaceApiException(503, "AIRFLOW_NOT_CONFIGURED", "未配置 Apache Airflow 3.4.1 调度服务，无法发起原生补数");
         }
-        Map<String, Object> job = store.prepareRun(user, jobId, true);
         boolean external = "AIRFLOW_EXTERNAL".equals(job.get("jobSource"));
         String dagId = resolveTargetAirflowDagId(job);
         if (dagId.isBlank()) {
             throw EtlRelease.approvalRequired();
         }
+        Integer offsetDays = null;
         if (!external) {
+            if (str(job.get("scheduleCron")).isBlank()) {
+                throw WorkspaceApiException.badRequest("BACKFILL_REQUIRES_SCHEDULE", "原生区间补数要求作业已配置定时 Cron 表达式");
+            }
             // Ensure approved release & active service principal for managed jobs.
             EtlRelease release = jobRunPolicy.authorize(user, clientIp, job).dispatch();
             if (release == null) throw EtlRelease.approvalRequired();
+            offsetDays = JobBusinessDate.offset(WorkspaceJson.MAPPER.valueToTree(release.tasks()));
         }
         LocalDate from = JobBusinessDate.tryParse(body.path("from").textValue());
         LocalDate to = JobBusinessDate.tryParse(body.path("to").textValue());
@@ -418,8 +433,10 @@ public final class EngineeringService
         if (preview) {
             return out;
         }
-        String fromIso = from.atStartOfDay(zone).toInstant().toString();
-        String toIso = to.plusDays(1).atStartOfDay(zone).minusSeconds(1).toInstant().toString();
+        LocalDate scheduleFrom = offsetDays != null ? from.minusDays(offsetDays) : from;
+        LocalDate scheduleTo = offsetDays != null ? to.minusDays(offsetDays) : to;
+        String fromIso = scheduleFrom.atStartOfDay(zone).toInstant().toString();
+        String toIso = scheduleTo.plusDays(1).atStartOfDay(zone).minusSeconds(1).toInstant().toString();
         Map<String, Object> conf = new LinkedHashMap<>();
         conf.put("uqpJobId", jobId);
         conf.put("uqpTenant", user.tenant());
@@ -451,7 +468,7 @@ public final class EngineeringService
         for (Map<String, Object> batch : nativeBatches) {
             Map<String, Object> item = new LinkedHashMap<>(batch);
             if (airflow != null && airflow.isEnabled() && batch.get("airflowBackfillId") instanceof Number n
-                    && !"COMPLETED".equals(batch.get("status"))) {
+                    && !"COMPLETED".equals(batch.get("status")) && !"CANCELLED".equals(batch.get("status"))) {
                 try {
                     Map<String, Object> live = airflow.getBackfill(n.longValue());
                     String liveStatus = str(live.get("status"));
@@ -807,7 +824,7 @@ public final class EngineeringService
         if (businessDate != null) {
             sql = JobBusinessDate.bind(sql, businessDate);
         }
-        else if (parameters != null && !parameters.isEmpty()) {
+        if (parameters != null && !parameters.isEmpty()) {
             sql = JobParameters.bind(sql, parameters);
         }
         if (sql.equals(template.get("sql"))) {
@@ -915,8 +932,6 @@ public final class EngineeringService
         conf.put("uqpTenant", user.tenant());
         if (requestedDate != null) conf.put("businessDate", requestedDate.toString());
         if (!runParameters.isEmpty()) conf.put("parameters", runParameters);
-        String logicalDateIso = requestedDate == null ? null
-                : requestedDate.atStartOfDay(ZoneId.of(nonBlank(str(job.get("timezone")), "Asia/Shanghai"))).toInstant().toString();
         long t0Ns = System.nanoTime();
         Map<String, Object> tr = new LinkedHashMap<>();
         tr.put("taskName", str(job.get("name")));
@@ -925,7 +940,7 @@ public final class EngineeringService
         tr.put("airflowRunId", airflowRunId);
         if (requestedDate != null) tr.put("businessDate", requestedDate.toString());
         try {
-            Map<String, Object> remote = airflow.triggerExternalDagRun(externalDagId, airflowRunId, logicalDateIso, conf);
+            Map<String, Object> remote = airflow.triggerExternalDagRun(externalDagId, airflowRunId, null, conf);
             String state = str(remote.getOrDefault("state", "queued")).toLowerCase();
             tr.put("airflowState", state);
             if (!str(remote.get("airflowUiUrl")).isBlank()) tr.put("airflowUiUrl", remote.get("airflowUiUrl"));
@@ -944,8 +959,10 @@ public final class EngineeringService
                     notifier.onRunTerminal(user.tenant(), jobId, runId, status, triggerType, "AIRFLOW_EXTERNAL", dur);
                 }
             }
-            workspaceStore.audit(user.tenant(), user.account(), "JOB_RUN", "job", jobId, clientIp,
-                    Map.of("runId", runId, "status", status, "scheduler", "AIRFLOW_EXTERNAL", "externalDagId", externalDagId));
+            if (workspaceStore != null) {
+                workspaceStore.audit(user.tenant(), user.account(), "JOB_RUN", "job", jobId, clientIp,
+                        Map.of("runId", runId, "status", status, "scheduler", "AIRFLOW_EXTERNAL", "externalDagId", externalDagId));
+            }
             return store.getJobRun(user, runId);
         }
         catch (RuntimeException e) {

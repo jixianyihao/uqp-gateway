@@ -145,4 +145,16 @@ class TableAuthorizerTest
         alice = "{\"roles\":[]}";
         assertFalse(auth.authorize("alice", List.of(SOURCE)).getFirst().allowed());
     }
+
+    @Test
+    void jsonNullRoleListIsTreatedAsEmptyRatherThanServiceFailure()
+            throws IOException
+    {
+        grants = """
+                {"grants":[{"permissionName":"lake","schema":"a.b","table":"orders","read":["analyst"],"write":null}]}
+                """;
+        var results = auth.authorize("alice", List.of(SOURCE, new Access("lake", "a.b", "orders", true)));
+        assertTrue(results.getFirst().allowed());
+        assertFalse(results.getLast().allowed());
+    }
 }

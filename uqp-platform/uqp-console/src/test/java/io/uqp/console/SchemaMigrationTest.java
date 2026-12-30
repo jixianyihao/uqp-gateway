@@ -66,13 +66,13 @@ class SchemaMigrationTest
     void anEmptyDatabaseIsMigratedFromZero()
     {
         PGSimpleDataSource db = pg.newDatabase();
-        assertEquals(9, SchemaMigration.migrate(db, crypto, false).migrationsExecuted);
+        assertEquals(10, SchemaMigration.migrate(db, crypto, false).migrationsExecuted);
         Jdbi jdbi = Jdbi.create(db);
 
         Set<String> tables = new TreeSet<>(CONSOLE_TABLES);
         tables.add("uqp_schema_history");
         assertEquals(tables, tables(jdbi), "the console's tables and its own history, nothing of trino-gateway's");
-        assertEquals(List.of("1 console tables", "2 older databases", "3 tenant extra concurrency", "4 tenant shared extra concurrency", "5 governance routing and approvals", "6 approval delivery tracking", "7 tenant query guards", "8 per engine rg concurrency", "9 tenant dedicated gateways"), history(jdbi));
+        assertEquals(List.of("1 console tables", "2 older databases", "3 tenant extra concurrency", "4 tenant shared extra concurrency", "5 governance routing and approvals", "6 approval delivery tracking", "7 tenant query guards", "8 per engine rg concurrency", "9 tenant dedicated gateways", "10 fix quota override scope check"), history(jdbi));
 
         assertEquals(1, count(jdbi, "SELECT COUNT(*) FROM uqp_service_account WHERE account = 'svc_uqp_console' AND tenant = 'public' AND workload = 'CONSOLE'"));
         assertEquals(1, count(jdbi, "SELECT COUNT(*) FROM uqp_tenant WHERE id = 'public' AND name = '公共租户' AND trino_quota = 1000 AND spark_quota = 1000 AND vip_tier = 'NONE'"));
@@ -102,7 +102,7 @@ class SchemaMigrationTest
                     VALUES ('public','trino','alice',3,CURRENT_TIMESTAMP + INTERVAL '1 day')
                     """);
         });
-        assertEquals(6, SchemaMigration.migrate(db, crypto, false).migrationsExecuted);
+        assertEquals(7, SchemaMigration.migrate(db, crypto, false).migrationsExecuted);
         jdbi.useHandle(h -> h.execute("""
                 INSERT INTO uqp_quota_override (grant_tenant, engine, extra_concurrency, expires_at)
                 VALUES ('public','trino',4,CURRENT_TIMESTAMP + INTERVAL '1 day')
@@ -127,7 +127,7 @@ class SchemaMigrationTest
         });
         Snapshot before = snapshot(jdbi);
 
-        assertEquals(9, SchemaMigration.migrate(db, crypto, false).migrationsExecuted);
+        assertEquals(10, SchemaMigration.migrate(db, crypto, false).migrationsExecuted);
         Snapshot after = snapshot(jdbi);
         Map<String, String> beforeStable = new TreeMap<>(before.checksums());
         beforeStable.remove("uqp_tenant");
@@ -144,7 +144,7 @@ class SchemaMigrationTest
         assertTrue(after.columns().containsAll(before.columns().stream()
                 .filter(column -> !column.startsWith("uqp_quota_override 2 resource_group ")).toList()),
                 "only the resource_group column becomes nullable");
-        assertEquals(List.of("0 << Flyway Baseline >>", "1 console tables", "2 older databases", "3 tenant extra concurrency", "4 tenant shared extra concurrency", "5 governance routing and approvals", "6 approval delivery tracking", "7 tenant query guards", "8 per engine rg concurrency", "9 tenant dedicated gateways"), history(jdbi));
+        assertEquals(List.of("0 << Flyway Baseline >>", "1 console tables", "2 older databases", "3 tenant extra concurrency", "4 tenant shared extra concurrency", "5 governance routing and approvals", "6 approval delivery tracking", "7 tenant query guards", "8 per engine rg concurrency", "9 tenant dedicated gateways", "10 fix quota override scope check"), history(jdbi));
     }
 
     @Test
@@ -158,7 +158,7 @@ class SchemaMigrationTest
             h.execute("INSERT INTO uqp_tenant (id, name, trino_quota, spark_quota, updated_by, updated_at) VALUES ('bi', 'BI', 3, 4, 'root', CURRENT_TIMESTAMP)");
             h.execute("INSERT INTO uqp_resource_group (name, tenant, is_default, max_concurrency, max_concurrency_per_account, trino_group, spark_pool) VALUES ('rg_bi', 'bi', 1, 20, 5, 'adhoc', 'pool-a')");
         });
-        assertEquals(2, SchemaMigration.migrate(db, crypto, false).migrationsExecuted);
+        assertEquals(3, SchemaMigration.migrate(db, crypto, false).migrationsExecuted);
         assertEquals(1, count(jdbi, "SELECT COUNT(*) FROM uqp_resource_group WHERE name = 'rg_bi'"
                 + " AND trino_max_concurrency = 3 AND trino_max_concurrency_per_account = 3"
                 + " AND spark_max_concurrency = 4 AND spark_max_concurrency_per_account = 4"
@@ -221,8 +221,8 @@ class SchemaMigrationTest
         }
         pool.shutdown();
 
-        assertEquals(11, executed, "V1..V9, the demo records and their secrets, each by one replica");
-        assertEquals(List.of("0 << Flyway Baseline >>", "1 console tables", "2 older databases", "3 tenant extra concurrency", "4 tenant shared extra concurrency", "5 governance routing and approvals", "6 approval delivery tracking", "7 tenant query guards", "8 per engine rg concurrency", "9 tenant dedicated gateways", "R demo records", "R demo secrets"), history(jdbi));
+        assertEquals(12, executed, "V1..V10, the demo records and their secrets, each by one replica");
+        assertEquals(List.of("0 << Flyway Baseline >>", "1 console tables", "2 older databases", "3 tenant extra concurrency", "4 tenant shared extra concurrency", "5 governance routing and approvals", "6 approval delivery tracking", "7 tenant query guards", "8 per engine rg concurrency", "9 tenant dedicated gateways", "10 fix quota override scope check", "R demo records", "R demo secrets"), history(jdbi));
         assertEquals(1, count(jdbi, "SELECT COUNT(*) FROM uqp_rg_rule"));
         assertEquals(3, count(jdbi, "SELECT COUNT(*) FROM uqp_datasource_secret"));
         assertEquals(List.of("trino-local-1"), backends(jdbi), "the local Trino cluster registered once");
@@ -233,7 +233,7 @@ class SchemaMigrationTest
     {
         PGSimpleDataSource db = pg.newDatabase();
         Jdbi jdbi = Jdbi.create(db);
-        assertEquals(11, SchemaMigration.migrate(db, crypto, true).migrationsExecuted);
+        assertEquals(12, SchemaMigration.migrate(db, crypto, true).migrationsExecuted);
 
         Map<String, Integer> expected = new TreeMap<>(Map.of("uqp_adapter_group", 0, "uqp_datasource", 1, "uqp_datasource_secret", 3, "uqp_service_account", 3,
                 "uqp_serving_grant", 0, "uqp_resource_group", 2, "uqp_rg_rule", 1, "uqp_spark_pool", 1, "uqp_guard_rule", 0, "uqp_allowed_network", 1));

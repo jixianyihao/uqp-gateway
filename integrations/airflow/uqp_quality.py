@@ -6,6 +6,7 @@ from dataclasses import dataclass, field
 from hashlib import sha256
 from http.client import HTTPException, HTTPSConnection
 import json
+import os
 import re
 import ssl
 from time import sleep
@@ -54,7 +55,8 @@ def _post(endpoint, token, operation, payload):
     }[operation]
     data = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
     headers = {"Authorization": "Bearer " + token, "Content-Type": "application/json", "Accept": "application/json"}
-    tls = ssl.create_default_context()
+    ca_file = os.environ.get("UQP_CA_CERT_FILE", "").strip()
+    tls = ssl.create_default_context(cafile=ca_file) if ca_file else ssl.create_default_context()
     for delay in (0, 0.25, 1):
         if delay:
             sleep(delay)

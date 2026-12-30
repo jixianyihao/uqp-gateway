@@ -182,7 +182,7 @@ public final class ScheduledRunRegistry
                           AND a.kind='ETL_RELEASE' AND a.status='EXECUTED'
                           AND p.kind='SERVICE_PRINCIPAL' AND p.status='ACTIVE'
                           AND ((r.id IS NULL AND a.id=j.approved_approval_id AND a.payload_sha256=j.approved_payload_sha256)
-                            OR (r.tenant=j.tenant AND r.job_id=j.id AND r.trigger_type='SCHEDULED'
+                            OR (r.tenant=j.tenant AND r.job_id=j.id AND r.trigger_type IN ('SCHEDULED', 'ASSET')
                                 AND r.git_release_id=a.id AND r.status IN ('RUNNING','SUCCEEDED','FAILED') AND r.triggered_by='airflow'))
                         """ + (lock ? " FOR UPDATE OF j FOR SHARE OF a, p" : ""))
                 .bind("t", tenant).bind("j", jobId).bind("approval", approvalId).bind("sha", sha).bind("run", id)

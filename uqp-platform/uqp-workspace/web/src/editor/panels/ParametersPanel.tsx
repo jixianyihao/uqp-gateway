@@ -1,6 +1,8 @@
 import React, { useMemo } from 'react';
+import { getWorkspaceBackend } from '../../api/backend';
 import { Button, EmptyState, IconButton, Input, Select, Tooltip } from '../../components';
 import { detectParameters, useAppStore } from '../../store/appStore';
+import { savedQueryParameters } from '../../store/savedQueries';
 import type { EditorTab, ParameterType, QueryParameter } from '../../store/types';
 import { SidePanel } from './SidePanel';
 
@@ -15,7 +17,11 @@ export const ParametersPanel: React.FC<{ tab: EditorTab | null }> = ({ tab }) =>
   const setTabParameters = useAppStore((s) => s.setTabParameters);
   const setLeftPanel = useAppStore((s) => s.setLeftPanel);
 
-  const detected = useMemo(() => (tab ? detectParameters(tab.sql) : []), [tab]);
+  const isHttp = getWorkspaceBackend().mode === 'http';
+  const detected = useMemo(
+    () => (tab ? (isHttp ? savedQueryParameters(tab.sql) : detectParameters(tab.sql)) : []),
+    [tab, isHttp],
+  );
   const rows = useMemo(() => {
     if (!tab) return [];
     const byName = new Map(tab.parameters.map((param) => [param.name, param]));
@@ -70,7 +76,11 @@ export const ParametersPanel: React.FC<{ tab: EditorTab | null }> = ({ tab }) =>
           compact
           icon="sliders"
           title="暂无查询参数"
-          description="在 SQL 中使用 ${参数名}（文本用 '${参数名}'，兼容 :参数名 / {{参数名}}）后，参数会自动出现在此处。"
+          description={
+            isHttp
+              ? "在 SQL 中使用 ${参数名}（字符串请写成 '${参数名}'，数值直接写 ${参数名}）后，参数会自动出现在此处。"
+              : "在 SQL 中使用 ${参数名}（文本用 '${参数名}'，兼容 :参数名 / {{参数名}}）后，参数会自动出现在此处。"
+          }
         />
       ) : (
         <>

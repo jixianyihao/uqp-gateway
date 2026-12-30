@@ -24,8 +24,22 @@ import { safeErrMsg } from '../../pages/lakehouse/shared';
 import { dateCount, rangeError } from './BackfillPolicy';
 import './BackfillJob.css';
 
-function todayIso(): string {
-  return new Date().toISOString().slice(0, 10);
+function todayIso(timeZone?: string): string {
+  const tz = timeZone?.trim() || 'Asia/Shanghai';
+  try {
+    return new Intl.DateTimeFormat('en-CA', {
+      timeZone: tz,
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+    }).format(new Date());
+  } catch {
+    const now = new Date();
+    const y = now.getFullYear();
+    const m = String(now.getMonth() + 1).padStart(2, '0');
+    const d = String(now.getDate()).padStart(2, '0');
+    return `${y}-${m}-${d}`;
+  }
 }
 
 interface Props {
@@ -67,8 +81,8 @@ export const NativeBackfillButton: React.FC<Props> = ({ job, size = 'small', onC
 
 export const NativeBackfillDialog: React.FC<Props & { onClose: () => void }> = ({ job, onClose, onChanged }) => {
   const [tab, setTab] = useState<'new' | 'history'>(job.canRun ? 'new' : 'history');
-  const [from, setFrom] = useState(todayIso);
-  const [to, setTo] = useState(todayIso);
+  const [from, setFrom] = useState(() => todayIso(job.timezone));
+  const [to, setTo] = useState(() => todayIso(job.timezone));
   const [reprocessBehavior, setReprocessBehavior] = useState<'none' | 'failed' | 'completed'>('none');
   const [maxActiveRuns, setMaxActiveRuns] = useState('1');
   const [runBackwards, setRunBackwards] = useState(false);
@@ -288,7 +302,7 @@ export const NativeBackfillDialog: React.FC<Props & { onClose: () => void }> = (
                   aria-label="补数重跑策略"
                   value={reprocessBehavior}
                   options={REPROCESS_OPTIONS}
-                  onChange={(v) => { setReprocessBehavior(v as 'none' | 'failed' | 'completed'); setPreview(null); }}
+                  onChange={(v) => { setReprocessBehavior(v as 'none' | 'failed' | 'completed'); setPreview(null); setConfirmed(false); }}
                 />
               </Field>
               <Field label={`最大并发 (1~${maxAllowedConc})`}>
@@ -299,7 +313,7 @@ export const NativeBackfillDialog: React.FC<Props & { onClose: () => void }> = (
                   max={maxAllowedConc}
                   value={maxActiveRuns}
                   disabled={!!busy}
-                  onChange={(e) => { setMaxActiveRuns(e.target.value); setPreview(null); }}
+                  onChange={(e) => { setMaxActiveRuns(e.target.value); setPreview(null); setConfirmed(false); }}
                 />
               </Field>
             </div>
@@ -308,7 +322,7 @@ export const NativeBackfillDialog: React.FC<Props & { onClose: () => void }> = (
                 label="倒序补跑（从最新日期向前）"
                 checked={runBackwards}
                 disabled={!!busy}
-                onChange={(v) => { setRunBackwards(v); setPreview(null); }}
+                onChange={(v) => { setRunBackwards(v); setPreview(null); setConfirmed(false); }}
               />
               <Button disabled={!!rangeErr || !!busy} loading={busy === 'preview'} onClick={() => void handlePreview()}>
                 {rangeErr ? '预览' : `预览 ${daysTotal} 天`}

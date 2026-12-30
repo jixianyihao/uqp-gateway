@@ -220,6 +220,21 @@ class RouterTest
         Answer sameOrigin = call("POST", "/api/v1/echo", "{\"a\":1}", "Cookie", sessionCookie(),
                 "Content-Type", "application/json; charset=utf-8", "Origin", base);
         assertEquals(200, sameOrigin.status());
+
+        // Cross-origin, null Origin, cross-site Sec-Fetch-Site, and browser form submits are blocked with 403 CSRF_REJECTED.
+        Answer crossOrigin = call("POST", "/api/v1/echo", "{\"a\":1}", "Cookie", sessionCookie(),
+                "Content-Type", "application/json", "Origin", "https://evil.example.com");
+        assertEquals(403, crossOrigin.status());
+        assertEquals("CSRF_REJECTED", crossOrigin.json().get("code").asText());
+        Answer nullOrigin = call("POST", "/api/v1/echo", "{\"a\":1}", "Cookie", sessionCookie(),
+                "Content-Type", "application/json", "Origin", "null");
+        assertEquals(403, nullOrigin.status());
+        Answer crossFetch = call("POST", "/api/v1/echo", "{\"a\":1}", "Cookie", sessionCookie(),
+                "Content-Type", "application/json", "Sec-Fetch-Site", "cross-site");
+        assertEquals(403, crossFetch.status());
+        Answer browserForm = call("POST", "/api/v1/echo", "a=1", "Cookie", sessionCookie(),
+                "Content-Type", "application/x-www-form-urlencoded", "Origin", base);
+        assertEquals(403, browserForm.status());
     }
 
     @Test

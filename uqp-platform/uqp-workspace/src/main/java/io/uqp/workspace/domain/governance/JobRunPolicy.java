@@ -73,9 +73,7 @@ public final class JobRunPolicy
         if (release == null && approvals != null && approvals.config().requireEtlApproval()) {
             for (Map<String, Object> task : checked.tasks()) {
                 if (!Boolean.TRUE.equals(task.get("readOnly"))) {
-                    String schema = str(task.get("schema"));
-                    String target = approvals.classifyDdl(str(task.get("sql")), schema).targetSchema();
-                    if (!approvals.config().isSandboxSchema(nonBlank(target, schema))) {
+                    if (!approvals.allWriteTargetsInSandbox(str(task.get("sql")), str(task.get("schema")))) {
                         throw EtlRelease.approvalRequired();
                     }
                 }

@@ -65,16 +65,36 @@ public final class OutboundUrlGuard
         if (lowerHost.startsWith("[") && lowerHost.endsWith("]")) {
             lowerHost = lowerHost.substring(1, lowerHost.length() - 1);
         }
+        int zoneIdx = lowerHost.indexOf('%');
+        if (zoneIdx >= 0) {
+            lowerHost = lowerHost.substring(0, zoneIdx);
+        }
+        while (lowerHost.endsWith(".")) {
+            lowerHost = lowerHost.substring(0, lowerHost.length() - 1);
+        }
+        if (lowerHost.isEmpty()) {
+            throw WorkspaceApiException.badRequest("INVALID_URL", "服务地址缺少有效主机名");
+        }
         // Cloud metadata endpoints are ALWAYS forbidden regardless of allowlist
-        if (lowerHost.equals("metadata.google.internal")
-                || lowerHost.equals("metadata")
-                || lowerHost.equals("0.0.0.0")
-                || lowerHost.startsWith("169.254.")
-                || lowerHost.startsWith("fd00:ec2::")) {
+        if (isCloudMetadataHost(lowerHost)) {
             throw WorkspaceApiException.badRequest("SSRF_BLOCKED", "目标地址命中云元数据/链路本地安全拦截规则");
         }
 
         if (isExplicitlyAllowed(lowerHost, allowlist)) {
+            // Even for allowlisted hosts, verify any resolvable A/AAAA or numeric IP literal does not target cloud metadata.
+            try {
+                InetAddress[] resolved = resolver.resolve(lowerHost);
+                if (resolved != null) {
+                    for (InetAddress addr : resolved) {
+                        if (isCloudMetadataAddress(addr)) {
+                            throw WorkspaceApiException.badRequest("SSRF_BLOCKED", "目标地址解析命中云元数据/链路本地安全拦截规则");
+                        }
+                    }
+                }
+            }
+            catch (UnknownHostException ignored) {
+                // Allowlisted internal service names may resolve only inside the cluster network.
+            }
             return uri;
         }
 
@@ -88,13 +108,13 @@ public final class OutboundUrlGuard
 
         // Resolve ALL DNS A/AAAA records and block any private/loopback/link-local/CGNAT/ULA/reserved address
         try {
-            InetAddress[] resolved = resolver.resolve(host);
+            InetAddress[] resolved = resolver.resolve(lowerHost);
             if (resolved == null || resolved.length == 0) {
                 throw WorkspaceApiException.badRequest("SSRF_BLOCKED",
                         "目标主机 " + host + " 未返回有效 DNS 解析结果，已被 SSRF 策略拦截");
             }
             for (InetAddress addr : resolved) {
-                if (isPrivateOrSpecialAddress(addr)) {
+                if (isPrivateOrSpecialAddress(addr) || isCloudMetadataAddress(addr)) {
                     throw WorkspaceApiException.badRequest("SSRF_BLOCKED",
                             "目标主机 " + host + " 解析到内网/回环/保留 IP 段，已被 SSRF 安全策略拦截（如需放行请管理员配置 UQP_OUTBOUND_ALLOWLIST）");
                 }
@@ -109,6 +129,36 @@ public final class OutboundUrlGuard
                     "目标主机 " + host + " 无法完成安全 DNS 解析且不在出口白名单内，已被 SSRF 策略拦截");
         }
         return uri;
+    }
+
+    private static boolean isCloudMetadataHost(String lowerHost)
+    {
+        return lowerHost.equals("metadata.google.internal")
+                || lowerHost.equals("metadata.goog")
+                || lowerHost.equals("metadata")
+                || lowerHost.equals("instance-data")
+                || lowerHost.equals("instance-data.ec2.internal")
+                || lowerHost.equals("0.0.0.0")
+                || lowerHost.startsWith("169.254.")
+                || lowerHost.startsWith("fd00:ec2::");
+    }
+
+    static boolean isCloudMetadataAddress(InetAddress addr)
+    {
+        if (addr.isAnyLocalAddress() || addr.isLinkLocalAddress()) {
+            return true;
+        }
+        byte[] b = addr.getAddress();
+        if (addr instanceof Inet4Address && b.length == 4) {
+            int b0 = b[0] & 0xFF;
+            int b1 = b[1] & 0xFF;
+            return b0 == 0 || (b0 == 169 && b1 == 254);
+        }
+        if (addr instanceof Inet6Address && b.length == 16) {
+            // AWS EC2 IPv6 IMDS fd00:ec2::254 (fd00:0ec2::/32)
+            return (b[0] & 0xFF) == 0xFD && b[1] == 0x00 && (b[2] & 0xFF) == 0x0E && (b[3] & 0xFF) == 0xC2;
+        }
+        return false;
     }
 
     static boolean isPrivateOrSpecialAddress(InetAddress addr)

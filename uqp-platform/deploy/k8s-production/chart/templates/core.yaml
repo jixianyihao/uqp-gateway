@@ -218,6 +218,14 @@
         {{- end -}}
       {{- end -}}
     {{- end -}}
+  {{- end -}}
+  {{- if ($.Values.networkPolicyEgress | default dict).enabled -}}
+    {{- $egress := list (dict "ports" (list (dict "port" 53 "protocol" "UDP") (dict "port" 53 "protocol" "TCP"))) (dict "ports" (list (dict "port" 443 "protocol" "TCP") (dict "port" 8443 "protocol" "TCP") (dict "port" 5432 "protocol" "TCP") (dict "port" 6379 "protocol" "TCP") (dict "port" 26379 "protocol" "TCP") (dict "port" 9092 "protocol" "TCP") (dict "port" 8080 "protocol" "TCP"))) -}}
+    {{- range $r := (($.Values.networkPolicyEgress | default dict).extraRules | default (list)) -}}
+      {{- $egress = append $egress (deepCopy $r) -}}
+    {{- end -}}
+    {{- $_ = set $np.spec "policyTypes" (list "Ingress" "Egress") -}}
+    {{- $_ = set $np.spec "egress" $egress -}}
   {{- end }}
 ---
 {{ toYaml $np }}

@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   engineeringApi,
   type JobItem,
@@ -31,6 +31,7 @@ import {
 } from '../../components';
 import { copyText, formatDateTime, formatDuration } from '../../lib/format';
 import { useAppStore } from '../../store/appStore';
+import { isCurrentTenantAdmin } from '../access/tenantAccess';
 import { prepQualityActions } from '../../pages/lakehouse/prepStages';
 import { FavoriteStarButton, KpiStrip, RunStatusTag, safeErrMsg } from '../../pages/lakehouse/shared';
 import { ScheduleFields } from '../scheduling/ScheduleFields';
@@ -97,6 +98,7 @@ export const JobDetailView: React.FC<Props> = ({
   const navigate = useAppStore((s) => s.navigate);
   const tenantId = useAppStore((s) => s.tenantId);
   const userAccount = useAppStore((s) => s.userAccount);
+  const isTenantAdmin = useAppStore(isCurrentTenantAdmin);
   const datasources = useAppStore((s) => s.datasources);
   const trinoSources = useMemo(() => datasources.filter((ds) => ds.engine === 'TRINO'), [datasources]);
   const defaultDs = useMemo(
@@ -167,14 +169,25 @@ export const JobDetailView: React.FC<Props> = ({
     }
   };
 
+  const skipNextResetJobId = useRef<string | null>(null);
+
   const handleTogglePause = async () => {
     if (togglingPause) return;
     const nextPaused = draft.enabled;
     setTogglingPause(true);
     try {
       const res = await engineeringApi.pauseJob(job.id, nextPaused);
-      setDraft((d) => ({ ...d, enabled: res.enabled }));
-      onUpdated({ ...job, enabled: res.enabled });
+      setDraft((d) => ({
+        ...d,
+        enabled: res.enabled,
+        ...(res.updatedAt ? { expectedUpdatedAt: res.updatedAt } : {}),
+      }));
+      skipNextResetJobId.current = job.id;
+      onUpdated({
+        ...job,
+        enabled: res.enabled,
+        ...(res.updatedAt ? { updatedAt: res.updatedAt } : {}),
+      });
       toast.success(res.isPaused ? '已暂停 Airflow 调度' : '已恢复 Airflow 调度', res.dagId || job.name);
     } catch (err) {
       toast.error('切换调度状态失败', safeErrMsg(err));
@@ -193,6 +206,10 @@ export const JobDetailView: React.FC<Props> = ({
   const [selectedRun, setSelectedRun] = useState<JobRunItem | null>(null);
 
   useEffect(() => {
+    if (skipNextResetJobId.current === job.id) {
+      skipNextResetJobId.current = null;
+      return;
+    }
     setDraft(jobDraft(job, defaultDs));
     setParameters({ ...(job.parameters ?? {}) });
     setNotifications({ ...(job.notifications ?? {}) });
@@ -443,7 +460,7 @@ export const JobDetailView: React.FC<Props> = ({
               同步 Airflow 结构与运行
             </Button>
           ) : null}
-          {(isExternalDag || job.approvedApprovalId) && job.canManageAcl ? (
+          {(isExternalDag || job.approvedApprovalId) && (job.canManageAcl || isTenantAdmin) ? (
             <Button loading={togglingPause} onClick={() => void handleTogglePause()}>
               {draft.enabled ? '暂停调度' : '恢复调度'}
             </Button>
@@ -516,7 +533,7 @@ export const JobDetailView: React.FC<Props> = ({
       <div style={{ padding: '0 20px', borderBottom: '1px solid var(--db-border-base)' }}>
         <Tabs
           tabs={[
-            { id: 'tasks', label: '任务编排 (Tasks)', badge: draft.tasks.length },
+            { id: 'tasks', label: '任务编排 (Tasks)', badge: isExternalDag ? (job.externalDagMeta?.tasks?.length ?? 0) : draft.tasks.length },
             { id: 'runs', label: '运行记录与矩阵 (Runs)', badge: runs.length },
           ]}
           value={activeTab}

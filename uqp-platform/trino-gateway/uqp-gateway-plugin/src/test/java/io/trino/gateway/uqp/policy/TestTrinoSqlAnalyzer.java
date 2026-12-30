@@ -319,4 +319,33 @@ class TestTrinoSqlAnalyzer
         assertThat(matcher.test("hive_prod")).isTrue();
         assertThat(matcher.test("hivexprod")).isFalse();
     }
+
+    @Test
+    void recursiveCteDescribeOutputCrCommentsAndDeleteMergeWriteOnlyAreEnforced()
+    {
+        // WITH RECURSIVE non-recursive CTE and recursive anchor branch must still authorize physical table
+        assertThat(tables(analyze("WITH RECURSIVE salaries AS (SELECT * FROM salaries) SELECT * FROM salaries")))
+                .containsExactly("lake.sales.salaries:R");
+        assertThat(tables(analyze("WITH RECURSIVE salaries(x) AS (SELECT id FROM salaries UNION ALL SELECT x FROM salaries WHERE false) SELECT * FROM salaries")))
+                .containsExactly("lake.sales.salaries:R");
+
+        // DESCRIBE OUTPUT (<query>) must traverse inline query and require table authorization + slot
+        AnalysisResult descInline = analyze("DESCRIBE OUTPUT (SELECT * FROM lake.hr.salaries)");
+        assertThat(descInline.ok()).isTrue();
+        assertThat(descInline.bypassSlotAndAuthz()).isFalse();
+        assertThat(tables(descInline)).containsExactly("lake.hr.salaries:R");
+
+        // Bare \r terminates -- line comments consistently with ANTLR4
+        assertThat(TrinoSqlAnalyzer.couldBeLocalUseOrShowCatalogs("-- comment\rSHOW CATALOGS")).isTrue();
+        assertThat(TrinoSqlAnalyzer.exceedsMaxNestingDepth("-- comment\rSELECT " + "(".repeat(20) + "1" + ")".repeat(20), 10)).isTrue();
+
+        // DELETE and MERGE must require WRITE on target without emitting a false READ reference
+        assertThat(tables(analyze("DELETE FROM lake.sales.orders WHERE id = 1")))
+                .containsExactly("lake.sales.orders:W");
+        assertThat(tables(analyze("MERGE INTO lake.sales.orders t USING (SELECT 1 id) s ON t.id = s.id WHEN MATCHED THEN DELETE")))
+                .containsExactly("lake.sales.orders:W");
+        // Self-referencing subquery in DELETE still requires READ alongside WRITE
+        assertThat(tables(analyze("DELETE FROM lake.sales.orders WHERE id IN (SELECT id FROM lake.sales.orders)")))
+                .containsExactlyInAnyOrder("lake.sales.orders:W", "lake.sales.orders:R");
+    }
 }

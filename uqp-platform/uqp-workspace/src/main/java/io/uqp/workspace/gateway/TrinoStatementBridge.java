@@ -64,6 +64,7 @@ public final class TrinoStatementBridge
     private static final Logger log = LoggerFactory.getLogger(TrinoStatementBridge.class);
     private static final Duration CALL_TIMEOUT = Duration.ofSeconds(30);
     private static final int MAX_SPILL_ROWS = 50_000;
+    private static final int MAX_SPILL_BYTES = 32 * 1024 * 1024;
     private static final long METADATA_CACHE_TTL_MS = 60_000L;
     private static final long EXEC_REDIS_TTL_SEC = 1800L;
     private static final int MAX_RESULT_CACHE_BYTES = 512 * 1024;
@@ -1031,6 +1032,7 @@ public final class TrinoStatementBridge
         if (resp.statusCode() != 200) {
             throw translateGatewayHttpError(resp);
         }
+        URI activeOrigin = resp.request().uri();
         List<ColumnInfo> cols = List.of();
         List<List<Object>> rows = new ArrayList<>();
         String nextUri = null;
@@ -1053,6 +1055,9 @@ public final class TrinoStatementBridge
                     }
                 }
                 nextUri = page.hasNonNull("nextUri") ? page.get("nextUri").asText() : null;
+                if (nextUri != null && !nextUri.isBlank()) {
+                    validateNextUriOrigin(nextUri, activeOrigin);
+                }
                 if (nextUri == null || nextUri.isBlank() || rows.size() >= maxRows) {
                     if (nextUri != null && !nextUri.isBlank()) {
                         sendCancelDelete(nextUri, bearerToken, clientIp);
@@ -1088,13 +1093,18 @@ public final class TrinoStatementBridge
                 failSession(session, extractHttpError(first));
                 return;
             }
+            URI activeOrigin = first.request().uri();
             JsonNode page = statementPage(first.body(), null, 0);
             session.gatewayQueryId = page.get("id").textValue();
             while (true) {
                 nextUri = page.hasNonNull("nextUri") ? page.get("nextUri").asText() : null;
+                if (nextUri != null && !nextUri.isBlank()) {
+                    validateNextUriOrigin(nextUri, activeOrigin);
+                }
                 session.activeNextUri = nextUri;
                 if (isCancelledOrRemoteCancelled(session)) {
                     sendCancelDelete(nextUri, session.bearerToken, session.clientIp);
+                    syncSessionToRedis(session);
                     return;
                 }
                 if (page.hasNonNull("error")) {
@@ -1108,9 +1118,15 @@ public final class TrinoStatementBridge
                     synchronized (session) {
                         for (JsonNode rowNode : page.get("data")) {
                             List<Object> row = parseRow(rowNode);
-                            if (session.totalRows < MAX_SPILL_ROWS) {
-                                spillBuffer.write(WorkspaceJson.write(row).getBytes(StandardCharsets.UTF_8));
-                                spillBuffer.write('\n');
+                            if (session.totalRows < MAX_SPILL_ROWS && spillBuffer.size() < MAX_SPILL_BYTES) {
+                                byte[] lineBytes = WorkspaceJson.write(row).getBytes(StandardCharsets.UTF_8);
+                                if (spillBuffer.size() + lineBytes.length + 1 <= MAX_SPILL_BYTES) {
+                                    spillBuffer.write(lineBytes);
+                                    spillBuffer.write('\n');
+                                }
+                                else {
+                                    session.truncated = true;
+                                }
                             }
                             else {
                                 session.truncated = true;
@@ -1135,9 +1151,10 @@ public final class TrinoStatementBridge
                 }
                 if (isCancelledOrRemoteCancelled(session)) {
                     sendCancelDelete(nextUri, session.bearerToken, session.clientIp);
+                    syncSessionToRedis(session);
                     return;
                 }
-                if (session.totalRows >= MAX_SPILL_ROWS) {
+                if (session.totalRows >= MAX_SPILL_ROWS || spillBuffer.size() >= MAX_SPILL_BYTES) {
                     session.truncated = true;
                     sendCancelDelete(nextUri, session.bearerToken, session.clientIp);
                     break;
@@ -1145,6 +1162,7 @@ public final class TrinoStatementBridge
                 HttpResponse<String> nextResp = sendGatewayGet(nextUri, session.bearerToken, session.clientIp, false);
                 if (isCancelledOrRemoteCancelled(session)) {
                     sendCancelDelete(nextUri, session.bearerToken, session.clientIp);
+                    syncSessionToRedis(session);
                     return;
                 }
                 if (nextResp.statusCode() != 200) {
@@ -1153,20 +1171,32 @@ public final class TrinoStatementBridge
                 }
                 page = statementPage(nextResp.body(), session.gatewayQueryId, session.columns.size());
             }
+            if (isCancelledOrRemoteCancelled(session)) {
+                syncSessionToRedis(session);
+                return;
+            }
             byte[] spillBytes = spillBuffer.toByteArray();
             if (session.totalRows > 0 && spillBytes.length > 0) {
                 spillStorage.put(session.id, spillBytes);
                 session.spillAvailable = true;
                 session.spillFile = spillDir.resolve(session.id + ".jsonl");
             }
+            boolean finishedAsSucceeded = false;
             synchronized (session) {
-                if (!session.cancelled.get()) {
+                if (!session.cancelled.get() && !isCancelledOrRemoteCancelled(session)) {
                     session.status = "SUCCEEDED";
                     session.finishedAt = Instant.now();
                     session.activeNextUri = null;
+                    finishedAsSucceeded = true;
                 }
             }
-            if ("SUCCEEDED".equals(session.status) && resultCacheKey != null && !session.truncated) {
+            if (!finishedAsSucceeded) {
+                spillStorage.delete(session.id);
+                session.spillAvailable = false;
+                syncSessionToRedis(session);
+                return;
+            }
+            if (resultCacheKey != null && !session.truncated) {
                 storeResultCache(resultCacheKey, session);
             }
             syncSessionToRedis(session);
@@ -1192,6 +1222,32 @@ public final class TrinoStatementBridge
         finally {
             // Clear Bearer token reference once execution finishes (downloads read SpillStorage only)
             session.bearerToken = null;
+        }
+    }
+
+    private static void validateNextUriOrigin(String nextUri, URI expectedOrigin)
+    {
+        if (nextUri == null || nextUri.isBlank() || expectedOrigin == null) {
+            throw invalidTrinoPage();
+        }
+        URI parsed;
+        try {
+            parsed = URI.create(nextUri.trim());
+        }
+        catch (IllegalArgumentException e) {
+            throw invalidTrinoPage();
+        }
+        if (parsed.getUserInfo() != null || parsed.getScheme() == null || parsed.getHost() == null) {
+            throw invalidTrinoPage();
+        }
+        String scheme = parsed.getScheme().toLowerCase(Locale.ROOT);
+        String expectedScheme = expectedOrigin.getScheme() == null ? "" : expectedOrigin.getScheme().toLowerCase(Locale.ROOT);
+        int port = parsed.getPort() > 0 ? parsed.getPort() : ("https".equals(scheme) ? 443 : 80);
+        int expectedPort = expectedOrigin.getPort() > 0 ? expectedOrigin.getPort() : ("https".equals(expectedScheme) ? 443 : 80);
+        if (!scheme.equals(expectedScheme)
+                || !parsed.getHost().equalsIgnoreCase(expectedOrigin.getHost())
+                || port != expectedPort) {
+            throw invalidTrinoPage();
         }
     }
 
@@ -1548,12 +1604,14 @@ public final class TrinoStatementBridge
         }
         try {
             jdbi.useHandle(h -> {
+                String whereClause = "SUCCEEDED".equals(s.status)
+                        ? "WHERE id = :id AND tenant = :tenant AND status = 'RUNNING'"
+                        : "WHERE id = :id AND tenant = :tenant";
                 h.createUpdate("""
                                 UPDATE ws_query_execution
                                 SET gateway_query_id = :gqid, status = :status, row_count = :rows, truncated = :trunc,
                                     duration_ms = :dur, error_code = :ecode, error_message = :emsg, finished_at = :fin
-                                WHERE id = :id AND tenant = :tenant
-                                """)
+                                """ + whereClause)
                         .bind("gqid", s.gatewayQueryId)
                         .bind("status", s.status)
                         .bind("rows", s.totalRows)
@@ -1794,10 +1852,35 @@ public final class TrinoStatementBridge
             }
             else if (!"RUNNING".equals(s.status) && s.lastTouchedMs < doneCutoff) {
                 sessions.remove(entry.getKey());
-                spillStorage.delete(s.id);
+                if (!hasActiveExportApproval(s.tenant, s.id)) {
+                    spillStorage.delete(s.id);
+                }
             }
         }
         metadataCache.cleanUp();
+    }
+
+    private boolean hasActiveExportApproval(String tenant, String statementId)
+    {
+        if (jdbi == null || tenant == null || statementId == null) {
+            return false;
+        }
+        try {
+            return jdbi.withHandle(h -> h.createQuery("""
+                            SELECT EXISTS (
+                                SELECT 1 FROM ws_approval
+                                WHERE tenant = :t AND kind = 'DATA_EXPORT'
+                                  AND status IN ('PENDING', 'APPROVED')
+                                  AND (expires_at IS NULL OR expires_at > NOW())
+                                  AND CAST(payload_json AS jsonb)->>'statementId' = :sid
+                            )
+                            """).bind("t", tenant).bind("sid", statementId).mapTo(Boolean.class).one());
+        }
+        catch (RuntimeException e) {
+            // Fail safe: preserve spill file rather than deleting an export awaiting approval.
+            log.debug("Active export approval lookup skipped for {}: {}", statementId, e.getMessage());
+            return true;
+        }
     }
 
     private Object getCached(String key)

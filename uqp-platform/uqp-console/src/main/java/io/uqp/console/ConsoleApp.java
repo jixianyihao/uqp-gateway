@@ -210,7 +210,7 @@ public final class ConsoleApp
         QuotaOverrideHandler quotaOverrides = new QuotaOverrideHandler(jdbi, audit);
         ProtectionHandler protection = new ProtectionHandler(jdbi, audit);
         ConsoleOidcService oidcService = new ConsoleOidcService(
-                config.oidc(), sso, plainHttp != null ? plainHttp : GatewayClient.httpClient(config.caCertFile()));
+                config.oidc(), sso, plainHttp != null ? plainHttp : GatewayClient.httpClient(config.caCertFile()), sessions::signingKey);
         new SessionHandler(sessions, new ConsoleUsers(jdbi, sessions::isPlatformAdmin), sso, config.configReloadSeconds(), config.usageDayOffset(), activeMetrics, jdbi, oidcService).register(router);
         new OverviewHandler(jdbi, gateway, config.configReloadSeconds()).register(router);
         new SystemHealthHandler(jdbi, gateway, config.configReloadSeconds(), config.usageDayOffset()).register(router);

@@ -119,7 +119,6 @@ public final class JobTaskPreflight
         }
         JobGraph.parse(tasksNode);
         JobBusinessDate.offset(tasksNode);
-        JobParameters.validateTasks(tasksNode, parameters);
         QualityBinding.verifyDraft(engineeringStore, user, tasksNode);
         List<Map<String, Object>> resolved = new ArrayList<>();
         int idx = 0;
@@ -131,6 +130,7 @@ public final class JobTaskPreflight
             }
             resolved.add(task);
         }
+        JobParameters.validateTasks(WorkspaceJson.MAPPER.valueToTree(resolved), parameters);
         return resolved;
     }
 
@@ -198,7 +198,7 @@ public final class JobTaskPreflight
             if (task.containsKey("businessDateOffsetDays")) {
                 sql = JobBusinessDate.bind(sql, LocalDate.of(2000, 1, 1));
             }
-            else if (parameters != null && !parameters.isEmpty()) {
+            if (parameters != null && !parameters.isEmpty()) {
                 sql = JobParameters.bind(sql, parameters);
             }
             String schema = str(task.get("schema"));

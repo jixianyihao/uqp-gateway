@@ -56,15 +56,25 @@ record HostedLogBinding(String runId, String dag, String source, Instant start, 
                 || !client.equals(snapshot.path("servicePrincipalClientId").textValue())
                 || snapshot.path("servicePrincipalId").asText("").isBlank()) throw invalid();
         String source = task.path("airflowRunId").asText("");
-        if ("SCHEDULED".equals(row.get("trigger_type")) || "ASSET".equals(row.get("trigger_type"))) {
+        if ("SCHEDULED".equals(row.get("trigger_type")) || "ASSET".equals(row.get("trigger_type"))
+                || "BACKFILL".equals(row.get("trigger_type"))) {
             String dag = HostedRunSync.dagId(tenant, job, approval, sha);
             if (!"airflow".equals(row.get("triggered_by")) || !"AIRFLOW3".equals(task.path("scheduler").textValue())
                     || !dag.equals(task.path("airflowDagId").textValue())
                     || !id.equals(HostedRunSync.runId(tenant, job, dag, source))) throw invalid();
             return new HostedLogBinding(id, dag, source, toInstant(row.get("started_at")), task.path("intervalEnd").asText(""), null);
         }
-        if (!"AIRFLOW".equals(task.path("scheduler").textValue()) || !shared.equals(task.path("airflowDagId").textValue())
-                || !("uqp_" + id).equals(source)) throw invalid();
+        String targetDag;
+        if (task.path("perJobHosted").booleanValue()) {
+            targetDag = HostedRunSync.dagId(tenant, job, approval, sha);
+            if (!"AIRFLOW3".equals(task.path("scheduler").textValue()) || !targetDag.equals(task.path("airflowDagId").textValue())
+                    || !("uqp_" + id).equals(source)) throw invalid();
+        }
+        else {
+            targetDag = shared;
+            if (!"AIRFLOW".equals(task.path("scheduler").textValue()) || !shared.equals(task.path("airflowDagId").textValue())
+                    || !("uqp_" + id).equals(source)) throw invalid();
+        }
         var conf = WorkspaceJson.MAPPER.createObjectNode().put("tenant", tenant).put("jobId", job).put("runId", id)
                 .put("approvalId", approval).put("payloadSha256", sha).put("servicePrincipalClientId", client)
                 .put("servicePrincipalId", snapshot.path("servicePrincipalId").textValue());
@@ -72,15 +82,20 @@ record HostedLogBinding(String runId, String dag, String source, Instant start, 
         if (task.has("parameters") && task.get("parameters").isObject() && !task.get("parameters").isEmpty()) {
             conf.set("parameters", task.get("parameters"));
         }
-        return new HostedLogBinding(id, shared, source, null, null, conf);
+        return new HostedLogBinding(id, targetDag, source, null, null, conf);
     }
 
     void verify(JsonNode remote)
     {
         if (manualConf == null) {
             var run = HostedRunSync.validate(dag, remote);
-            if (run == null || !source.equals(run.source()) || !run.start().equals(start)
-                    || !run.intervalEnd().toString().equals(intervalEnd)) throw invalid();
+            if (run == null || !source.equals(run.source()) || !run.start().equals(start)) throw invalid();
+            if ("BACKFILL".equals(run.triggerType())) {
+                if (!intervalEnd.isBlank() && !run.intervalEnd().toString().equals(intervalEnd)) throw invalid();
+            }
+            else if (!run.intervalEnd().toString().equals(intervalEnd)) {
+                throw invalid();
+            }
         }
         else if (!"manual".equals(remote.path("run_type").textValue())
                 || !"rest_api".equals(remote.path("triggered_by").textValue())

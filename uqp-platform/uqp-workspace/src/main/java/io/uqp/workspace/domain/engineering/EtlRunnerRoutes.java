@@ -129,7 +129,8 @@ public final class EtlRunnerRoutes
                 intervalEnd = parseOptionalInstant(body.path("logicalDate").asText(""));
             }
             ctx.json(HostedRunSync.ingestListenerEvent(
-                    db, notifier, tenant, dagId, dagRunId, eventType, runType, state,
+                    db, notifier, tenant, body.path("servicePrincipalClientId").asText(""),
+                    dagId, dagRunId, eventType, runType, state,
                     body.path("taskId").asText(""),
                     body.path("tryNumber").asInt(1),
                     body.path("durationSec").asDouble(0.0),

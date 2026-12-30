@@ -220,7 +220,7 @@ public record WorkspaceConfig(
             String s = schema.trim().toLowerCase(Locale.ROOT);
             for (String prefix : sandboxSchemaPrefixes) {
                 String p = prefix.trim().toLowerCase(Locale.ROOT);
-                if (!p.isEmpty() && (s.equals(p) || s.startsWith(p + "_") || s.startsWith(p))) {
+                if (!p.isEmpty() && (s.equals(p) || s.startsWith(p + "_"))) {
                     return true;
                 }
             }

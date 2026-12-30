@@ -62,6 +62,11 @@ public final class SessionService
         return admins;
     }
 
+    public byte[] signingKey()
+    {
+        return key.get();
+    }
+
     /** A new session for an account that has already proven who it is. */
     public Session start(String account)
     {

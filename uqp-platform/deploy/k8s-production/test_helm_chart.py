@@ -309,6 +309,13 @@ class ProductionHelm(unittest.TestCase):
                 "allowTokenLogin": False,
             },
             "networkPolicyEgress": {"enabled": True},
+            "dedicatedGateways": [{
+                "name": "acme-bi",
+                "tenant": "acme",
+                "mode": "analytic",
+                "replicas": 2,
+                "tlsSecret": "acme-gateway-tls",
+            }],
         }
         self.helm("lint", CHART, "--strict", "--namespace", ns, "-f", self.values(values))
         actual = self.template(values, ns)
@@ -318,7 +325,7 @@ class ProductionHelm(unittest.TestCase):
         self.assertEqual(env["UQP_OIDC_AUTHORIZE_URL"]["value"], "https://idp.corp.local/oauth2/authorize")
         self.assertEqual(env["UQP_ALLOW_TOKEN_LOGIN"]["value"], "false")
         self.assertEqual(env["UQP_OIDC_CLIENT_SECRET"]["valueFrom"]["secretKeyRef"]["name"], "uqp-console-oidc-secret")
-        for app in (GATEWAY, CONSOLE, METER):
+        for app in (GATEWAY, CONSOLE, METER, "uqp-gateway-acme-bi"):
             np = actual["NetworkPolicy", app]
             self.assertEqual(np["spec"]["policyTypes"], ["Ingress", "Egress"])
             self.assertTrue(any(p["port"] == 53 for r in np["spec"]["egress"] for p in r["ports"]))

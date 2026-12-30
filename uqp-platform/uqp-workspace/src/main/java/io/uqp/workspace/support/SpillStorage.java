@@ -224,6 +224,9 @@ public interface SpillStorage
 
         private String objectPath(String execId)
         {
+            if (execId == null || !execId.matches("[A-Za-z0-9_-]{1,64}")) {
+                throw new IllegalArgumentException("Invalid execution id for S3 spill storage");
+            }
             String prefix = (config.s3Prefix() == null ? "" : config.s3Prefix()).replaceAll("^/+|/+$", "");
             return "/" + config.s3Bucket() + "/" + (prefix.isEmpty() ? "" : prefix + "/") + execId + ".jsonl";
         }
@@ -238,10 +241,11 @@ public interface SpillStorage
             String payloadHash = sha256Hex(body);
             String host = uri.getPort() > 0 ? uri.getHost() + ":" + uri.getPort() : uri.getHost();
             String region = (config.s3Region() == null || config.s3Region().isBlank()) ? "us-east-1" : config.s3Region();
+            String rawPath = (uri.getRawPath() == null || uri.getRawPath().isEmpty()) ? "/" : uri.getRawPath();
 
             String canonicalHeaders = "host:" + host + "\nx-amz-content-sha256:" + payloadHash + "\nx-amz-date:" + amzDate + "\n";
             String signedHeaders = "host;x-amz-content-sha256;x-amz-date";
-            String canonicalRequest = method + "\n" + canonicalPath + "\n\n" + canonicalHeaders + "\n" + signedHeaders + "\n" + payloadHash;
+            String canonicalRequest = method + "\n" + rawPath + "\n\n" + canonicalHeaders + "\n" + signedHeaders + "\n" + payloadHash;
             String credentialScope = dateStamp + "/" + region + "/s3/aws4_request";
             String stringToSign = "AWS4-HMAC-SHA256\n" + amzDate + "\n" + credentialScope + "\n" + sha256Hex(canonicalRequest.getBytes(StandardCharsets.UTF_8));
             byte[] signingKey = sigV4Key(config.s3SecretKey(), dateStamp, region);
@@ -261,7 +265,8 @@ public interface SpillStorage
                 req.method(method, HttpRequest.BodyPublishers.noBody());
             }
             try {
-                return http.send(req.build(), HttpResponse.BodyHandlers.ofByteArray());
+                return http.send(req.build(), HttpResponse.BodyHandlers.limiting(
+                        HttpResponse.BodyHandlers.ofByteArray(), 64L * 1024 * 1024));
             }
             catch (InterruptedException e) {
                 Thread.currentThread().interrupt();

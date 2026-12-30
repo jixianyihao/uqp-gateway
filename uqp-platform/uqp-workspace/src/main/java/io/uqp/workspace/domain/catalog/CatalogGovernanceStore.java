@@ -315,7 +315,7 @@ public final class CatalogGovernanceStore
                         WHERE q.tenant = :t
                           AND (:admin OR q.owner = :u OR EXISTS (
                               SELECT 1 FROM ws_acl a
-                              WHERE a.tenant = q.tenant AND a.resource_kind = 'QUERY' AND a.resource_id = q.id
+                              WHERE a.tenant = q.tenant AND LOWER(a.resource_kind) = 'query' AND a.resource_id = q.id
                                 AND (a.grantee_id = :u OR a.grantee_kind = 'TENANT')
                           ))
                         ORDER BY q.updated_at DESC
@@ -349,7 +349,7 @@ public final class CatalogGovernanceStore
                         WHERE n.tenant = :t
                           AND (:admin OR n.owner = :u OR EXISTS (
                               SELECT 1 FROM ws_acl a
-                              WHERE a.tenant = n.tenant AND a.resource_kind = 'NOTEBOOK' AND a.resource_id = n.id
+                              WHERE a.tenant = n.tenant AND LOWER(a.resource_kind) = 'notebook' AND a.resource_id = n.id
                                 AND (a.grantee_id = :u OR a.grantee_kind = 'TENANT')
                           ))
                         ORDER BY n.updated_at DESC
@@ -383,7 +383,7 @@ public final class CatalogGovernanceStore
                         WHERE d.tenant = :t
                           AND (:admin OR d.owner = :u OR d.published = TRUE OR EXISTS (
                               SELECT 1 FROM ws_acl a
-                              WHERE a.tenant = d.tenant AND a.resource_kind = 'DASHBOARD' AND a.resource_id = d.id
+                              WHERE a.tenant = d.tenant AND LOWER(a.resource_kind) = 'dashboard' AND a.resource_id = d.id
                                 AND (a.grantee_id = :u OR a.grantee_kind = 'TENANT')
                           ))
                         ORDER BY d.updated_at DESC
@@ -437,7 +437,7 @@ public final class CatalogGovernanceStore
     {
         return jdbi.withHandle(h -> h.createQuery("""
                         SELECT id, name, owner, connector_type, source_config_json,
-                               target_cid, target_catalog, target_schema, target_table, last_run_status, updated_at
+                               target_cid, target_catalog, target_schema, target_table, status, updated_at
                         FROM ws_ingestion_pipeline
                         WHERE tenant = :t
                         ORDER BY updated_at DESC
@@ -455,7 +455,9 @@ public final class CatalogGovernanceStore
                     m.put("targetCatalog", rs.getString("target_catalog"));
                     m.put("targetSchema", rs.getString("target_schema"));
                     m.put("targetTable", rs.getString("target_table"));
-                    m.put("lastRunStatus", rs.getString("last_run_status"));
+                    String st = rs.getString("status");
+                    m.put("status", st);
+                    m.put("lastRunStatus", st);
                     m.put("updatedAt", tsStr(rs, "updated_at"));
                     return m;
                 }).list());

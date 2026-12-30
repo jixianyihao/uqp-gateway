@@ -189,6 +189,13 @@ class TestResourceGroupMatcher
         assertThat(afterCombined.maxConcurrencyPerAccountFor("trino")).isEqualTo(8);
         assertThat(afterCombined.maxConcurrencyPerAccountFor("spark")).isEqualTo(8);
         assertThat(afterCombined.maxConcurrencyPerAccountFor("db")).isEqualTo(8);
+
+        // A later group-wide override must not clobber an earlier account-specific override
+        List<QuotaOverrideMeta> accountThenGroup = List.of(
+                new QuotaOverrideMeta("rg_default", "alice", null, 11, null, null, null, null, MORNING.plusSeconds(600)),
+                new QuotaOverrideMeta("rg_default", null, null, 2, null, null, null, null, MORNING.plusSeconds(600)));
+        ResourceGroupMeta ordered = match(snapshot(List.of(), accountThenGroup, Map.of("rg_default", base)), ALICE, MORNING).orElseThrow().effectiveRg();
+        assertThat(ordered.maxConcurrencyPerAccount()).isEqualTo(11);
     }
 
     private static Optional<MatchedResourceGroup> match(AnalyticSnapshot snapshot, EnterpriseIdentity identity, Instant now)

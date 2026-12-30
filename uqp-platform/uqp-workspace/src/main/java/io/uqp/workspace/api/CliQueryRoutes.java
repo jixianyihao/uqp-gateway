@@ -23,7 +23,6 @@ import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
-import java.util.regex.Pattern;
 
 import static io.uqp.workspace.WorkspaceApiException.badRequest;
 
@@ -32,9 +31,6 @@ public final class CliQueryRoutes
 {
     private static final String ROOT = "/ws/api/v1/cli/queries";
     private static final Set<String> FIELDS = Set.of("name", "description", "sql", "cid", "catalog", "schema", "tags");
-    // Mask quoted text/comments only for the save-time precheck. Execution is enforced by the gateway.
-    private static final Pattern QUOTED_OR_COMMENT = Pattern.compile(
-            "'(?:''|[^'])*+'|\"(?:\"\"|[^\"])*+\"|--[^\\r\\n]*|(?s:/\\*.*?\\*/)");
     private final WorkspaceStore store;
     private final TrinoStatementBridge bridge;
     private final ConsoleInternalClient console;
@@ -108,8 +104,7 @@ public final class CliQueryRoutes
         if (name.isBlank() || (cid.isBlank() && catalog.isBlank())) {
             throw badRequest("MISSING_QUERY_TARGET", "请提供查询名称及 --cid 或 --catalog");
         }
-        String check = QUOTED_OR_COMMENT.matcher(sql).replaceAll(" ");
-        if (check.contains("'") || check.contains("\"") || !SqlSafetyGuard.isReadOnlySql(check)) {
+        if (!SqlSafetyGuard.isReadOnlySql(SavedQueryParameters.renderForReadOnlyCheck(sql))) {
             throw badRequest("READ_ONLY_QUERY_REQUIRED", "请保存一条只读分析 SQL");
         }
         String key = ctx.header("Idempotency-Key");

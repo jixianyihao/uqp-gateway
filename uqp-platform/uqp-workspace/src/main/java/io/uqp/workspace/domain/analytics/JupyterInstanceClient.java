@@ -24,6 +24,7 @@ import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 
 /**
@@ -35,9 +36,13 @@ public final class JupyterInstanceClient
 {
     private static final Logger log = LoggerFactory.getLogger(JupyterInstanceClient.class);
     private static final Duration TIMEOUT = Duration.ofSeconds(15);
+    private static final int MAX_OUTPUT_CHARS = 1024 * 1024;
+    private static final long MIN_EXEC_TIMEOUT_MS = 5_000L;
+    private static final long MAX_EXEC_TIMEOUT_MS = 300_000L;
 
     private final JupyterConfig config;
     private final HttpClient http;
+    private final ConcurrentHashMap<String, String> labKernelByAccount = new ConcurrentHashMap<>();
 
     public JupyterInstanceClient(JupyterConfig config, HttpClient http)
     {
@@ -163,11 +168,8 @@ public final class JupyterInstanceClient
             }
             return status(tenant, account);
         }
-        // In JupyterLab instance mode, ensure at least one live Python 3 / PySpark kernel is started
-        List<Map<String, Object>> kernels = listKernels(account);
-        if (kernels.isEmpty()) {
-            createKernel(account, "python3");
-        }
+        // In JupyterLab instance mode, ensure this account has its own isolated Python 3 / PySpark kernel
+        ensureKernelId(account);
         return status(tenant, account);
     }
 
@@ -195,7 +197,9 @@ public final class JupyterInstanceClient
         if (kernelId == null || kernelId.isBlank()) {
             throw WorkspaceApiException.badRequest("KERNEL_ID_REQUIRED", "共享 JupyterLab 模式下必须指定要停止的 kernelId，避免误停其他成员会话");
         }
-        send("DELETE", "/api/kernels/" + encode(kernelId.trim()), null);
+        String trimmedKernel = kernelId.trim();
+        send("DELETE", "/api/kernels/" + encode(trimmedKernel), null);
+        labKernelByAccount.values().removeIf(trimmedKernel::equals);
         return status(tenant, account);
     }
 
@@ -257,11 +261,13 @@ public final class JupyterInstanceClient
         String msgId = UUID.randomUUID().toString();
         String sessionId = UUID.randomUUID().toString();
 
+        Object stateLock = new Object();
         StringBuilder stdout = new StringBuilder();
         StringBuilder stderr = new StringBuilder();
         List<String> results = new ArrayList<>();
         String[] errorBox = new String[1];
         CompletableFuture<Void> done = new CompletableFuture<>();
+        long boundedTimeoutMs = Math.clamp(timeoutMs, MIN_EXEC_TIMEOUT_MS, MAX_EXEC_TIMEOUT_MS);
 
         URI wsUri = buildKernelWsUri(account, activeKernel);
         WebSocket.Builder wsBuilder = http.newWebSocketBuilder().connectTimeout(Duration.ofSeconds(10));
@@ -270,6 +276,7 @@ public final class JupyterInstanceClient
         }
 
         StringBuilder frameBuf = new StringBuilder();
+        boolean[] frameOverflow = new boolean[1];
         WebSocket ws;
         try {
             ws = wsBuilder.buildAsync(wsUri, new WebSocket.Listener()
@@ -277,13 +284,47 @@ public final class JupyterInstanceClient
                 @Override
                 public CompletionStage<?> onText(WebSocket webSocket, CharSequence data, boolean last)
                 {
-                    frameBuf.append(data);
-                    if (last) {
-                        String raw = frameBuf.toString();
-                        frameBuf.setLength(0);
-                        handleKernelMessage(raw, msgId, stdout, stderr, results, errorBox, done);
+                    synchronized (stateLock) {
+                        if (!frameOverflow[0]) {
+                            int remaining = MAX_OUTPUT_CHARS - frameBuf.length();
+                            if (remaining <= 0) {
+                                frameOverflow[0] = true;
+                                frameBuf.setLength(0);
+                            }
+                            else if (data.length() > remaining) {
+                                frameOverflow[0] = true;
+                                frameBuf.setLength(0);
+                            }
+                            else {
+                                frameBuf.append(data);
+                            }
+                        }
+                        if (last) {
+                            if (frameOverflow[0]) {
+                                frameOverflow[0] = false;
+                                frameBuf.setLength(0);
+                                appendBounded(stderr, "\n[UQP] 跳过超过 1 MiB 的单帧 Kernel 消息\n");
+                            }
+                            else {
+                                String raw = frameBuf.toString();
+                                frameBuf.setLength(0);
+                                handleKernelMessage(raw, msgId, stdout, stderr, results, errorBox, done);
+                            }
+                        }
                     }
                     webSocket.request(1);
+                    return null;
+                }
+
+                @Override
+                public CompletionStage<?> onClose(WebSocket webSocket, int statusCode, String reason)
+                {
+                    synchronized (stateLock) {
+                        if (!done.isDone() && errorBox[0] == null) {
+                            errorBox[0] = "Kernel WebSocket 连接已关闭（code=" + statusCode + "）";
+                        }
+                    }
+                    done.complete(null);
                     return null;
                 }
 
@@ -323,11 +364,13 @@ public final class JupyterInstanceClient
             msg.put("channel", "shell");
 
             ws.sendText(WorkspaceJson.write(msg), true).join();
-            done.get(Math.max(5_000L, timeoutMs), TimeUnit.MILLISECONDS);
+            done.get(boundedTimeoutMs, TimeUnit.MILLISECONDS);
         }
         catch (Exception e) {
-            if (errorBox[0] == null) {
-                errorBox[0] = "Kernel 执行超时或异常：" + e.getMessage();
+            synchronized (stateLock) {
+                if (errorBox[0] == null) {
+                    errorBox[0] = "Kernel 执行超时或异常：" + e.getMessage();
+                }
             }
         }
         finally {
@@ -340,14 +383,30 @@ public final class JupyterInstanceClient
 
         long durationMs = Math.max(1L, System.currentTimeMillis() - t0);
         Map<String, Object> out = new LinkedHashMap<>();
-        out.put("kernelId", activeKernel);
-        out.put("status", errorBox[0] == null ? "SUCCEEDED" : "FAILED");
-        out.put("stdout", stdout.toString());
-        out.put("stderr", stderr.toString());
-        out.put("results", results);
-        out.put("error", errorBox[0]);
-        out.put("durationMs", durationMs);
+        synchronized (stateLock) {
+            out.put("kernelId", activeKernel);
+            out.put("status", errorBox[0] == null ? "SUCCEEDED" : "FAILED");
+            out.put("stdout", stdout.toString());
+            out.put("stderr", stderr.toString());
+            out.put("results", List.copyOf(results));
+            out.put("error", errorBox[0]);
+            out.put("durationMs", durationMs);
+        }
         return out;
+    }
+
+    private static void appendBounded(StringBuilder target, String text)
+    {
+        if (text == null || text.isEmpty() || target.length() >= MAX_OUTPUT_CHARS) {
+            return;
+        }
+        int remaining = MAX_OUTPUT_CHARS - target.length();
+        if (text.length() <= remaining) {
+            target.append(text);
+        }
+        else {
+            target.append(text, 0, remaining);
+        }
     }
 
     private static void handleKernelMessage(
@@ -368,12 +427,14 @@ public final class JupyterInstanceClient
         switch (msgType) {
             case "stream" -> {
                 String text = content.path("text").asText("");
-                if ("stderr".equals(content.path("name").asText(""))) stderr.append(text);
-                else stdout.append(text);
+                if ("stderr".equals(content.path("name").asText(""))) appendBounded(stderr, text);
+                else appendBounded(stdout, text);
             }
             case "execute_result", "display_data" -> {
                 String plain = content.path("data").path("text/plain").asText("");
-                if (!plain.isBlank()) results.add(plain);
+                if (!plain.isBlank() && results.size() < 200) {
+                    results.add(plain.length() > MAX_OUTPUT_CHARS ? plain.substring(0, MAX_OUTPUT_CHARS) : plain);
+                }
             }
             case "error" -> {
                 String ename = content.path("ename").asText("Error");
@@ -417,10 +478,20 @@ public final class JupyterInstanceClient
     private String ensureKernelId(String account)
     {
         List<Map<String, Object>> existing = listKernels(account);
-        if (!existing.isEmpty()) {
-            return String.valueOf(existing.getFirst().get("id"));
+        if (config.isHub()) {
+            if (!existing.isEmpty()) {
+                return String.valueOf(existing.getFirst().get("id"));
+            }
+            return createKernel(account, "python3");
         }
-        return createKernel(account, "python3");
+        String key = (account == null || account.isBlank()) ? "_anonymous" : account.trim();
+        String assigned = labKernelByAccount.get(key);
+        if (assigned != null && existing.stream().anyMatch(k -> assigned.equals(String.valueOf(k.get("id"))))) {
+            return assigned;
+        }
+        String created = createKernel(account, "python3");
+        labKernelByAccount.put(key, created);
+        return created;
     }
 
     private String createKernel(String account, String name)
@@ -516,7 +587,8 @@ public final class JupyterInstanceClient
             b.method(method, HttpRequest.BodyPublishers.noBody());
         }
         try {
-            return http.send(b.build(), HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+            return http.send(b.build(), HttpResponse.BodyHandlers.limiting(
+                    HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8), 4L * 1024 * 1024));
         }
         catch (InterruptedException e) {
             Thread.currentThread().interrupt();

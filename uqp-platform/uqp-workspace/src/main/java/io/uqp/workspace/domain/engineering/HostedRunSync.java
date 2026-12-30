@@ -146,6 +146,7 @@ public final class HostedRunSync implements AutoCloseable
             Jdbi db,
             JobNotificationDispatcher notifier,
             String tenant,
+            String servicePrincipalClientId,
             String dagId,
             String dagRunId,
             String eventType,
@@ -209,6 +210,12 @@ public final class HostedRunSync implements AutoCloseable
         String jobId = String.valueOf(target.get("id"));
         String jobName = String.valueOf(target.get("name"));
         boolean isExternal = "EXTERNAL".equals(target.get("kind"));
+        if (!isExternal) {
+            String boundClient = String.valueOf(target.getOrDefault("sp_client", ""));
+            if (servicePrincipalClientId == null || servicePrincipalClientId.isBlank() || !boundClient.equals(servicePrincipalClientId)) {
+                return Map.of("accepted", false, "reason", "principal_mismatch");
+            }
+        }
         String localRunId = dagRunId.startsWith("uqp_run-")
                 ? dagRunId.substring(4)
                 : runId(tenant, jobId, dagId, dagRunId);
@@ -264,15 +271,21 @@ public final class HostedRunSync implements AutoCloseable
                     .bind("t", tenant).bind("j", jobId).mapTo(String.class).findOne().isEmpty()) {
                 return;
             }
-            var prevStatus = h.createQuery("SELECT status FROM ws_job_run WHERE tenant=:t AND job_id=:j AND id=:id")
-                    .bind("t", tenant).bind("j", jobId).bind("id", localRunId).mapTo(String.class).findOne().orElse(null);
+            var prevRow = h.createQuery("SELECT status, task_results_json FROM ws_job_run WHERE tenant=:t AND job_id=:j AND id=:id")
+                    .bind("t", tenant).bind("j", jobId).bind("id", localRunId).mapToMap().findOne().orElse(null);
+            String prevStatus = prevRow == null ? null : String.valueOf(prevRow.get("status"));
 
             Map<String, Object> receipt = new LinkedHashMap<>();
-            receipt.put("taskName", isExternal ? "外部 Airflow DAG" : ("BACKFILL".equals(triggerType) ? "Airflow 原生补数"
-                    : "ASSET".equals(triggerType) ? "Airflow 表更新触发" : "Airflow 定时运行"));
+            receipt.put("taskName", isExternal ? "外部 Airflow DAG"
+                    : ("BACKFILL".equals(triggerType) ? "Airflow 原生补数"
+                    : "ASSET".equals(triggerType) ? "Airflow 表更新触发"
+                    : "MANUAL".equals(triggerType) ? "Airflow 手工运行" : "Airflow 定时运行"));
             receipt.put("scheduler", isExternal ? "AIRFLOW_EXTERNAL" : "AIRFLOW3");
             if (!isExternal) {
                 receipt.put("hosted", true);
+                if ("MANUAL".equals(triggerType)) {
+                    receipt.put("perJobHosted", true);
+                }
                 receipt.put("approvalId", String.valueOf(target.get("approved_approval_id")));
                 receipt.put("payloadSha256", String.valueOf(target.get("approved_payload_sha256")));
                 receipt.put("servicePrincipalClientId", String.valueOf(target.get("sp_client")));
@@ -302,6 +315,31 @@ public final class HostedRunSync implements AutoCloseable
                 becameTerminal[0] = effectiveEnd != null;
             }
             else if ("RUNNING".equals(prevStatus) && effectiveEnd != null) {
+                // Preserve per-task entries and manual/perJobHosted/businessDate/parameters metadata recorded at start.
+                List<Map<String, Object>> mergedTasks = new ArrayList<>();
+                JsonNode existingArr = WorkspaceJson.tryParse(prevRow.get("task_results_json") == null ? "" : String.valueOf(prevRow.get("task_results_json")));
+                if (existingArr != null && existingArr.isArray() && !existingArr.isEmpty()) {
+                    for (int idx = 0; idx < existingArr.size(); idx++) {
+                        @SuppressWarnings("unchecked")
+                        Map<String, Object> existingItem = WorkspaceJson.MAPPER.convertValue(existingArr.get(idx), LinkedHashMap.class);
+                        if (idx == 0) {
+                            Map<String, Object> updatedHead = new LinkedHashMap<>(existingItem);
+                            updatedHead.put("airflowState", normalizedState);
+                            updatedHead.put("status", runStatus);
+                            updatedHead.put("durationMs", durationMs);
+                            if (intervalEnd != null && !updatedHead.containsKey("intervalEnd")) {
+                                updatedHead.put("intervalEnd", intervalEnd.toString());
+                            }
+                            mergedTasks.add(updatedHead);
+                        }
+                        else {
+                            mergedTasks.add(existingItem);
+                        }
+                    }
+                }
+                else {
+                    mergedTasks.add(receipt);
+                }
                 int updated = h.createUpdate("""
                                 UPDATE ws_job_run
                                 SET status = :st, finished_at = :finish,
@@ -310,7 +348,7 @@ public final class HostedRunSync implements AutoCloseable
                                 WHERE tenant = :t AND job_id = :j AND id = :id AND status = 'RUNNING'
                                 """)
                         .bind("st", runStatus).bind("finish", effectiveEnd.atOffset(ZoneOffset.UTC))
-                        .bind("dur", durationMs).bind("tr", WorkspaceJson.write(List.of(receipt)))
+                        .bind("dur", durationMs).bind("tr", WorkspaceJson.write(mergedTasks))
                         .bind("t", tenant).bind("j", jobId).bind("id", localRunId).execute();
                 if (updated == 1) {
                     EngineeringStore.refreshSummary(h, tenant, jobId, localRunId);
@@ -340,6 +378,24 @@ public final class HostedRunSync implements AutoCloseable
                         WHERE git_release_id IS NULL AND status='RUNNING' AND task_results_json LIKE '%"hosted"%'
                         """).mapToMap().list());
         for (var row : pending) safely(() -> finish(row));
+        if (airflow.allowExternalDagBinding()) {
+            var pendingExternalJobs = db.withHandle(h -> h.createQuery("""
+                            SELECT DISTINCT j.tenant, j.id, j.name, j.external_dag_id
+                            FROM ws_job j
+                            JOIN ws_job_run r ON r.tenant = j.tenant AND r.job_id = j.id
+                            WHERE j.job_source = 'AIRFLOW_EXTERNAL' AND j.external_dag_id IS NOT NULL AND r.status = 'RUNNING'
+                            """).mapToMap().list());
+            EngineeringStore extStore = new EngineeringStore(db);
+            for (var extJob : pendingExternalJobs) {
+                safely(() -> {
+                    String t = String.valueOf(extJob.get("tenant"));
+                    String jid = String.valueOf(extJob.get("id"));
+                    String jname = String.valueOf(extJob.get("name"));
+                    String extDag = String.valueOf(extJob.get("external_dag_id"));
+                    extStore.syncExternalDagRuns(t, jid, jname, extDag, airflow.listExternalDagRuns(extDag, 30));
+                });
+            }
+        }
         for (var scope : credentials.principals()) {
             var releases = EngineeringStore.hostedReleases(db, scope.tenant(), scope.client(), airflow.defaultDagId());
             for (var release : releases) {
@@ -383,7 +439,8 @@ public final class HostedRunSync implements AutoCloseable
             if (current.size() != 1 || !release.equals(current.getFirst())) return;
             for (Run run : runs) {
                 Map<String, Object> task = new LinkedHashMap<>();
-                task.put("taskName", "ASSET".equals(run.triggerType()) ? "Airflow 表更新触发" : "Airflow 定时运行");
+                task.put("taskName", "BACKFILL".equals(run.triggerType()) ? "Airflow 原生补数"
+                        : ("ASSET".equals(run.triggerType()) ? "Airflow 表更新触发" : "Airflow 定时运行"));
                 task.put("hosted", true);
                 task.put("scheduler", "AIRFLOW3");
                 task.put("status", run.status());
@@ -435,7 +492,7 @@ public final class HostedRunSync implements AutoCloseable
         String job = (String) row.get("job_id");
         String raw = (String) row.get("task_results_json");
         var tasks = WorkspaceJson.tryParse(raw);
-        if (tasks == null || !tasks.isArray() || tasks.size() != 1 || !(tasks.get(0) instanceof ObjectNode task)) return;
+        if (tasks == null || !tasks.isArray() || tasks.isEmpty() || !(tasks.get(0) instanceof ObjectNode task)) return;
         if (!task.path("hosted").booleanValue() || !"RUNNING".equals(task.path("status").textValue())
                 || !credentials.configured(tenant, task.path("servicePrincipalClientId").textValue())) return;
         String shared = airflow.defaultDagId();

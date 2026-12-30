@@ -499,7 +499,10 @@ public final class TenantHandler
         int pendingApprovals = Sql.tableExists(h, "uqp_approval_request")
                 ? h.createQuery("SELECT COUNT(*) FROM uqp_approval_request WHERE tenant = :t AND status IN ('PENDING', 'DELIVERY_PENDING')").bind("t", id).mapTo(Integer.class).one()
                 : 0;
-        if (!accounts.isEmpty() || members > 0 || pendingApprovals > 0) {
+        List<String> ownedAdapterGroups = Sql.tableExists(h, "uqp_adapter_group")
+                ? h.createQuery("SELECT name FROM uqp_adapter_group WHERE owner_tenant = :t ORDER BY name").bind("t", id).mapTo(String.class).list()
+                : List.of();
+        if (!accounts.isEmpty() || members > 0 || pendingApprovals > 0 || !ownedAdapterGroups.isEmpty()) {
             List<String> reasons = new ArrayList<>();
             if (members > 0) {
                 reasons.add(members + " 个部门或人归它");
@@ -510,12 +513,16 @@ public final class TenantHandler
             if (pendingApprovals > 0) {
                 reasons.add(pendingApprovals + " 条未完结的审批/待交付申请");
             }
+            if (!ownedAdapterGroups.isEmpty()) {
+                reasons.add("专属池 " + String.join("、", ownedAdapterGroups) + " 归属该租户");
+            }
             Map<String, Object> details = new LinkedHashMap<>();
             details.put("members", members);
             details.put("serviceAccounts", accounts);
             details.put("pendingApprovals", pendingApprovals);
+            details.put("adapterGroups", ownedAdapterGroups);
             throw new ApiException(409, "IN_USE", "租户 " + id + " 还有" + String.join("，", reasons)
-                    + "。先清理归属、迁移服务账号并处理完未完结审批，再删这个租户", null, details);
+                    + "。先清理归属、迁移服务账号与专属池并处理完未完结审批，再删这个租户", null, details);
         }
         List<Map<String, Object>> groupRows = h.createQuery("SELECT * FROM uqp_resource_group WHERE tenant = :t ORDER BY name FOR UPDATE").bind("t", id).mapToMap().list();
         List<String> groupNames = groupRows.stream().map(r -> String.valueOf(r.get("name"))).toList();
@@ -551,7 +558,6 @@ public final class TenantHandler
         h.createUpdate("DELETE FROM uqp_tenant_allow WHERE tenant = :t").bind("t", id).execute();
         h.createUpdate("DELETE FROM uqp_tenant_admin WHERE tenant = :t").bind("t", id).execute();
         h.createUpdate("DELETE FROM uqp_datasource_tenant_grant WHERE tenant = :t").bind("t", id).execute();
-        h.createUpdate("UPDATE uqp_adapter_group SET owner_tenant = NULL WHERE owner_tenant = :t").bind("t", id).execute();
         if (Sql.tableExists(h, "uqp_tenant_gateway")) {
             for (Map<String, Object> gw : h.createQuery("""
                             SELECT tenant, mode, gateway_name, endpoint_url, delivery_ref, updated_by, updated_at

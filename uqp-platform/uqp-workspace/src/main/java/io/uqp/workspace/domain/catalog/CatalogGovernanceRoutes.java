@@ -97,7 +97,7 @@ public final class CatalogGovernanceRoutes
     {
         AuthenticatedUser u = requireUser(auth, ctx);
         ctx.json(service.tableLineage(
-                u, ctx.pathParam("cid"),
+                u, clientIp(ctx), ctx.pathParam("cid"),
                 ctx.queryParam("catalog"), ctx.queryParam("schema"), ctx.queryParam("table")));
     }
 
@@ -120,7 +120,7 @@ public final class CatalogGovernanceRoutes
     {
         AuthenticatedUser u = requireUser(auth, ctx);
         ctx.json(service.tableInsights(
-                u, ctx.pathParam("cid"),
+                u, clientIp(ctx), ctx.pathParam("cid"),
                 ctx.queryParam("catalog"), ctx.queryParam("schema"), ctx.queryParam("table")));
     }
 
@@ -128,7 +128,7 @@ public final class CatalogGovernanceRoutes
     {
         AuthenticatedUser u = requireUser(auth, ctx);
         ctx.json(service.tableQuality(
-                u, ctx.pathParam("cid"),
+                u, clientIp(ctx), ctx.pathParam("cid"),
                 ctx.queryParam("catalog"), ctx.queryParam("schema"), ctx.queryParam("table")));
     }
 

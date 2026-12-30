@@ -54,7 +54,7 @@ export const ComputePage: React.FC = () => {
         <KpiStrip
           items={[
             { label: '数据目录', value: data?.catalogs.length ?? 0, sub: '查看数据前需取得表权限' },
-            { label: 'Trino 并发配额', value: String(quota.trinoQuota ?? '-'), sub: `当前在途 ${String(live.trinoConcurrency ?? 0)}` },
+            { label: 'Trino 并发配额', value: String(quota.trinoMaxConcurrency ?? quota.trinoQuota ?? '-'), sub: `当前在途 ${String(live.trinoGroupConcurrency ?? live.trinoConcurrency ?? 0)}` },
             { label: 'Spark 并发配额', value: String(quota.sparkQuota ?? '-'), sub: `当前在途 ${String(live.sparkConcurrency ?? 0)}` },
             { label: 'AI / 推理端点', value: (data?.aiEndpoints.length ?? 0) + (data?.servingEndpoints.length ?? 0) },
             { label: '近期作业运行', value: data?.recentJobRuns.length ?? 0 },
@@ -154,12 +154,12 @@ export const ComputePage: React.FC = () => {
           <KeyValueList
             items={[
               { label: '租户名称', value: String(quota.tenantName ?? tenantId) },
-              { label: 'Trino 并发上限', value: String(quota.trinoQuota ?? '-') },
-              { label: 'Spark 并发上限', value: String(quota.sparkQuota ?? '-') },
+              { label: 'Trino 并发上限', value: String(quota.trinoMaxConcurrency ?? quota.trinoQuota ?? '-') },
+              { label: 'Spark 并发上限', value: String(quota.sparkMaxConcurrency ?? quota.sparkQuota ?? '-') },
               { label: '1 日 CPU 配额上限（秒）', value: String(quota.cpu1dLimitSec ?? '-') },
               { label: '7 日 CPU 配额上限（秒）', value: String(quota.cpu7dLimitSec ?? '-') },
               { label: '实时统计是否可达', value: quota.liveUsageAvailable ? '已连接实时计量' : '离线/未配置计量' },
-              { label: '当前 Trino 在途并发', value: String(live.trinoConcurrency ?? 0) },
+              { label: '当前 Trino 在途并发', value: String(live.trinoGroupConcurrency ?? live.trinoConcurrency ?? 0) },
               { label: '当前 Spark 在途并发', value: String(live.sparkConcurrency ?? 0) },
             ]}
           />

@@ -134,9 +134,11 @@ public class DefaultAccessAuthorizer
             List<String> deptPath = List.of();
             if (!config.hrUrl().isBlank()) {
                 try {
-                    String url = config.hrUrl().replaceAll("/+$", "") + "/employees/" + URLEncoder.encode(account, StandardCharsets.UTF_8);
+                    String url = config.hrUrl().replaceAll("/+$", "") + "/employees/"
+                            + URLEncoder.encode(account, StandardCharsets.UTF_8).replace("+", "%20");
                     HttpRequest req = HttpRequest.newBuilder(URI.create(url)).timeout(config.hrTimeout()).GET().build();
-                    HttpResponse<String> resp = hrClient.send(req, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+                    HttpResponse<String> resp = hrClient.send(req, HttpResponse.BodyHandlers.limiting(
+                            HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8), 1024L * 1024));
                     if (resp.statusCode() == 200) {
                         JsonNode n = MAPPER.readTree(resp.body());
                         empId = n.path("employeeId").asText(null);

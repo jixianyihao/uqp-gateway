@@ -292,6 +292,9 @@ public class TrinoRoutingPolicyAdapter
             HttpClientConfig clientConfig = new HttpClientConfig()
                     .setConnectTimeout(timeout)
                     .setRequestTimeout(timeout);
+            if (java.nio.file.Files.isRegularFile(io.trino.gateway.uqp.config.PemTrust.DEFAULT_CA_BUNDLE)) {
+                clientConfig.setTrustStorePath(io.trino.gateway.uqp.config.PemTrust.DEFAULT_CA_BUNDLE.toString());
+            }
             JettyHttpClient client = new JettyHttpClient(clientConfig);
             RoutingGroupSelector built;
             try {
@@ -365,7 +368,7 @@ public class TrinoRoutingPolicyAdapter
      */
     public boolean isEnabled(@Nullable TrinoRoutingPolicyMeta dynamic)
     {
-        boolean useDynamic = dynamic != null && (dynamic.mode() != TrinoRoutingSelectorMode.OFF || this.mode == TrinoRoutingSelectorMode.OFF);
+        boolean useDynamic = dynamic != null && (dynamic.operatorConfigured() || dynamic.mode() != TrinoRoutingSelectorMode.OFF || this.mode == TrinoRoutingSelectorMode.OFF);
         TrinoRoutingSelectorMode effectiveMode = useDynamic ? dynamic.mode() : this.mode;
         if (effectiveMode == TrinoRoutingSelectorMode.OFF) {
             return false;
@@ -378,7 +381,7 @@ public class TrinoRoutingPolicyAdapter
     {
         requireNonNull(ctx, "ctx is null");
         TrinoRoutingPolicyMeta dynamic = ctx.dynamicPolicy();
-        boolean useDynamic = dynamic != null && (dynamic.mode() != TrinoRoutingSelectorMode.OFF || this.mode == TrinoRoutingSelectorMode.OFF);
+        boolean useDynamic = dynamic != null && (dynamic.operatorConfigured() || dynamic.mode() != TrinoRoutingSelectorMode.OFF || this.mode == TrinoRoutingSelectorMode.OFF);
         TrinoRoutingSelectorMode effectiveMode = useDynamic ? dynamic.mode() : this.mode;
         int effectiveCanary = useDynamic ? dynamic.canaryPercent() : this.canaryPercent;
 

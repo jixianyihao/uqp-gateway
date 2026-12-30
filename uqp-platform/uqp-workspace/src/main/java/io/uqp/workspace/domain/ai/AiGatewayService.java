@@ -67,7 +67,7 @@ public final class AiGatewayService
             if (apiKey != null && !apiKey.isBlank()) {
                 req.header("Authorization", "Bearer " + apiKey);
             }
-            HttpResponse<String> resp = outboundHttp.send(req.build(), HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+            HttpResponse<Void> resp = outboundHttp.send(req.build(), HttpResponse.BodyHandlers.discarding());
             long ms = System.currentTimeMillis() - t0;
             String st = (resp.statusCode() >= 200 && resp.statusCode() < 300) ? "HEALTHY" : ("HTTP_" + resp.statusCode());
             aiStore.recordProbe(user.tenant(), endpointId, st, ms);
@@ -145,7 +145,8 @@ public final class AiGatewayService
             if (apiKey != null && !apiKey.isBlank()) {
                 req.header("Authorization", "Bearer " + apiKey);
             }
-            HttpResponse<String> resp = outboundHttp.send(req.build(), HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+            HttpResponse<String> resp = outboundHttp.send(req.build(), HttpResponse.BodyHandlers.limiting(
+                    HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8), 2L * 1024 * 1024));
             long ms = System.currentTimeMillis() - t0;
             if (resp.statusCode() < 200 || resp.statusCode() >= 300) {
                 String err = "上游模型服务返回 HTTP " + resp.statusCode() + ": " + truncate(resp.body(), 300);

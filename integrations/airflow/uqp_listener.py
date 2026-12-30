@@ -51,19 +51,38 @@ def _iso(value) -> str:
     return iso() if callable(iso) else str(value)
 
 
-def _should_forward(dag_id: str, tags=None) -> bool:
+def _should_forward(dag_id: str, tags=None, scope_tenant: str | None = None) -> bool:
     if not dag_id:
+        return False
+    tag_names: set[str] = set()
+    if tags:
+        for tag in tags:
+            name = tag if isinstance(tag, str) else getattr(tag, "name", "")
+            if name:
+                tag_names.add(name)
+    tenant_tags = [t for t in tag_names if t.startswith("uqp-tenant:")]
+    if tenant_tags and scope_tenant and f"uqp-tenant:{scope_tenant}" not in tenant_tags:
         return False
     if os.environ.get("UQP_LISTENER_ALL_DAGS", "false").lower() == "true":
         return True
     if dag_id.startswith("uqp_"):
         return True
-    if tags:
-        for tag in tags:
-            name = tag if isinstance(tag, str) else getattr(tag, "name", "")
-            if name in ("uqp", "uqp-managed"):
-                return True
+    if "uqp" in tag_names or "uqp-managed" in tag_names:
+        return True
     return False
+
+
+def _extract_tags(obj) -> list | None:
+    if obj is None:
+        return None
+    dag_obj = getattr(obj, "dag", None)
+    if dag_obj is not None and getattr(dag_obj, "tags", None):
+        return getattr(dag_obj, "tags", None)
+    task_obj = getattr(obj, "task", None)
+    task_dag = getattr(task_obj, "dag", None) if task_obj is not None else None
+    if task_dag is not None and getattr(task_dag, "tags", None):
+        return getattr(task_dag, "tags", None)
+    return getattr(obj, "tags", None)
 
 
 def build_dag_run_event(dag_run, state: str, scope: dict[str, str]) -> dict | None:
@@ -72,9 +91,8 @@ def build_dag_run_event(dag_run, state: str, scope: dict[str, str]) -> dict | No
     dag_run_id = str(getattr(dag_run, "run_id", "") or "")
     if not dag_id or not dag_run_id:
         return None
-    dag_obj = getattr(dag_run, "dag", None)
-    tags = getattr(dag_obj, "tags", None) if dag_obj is not None else None
-    if not _should_forward(dag_id, tags):
+    tags = _extract_tags(dag_run)
+    if not _should_forward(dag_id, tags, scope.get("tenant")):
         return None
     return {
         "tenant": scope["tenant"],
@@ -92,18 +110,28 @@ def build_dag_run_event(dag_run, state: str, scope: dict[str, str]) -> dict | No
 
 
 def build_task_instance_event(task_instance, state: str, scope: dict[str, str]) -> dict | None:
-    """Project strictly scalar metadata for a Task Instance transition."""
+    """Project strictly scalar metadata for a Task Instance transition (supports Airflow 3 RuntimeTaskInstance)."""
     dag_id = str(getattr(task_instance, "dag_id", "") or "")
     dag_run_id = str(getattr(task_instance, "run_id", "") or "")
     task_id = str(getattr(task_instance, "task_id", "") or "")
     if not dag_id or not dag_run_id or not task_id:
         return None
     dag_run = getattr(task_instance, "dag_run", None)
-    dag_obj = getattr(dag_run, "dag", None) if dag_run is not None else None
-    tags = getattr(dag_obj, "tags", None) if dag_obj is not None else None
-    if not _should_forward(dag_id, tags):
+    tags = _extract_tags(dag_run) or _extract_tags(task_instance)
+    if not _should_forward(dag_id, tags, scope.get("tenant")):
         return None
     dur = getattr(task_instance, "duration", None)
+    start_dt = getattr(task_instance, "start_date", None)
+    end_dt = getattr(task_instance, "end_date", None)
+    if not isinstance(dur, (int, float)) or dur < 0:
+        if start_dt is not None and end_dt is not None:
+            try:
+                delta = (end_dt - start_dt).total_seconds()
+                dur = delta if delta >= 0 else 0.0
+            except Exception:
+                dur = 0.0
+        else:
+            dur = 0.0
     tries = getattr(task_instance, "try_number", 1)
     return {
         "tenant": scope["tenant"],
@@ -114,9 +142,9 @@ def build_task_instance_event(task_instance, state: str, scope: dict[str, str]) 
         "taskId": task_id,
         "state": state,
         "tryNumber": int(tries) if isinstance(tries, int) and tries >= 1 else 1,
-        "durationSec": float(dur) if isinstance(dur, (int, float)) and dur >= 0 else 0.0,
-        "startDate": _iso(getattr(task_instance, "start_date", None)),
-        "endDate": _iso(getattr(task_instance, "end_date", None)),
+        "durationSec": float(dur),
+        "startDate": _iso(start_dt),
+        "endDate": _iso(end_dt),
     }
 
 
@@ -162,7 +190,7 @@ def push_event(payload: dict, *, workspace_url: str | None = None, token: str | 
                 headers={"Authorization": "Bearer " + tok, "Content-Type": "application/json"},
             )
             resp = conn.getresponse()
-            resp.read()
+            resp.read(65536)
             return 200 <= resp.status < 300
         finally:
             conn.close()
@@ -205,15 +233,15 @@ class UqpAirflowListener:
         self._emit_dag(dag_run, "failed")
 
     @hookimpl
-    def on_task_instance_running(self, previous_state, task_instance, session=None) -> None:
+    def on_task_instance_running(self, previous_state, task_instance) -> None:
         self._emit_task(task_instance, "running")
 
     @hookimpl
-    def on_task_instance_success(self, previous_state, task_instance, session=None) -> None:
+    def on_task_instance_success(self, previous_state, task_instance) -> None:
         self._emit_task(task_instance, "success")
 
     @hookimpl
-    def on_task_instance_failed(self, previous_state, task_instance, error=None, session=None) -> None:
+    def on_task_instance_failed(self, previous_state, task_instance, error=None) -> None:
         self._emit_task(task_instance, "failed")
 
 

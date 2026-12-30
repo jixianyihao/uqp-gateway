@@ -225,8 +225,19 @@ public final class ResourceGroupMatcher
         if (overrides == null || overrides.isEmpty()) {
             return base;
         }
-        ResourceGroupMeta curr = base;
+        List<QuotaOverrideMeta> ordered = new ArrayList<>(overrides.size());
         for (QuotaOverrideMeta ov : overrides) {
+            if (ov.account() == null) {
+                ordered.add(ov);
+            }
+        }
+        for (QuotaOverrideMeta ov : overrides) {
+            if (ov.account() != null) {
+                ordered.add(ov);
+            }
+        }
+        ResourceGroupMeta curr = base;
+        for (QuotaOverrideMeta ov : ordered) {
             if (!ov.expiresAt().isAfter(now)) {
                 continue;
             }

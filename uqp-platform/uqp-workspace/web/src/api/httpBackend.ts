@@ -1,4 +1,5 @@
 import type { Comment, EngineType, HistoryEntry, RecentItem, SavedQuery, TenantInfo } from '../store/types';
+import { savedQueryParameters } from '../store/savedQueries';
 import type { FolderRow } from '../store/workspaceFiles';
 import { isSqlSource, isTrinoQuery } from './WorkspaceBackend';
 import type {
@@ -357,15 +358,18 @@ export class HttpWorkspaceBackend implements WorkspaceBackend {
       readOnly: Boolean(request.readOnly),
       limit: request.limit ?? 1000,
     };
-    if (request.parameters && Object.keys(request.parameters).length > 0 && /\$\{[A-Za-z_][A-Za-z0-9_]*\}/.test(request.sql)) {
-      const stringParams: Record<string, string> = {};
-      for (const [k, v] of Object.entries(request.parameters)) {
-        if (v !== null && v !== undefined && String(v) !== '') {
-          stringParams[k] = String(v);
+    if (request.parameters && Object.keys(request.parameters).length > 0) {
+      const usedParams = new Set(savedQueryParameters(request.sql));
+      if (usedParams.size > 0) {
+        const stringParams: Record<string, string> = {};
+        for (const [k, v] of Object.entries(request.parameters)) {
+          if (usedParams.has(k) && v !== null && v !== undefined && String(v) !== '') {
+            stringParams[k] = String(v);
+          }
         }
-      }
-      if (Object.keys(stringParams).length > 0) {
-        payload.parameters = stringParams;
+        if (Object.keys(stringParams).length > 0) {
+          payload.parameters = stringParams;
+        }
       }
     }
     const submitted = await wsRequest<Record<string, unknown>>('POST', '/ws/api/v1/statements', payload);
@@ -459,7 +463,7 @@ export class HttpWorkspaceBackend implements WorkspaceBackend {
   async getQuotaSummary(_tenantId: string): Promise<QuotaSummary> {
     const raw = await wsRequest<Record<string, unknown>>('GET', '/ws/api/v1/quota');
     const live = (raw.liveUsage as Record<string, unknown> | undefined) ?? {};
-    const trinoConc = Number(live.trinoConcurrency ?? live.concurrency ?? 0);
+    const trinoConc = Number(live.trinoGroupConcurrency ?? live.trinoConcurrency ?? live.concurrency ?? 0);
     const sparkConc = Number(live.sparkConcurrency ?? 0);
     return {
       tenantId: String(raw.tenantId ?? _tenantId),
@@ -476,7 +480,7 @@ export class HttpWorkspaceBackend implements WorkspaceBackend {
       sparkUsedSec: Math.round(Number(live.spark1dMs ?? 0) / 1000),
       sparkLimitSec: Number(raw.spark1dLimitSec ?? 0),
       activeConcurrency: trinoConc + sparkConc,
-      concurrencyLimit: Number(raw.maxConcurrency ?? raw.trinoQuota ?? 0),
+      concurrencyLimit: Number(raw.trinoMaxConcurrency ?? raw.maxConcurrency ?? raw.trinoQuota ?? 0),
       liveUsageAvailable: Boolean(raw.liveUsageAvailable),
       liveUsage: live,
     };

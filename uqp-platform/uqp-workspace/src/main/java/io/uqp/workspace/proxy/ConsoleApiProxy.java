@@ -71,7 +71,8 @@ public final class ConsoleApiProxy
         }
 
         try {
-            HttpResponse<byte[]> resp = http.send(builder.build(), HttpResponse.BodyHandlers.ofByteArray());
+            HttpResponse<byte[]> resp = http.send(builder.build(), HttpResponse.BodyHandlers.limiting(
+                    HttpResponse.BodyHandlers.ofByteArray(), 16L * 1024 * 1024));
             ctx.status(resp.statusCode());
             resp.headers().map().forEach((name, values) -> {
                 if (PASS_RESPONSE_HEADERS.contains(name.toLowerCase(java.util.Locale.ROOT))) {

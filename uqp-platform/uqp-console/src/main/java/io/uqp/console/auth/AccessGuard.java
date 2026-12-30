@@ -68,12 +68,89 @@ public final class AccessGuard
                 .map(Access.class::cast)
                 .findFirst()
                 .orElseThrow(NotFoundResponse::new);
+        verifyCsrfIfMutatingApi(ctx);
         switch (access) {
             case PUBLIC -> {}
             case SERVING_TOKEN -> internal(ctx, Caller.SERVING);
             case ADAPTER_TOKEN -> internal(ctx, Caller.ADAPTER);
             case WORKSPACE_TOKEN -> internal(ctx, Caller.WORKSPACE);
             case ADMIN, PLATFORM_ADMIN -> session(ctx, access);
+        }
+    }
+
+    private static void verifyCsrfIfMutatingApi(Context ctx)
+    {
+        String path = ctx.path();
+        if (path == null || !path.startsWith("/api/")) {
+            return;
+        }
+        String method = ctx.method().name();
+        if (!"POST".equals(method) && !"PUT".equals(method) && !"PATCH".equals(method) && !"DELETE".equals(method)) {
+            return;
+        }
+        String secFetchSite = ctx.header("Sec-Fetch-Site");
+        if (secFetchSite != null && !secFetchSite.isBlank()) {
+            String site = secFetchSite.trim().toLowerCase(java.util.Locale.ROOT);
+            if (!"same-origin".equals(site) && !"none".equals(site)) {
+                throw ApiException.forbidden("CSRF_REJECTED", "跨站请求被拒绝（Sec-Fetch-Site=" + site + "）");
+            }
+        }
+        String origin = ctx.header("Origin");
+        String referer = ctx.header("Referer");
+        boolean browserContext = (origin != null && !origin.isBlank())
+                || (referer != null && !referer.isBlank())
+                || (secFetchSite != null && !secFetchSite.isBlank());
+        if (browserContext) {
+            String contentType = ctx.header("Content-Type");
+            if (contentType != null) {
+                String base = contentType.split(";", 2)[0].trim().toLowerCase(java.util.Locale.ROOT);
+                if ("text/plain".equals(base) || "application/x-www-form-urlencoded".equals(base) || "multipart/form-data".equals(base)) {
+                    throw ApiException.forbidden("CSRF_REJECTED", "非法请求 Content-Type，拒绝跨站表单提交");
+                }
+            }
+        }
+        if (origin != null && !origin.isBlank()) {
+            verifySameHost(ctx, origin.trim(), "Origin");
+        }
+        else if (referer != null && !referer.isBlank()) {
+            verifySameHost(ctx, referer.trim(), "Referer");
+        }
+    }
+
+    private static void verifySameHost(Context ctx, String headerValue, String headerName)
+    {
+        String host = ctx.header("Host");
+        if (host == null || host.isBlank()) {
+            throw ApiException.forbidden("CSRF_REJECTED", "跨站请求校验失败：缺少 Host 头");
+        }
+        java.net.URI uri;
+        try {
+            uri = java.net.URI.create(headerValue);
+        }
+        catch (IllegalArgumentException e) {
+            throw ApiException.forbidden("CSRF_REJECTED", "跨站请求 " + headerName + " 格式无效");
+        }
+        String uriHost = uri.getHost();
+        if (uriHost == null || uriHost.isBlank()) {
+            throw ApiException.forbidden("CSRF_REJECTED", "跨站请求 " + headerName + " 缺少主机名");
+        }
+        String scheme = uri.getScheme() == null ? "" : uri.getScheme().toLowerCase(java.util.Locale.ROOT);
+        if ("https".equalsIgnoreCase(ctx.scheme()) && !"https".equals(scheme)) {
+            throw ApiException.forbidden("CSRF_REJECTED", "跨站请求协议不匹配");
+        }
+        int port = uri.getPort();
+        String sourceHostPort = (port <= 0 || ("https".equals(scheme) && port == 443) || ("http".equals(scheme) && port == 80))
+                ? uriHost.toLowerCase(java.util.Locale.ROOT)
+                : uriHost.toLowerCase(java.util.Locale.ROOT) + ":" + port;
+        String expectedHostPort = host.trim().toLowerCase(java.util.Locale.ROOT);
+        if (expectedHostPort.endsWith(":443") && "https".equals(scheme)) {
+            expectedHostPort = expectedHostPort.substring(0, expectedHostPort.length() - 4);
+        }
+        else if (expectedHostPort.endsWith(":80") && "http".equals(scheme)) {
+            expectedHostPort = expectedHostPort.substring(0, expectedHostPort.length() - 3);
+        }
+        if (!sourceHostPort.equals(expectedHostPort)) {
+            throw ApiException.forbidden("CSRF_REJECTED", "跨站请求 " + headerName + " 与服务域名不匹配");
         }
     }
 

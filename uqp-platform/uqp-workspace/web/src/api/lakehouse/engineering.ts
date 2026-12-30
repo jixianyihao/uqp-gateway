@@ -483,7 +483,7 @@ export const engineeringApi = {
   syncExternalAirflowDag: (id: string) =>
     lhRequest<JobItem & { syncedRuns?: number }>('POST', `/ws/api/v1/jobs/${enc(id)}/sync-external-dag`, {}),
   pauseJob: (id: string, paused: boolean) =>
-    lhRequest<{ jobId: string; dagId: string; isPaused: boolean; enabled: boolean }>(
+    lhRequest<{ jobId: string; dagId: string; isPaused: boolean; enabled: boolean; updatedAt?: string }>(
       'POST', `/ws/api/v1/jobs/${enc(id)}/pause`, { paused },
     ),
   updateJob: (id: string, body: Record<string, unknown>) => lhRequest<JobItem>('PUT', `/ws/api/v1/jobs/${enc(id)}`, body),

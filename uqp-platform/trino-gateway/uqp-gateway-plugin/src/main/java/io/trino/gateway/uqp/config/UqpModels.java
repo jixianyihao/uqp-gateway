@@ -171,9 +171,20 @@ public final class UqpModels
             TrinoRoutingSelectorMode mode,
             int canaryPercent,
             String externalUrl,
-            int timeoutMs)
+            int timeoutMs,
+            boolean operatorConfigured)
     {
-        public static final TrinoRoutingPolicyMeta DEFAULT = new TrinoRoutingPolicyMeta(TrinoRoutingSelectorMode.OFF, 0, "", 150);
+        public static final TrinoRoutingPolicyMeta DEFAULT = new TrinoRoutingPolicyMeta(TrinoRoutingSelectorMode.OFF, 0, "", 150, false);
+
+        public TrinoRoutingPolicyMeta(
+                TrinoRoutingSelectorMode mode,
+                int canaryPercent,
+                String externalUrl,
+                int timeoutMs)
+        {
+            this(mode, canaryPercent, externalUrl, timeoutMs,
+                    (mode != null && mode != TrinoRoutingSelectorMode.OFF) || (externalUrl != null && !externalUrl.isBlank()));
+        }
 
         public TrinoRoutingPolicyMeta
         {

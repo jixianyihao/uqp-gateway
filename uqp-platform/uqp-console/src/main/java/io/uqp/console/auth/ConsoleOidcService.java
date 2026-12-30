@@ -1,6 +1,8 @@
 package io.uqp.console.auth;
 
 import com.auth0.jwt.JWT;
+import com.auth0.jwt.algorithms.Algorithm;
+import com.auth0.jwt.exceptions.JWTVerificationException;
 import com.auth0.jwt.interfaces.DecodedJWT;
 import com.fasterxml.jackson.databind.JsonNode;
 import io.uqp.console.ConsoleConfig.OidcConfig;
@@ -18,18 +20,25 @@ import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.SecureRandom;
 import java.time.Duration;
+import java.time.Instant;
 import java.util.Base64;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.Supplier;
 
 /**
  * Standard OIDC Authorization Code + PKCE ({@code S256}) authentication handler for standalone {@code uqp-console}.
+ * Stores PKCE/nonce/state in a short-lived HMAC-signed {@code HttpOnly} cookie so multi-replica console deployments
+ * work without Redis and are protected against OIDC Login CSRF.
  */
 public final class ConsoleOidcService
 {
+    public static final String STATE_COOKIE_NAME = "uqp_console_oidc_state";
     private static final SecureRandom RNG = new SecureRandom();
     private static final long STATE_TTL_MS = 300_000L;
-    private static final int MAX_PENDING_STATES = 4096;
+    private static final int MAX_CONSUMED_STATES = 4096;
+
+    public record LoginAttempt(String authorizeUrl, String setCookieHeader) {}
 
     public record CallbackOutcome(String account, String redirectAfter) {}
 
@@ -38,13 +47,27 @@ public final class ConsoleOidcService
     private final OidcConfig config;
     private final SsoClient sso;
     private final HttpClient http;
-    private final ConcurrentHashMap<String, PendingState> states = new ConcurrentHashMap<>();
+    private final Supplier<byte[]> stateKey;
+    private final ConcurrentHashMap<String, Long> consumedStates = new ConcurrentHashMap<>();
 
     public ConsoleOidcService(OidcConfig config, SsoClient sso, HttpClient http)
+    {
+        this(config, sso, http, randomFallbackKey());
+    }
+
+    public ConsoleOidcService(OidcConfig config, SsoClient sso, HttpClient http, Supplier<byte[]> stateKey)
     {
         this.config = config == null ? OidcConfig.DEFAULT : config;
         this.sso = sso;
         this.http = http;
+        this.stateKey = stateKey != null ? stateKey : randomFallbackKey();
+    }
+
+    private static Supplier<byte[]> randomFallbackKey()
+    {
+        byte[] raw = new byte[32];
+        RNG.nextBytes(raw);
+        return () -> raw;
     }
 
     public boolean isEnabled()
@@ -57,15 +80,13 @@ public final class ConsoleOidcService
         return config.allowTokenLogin();
     }
 
-    public String beginLogin(String fallbackOrigin, String redirectAfter)
+    public LoginAttempt beginLoginAttempt(String fallbackOrigin, String redirectAfter)
     {
         if (!isEnabled()) {
             throw new ApiException(400, "OIDC_NOT_CONFIGURED", "尚未启用标准 OIDC 单点登录");
         }
         long now = System.currentTimeMillis();
-        if (states.size() >= MAX_PENDING_STATES) {
-            states.entrySet().removeIf(e -> e.getValue().expiresAtMs() <= now);
-        }
+        long expiresAtMs = now + STATE_TTL_MS;
         String state = randomUrlSafe(24);
         String nonce = randomUrlSafe(24);
         String codeVerifier = randomUrlSafe(48);
@@ -73,10 +94,20 @@ public final class ConsoleOidcService
         String redirectUri = resolveRedirectUri(fallbackOrigin);
         String safeNext = sanitizeRedirect(redirectAfter);
 
-        states.put(state, new PendingState(codeVerifier, nonce, redirectUri, safeNext, now + STATE_TTL_MS));
+        String cookieJwt = JWT.create()
+                .withClaim("st", state)
+                .withClaim("cv", codeVerifier)
+                .withClaim("nn", nonce)
+                .withClaim("ru", redirectUri)
+                .withClaim("nx", safeNext)
+                .withExpiresAt(Instant.ofEpochMilli(expiresAtMs))
+                .sign(Algorithm.HMAC256(stateKey.get()));
+        String setCookie = STATE_COOKIE_NAME + "=" + cookieJwt
+                + "; Max-Age=300; Path=/api/v1/auth/oidc; HttpOnly; SameSite=Lax"
+                + (redirectUri.startsWith("https://") ? "; Secure" : "");
 
         String sep = config.authorizeUrl().contains("?") ? "&" : "?";
-        return config.authorizeUrl() + sep
+        String authorizeUrl = config.authorizeUrl() + sep
                 + "response_type=code"
                 + "&client_id=" + enc(config.clientId())
                 + "&redirect_uri=" + enc(redirectUri)
@@ -85,9 +116,20 @@ public final class ConsoleOidcService
                 + "&nonce=" + enc(nonce)
                 + "&code_challenge=" + enc(codeChallenge)
                 + "&code_challenge_method=S256";
+        return new LoginAttempt(authorizeUrl, setCookie);
     }
 
-    public CallbackOutcome handleCallback(String code, String state)
+    public String beginLogin(String fallbackOrigin, String redirectAfter)
+    {
+        return beginLoginAttempt(fallbackOrigin, redirectAfter).authorizeUrl();
+    }
+
+    public static String clearStateCookieHeader()
+    {
+        return STATE_COOKIE_NAME + "=; Max-Age=0; Path=/api/v1/auth/oidc; HttpOnly; SameSite=Lax";
+    }
+
+    public CallbackOutcome handleCallback(String code, String state, String stateCookie)
     {
         if (!isEnabled()) {
             throw new ApiException(400, "OIDC_NOT_CONFIGURED", "尚未启用标准 OIDC 单点登录");
@@ -95,10 +137,7 @@ public final class ConsoleOidcService
         if (code == null || code.isBlank() || state == null || state.isBlank()) {
             throw new ApiException(400, "OIDC_INVALID_CALLBACK", "OIDC 回调缺少 code 或 state 参数");
         }
-        PendingState pending = states.remove(state);
-        if (pending == null || pending.expiresAtMs() <= System.currentTimeMillis()) {
-            throw ApiException.unauthorized("OIDC_INVALID_STATE", "OIDC 登录 state 无效或已过期，请重新发起登录");
-        }
+        PendingState pending = verifyAndConsumeState(state.trim(), stateCookie);
 
         StringBuilder form = new StringBuilder();
         form.append("grant_type=authorization_code")
@@ -118,14 +157,15 @@ public final class ConsoleOidcService
                     .header("Accept", "application/json")
                     .POST(HttpRequest.BodyPublishers.ofString(form.toString(), StandardCharsets.UTF_8))
                     .build();
-            tokenResp = http.send(req, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+            tokenResp = http.send(req, HttpResponse.BodyHandlers.limiting(
+                    HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8), 1024L * 1024));
         }
         catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             throw new ApiException(502, "OIDC_INTERRUPTED", "OIDC 换票请求被中断");
         }
         catch (IOException e) {
-            throw new ApiException(502, "OIDC_UNREACHABLE", "无法连接 OIDC Token 端点：" + e.getMessage());
+            throw new ApiException(502, "OIDC_UNREACHABLE", "无法连接 OIDC Token 端点");
         }
         if (tokenResp.statusCode() != 200) {
             throw ApiException.unauthorized("OIDC_TOKEN_EXCHANGE_FAILED",
@@ -168,6 +208,47 @@ public final class ConsoleOidcService
             throw ApiException.unauthorized("BAD_TOKEN", "OIDC 换取的访问凭证无效或已过期");
         }
         return new CallbackOutcome(result.account(), pending.redirectAfter());
+    }
+
+    private PendingState verifyAndConsumeState(String state, String stateCookie)
+    {
+        if (stateCookie == null || stateCookie.isBlank()) {
+            throw ApiException.unauthorized("OIDC_INVALID_STATE", "OIDC 登录 state 缺失或已过期，请重新发起登录");
+        }
+        DecodedJWT jwt;
+        try {
+            jwt = JWT.require(Algorithm.HMAC256(stateKey.get())).build().verify(stateCookie.trim());
+        }
+        catch (JWTVerificationException e) {
+            throw ApiException.unauthorized("OIDC_INVALID_STATE", "OIDC 登录 state 无效或已过期，请重新发起登录");
+        }
+        String cookieState = jwt.getClaim("st").asString();
+        String codeVerifier = jwt.getClaim("cv").asString();
+        String nonce = jwt.getClaim("nn").asString();
+        String redirectUri = jwt.getClaim("ru").asString();
+        String redirectAfter = jwt.getClaim("nx").asString();
+        Instant exp = jwt.getExpiresAtAsInstant();
+        long now = System.currentTimeMillis();
+        if (cookieState == null || !MessageDigest.isEqual(cookieState.getBytes(StandardCharsets.UTF_8), state.getBytes(StandardCharsets.UTF_8))
+                || codeVerifier == null || codeVerifier.isBlank()
+                || nonce == null || nonce.isBlank()
+                || redirectUri == null || redirectUri.isBlank()
+                || exp == null || exp.toEpochMilli() <= now) {
+            throw ApiException.unauthorized("OIDC_INVALID_STATE", "OIDC 登录 state 无效或已过期，请重新发起登录");
+        }
+        if (consumedStates.size() >= MAX_CONSUMED_STATES) {
+            consumedStates.entrySet().removeIf(e -> e.getValue() <= now);
+            if (consumedStates.size() >= MAX_CONSUMED_STATES) {
+                var it = consumedStates.keySet().iterator();
+                if (it.hasNext()) {
+                    consumedStates.remove(it.next());
+                }
+            }
+        }
+        if (consumedStates.putIfAbsent(state, exp.toEpochMilli()) != null) {
+            throw ApiException.unauthorized("OIDC_INVALID_STATE", "OIDC 登录 state 已被使用，请重新发起登录");
+        }
+        return new PendingState(codeVerifier, nonce, redirectUri, sanitizeRedirect(redirectAfter), exp.toEpochMilli());
     }
 
     public Map<String, Object> configPayload()

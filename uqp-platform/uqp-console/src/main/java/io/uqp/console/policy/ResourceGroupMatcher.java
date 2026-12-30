@@ -166,7 +166,7 @@ public final class ResourceGroupMatcher
     public static Applied applyOverrides(ResourceGroup base, List<QuotaOverride> overrides, String account, Instant now)
     {
         List<QuotaOverride> ordered = new ArrayList<>(overrides);
-        ordered.sort(Comparator.comparingLong(QuotaOverride::id));
+        ordered.sort(Comparator.comparing((QuotaOverride ov) -> ov.account() != null).thenComparingLong(QuotaOverride::id));
         ResourceGroup curr = base;
         List<Long> applied = new ArrayList<>();
         for (QuotaOverride ov : ordered) {

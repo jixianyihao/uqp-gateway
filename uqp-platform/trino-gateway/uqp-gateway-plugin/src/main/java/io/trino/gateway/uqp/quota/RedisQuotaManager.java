@@ -134,8 +134,11 @@ public class RedisQuotaManager
               end
             end
             local exp = now + tonumber(ARGV[11])
+            local zttl = math.max(tonumber(ARGV[11]) + 60, 420)
             redis.call('ZADD', KEYS[1], exp, ARGV[2])
+            redis.call('EXPIRE', KEYS[1], zttl)
             redis.call('ZADD', KEYS[2], exp, ARGV[2])
+            redis.call('EXPIRE', KEYS[2], zttl)
             return {'OK'}
             """);
 
@@ -161,6 +164,7 @@ public class RedisQuotaManager
             local score = now + tonumber(ARGV[4])
             if n < quota then
               redis.call('ZADD', KEYS[1], score, ARGV[2])
+              redis.call('EXPIRE', KEYS[1], math.max(tonumber(ARGV[4]) + 60, 420))
               return {'OK'}
             end
             if KEYS[2] and nowMs < tonumber(ARGV[6]) then
@@ -190,6 +194,7 @@ public class RedisQuotaManager
               return {'REJECT', 'POOL_FULL', tostring(n), tostring(max), '0'}
             end
             redis.call('ZADD', KEYS[1], now + tonumber(ARGV[4]), ARGV[2])
+            redis.call('EXPIRE', KEYS[1], math.max(tonumber(ARGV[4]) + 60, 420))
             return {'OK'}
             """);
 
@@ -710,7 +715,7 @@ public class RedisQuotaManager
         }
         String score = String.valueOf(Instant.now().getEpochSecond() + QUERY_TTL_SECONDS);
         for (List<String> sets : setKeys(slot)) {
-            eval(jedis, REPLACE_MEMBER, sets, leaseArgs(slot, sets, List.of(pendingId, queryId, score)));
+            eval(jedis, REPLACE_MEMBER, sets, leaseArgs(List.of(pendingId, queryId, score)));
         }
         // If a concurrent releaseSlot(queryId) ran after BIND_RECORD and before REPLACE_MEMBER, clean up queryId
         if ("RELEASED".equals(String.valueOf(eval(jedis, CHECK_BOUND, queryKeys, List.of())))) {
@@ -742,7 +747,7 @@ public class RedisQuotaManager
                 if (slot != null) {
                     String score = String.valueOf(Instant.now().getEpochSecond() + QUERY_TTL_SECONDS);
                     for (List<String> sets : setKeys(slot)) {
-                        eval(jedis, RENEW_MEMBER, sets, leaseArgs(slot, sets, List.of(score, queryId)));
+                        eval(jedis, RENEW_MEMBER, sets, leaseArgs(List.of(score, queryId)));
                     }
                 }
             }
@@ -1078,11 +1083,8 @@ public class RedisQuotaManager
         return List.of(tenantExtraSetKey(slot.tenant(), slot.engine()), tenantExtraAccountKey(slot.tenant(), slot.engine(), slot.account()));
     }
 
-    private static List<String> leaseArgs(SlotRef slot, List<String> keys, List<String> args)
+    private static List<String> leaseArgs(List<String> args)
     {
-        if (!slot.tenantExtra() || !keys.getFirst().equals(tenantExtraSetKey(slot.tenant(), slot.engine()))) {
-            return args;
-        }
         List<String> result = new ArrayList<>(args);
         result.add(EXTRA_SET_TTL);
         return result;
@@ -1148,7 +1150,30 @@ public class RedisQuotaManager
             return jedis.evalsha(script.sha(), keys, args);
         }
         catch (JedisNoScriptException e) {
-            return jedis.eval(script.body(), keys, args);
+            try {
+                return jedis.eval(script.body(), keys, args);
+            }
+            catch (JedisDataException dataEx) {
+                markBrokenIfReadOnly(jedis, dataEx);
+                throw dataEx;
+            }
+        }
+        catch (JedisDataException dataEx) {
+            markBrokenIfReadOnly(jedis, dataEx);
+            throw dataEx;
+        }
+    }
+
+    private static void markBrokenIfReadOnly(Jedis jedis, JedisDataException ex)
+    {
+        String msg = ex.getMessage();
+        if (msg != null && msg.startsWith("READONLY")) {
+            try {
+                jedis.getConnection().setBroken();
+            }
+            catch (RuntimeException ignored) {
+                // Best-effort pool eviction for demoted replica sockets.
+            }
         }
     }
 

@@ -223,7 +223,7 @@ public final class JobNotificationDispatcher implements AutoCloseable
                     .header("User-Agent", "UQP-Workspace-Alerts/1.0")
                     .POST(HttpRequest.BodyPublishers.ofString(WorkspaceJson.write(payload), StandardCharsets.UTF_8))
                     .build();
-            HttpResponse<String> resp = http.send(req, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+            HttpResponse<Void> resp = http.send(req, HttpResponse.BodyHandlers.discarding());
             return resp.statusCode();
         }
         catch (InterruptedException interrupted) {

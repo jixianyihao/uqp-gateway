@@ -1,6 +1,59 @@
 package io.uqp.workspace.domain.governance;
 
 import com.fasterxml.jackson.databind.JsonNode;
+import io.trino.sql.parser.SqlParser;
+import io.trino.sql.tree.AddColumn;
+import io.trino.sql.tree.Call;
+import io.trino.sql.tree.CallArgument;
+import io.trino.sql.tree.Comment;
+import io.trino.sql.tree.CreateBranch;
+import io.trino.sql.tree.CreateCatalog;
+import io.trino.sql.tree.CreateMaterializedView;
+import io.trino.sql.tree.CreateSchema;
+import io.trino.sql.tree.CreateTable;
+import io.trino.sql.tree.CreateTableAsSelect;
+import io.trino.sql.tree.CreateView;
+import io.trino.sql.tree.Delete;
+import io.trino.sql.tree.DropBranch;
+import io.trino.sql.tree.DropCatalog;
+import io.trino.sql.tree.DropColumn;
+import io.trino.sql.tree.DropDefaultValue;
+import io.trino.sql.tree.DropMaterializedView;
+import io.trino.sql.tree.DropNotNullConstraint;
+import io.trino.sql.tree.DropSchema;
+import io.trino.sql.tree.DropTable;
+import io.trino.sql.tree.DropView;
+import io.trino.sql.tree.Explain;
+import io.trino.sql.tree.ExplainAnalyze;
+import io.trino.sql.tree.FastForwardBranch;
+import io.trino.sql.tree.Insert;
+import io.trino.sql.tree.Merge;
+import io.trino.sql.tree.QualifiedName;
+import io.trino.sql.tree.Query;
+import io.trino.sql.tree.RefreshMaterializedView;
+import io.trino.sql.tree.RefreshView;
+import io.trino.sql.tree.RenameColumn;
+import io.trino.sql.tree.RenameMaterializedView;
+import io.trino.sql.tree.RenameSchema;
+import io.trino.sql.tree.RenameTable;
+import io.trino.sql.tree.RenameView;
+import io.trino.sql.tree.SetAuthorizationStatement;
+import io.trino.sql.tree.SetColumnType;
+import io.trino.sql.tree.SetDefaultValue;
+import io.trino.sql.tree.SetProperties;
+import io.trino.sql.tree.ShowCatalogs;
+import io.trino.sql.tree.ShowColumns;
+import io.trino.sql.tree.ShowCreate;
+import io.trino.sql.tree.ShowFunctions;
+import io.trino.sql.tree.ShowSchemas;
+import io.trino.sql.tree.ShowSession;
+import io.trino.sql.tree.ShowStats;
+import io.trino.sql.tree.ShowTables;
+import io.trino.sql.tree.Statement;
+import io.trino.sql.tree.StringLiteral;
+import io.trino.sql.tree.TableExecute;
+import io.trino.sql.tree.TruncateTable;
+import io.trino.sql.tree.Update;
 import io.uqp.workspace.WorkspaceApiException;
 import io.uqp.workspace.WorkspaceConfig.GovernanceConfig;
 import io.uqp.workspace.WorkspaceJson;
@@ -65,13 +118,14 @@ public final class ApprovalService
     private static final int FILE_INGEST_BATCH_SIZE = 200;
     private static final int MAX_INGEST_SQL_CHARS = 512 * 1024;
     private static final String VALIDATE_INSERT = "EXPLAIN (TYPE VALIDATE) ";
+    private static final SqlParser SQL_PARSER = new SqlParser();
 
     private static final Pattern DDL_TARGET = Pattern.compile(
-            "(?is)^(?:CREATE\\s+(?:OR\\s+REPLACE\\s+)?(?:TABLE|VIEW)\\s+(?:IF\\s+NOT\\s+EXISTS\\s+)?|"
+            "(?is)^(?:CREATE\\s+(?:OR\\s+REPLACE\\s+)?(?:TABLE|MATERIALIZED\\s+VIEW|VIEW|SCHEMA)\\s+(?:IF\\s+NOT\\s+EXISTS\\s+)?|"
                     + "CREATE\\s+(?:OR\\s+REPLACE\\s+)?BRANCH\\s+(?:IF\\s+NOT\\s+EXISTS\\s+)?[a-zA-Z0-9_]+\\s+IN\\s+TABLE\\s+|"
                     + "DROP\\s+BRANCH\\s+(?:IF\\s+EXISTS\\s+)?[a-zA-Z0-9_]+\\s+IN\\s+TABLE\\s+|"
-                    + "ALTER\\s+TABLE\\s+(?:IF\\s+EXISTS\\s+)?|"
-                    + "DROP\\s+(?:TABLE|VIEW)\\s+(?:IF\\s+EXISTS\\s+)?|"
+                    + "ALTER\\s+(?:TABLE|MATERIALIZED\\s+VIEW|VIEW|SCHEMA)\\s+(?:IF\\s+EXISTS\\s+)?|"
+                    + "DROP\\s+(?:TABLE|MATERIALIZED\\s+VIEW|VIEW|SCHEMA)\\s+(?:IF\\s+EXISTS\\s+)?|"
                     + "TRUNCATE\\s+TABLE\\s+|"
                     + "COMMENT\\s+ON\\s+(?:TABLE|COLUMN)\\s+)([`\"a-zA-Z0-9_.-]+)");
     private static final Pattern CALL_PREFIX = Pattern.compile(
@@ -79,7 +133,9 @@ public final class ApprovalService
     private static final Pattern CALL_SCHEMA_TABLE = Pattern.compile(
             "(?i)(?:schema(?:_name)?\\s*=>\\s*)?'([a-zA-Z0-9_]+)'\\s*,\\s*(?:table(?:_name)?\\s*=>\\s*)?'([a-zA-Z0-9_]+)'");
     private static final Pattern CALL_SINGLE_TABLE = Pattern.compile(
-            "(?i)(?:table\\s*=>\\s*)?'([a-zA-Z0-9_.]+)'");
+            "(?i)\\btable\\s*=>\\s*'([a-zA-Z0-9_.]+)'");
+    private static final Pattern INSERT_OVERWRITE_PREFIX = Pattern.compile(
+            "(?is)^INSERT\\s+(?:INTO|OVERWRITE)\\s+(?:TABLE\\s+)?");
 
     public record DdlClassification(
             boolean isDdl,
@@ -176,19 +232,53 @@ public final class ApprovalService
         if (sql.isEmpty()) {
             return new DdlClassification(false, "UNKNOWN", "LOW", "", nonBlank(defaultSchema, ""), false);
         }
-        String upper = sql.toUpperCase(Locale.ROOT);
+        String normalized = sql.replaceAll("\\s+", " ").trim();
+        String upper = normalized.toUpperCase(Locale.ROOT);
+        String fallbackSchema = defaultSchema == null ? "" : defaultSchema.trim();
+
+        // AST-first classification via Trino SqlParser prevents whitespace/formatting DDL bypasses.
+        DdlClassification astResult = tryClassifyDdlAst(sql, upper, fallbackSchema);
+        if (astResult != null) {
+            return astResult;
+        }
+
         boolean isDdl = false;
         String ddlType = "QUERY";
         String risk = "MEDIUM";
         String target = "";
-        String schema = defaultSchema == null ? "" : defaultSchema.trim();
+        String schema = fallbackSchema;
+        boolean schemaTarget = false;
 
-        if (upper.startsWith("DROP TABLE") || upper.startsWith("DROP VIEW") || upper.startsWith("TRUNCATE TABLE")) {
+        if (upper.startsWith("DROP TABLE ") || upper.startsWith("DROP VIEW ")
+                || upper.startsWith("DROP MATERIALIZED VIEW ") || upper.startsWith("TRUNCATE TABLE ")) {
             isDdl = true;
-            ddlType = upper.startsWith("TRUNCATE") ? "TRUNCATE_TABLE" : "DROP_OBJECT";
+            ddlType = upper.startsWith("TRUNCATE ") ? "TRUNCATE_TABLE" : "DROP_OBJECT";
             risk = "CRITICAL";
         }
-        else if (upper.startsWith("ALTER TABLE")) {
+        else if (upper.startsWith("DROP SCHEMA ")) {
+            isDdl = true;
+            ddlType = "DROP_SCHEMA";
+            risk = "CRITICAL";
+            schemaTarget = true;
+        }
+        else if (upper.startsWith("CREATE SCHEMA ")) {
+            isDdl = true;
+            ddlType = "CREATE_SCHEMA";
+            risk = "HIGH";
+            schemaTarget = true;
+        }
+        else if (upper.startsWith("ALTER SCHEMA ")) {
+            isDdl = true;
+            ddlType = "ALTER_SCHEMA";
+            risk = "HIGH";
+            schemaTarget = true;
+        }
+        else if (upper.startsWith("ALTER VIEW ") || upper.startsWith("ALTER MATERIALIZED VIEW ")) {
+            isDdl = true;
+            ddlType = "ALTER_VIEW";
+            risk = "HIGH";
+        }
+        else if (upper.startsWith("ALTER TABLE ")) {
             isDdl = true;
             if (upper.contains(" EXECUTE ")) {
                 ddlType = "ICEBERG_MAINTENANCE";
@@ -212,14 +302,15 @@ public final class ApprovalService
                 risk = "HIGH";
             }
         }
-        else if (upper.startsWith("CREATE BRANCH") || upper.startsWith("CREATE OR REPLACE BRANCH")
-                || upper.startsWith("DROP BRANCH")) {
+        else if (upper.startsWith("CREATE BRANCH ") || upper.startsWith("CREATE OR REPLACE BRANCH ")
+                || upper.startsWith("DROP BRANCH ")) {
             isDdl = true;
             ddlType = "ICEBERG_BRANCH";
             risk = "HIGH";
         }
-        else if (upper.startsWith("CREATE TABLE") || upper.startsWith("CREATE OR REPLACE TABLE")
-                || upper.startsWith("CREATE VIEW") || upper.startsWith("CREATE OR REPLACE VIEW")) {
+        else if (upper.startsWith("CREATE TABLE ") || upper.startsWith("CREATE OR REPLACE TABLE ")
+                || upper.startsWith("CREATE VIEW ") || upper.startsWith("CREATE OR REPLACE VIEW ")
+                || upper.startsWith("CREATE MATERIALIZED VIEW ") || upper.startsWith("CREATE OR REPLACE MATERIALIZED VIEW ")) {
             isDdl = true;
             ddlType = upper.contains(" AS ") ? "CTAS" : "CREATE_OBJECT";
             risk = "MEDIUM";
@@ -230,7 +321,7 @@ public final class ApprovalService
             risk = "LOW";
         }
         else if (upper.startsWith("CALL ")) {
-            Matcher cm = CALL_PREFIX.matcher(sql);
+            Matcher cm = CALL_PREFIX.matcher(normalized);
             if (cm.matches()) {
                 isDdl = true;
                 String proc = cm.group(2).toLowerCase(Locale.ROOT);
@@ -256,14 +347,17 @@ public final class ApprovalService
         }
 
         if (isDdl && target.isEmpty()) {
-            Matcher dm = DDL_TARGET.matcher(sql);
+            Matcher dm = DDL_TARGET.matcher(normalized);
             if (dm.find()) {
                 target = dm.group(1).replace("`", "").replace("\"", "");
                 String[] parts = target.split("\\.");
-                if (upper.startsWith("COMMENT ON COLUMN") && parts.length >= 3) {
+                if (schemaTarget && parts.length >= 1) {
+                    schema = parts[parts.length - 1];
+                }
+                else if (upper.startsWith("COMMENT ON COLUMN ") && parts.length >= 3) {
                     schema = parts[parts.length - 3];
                 }
-                else if (!upper.startsWith("COMMENT ON COLUMN") && parts.length >= 2) {
+                else if (!upper.startsWith("COMMENT ON COLUMN ") && parts.length >= 2) {
                     schema = parts[parts.length - 2];
                 }
             }
@@ -271,6 +365,192 @@ public final class ApprovalService
 
         boolean sandbox = isDdl && config.isSandboxSchema(schema);
         return new DdlClassification(isDdl, ddlType, risk, target, schema, sandbox);
+    }
+
+    private DdlClassification tryClassifyDdlAst(String sql, String upper, String fallbackSchema)
+    {
+        Statement stmt;
+        try {
+            stmt = SQL_PARSER.createStatement(sql);
+        }
+        catch (RuntimeException ignored) {
+            // Spark/Iceberg extensions (e.g. USING ICEBERG, ADD PARTITION FIELD) fall through to normalized rules.
+            return null;
+        }
+        return switch (stmt) {
+            case DropTable s -> tableDdl("DROP_OBJECT", "CRITICAL", s.getTableName(), fallbackSchema);
+            case DropView s -> tableDdl("DROP_OBJECT", "CRITICAL", s.getName(), fallbackSchema);
+            case DropMaterializedView s -> tableDdl("DROP_OBJECT", "CRITICAL", s.getName(), fallbackSchema);
+            case TruncateTable s -> tableDdl("TRUNCATE_TABLE", "CRITICAL", s.getTableName(), fallbackSchema);
+            case DropSchema s -> schemaDdl("DROP_SCHEMA", "CRITICAL", s.getSchemaName());
+            case CreateSchema s -> schemaDdl("CREATE_SCHEMA", "HIGH", s.getSchemaName());
+            case RenameSchema s -> schemaDdl("ALTER_SCHEMA", "HIGH", s.getSource());
+            case DropCatalog s -> catalogDdl("DROP_CATALOG", "CRITICAL", s.getCatalogName().getValue());
+            case CreateCatalog s -> catalogDdl("CREATE_CATALOG", "HIGH", s.getCatalogName().getValue());
+            case CreateTable s -> tableDdl("CREATE_OBJECT", "MEDIUM", s.getName(), fallbackSchema);
+            case CreateTableAsSelect s -> tableDdl("CTAS", "MEDIUM", s.getName(), fallbackSchema);
+            case CreateView s -> tableDdl("CREATE_OBJECT", "MEDIUM", s.getName(), fallbackSchema);
+            case CreateMaterializedView s -> tableDdl("CREATE_OBJECT", "MEDIUM", s.getName(), fallbackSchema);
+            case RenameView s -> tableDdl("ALTER_VIEW", "HIGH", s.getSource(), fallbackSchema);
+            case RenameMaterializedView s -> tableDdl("ALTER_VIEW", "HIGH", s.getSource(), fallbackSchema);
+            case RefreshView s -> tableDdl("ALTER_VIEW", "MEDIUM", s.getName(), fallbackSchema);
+            case RefreshMaterializedView s -> tableDdl("MATERIALIZED_VIEW", "MEDIUM", s.getName(), fallbackSchema);
+            case TableExecute s -> tableDdl(
+                    "ICEBERG_MAINTENANCE",
+                    (upper.contains("EXPIRE_SNAPSHOTS") || upper.contains("REMOVE_ORPHAN_FILES")) ? "CRITICAL" : "MEDIUM",
+                    s.getTable().getName(),
+                    fallbackSchema);
+            case SetProperties s -> tableDdl("ICEBERG_EVOLUTION", "HIGH", s.getName(), fallbackSchema);
+            case CreateBranch s -> tableDdl("ICEBERG_BRANCH", "HIGH", s.getTableName(), fallbackSchema);
+            case DropBranch s -> tableDdl("ICEBERG_BRANCH", "HIGH", s.getTableName(), fallbackSchema);
+            case FastForwardBranch s -> tableDdl("ICEBERG_BRANCH", "HIGH", s.getTableName(), fallbackSchema);
+            case AddColumn s -> tableDdl("ALTER_ADD_COLUMN", "MEDIUM", s.getName(), fallbackSchema);
+            case DropColumn s -> tableDdl("ALTER_TABLE", "HIGH", s.getTable(), fallbackSchema);
+            case RenameColumn s -> tableDdl("ALTER_TABLE", "HIGH", s.getTable(), fallbackSchema);
+            case SetColumnType s -> tableDdl("ALTER_TABLE", "HIGH", s.getTableName(), fallbackSchema);
+            case SetDefaultValue s -> tableDdl("ALTER_TABLE", "HIGH", s.getTableName(), fallbackSchema);
+            case DropDefaultValue s -> tableDdl("ALTER_TABLE", "HIGH", s.getTableName(), fallbackSchema);
+            case DropNotNullConstraint s -> tableDdl("ALTER_TABLE", "HIGH", s.getTable(), fallbackSchema);
+            case RenameTable s -> tableDdl("ALTER_TABLE", "HIGH", s.getSource(), fallbackSchema);
+            case SetAuthorizationStatement s -> tableDdl("ALTER_AUTHORIZATION", "HIGH", s.getSource(), fallbackSchema);
+            case Comment s -> {
+                String target = s.getName().toString();
+                List<String> parts = s.getName().getParts();
+                String schema = fallbackSchema;
+                if (s.getType() == Comment.Type.COLUMN && parts.size() >= 3) {
+                    schema = parts.get(parts.size() - 3);
+                }
+                else if (s.getType() != Comment.Type.COLUMN && parts.size() >= 2) {
+                    schema = parts.get(parts.size() - 2);
+                }
+                yield new DdlClassification(true, "COMMENT", "LOW", target, schema, config.isSandboxSchema(schema));
+            }
+            case Call s -> classifyCallAst(s, fallbackSchema);
+            default -> new DdlClassification(false, "QUERY", "LOW", "", fallbackSchema, false);
+        };
+    }
+
+    private DdlClassification classifyCallAst(Call call, String fallbackSchema)
+    {
+        List<String> parts = call.getName().getParts();
+        boolean isSystemProc = (parts.size() == 2 && "system".equalsIgnoreCase(parts.get(0)))
+                || (parts.size() == 3 && "system".equalsIgnoreCase(parts.get(1)));
+        if (!isSystemProc) {
+            return null;
+        }
+        String catalogPrefix = parts.size() == 3 ? parts.get(0) : "";
+        String proc = parts.getLast().toLowerCase(Locale.ROOT);
+        String risk = ("rewrite_data_files".equals(proc) || "optimize".equals(proc)) ? "MEDIUM" : "CRITICAL";
+        String argSchema = "";
+        String argTable = "";
+        for (CallArgument arg : call.getArguments()) {
+            if (!(arg.getValue() instanceof StringLiteral lit)) {
+                continue;
+            }
+            String val = lit.getValue().trim();
+            String name = arg.getName().map(id -> id.getValue().toLowerCase(Locale.ROOT)).orElse("");
+            if ("schema".equals(name) || "schema_name".equals(name)) {
+                argSchema = val;
+            }
+            else if ("table".equals(name) || "table_name".equals(name)) {
+                argTable = val;
+            }
+        }
+        String schema = fallbackSchema;
+        String target = "";
+        if (!argSchema.isEmpty() && !argTable.isEmpty()) {
+            schema = argSchema;
+            target = catalogPrefix.isEmpty() ? argSchema + "." + argTable : catalogPrefix + "." + argSchema + "." + argTable;
+        }
+        else if (!argTable.isEmpty()) {
+            target = argTable;
+            String[] tparts = argTable.split("\\.");
+            if (tparts.length >= 2) {
+                schema = tparts[tparts.length - 2];
+            }
+        }
+        else if (!argSchema.isEmpty()) {
+            schema = argSchema;
+            target = catalogPrefix.isEmpty() ? argSchema : catalogPrefix + "." + argSchema;
+        }
+        boolean sandbox = !schema.isEmpty() && config.isSandboxSchema(schema);
+        return new DdlClassification(true, "ICEBERG_CALL_" + proc.toUpperCase(Locale.ROOT), risk, target, schema, sandbox);
+    }
+
+    /**
+     * Checks whether all DDL or DML write targets of an ETL SQL statement stay strictly inside sandbox schemas.
+     * Fails closed ({@code false}) if a write statement cannot be statically classified.
+     */
+    public boolean allWriteTargetsInSandbox(String rawSql, String defaultSchema)
+    {
+        DdlClassification ddl = classifyDdl(rawSql, defaultSchema);
+        if (ddl.isDdl()) {
+            return ddl.sandbox();
+        }
+        String sql = stripCommentsAndTrailingSemicolon(rawSql);
+        if (sql.isEmpty()) {
+            return false;
+        }
+        String fallbackSchema = defaultSchema == null ? "" : defaultSchema.trim();
+        String normalized = INSERT_OVERWRITE_PREFIX.matcher(sql).replaceFirst("INSERT INTO ");
+        try {
+            Statement stmt = SQL_PARSER.createStatement(normalized);
+            return switch (stmt) {
+                case Insert ins -> isTargetInSandbox(ins.getTarget(), fallbackSchema);
+                case Delete del -> isTargetInSandbox(del.getTable().getName(), fallbackSchema);
+                case Update upd -> isTargetInSandbox(upd.getTable().getName(), fallbackSchema);
+                case Merge mrg -> isTargetInSandbox(mrg.getTargetTable().getName(), fallbackSchema);
+                case Query _, ShowTables _, ShowSchemas _, ShowCatalogs _, ShowColumns _,
+                     ShowCreate _, ShowStats _, ShowFunctions _, ShowSession _ -> true;
+                case Explain e -> allWriteTargetsInSandbox(e.getStatement(), fallbackSchema);
+                case ExplainAnalyze ea -> allWriteTargetsInSandbox(ea.getStatement(), fallbackSchema);
+                default -> false;
+            };
+        }
+        catch (RuntimeException ignored) {
+            return false;
+        }
+    }
+
+    private boolean allWriteTargetsInSandbox(Statement stmt, String fallbackSchema)
+    {
+        return switch (stmt) {
+            case Insert ins -> isTargetInSandbox(ins.getTarget(), fallbackSchema);
+            case Delete del -> isTargetInSandbox(del.getTable().getName(), fallbackSchema);
+            case Update upd -> isTargetInSandbox(upd.getTable().getName(), fallbackSchema);
+            case Merge mrg -> isTargetInSandbox(mrg.getTargetTable().getName(), fallbackSchema);
+            case Query _, ShowTables _, ShowSchemas _, ShowCatalogs _, ShowColumns _,
+                 ShowCreate _, ShowStats _, ShowFunctions _, ShowSession _ -> true;
+            default -> false;
+        };
+    }
+
+    private boolean isTargetInSandbox(QualifiedName name, String fallbackSchema)
+    {
+        List<String> parts = name.getParts();
+        String schema = parts.size() >= 2 ? parts.get(parts.size() - 2) : fallbackSchema;
+        return !schema.isEmpty() && config.isSandboxSchema(schema);
+    }
+
+    private DdlClassification tableDdl(String ddlType, String risk, QualifiedName name, String fallbackSchema)
+    {
+        String target = name.toString();
+        List<String> parts = name.getParts();
+        String schema = parts.size() >= 2 ? parts.get(parts.size() - 2) : fallbackSchema;
+        return new DdlClassification(true, ddlType, risk, target, schema, config.isSandboxSchema(schema));
+    }
+
+    private DdlClassification schemaDdl(String ddlType, String risk, QualifiedName name)
+    {
+        String target = name.toString();
+        List<String> parts = name.getParts();
+        String schema = parts.isEmpty() ? "" : parts.get(parts.size() - 1);
+        return new DdlClassification(true, ddlType, risk, target, schema, config.isSandboxSchema(schema));
+    }
+
+    private DdlClassification catalogDdl(String ddlType, String risk, String catalog)
+    {
+        return new DdlClassification(true, ddlType, risk, catalog, "", false);
     }
 
     /**
@@ -992,7 +1272,7 @@ public final class ApprovalService
         }
         String s = rawSql
                 .replaceAll("(?s)/\\*.*?\\*/", " ")
-                .replaceAll("(?m)--[^\\n]*", " ")
+                .replaceAll("(?m)--[^\\r\\n]*", " ")
                 .trim();
         while (s.endsWith(";")) {
             s = s.substring(0, s.length() - 1).trim();

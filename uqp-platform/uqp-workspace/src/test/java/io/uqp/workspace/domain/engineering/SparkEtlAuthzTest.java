@@ -134,7 +134,14 @@ class SparkEtlAuthzTest
         // Path-injection & unapproved system procedures remain strictly rejected
         assertThrows(WorkspaceApiException.class, () -> analyze("ALTER TABLE dwd.orders_daily SET TBLPROPERTIES ('write.data.path'='s3://evil')"));
         assertThrows(WorkspaceApiException.class, () -> analyze("CREATE TABLE dwd.orders_daily (id BIGINT) USING ICEBERG LOCATION 's3://evil'"));
+        assertThrows(WorkspaceApiException.class, () -> analyze("CREATE TABLE dwd.orders_daily (id BIGINT) USING ICEBERG OPTIONS ('path' 's3://evil')"));
         assertThrows(WorkspaceApiException.class, () -> analyze("CALL spark_catalog.system.register_table('dwd.evil', 's3://evil')"));
+        // Named table => argument cannot be spoofed by an earlier string argument, and trailing AS SELECT is analyzed
+        assertEquals(List.of(TARGET), analyze("CALL spark_catalog.system.rewrite_data_files(where => 'sandbox.fake', table => 'dwd.orders_daily')"));
+        assertEquals(List.of(TARGET, SALES),
+                analyze("CREATE TABLE dwd.orders_daily (id BIGINT) USING ICEBERG AS SELECT * FROM default.spark_sales"));
+        assertEquals(List.of(SALES),
+                analyze("WITH MyCte AS (SELECT * FROM default.spark_sales) SELECT * FROM mycte"));
     }
 
     @Test

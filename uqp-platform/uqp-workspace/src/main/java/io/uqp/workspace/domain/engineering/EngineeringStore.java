@@ -110,6 +110,9 @@ public final class EngineeringStore
     {
         return jdbi.inTransaction(h -> {
             Map<String, Object> src = jobRow(JobAccess.requireJob(h, user, id, Action.EDIT));
+            if ("AIRFLOW_EXTERNAL".equals(src.get("jobSource"))) {
+                throw WorkspaceApiException.badRequest("EXTERNAL_DAG_NOT_CLONEABLE", "外部纳管的 Airflow DAG 不可克隆为托管作业");
+            }
             String baseName = str(src.get("name"));
             String cloneName = (customName != null && !customName.isBlank()) ? customName.trim() : baseName + "（副本）";
             if (cloneName.length() > 200) {
@@ -298,10 +301,16 @@ public final class EngineeringStore
         try {
             return jdbi.inTransaction(h -> {
                 if (projectId != null && !projectId.isBlank()) {
-                    boolean exists = h.createQuery("SELECT EXISTS (SELECT 1 FROM ws_project WHERE tenant=:t AND id=:pid)")
-                            .bind("t", user.tenant()).bind("pid", projectId.trim()).mapTo(Boolean.class).one();
+                    String trimmedPid = projectId.trim();
+                    boolean exists = h.createQuery("SELECT EXISTS (SELECT 1 FROM ws_job_project WHERE tenant=:t AND project_id=:pid)")
+                            .bind("t", user.tenant()).bind("pid", trimmedPid).mapTo(Boolean.class).one();
                     if (!exists) {
                         throw WorkspaceApiException.notFound("指定的项目不存在或不属于当前租户");
+                    }
+                    boolean member = h.createQuery("SELECT EXISTS (SELECT 1 FROM ws_job_project_member WHERE tenant=:t AND project_id=:pid AND account=:actor)")
+                            .bind("t", user.tenant()).bind("pid", trimmedPid).bind("actor", user.account()).mapTo(Boolean.class).one();
+                    if (!member) {
+                        throw WorkspaceApiException.forbidden("PROJECT_MEMBERSHIP_REQUIRED", "仅项目成员可将外部 Airflow DAG 绑定到该项目");
                     }
                 }
                 boolean taken = h.createQuery("SELECT EXISTS (SELECT 1 FROM ws_job WHERE external_dag_id = :dag)")
@@ -376,15 +385,17 @@ public final class EngineeringStore
         });
     }
 
-    public void updateJobEnabledFlag(AuthenticatedUser user, String jobId, boolean enabled)
+    public Instant updateJobEnabledFlag(AuthenticatedUser user, String jobId, boolean enabled)
     {
-        jdbi.useTransaction(h -> {
+        return jdbi.inTransaction(h -> {
             JobAccess.lockJob(h, user, jobId, Action.VIEW);
-            h.createUpdate("""
+            return h.createQuery("""
                             UPDATE ws_job SET enabled = :en,
                                 updated_at = GREATEST(clock_timestamp(), updated_at + INTERVAL '1 microsecond')
                             WHERE tenant = :t AND id = :id
-                            """).bind("en", enabled).bind("t", user.tenant()).bind("id", jobId).execute();
+                            RETURNING updated_at
+                            """).bind("en", enabled).bind("t", user.tenant()).bind("id", jobId)
+                    .map((rs, ctx) -> toInstant(rs.getObject(1))).one();
         });
     }
 
@@ -603,7 +614,8 @@ public final class EngineeringStore
                 if (external && boundDag.equals(dagId)) {
                     return new DirectAirflowRunTarget(runId, dagId, dagRunId, toInstant(row.get("started_at")), true);
                 }
-                if (!external && task.path("perJobHosted").booleanValue() && dagId.matches("uqp_[0-9a-f]{32}")) {
+                if (!requireLogGrant && !external && dagId.matches("uqp_[0-9a-f]{32}")
+                        && (task.path("perJobHosted").booleanValue() || task.path("hosted").booleanValue())) {
                     return new DirectAirflowRunTarget(runId, dagId, dagRunId, toInstant(row.get("started_at")), false);
                 }
             }
@@ -823,6 +835,14 @@ public final class EngineeringStore
             String trigJson = (nextAssets != null && !nextAssets.toMap().equals(existingAssets.toMap()))
                     ? WorkspaceJson.write(nextAssets.toMap()) : null;
             int existingMaxConc = existing.get("max_concurrent_runs") instanceof Number n ? n.intValue() : 1;
+            if ("AIRFLOW_EXTERNAL".equals(existing.get("job_source"))
+                    && (tasks != null
+                        || (cron != null && !cron.equals(existing.get("schedule_cron")))
+                        || trigJson != null
+                        || (principal != null && !principal.equals(existing.get("service_principal_id"))))) {
+                throw WorkspaceApiException.badRequest("EXTERNAL_DAG_READ_ONLY_SPEC",
+                        "外部 Airflow DAG 的调度表达式、任务定义与触发配置由 Airflow 侧维护，请通过「同步元数据」更新");
+            }
             boolean invalidateApproval = !publishedGit && (tasks != null
                     || paramsJson != null
                     || trigJson != null
@@ -1277,7 +1297,7 @@ public final class EngineeringStore
             }
             JsonNode tasks = taskResults(row);
             if (hostedDag != null && row.get("git_release_id") == null) {
-                if (tasks.size() != 1 || !tasks.get(0).path("hosted").booleanValue()) throw HostedLogBinding.invalid();
+                if (tasks.isEmpty() || !tasks.get(0).path("hosted").booleanValue()) throw HostedLogBinding.invalid();
                 return new LogTasks(tasks, HostedLogBinding.from(h, row, tasks.get(0), hostedDag));
             }
             if (tasks.valueStream().anyMatch(t -> t.has("hosted"))) throw HostedLogBinding.invalid();

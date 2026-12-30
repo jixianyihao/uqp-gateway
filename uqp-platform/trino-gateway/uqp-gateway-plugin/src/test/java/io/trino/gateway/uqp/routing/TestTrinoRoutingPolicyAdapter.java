@@ -501,6 +501,35 @@ class TestTrinoRoutingPolicyAdapter
     }
 
     @Test
+    void operatorConfiguredDbOffOverridesStaticActiveMode()
+    {
+        UqpConfig config = UqpConfig.fromProperties(Map.of("uqp.trino.routing-selector.mode", "active"));
+        RoutingGroupSelector selector = req -> new RoutingSelectorResponse("bi_heavy");
+        TrinoRoutingPolicyAdapter adapter = new TrinoRoutingPolicyAdapter(config, selector);
+        try {
+            // System seed OFF row keeps static ACTIVE enabled
+            assertThat(adapter.isEnabled(TrinoRoutingPolicyMeta.DEFAULT)).isTrue();
+            // Explicit operator OFF kill-switch overrides static ACTIVE
+            TrinoRoutingPolicyMeta operatorOff = new TrinoRoutingPolicyMeta(TrinoRoutingSelectorMode.OFF, 0, "", 150, true);
+            assertThat(adapter.isEnabled(operatorOff)).isFalse();
+            Context ctx = new Context(
+                    mockRequest(Map.of(), Map.of()),
+                    "alice", "bi", "ADHOC", "10", "bi_default", "bi_fast",
+                    Set.of("bi_fast", "bi_heavy"),
+                    List.of("uqp.rg=bi_default"),
+                    Map.of("query_max_run_time", "120s"),
+                    operatorOff,
+                    null);
+            Selection res = adapter.select(ctx);
+            assertThat(res.outcome()).isEqualTo("OFF");
+            assertThat(res.trinoGroup()).isEqualTo("bi_fast");
+        }
+        finally {
+            adapter.shutdown();
+        }
+    }
+
+    @Test
     void invalidDynamicExternalUrlFallsBackSafelyWithoutCrashing()
     {
         TrinoRoutingPolicyAdapter adapter = new TrinoRoutingPolicyAdapter(UqpConfig.fromProperties(Map.of()), null);

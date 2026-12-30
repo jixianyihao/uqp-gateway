@@ -154,7 +154,7 @@ public final class WorkspaceInternalHandler
                     .map(r -> Rows.instant(r.get("revoked_before")))
                     .orElse(null);
 
-            String defaultRg = h.createQuery("SELECT name FROM uqp_resource_group WHERE tenant = :t AND is_default = 1")
+            String defaultRg = h.createQuery("SELECT name FROM uqp_resource_group WHERE tenant = :t AND is_default = 1 ORDER BY name ASC LIMIT 1")
                     .bind("t", tenantId)
                     .mapTo(String.class)
                     .findOne()
@@ -202,6 +202,8 @@ public final class WorkspaceInternalHandler
 
             Map<String, Object> rgRow = h.createQuery("""
                             SELECT name, max_concurrency, max_concurrency_per_account,
+                                   trino_max_concurrency, trino_max_concurrency_per_account,
+                                   spark_max_concurrency, spark_max_concurrency_per_account,
                                    cpu_1d_sec, cpu_7d_sec, account_cpu_1d_sec, account_cpu_7d_sec,
                                    spark_1d_sec, spark_7d_sec, account_spark_1d_sec, account_spark_7d_sec
                             FROM uqp_resource_group
@@ -234,15 +236,27 @@ public final class WorkspaceInternalHandler
             m.put("dedicatedGateway", dedicatedEndpoint != null && !dedicatedEndpoint.isBlank());
             m.put("dedicatedEndpoint", dedicatedEndpoint);
             if (rgRow != null) {
+                int legacyMax = Rows.intOr(rgRow.get("max_concurrency"), 0);
+                int legacyPerAcct = Rows.intOr(rgRow.get("max_concurrency_per_account"), 0);
+                Integer trinoMax = Rows.intOrNull(rgRow.get("trino_max_concurrency"));
+                Integer trinoPerAcct = Rows.intOrNull(rgRow.get("trino_max_concurrency_per_account"));
+                Integer sparkMax = Rows.intOrNull(rgRow.get("spark_max_concurrency"));
+                Integer sparkPerAcct = Rows.intOrNull(rgRow.get("spark_max_concurrency_per_account"));
                 m.put("resourceGroup", String.valueOf(rgRow.get("name")));
-                m.put("maxConcurrency", Rows.intOr(rgRow.get("max_concurrency"), 0));
-                m.put("maxConcurrencyPerAccount", Rows.intOr(rgRow.get("max_concurrency_per_account"), 0));
+                m.put("maxConcurrency", (legacyMax == 0 && trinoMax != null && trinoMax > 0) ? trinoMax : legacyMax);
+                m.put("maxConcurrencyPerAccount", (legacyPerAcct == 0 && trinoPerAcct != null && trinoPerAcct > 0) ? trinoPerAcct : legacyPerAcct);
+                m.put("trinoMaxConcurrency", trinoMax != null ? trinoMax : legacyMax);
+                m.put("trinoMaxConcurrencyPerAccount", trinoPerAcct != null ? trinoPerAcct : legacyPerAcct);
+                m.put("sparkMaxConcurrency", sparkMax != null ? sparkMax : legacyMax);
+                m.put("sparkMaxConcurrencyPerAccount", sparkPerAcct != null ? sparkPerAcct : legacyPerAcct);
                 m.put("cpu1dLimitSec", Rows.longOrNull(rgRow.get("cpu_1d_sec")));
                 m.put("cpu7dLimitSec", Rows.longOrNull(rgRow.get("cpu_7d_sec")));
                 m.put("accountCpu1dLimitSec", Rows.longOrNull(rgRow.get("account_cpu_1d_sec")));
+                m.put("accountCpu7dLimitSec", Rows.longOrNull(rgRow.get("account_cpu_7d_sec")));
                 m.put("spark1dLimitSec", Rows.longOrNull(rgRow.get("spark_1d_sec")));
                 m.put("spark7dLimitSec", Rows.longOrNull(rgRow.get("spark_7d_sec")));
                 m.put("accountSpark1dLimitSec", Rows.longOrNull(rgRow.get("account_spark_1d_sec")));
+                m.put("accountSpark7dLimitSec", Rows.longOrNull(rgRow.get("account_spark_7d_sec")));
             }
             return m;
         });
@@ -285,7 +299,7 @@ public final class WorkspaceInternalHandler
         List<Map<String, Object>> items = jdbi.withHandle(h -> h.createQuery("""
                         SELECT account, tenant, owner_type, owner_id, dept_id, workload, status
                         FROM uqp_service_account
-                        WHERE tenant = :t
+                        WHERE tenant = :t AND COALESCE(UPPER(workload), '') <> 'CONSOLE'
                         ORDER BY account ASC
                         """)
                 .bind("t", t)

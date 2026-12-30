@@ -1,9 +1,21 @@
 package io.uqp.workspace.support;
 
+import io.trino.sql.parser.SqlParser;
+import io.trino.sql.tree.Explain;
+import io.trino.sql.tree.ExplainAnalyze;
+import io.trino.sql.tree.Query;
+import io.trino.sql.tree.ShowCatalogs;
+import io.trino.sql.tree.ShowColumns;
+import io.trino.sql.tree.ShowCreate;
+import io.trino.sql.tree.ShowFunctions;
+import io.trino.sql.tree.ShowSchemas;
+import io.trino.sql.tree.ShowSession;
+import io.trino.sql.tree.ShowStats;
+import io.trino.sql.tree.ShowTables;
+import io.trino.sql.tree.Statement;
 import io.uqp.workspace.WorkspaceApiException;
 
 import java.util.Locale;
-import java.util.Set;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -12,12 +24,13 @@ import java.util.regex.Pattern;
  */
 public final class SqlSafetyGuard
 {
+    private static final SqlParser SQL_PARSER = new SqlParser();
     private static final Pattern SAFE_IDENT = Pattern.compile("^[A-Za-z_][A-Za-z0-9_$-]{0,127}$");
     private static final Pattern SQL_FENCE = Pattern.compile("```(?:sql)?\\s*([\\s\\S]*?)```", Pattern.CASE_INSENSITIVE);
     private static final Pattern FORBIDDEN_KW = Pattern.compile(
             "(?i)\\b(DROP|DELETE|INSERT|UPDATE|ALTER|TRUNCATE|CREATE|GRANT|REVOKE|MERGE|CALL|EXEC)\\b");
-    private static final Set<String> READ_ONLY_PREFIXES = Set.of(
-            "SELECT", "WITH", "SHOW", "DESCRIBE", "DESC", "EXPLAIN", "VALUES");
+    private static final Pattern SIMPLE_DESCRIBE = Pattern.compile(
+            "(?is)^(?:DESCRIBE|DESC)\\s+(?:EXTENDED\\s+|FORMATTED\\s+)?[A-Za-z0-9_\"`$.-]+$");
 
     private SqlSafetyGuard() {}
 
@@ -58,24 +71,40 @@ public final class SqlSafetyGuard
         if (sql == null || sql.isBlank()) {
             return false;
         }
-        String cleaned = sql
-                .replaceAll("(?s)/\\*.*?\\*/", " ")
-                .replaceAll("(?m)--[^\\n]*", " ")
+        String trimmed = sql.trim();
+        if (trimmed.endsWith(";")) {
+            trimmed = trimmed.substring(0, trimmed.length() - 1).trim();
+        }
+        if (trimmed.isEmpty()) {
+            return false;
+        }
+        try {
+            Statement stmt = SQL_PARSER.createStatement(trimmed);
+            return isReadOnlyStatement(stmt);
+        }
+        catch (RuntimeException ignored) {
+            // Spark/Hive DESCRIBE EXTENDED/FORMATTED fallback (strictly single-statement, no semicolons or keywords).
+            String stripped = stripComments(trimmed);
+            return !stripped.contains(";") && SIMPLE_DESCRIBE.matcher(stripped).matches();
+        }
+    }
+
+    private static boolean isReadOnlyStatement(Statement stmt)
+    {
+        return switch (stmt) {
+            case Query _, ShowTables _, ShowSchemas _, ShowCatalogs _, ShowColumns _,
+                 ShowCreate _, ShowStats _, ShowFunctions _, ShowSession _ -> true;
+            case Explain e -> isReadOnlyStatement(e.getStatement());
+            case ExplainAnalyze ea -> isReadOnlyStatement(ea.getStatement());
+            default -> false;
+        };
+    }
+
+    private static String stripComments(String sql)
+    {
+        return sql.replaceAll("(?s)/\\*.*?\\*/", " ")
+                .replaceAll("(?m)--[^\\r\\n]*", " ")
                 .trim();
-        if (cleaned.isEmpty()) {
-            return false;
-        }
-        while (cleaned.endsWith(";")) {
-            cleaned = cleaned.substring(0, cleaned.length() - 1).trim();
-        }
-        if (cleaned.contains(";")) {
-            return false;
-        }
-        String firstWord = cleaned.split("\\s+", 2)[0].toUpperCase(Locale.ROOT);
-        if (!READ_ONLY_PREFIXES.contains(firstWord)) {
-            return false;
-        }
-        return !containsForbiddenKeyword(cleaned);
     }
 
     public static String extractSqlFromMarkdown(String content)

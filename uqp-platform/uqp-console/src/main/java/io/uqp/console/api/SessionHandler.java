@@ -245,9 +245,17 @@ public final class SessionHandler
             throw new ApiException(400, "OIDC_NOT_CONFIGURED", "尚未启用标准 OIDC 单点登录");
         }
         String host = req.header("Host");
-        String origin = (host == null || host.isBlank()) ? "" : "https://" + host.trim();
-        String url = oidc.beginLogin(origin, req.query("next"));
-        return Response.redirect(url);
+        String origin = "";
+        if (host != null && !host.isBlank()) {
+            String trimmedHost = host.trim();
+            if (!trimmedHost.matches("^[A-Za-z0-9.-]+(:[0-9]{1,5})?$")) {
+                throw ApiException.invalid("Host", "请求 Host 头格式无效");
+            }
+            origin = "https://" + trimmedHost;
+        }
+        ConsoleOidcService.LoginAttempt attempt = oidc.beginLoginAttempt(origin, req.query("next"));
+        return Response.redirect(attempt.authorizeUrl())
+                .header("Set-Cookie", attempt.setCookieHeader());
     }
 
     private Object oidcCallback(Request req)
@@ -256,7 +264,8 @@ public final class SessionHandler
         if (oidc == null || !oidc.isEnabled()) {
             throw new ApiException(400, "OIDC_NOT_CONFIGURED", "尚未启用标准 OIDC 单点登录");
         }
-        ConsoleOidcService.CallbackOutcome outcome = oidc.handleCallback(req.query("code"), req.query("state"));
+        ConsoleOidcService.CallbackOutcome outcome = oidc.handleCallback(
+                req.query("code"), req.query("state"), req.cookie(ConsoleOidcService.STATE_COOKIE_NAME));
         ConsoleUser user = users.of(outcome.account());
         if (!user.hasRole()) {
             log.warn("Console OIDC login refused for {}: neither a platform admin nor a tenant admin", outcome.account());
@@ -265,7 +274,8 @@ public final class SessionHandler
         Session session = sessions.start(outcome.account());
         log.info("Console OIDC login: {} ({})", session.account(), user.platformAdmin() ? "platform admin" : "admin of " + user.tenants());
         return Response.redirect(outcome.redirectAfter())
-                .header("Set-Cookie", sessions.setCookieHeader(session));
+                .header("Set-Cookie", sessions.setCookieHeader(session))
+                .header("Set-Cookie", ConsoleOidcService.clearStateCookieHeader());
     }
 
     void enforceRateLimit(String rawIp)

@@ -185,7 +185,8 @@ public final class TableAuthorizer
     private static Set<String> optionalRoles(JsonNode row, String field)
             throws IOException
     {
-        return row.has(field) ? roleSet(row.get(field)) : Set.of();
+        JsonNode node = row.get(field);
+        return (node == null || node.isNull()) ? Set.of() : roleSet(node);
     }
 
     private static Set<String> roleSet(JsonNode array)
@@ -216,7 +217,8 @@ public final class TableAuthorizer
                 builder.header("Content-Type", "application/json")
                         .POST(HttpRequest.BodyPublishers.ofByteArray(JSON.writeValueAsBytes(body)));
             }
-            HttpResponse<byte[]> response = client.send(builder.build(), HttpResponse.BodyHandlers.ofByteArray());
+            HttpResponse<byte[]> response = client.send(builder.build(), HttpResponse.BodyHandlers.limiting(
+                    HttpResponse.BodyHandlers.ofByteArray(), 4L * 1024 * 1024));
             if (response.statusCode() != 200) {
                 throw new IOException("AuthZ returned HTTP " + response.statusCode());
             }

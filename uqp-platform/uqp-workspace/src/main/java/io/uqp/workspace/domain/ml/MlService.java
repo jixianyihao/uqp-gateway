@@ -133,7 +133,8 @@ public final class MlService
             if (authHeader != null && !authHeader.isBlank()) {
                 req.header("Authorization", authHeader);
             }
-            HttpResponse<String> resp = outboundHttp.send(req.build(), HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+            HttpResponse<String> resp = outboundHttp.send(req.build(), HttpResponse.BodyHandlers.limiting(
+                    HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8), 2L * 1024 * 1024));
             long ms = System.currentTimeMillis() - t0;
             store.recordServingInvoke(user.tenant(), endpointId, user.account(), resp.statusCode(), ms, bodyStr, resp.body(), null);
             return Map.of(

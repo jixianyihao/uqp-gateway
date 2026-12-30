@@ -29,7 +29,7 @@ flowchart LR
 
   subgraph WB["Chart #2: 湖仓工作台 (ns: uqp-workspace)"]
     WS["uqp-workspace (默认内网 HTTP 8080)"]
-    PG_WS[("独立 PG: uqp_workspace (Flyway V1-V10)")]
+    PG_WS[("独立 PG: uqp_workspace (Flyway V1-V11)")]
     REDIS_WS[("独立 Redis DB / 实例 (明文单密码 db1)")]
   end
 
@@ -263,7 +263,7 @@ mvn -B -f uqp-platform/pom.xml -pl bd-cli -am clean package
      | kubectl --context "$CTX" -n uqp-workspace apply --dry-run=server -f -
    helm upgrade --install uqp-workspace ./chart --kube-context "$CTX" -n uqp-workspace -f values.workspace.yaml --wait
    ```
-4. **启动检查**：Workspace 启动自动执行 Flyway `V1`–`V10`，核对 `/readyz`（PG + Redis）返回 `200` 且日志零异常。
+4. **启动检查**：Workspace 启动自动执行 Flyway `V1`–`V11`，核对 `/readyz`（PG + Redis）返回 `200` 且日志零异常。
 
 ---
 

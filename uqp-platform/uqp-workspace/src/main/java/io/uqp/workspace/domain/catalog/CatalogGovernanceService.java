@@ -88,6 +88,9 @@ public final class CatalogGovernanceService
             Map<String, String> tags,
             String certification)
     {
+        String normKind = objectKind == null ? "" : objectKind.trim().toUpperCase(Locale.ROOT);
+        String normCert = (certification == null || certification.isBlank()) ? "NONE" : certification.trim().toUpperCase(Locale.ROOT);
+        requireGovernanceWriteAccess(user, clientIp, cid, normKind, objectFqn, !"NONE".equals(normCert));
         Map<String, Object> saved = store.upsertAnnotation(
                 user.tenant(), user.account(), cid, objectKind, objectFqn, comment, tags, certification);
         if (workspaceStore != null) {
@@ -388,9 +391,15 @@ public final class CatalogGovernanceService
 
     public Map<String, Object> tableLineage(AuthenticatedUser user, String cid, String catalog, String schema, String table)
     {
+        return tableLineage(user, "", cid, catalog, schema, table);
+    }
+
+    public Map<String, Object> tableLineage(AuthenticatedUser user, String clientIp, String cid, String catalog, String schema, String table)
+    {
         String safeCatalog = TrinoStatementBridge.validateSafeIdent(catalog, "catalog");
         String safeSchema = TrinoStatementBridge.validateSafeIdent(schema, "schema");
         String safeTable = TrinoStatementBridge.validateSafeIdent(table, "table");
+        requireTableReadAccess(user, clientIp, cid, safeCatalog, safeSchema, safeTable);
         String targetFqn = (safeCatalog + "." + safeSchema + "." + safeTable).toLowerCase(Locale.ROOT);
         boolean admin = user.identity().canAdministerTenant();
 
@@ -634,6 +643,7 @@ public final class CatalogGovernanceService
             String tableFqn,
             JsonNode body)
     {
+        requireGovernanceWriteAccess(user, clientIp, cid, "TABLE", tableFqn, false);
         Map<String, Object> created = store.addExternalLineage(
                 user.tenant(),
                 user.account(),
@@ -666,11 +676,23 @@ public final class CatalogGovernanceService
 
     public Map<String, Object> tableInsights(AuthenticatedUser user, String cid, String catalog, String schema, String table)
     {
+        return tableInsights(user, "", cid, catalog, schema, table);
+    }
+
+    public Map<String, Object> tableInsights(AuthenticatedUser user, String clientIp, String cid, String catalog, String schema, String table)
+    {
         String safeCatalog = TrinoStatementBridge.validateSafeIdent(catalog, "catalog");
         String safeSchema = TrinoStatementBridge.validateSafeIdent(schema, "schema");
         String safeTable = TrinoStatementBridge.validateSafeIdent(table, "table");
+        requireTableReadAccess(user, clientIp, cid, safeCatalog, safeSchema, safeTable);
         String targetFqn = (safeCatalog + "." + safeSchema + "." + safeTable).toLowerCase(Locale.ROOT);
         boolean admin = user.identity().canAdministerTenant();
+        Set<String> visibleSavedQueryIds = new LinkedHashSet<>();
+        if (!admin) {
+            for (Map<String, Object> q : store.listTenantSavedQueries(user.tenant(), user.account(), false)) {
+                visibleSavedQueryIds.add(String.valueOf(q.get("id")));
+            }
+        }
 
         // Prepare 30-day date buckets
         LocalDate today = LocalDate.now(ZoneOffset.UTC);
@@ -710,15 +732,20 @@ public final class CatalogGovernanceService
                     joinedCounts.merge(other, 1, Integer::sum);
                 }
             }
+            String qidText = ex.get("queryId") == null ? "" : String.valueOf(ex.get("queryId")).trim();
+            boolean canSeeSql = admin || user.account().equals(acc)
+                    || (!qidText.isEmpty() && visibleSavedQueryIds.contains(qidText));
+            String displaySql = canSeeSql ? sql : "-- 即席查询 SQL 仅对查询发起人或租户管理员可见";
             String normSql = sql.replaceAll("\\s+", " ").trim();
-            String qKey = ex.get("queryId") != null && !String.valueOf(ex.get("queryId")).isBlank()
-                    ? "id:" + ex.get("queryId")
-                    : "sql:" + normSql.substring(0, Math.min(180, normSql.length()));
+            String qKey = !qidText.isEmpty()
+                    ? "id:" + qidText
+                    : (canSeeSql ? "sql:" + normSql.substring(0, Math.min(180, normSql.length()))
+                    : "redacted:" + acc + ":" + Integer.toHexString(normSql.hashCode()));
             Map<String, Object> qa = queryAgg.computeIfAbsent(qKey, k -> {
                 Map<String, Object> m = new LinkedHashMap<>();
                 m.put("queryId", ex.get("queryId"));
                 m.put("name", nonBlank(ex.get("queryName"), "即席查询"));
-                m.put("sql", sql);
+                m.put("sql", displaySql);
                 m.put("runCount", 0);
                 m.put("totalDurationMs", 0L);
                 m.put("lastRunAt", startedAt);
@@ -819,9 +846,15 @@ public final class CatalogGovernanceService
 
     public Map<String, Object> tableQuality(AuthenticatedUser user, String cid, String catalog, String schema, String table)
     {
+        return tableQuality(user, "", cid, catalog, schema, table);
+    }
+
+    public Map<String, Object> tableQuality(AuthenticatedUser user, String clientIp, String cid, String catalog, String schema, String table)
+    {
         String safeCatalog = TrinoStatementBridge.validateSafeIdent(catalog, "catalog");
         String safeSchema = TrinoStatementBridge.validateSafeIdent(schema, "schema");
         String safeTable = TrinoStatementBridge.validateSafeIdent(table, "table");
+        requireTableReadAccess(user, clientIp, cid, safeCatalog, safeSchema, safeTable);
         String targetFqn = (safeCatalog + "." + safeSchema + "." + safeTable).toLowerCase(Locale.ROOT);
 
         List<Map<String, Object>> linkedFlows = new ArrayList<>();
@@ -1041,21 +1074,64 @@ public final class CatalogGovernanceService
         return text.isEmpty() ? Map.of() : Map.of("raw", text);
     }
 
+    private void requireTableReadAccess(AuthenticatedUser user, String clientIp, String cid, String catalog, String schema, String table)
+    {
+        if (bridge == null || auth == null) {
+            return;
+        }
+        String ssoToken = auth.requireUserSsoToken(user);
+        Map<String, Object> effective = bridge.checkTableReadWrite(
+                user.tenant(), user.account(), ssoToken, clientIp, user.identity().dedicatedEndpoint(),
+                cid, catalog, schema, table);
+        if (!Boolean.TRUE.equals(effective.get("canRead"))) {
+            throw WorkspaceApiException.forbidden("TABLE_DENIED",
+                    String.valueOf(effective.getOrDefault("readReason", "缺少目标数据表的读取权限")));
+        }
+    }
+
+    private void requireGovernanceWriteAccess(
+            AuthenticatedUser user,
+            String clientIp,
+            String cid,
+            String objectKind,
+            String objectFqn,
+            boolean requiresAdminCert)
+    {
+        if (user.identity().canAdministerTenant()) {
+            return;
+        }
+        if (requiresAdminCert || "CATALOG".equals(objectKind) || "SCHEMA".equals(objectKind)) {
+            throw WorkspaceApiException.forbidden("TENANT_ADMIN_REQUIRED", "仅租户管理员可设置资产认证状态或维护目录/Schema 级元数据");
+        }
+        if (bridge == null || auth == null || cid == null || cid.isBlank()) {
+            throw WorkspaceApiException.forbidden("TENANT_ADMIN_REQUIRED", "无权修改该目录资产元数据，需具备表写权限或租户管理员角色");
+        }
+        String[] parts = objectFqn == null ? new String[0] : objectFqn.trim().split("\\.");
+        if (parts.length < 3) {
+            throw WorkspaceApiException.forbidden("TENANT_ADMIN_REQUIRED", "非管理员维护表/列元数据须提供完整的 catalog.schema.table 路径");
+        }
+        String ssoToken = auth.requireUserSsoToken(user);
+        Map<String, Object> effective = bridge.checkTableReadWrite(
+                user.tenant(), user.account(), ssoToken, clientIp, user.identity().dedicatedEndpoint(),
+                cid, parts[0], parts[1], parts[2]);
+        if (!Boolean.TRUE.equals(effective.get("canWrite"))) {
+            throw WorkspaceApiException.forbidden("TABLE_DENIED", "缺少目标数据表的写权限，仅表写权限持有者或租户管理员可修改元数据与外部血缘");
+        }
+    }
+
     private String resolvePermissionName(AuthenticatedUser user, String ssoToken, String clientIp, String cid, String catalog)
     {
-        try {
-            for (Map<String, Object> ds : bridge.listCatalogs(user.tenant(), user.account(), ssoToken, clientIp, user.identity().dedicatedEndpoint())) {
-                if (cid.equals(String.valueOf(ds.get("cid"))) && catalog.equalsIgnoreCase(String.valueOf(ds.get("catalog")))) {
-                    Object perm = ds.get("permissionName");
-                    if (perm != null && !String.valueOf(perm).isBlank()) {
-                        return String.valueOf(perm);
-                    }
+        List<Map<String, Object>> catalogs = bridge.listCatalogs(
+                user.tenant(), user.account(), ssoToken, clientIp, user.identity().dedicatedEndpoint());
+        for (Map<String, Object> ds : catalogs) {
+            if (cid.equals(String.valueOf(ds.get("cid"))) && catalog.equalsIgnoreCase(String.valueOf(ds.get("catalog")))) {
+                Object perm = ds.get("permissionName");
+                if (perm != null && !String.valueOf(perm).isBlank()) {
+                    return String.valueOf(perm);
                 }
             }
         }
-        catch (RuntimeException ignored) {
-        }
-        return catalog;
+        throw WorkspaceApiException.forbidden("CATALOG_NOT_GRANTED", "当前租户未授权访问该数据源目录或未配置企业权限标识");
     }
 
     private List<String> fetchAuthzUserRoles(String account)
@@ -1066,7 +1142,8 @@ public final class CatalogGovernanceService
                 .timeout(AUTHZ_TIMEOUT)
                 .GET()
                 .build();
-        HttpResponse<String> resp = http.send(req, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+        HttpResponse<String> resp = http.send(req, HttpResponse.BodyHandlers.limiting(
+                HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8), 1024L * 1024));
         if (resp.statusCode() != 200) {
             throw new IllegalStateException("HTTP " + resp.statusCode());
         }
@@ -1094,7 +1171,8 @@ public final class CatalogGovernanceService
                 .header("Content-Type", "application/json")
                 .POST(HttpRequest.BodyPublishers.ofString(body, StandardCharsets.UTF_8))
                 .build();
-        HttpResponse<String> resp = http.send(req, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+        HttpResponse<String> resp = http.send(req, HttpResponse.BodyHandlers.limiting(
+                HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8), 1024L * 1024));
         if (resp.statusCode() != 200) {
             throw new IllegalStateException("HTTP " + resp.statusCode());
         }

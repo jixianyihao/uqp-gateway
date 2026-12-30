@@ -318,8 +318,10 @@ public final class AirflowClient
 
     private String hostedPath(HostedLogBinding binding)
     {
-        return binding.manualConf() == null ? hostedPath(binding.dag(), binding.source(), 0)
-                : runPath(binding.dag(), binding.source());
+        if (binding.dag().matches("uqp_[0-9a-f]{32}")) {
+            return hostedPath(binding.dag(), binding.source(), 0);
+        }
+        return runPath(binding.dag(), binding.source());
     }
 
     Map<String, Object> hostedRun(HostedLogBinding binding)
@@ -338,7 +340,13 @@ public final class AirflowClient
         String path = hostedPath(binding);
         var tasks = taskInstances(path, binding.dag(), binding.source());
         for (var task : tasks) {
-            task.put("log", taskLog(path, (String) task.get("taskId"), (Integer) task.get("tryNumber")));
+            int mapIdx = task.get("mapIndex") instanceof Number n ? n.intValue() : -1;
+            try {
+                task.put("log", taskLog(path, (String) task.get("taskId"), (Integer) task.get("tryNumber"), mapIdx));
+            }
+            catch (RuntimeException e) {
+                task.put("log", "(日志拉取暂不可用：" + e.getMessage() + ")");
+            }
         }
         return Map.of("runId", binding.runId(), "enabled", true, "dagId", binding.dag(),
                 "dagRunId", binding.source(), "cachedLog", "", "state", run.get("state"),
@@ -364,7 +372,17 @@ public final class AirflowClient
     {
         validateRunIdValue(dagRunId);
         String base = managedPerJobDagPath(dagId);
-        HttpResponse<String> check = send("GET", base, null, "application/json");
+        HttpResponse<String> check;
+        try {
+            check = send("GET", base, null, "application/json");
+        }
+        catch (WorkspaceApiException error) {
+            // Read-only existence probe failed before any POST; fall back to the configured shared DAG path.
+            if ("AIRFLOW_UNREACHABLE".equals(error.code())) {
+                return null;
+            }
+            throw error;
+        }
         if (check.statusCode() == 404) {
             return null;
         }
@@ -398,7 +416,7 @@ public final class AirflowClient
             throw WorkspaceApiException.forbidden("EXTERNAL_DAG_DISABLED", "当前环境未开启外部 Airflow DAG 纳管");
         }
         int cap = Math.max(1, Math.min(limit, 200));
-        StringBuilder path = new StringBuilder("/api/v2/dags?limit=").append(cap).append("&order_by=dag_id");
+        StringBuilder path = new StringBuilder("/api/v2/dags?only_active=true&limit=").append(cap).append("&order_by=dag_id");
         if (search != null && !search.isBlank()) {
             String clean = search.trim();
             if (clean.length() > 100) clean = clean.substring(0, 100);
@@ -584,7 +602,13 @@ public final class AirflowClient
         for (Map<String, Object> task : tasks) {
             String tid = String.valueOf(task.get("taskId"));
             int tries = task.get("tryNumber") instanceof Number n ? n.intValue() : 1;
-            task.put("log", taskLog(path, tid, tries));
+            int mapIdx = task.get("mapIndex") instanceof Number n ? n.intValue() : -1;
+            try {
+                task.put("log", taskLog(path, tid, tries, mapIdx));
+            }
+            catch (RuntimeException e) {
+                task.put("log", "(日志拉取暂不可用：" + e.getMessage() + ")");
+            }
         }
         Map<String, Object> out = new LinkedHashMap<>();
         out.put("runId", runId);
@@ -757,12 +781,16 @@ public final class AirflowClient
         List<Map<String, Object>> out = new ArrayList<>();
         if (root != null && root.has("task_instances") && root.get("task_instances").isArray()) {
             for (JsonNode ti : root.get("task_instances")) {
+                int mapIndex = ti.path("map_index").asInt(-1);
                 if (!target.equals(ti.path("dag_id").textValue()) || !dagRunId.equals(ti.path("dag_run_id").textValue())
-                        || !validTaskId(ti.path("task_id").textValue()) || ti.path("map_index").asInt(0) != -1) {
+                        || !validTaskId(ti.path("task_id").textValue()) || mapIndex < -1) {
                     throw new WorkspaceApiException(502, "AIRFLOW_TASK_UNVERIFIED", "无法核实 Airflow 任务实例");
                 }
                 Map<String, Object> item = new LinkedHashMap<>();
                 item.put("taskId", ti.path("task_id").asText(""));
+                if (mapIndex >= 0) {
+                    item.put("mapIndex", mapIndex);
+                }
                 item.put("state", ti.path("state").asText("queued"));
                 item.put("tryNumber", Math.max(1, ti.path("try_number").asInt(1)));
                 item.put("durationSec", ti.path("duration").asDouble(0.0));
@@ -785,12 +813,18 @@ public final class AirflowClient
 
     private String taskLog(String path, String taskId, int tryNumber)
     {
+        return taskLog(path, taskId, tryNumber, -1);
+    }
+
+    private String taskLog(String path, String taskId, int tryNumber, int mapIndex)
+    {
         int attempt = Math.max(1, tryNumber);
         if (!validTaskId(taskId)) {
             throw WorkspaceApiException.badRequest("AIRFLOW_INVALID_TASK_ID", "Airflow 任务 ID 无效");
         }
+        String query = mapIndex >= 0 ? "?map_index=" + mapIndex : "";
         HttpResponse<String> resp = send("GET",
-                path + "/taskInstances/" + encode(taskId) + "/logs/" + attempt,
+                path + "/taskInstances/" + encode(taskId) + "/logs/" + attempt + query,
                 null, "application/json");
         if (resp.statusCode() != 200) {
             return "(Airflow 暂未生成日志，HTTP " + resp.statusCode() + ")";
@@ -938,7 +972,8 @@ public final class AirflowClient
             b.method(method, HttpRequest.BodyPublishers.noBody());
         }
         try {
-            return http.send(b.build(), HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+            return http.send(b.build(), HttpResponse.BodyHandlers.limiting(
+                    HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8), 4L * 1024 * 1024));
         }
         catch (InterruptedException e) {
             Thread.currentThread().interrupt();

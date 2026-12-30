@@ -251,14 +251,41 @@ export const QueriesPage: React.FC = () => {
   const activeResult = run?.results[statementIndex] ?? null;
   const rowCount = run?.results.reduce((sum, result) => sum + result.rowCount, 0) ?? 0;
 
-  const handleDownloadCsv = () => {
+  const handleDownloadCsv = async () => {
     if (!activeResult || !run) return;
     const backend = getWorkspaceBackend();
     if (activeResult.executionId && backend.downloadUrl) {
-      const link = document.createElement('a');
-      link.href = backend.downloadUrl(activeResult.executionId, 'csv');
-      link.download = `${run.queryName}.csv`;
-      link.click();
+      const url = backend.downloadUrl(activeResult.executionId, 'csv');
+      try {
+        const resp = await fetch(url, { credentials: 'same-origin' });
+        if (!resp.ok) {
+          let parsed: Record<string, unknown> = {};
+          try {
+            parsed = (await resp.json()) as Record<string, unknown>;
+          } catch {
+            // ignore non-JSON
+          }
+          if (resp.status === 403 && parsed.code === 'EXPORT_APPROVAL_REQUIRED') {
+            toast.warning(
+              '数据出湖超过免审批行数阈值',
+              `共 ${String(parsed.rowCount ?? activeResult.rowCount)} 行（免批阈值 ${String(parsed.exportFreeRowLimit ?? 1000)} 行），请在 SQL 编辑器结果栏提交出湖审批后凭一次性票据下载。`,
+            );
+            return;
+          }
+          toast.error('服务端导出被拦截', String(parsed.message ?? `HTTP ${resp.status}`));
+          return;
+        }
+        const blob = await resp.blob();
+        const objUrl = URL.createObjectURL(blob);
+        const link = document.createElement('a');
+        link.href = objUrl;
+        link.download = `${run.queryName}.csv`;
+        link.click();
+        window.setTimeout(() => URL.revokeObjectURL(objUrl), 1000);
+        toast.success('已开始下载', `${run.queryName}.csv`);
+      } catch (err) {
+        toast.error('下载导出文件失败', err instanceof Error ? err.message : String(err));
+      }
       return;
     }
     const csv = toCsv(
@@ -568,7 +595,7 @@ export const QueriesPage: React.FC = () => {
             <Button
               icon="download"
               disabled={!activeResult || activeResult.rows.length === 0}
-              onClick={handleDownloadCsv}
+              onClick={() => void handleDownloadCsv()}
             >
               导出 CSV
             </Button>

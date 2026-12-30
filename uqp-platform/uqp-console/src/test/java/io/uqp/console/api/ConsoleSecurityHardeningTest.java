@@ -380,10 +380,13 @@ class ConsoleSecurityHardeningTest
         assertTrue(oidc.isEnabled());
         assertFalse(oidc.allowTokenLogin());
 
-        String url = oidc.beginLogin("https://console.example.com", "https://evil.example.com/phish");
+        var loginAttempt = oidc.beginLoginAttempt("https://console.example.com", "https://evil.example.com/phish");
+        String url = loginAttempt.authorizeUrl();
         assertTrue(url.startsWith("https://idp.example.com/oauth2/authorize?"));
         assertTrue(url.contains("code_challenge_method=S256"));
         assertTrue(url.contains("nonce="));
+        assertTrue(loginAttempt.setCookieHeader().startsWith(io.uqp.console.auth.ConsoleOidcService.STATE_COOKIE_NAME + "="));
+        assertTrue(loginAttempt.setCookieHeader().contains("HttpOnly"));
 
         // Open-redirect sanitization (external URL, protocol-relative, backslash)
         assertEquals("/ui/", io.uqp.console.auth.ConsoleOidcService.sanitizeRedirect("https://evil.example.com"));
@@ -391,9 +394,11 @@ class ConsoleSecurityHardeningTest
         assertEquals("/ui/", io.uqp.console.auth.ConsoleOidcService.sanitizeRedirect("/\\evil.example.com"));
         assertEquals("/ui/#/gov-tenants", io.uqp.console.auth.ConsoleOidcService.sanitizeRedirect("/ui/#/gov-tenants"));
 
-        // Invalid/replayed state rejected with 401
-        ApiException invalidState = assertThrows(ApiException.class, () -> oidc.handleCallback("code-1", "unknown-state"));
+        // Invalid/missing state cookie rejected with 401
+        ApiException invalidState = assertThrows(ApiException.class, () -> oidc.handleCallback("code-1", "unknown-state", null));
         assertEquals(401, invalidState.status());
+        ApiException badCookie = assertThrows(ApiException.class, () -> oidc.handleCallback("code-1", "unknown-state", "forged.jwt.token"));
+        assertEquals(401, badCookie.status());
 
         // When allowTokenLogin=false, POST /api/v1/session rejects token login with 403
         SessionService sessions = new SessionService(() -> new byte[32], Set.of("root"), Clock.systemUTC());

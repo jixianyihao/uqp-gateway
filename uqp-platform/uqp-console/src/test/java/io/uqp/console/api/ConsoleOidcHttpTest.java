@@ -102,6 +102,8 @@ class ConsoleOidcHttpTest
                 assertEquals(401, get(http, base + "/api/v1/session").statusCode());
                 var login = get(http, base + "/api/v1/auth/oidc/login?next=%2Fui%2F%23%2Fgov-tenants");
                 assertEquals(302, login.statusCode(), login.body());
+                String stateCookie = login.headers().firstValue("Set-Cookie").orElseThrow();
+                assertTrue(stateCookie.startsWith(ConsoleOidcService.STATE_COOKIE_NAME + "="));
                 String authorize = login.headers().firstValue("Location").orElseThrow();
                 assertTrue(authorize.startsWith(issuer + "/authorize?"));
                 var params = form(URI.create(authorize).getRawQuery());
@@ -118,7 +120,13 @@ class ConsoleOidcHttpTest
                 URI redirect = URI.create(consent.headers().firstValue("Location").orElseThrow());
                 // Console advertises HTTPS. Exercise the same path and parameters on its loopback HTTP listener.
                 String callback = base + redirect.getRawPath() + "?" + redirect.getRawQuery();
-                var signedIn = get(http, callback);
+                // Missing state cookie must be rejected (Login CSRF protection)
+                var noCookie = get(http, callback);
+                assertEquals(401, noCookie.statusCode());
+                assertEquals("OIDC_INVALID_STATE", Json.tryParse(noCookie.body()).path("code").asText());
+
+                var signedIn = http.send(HttpRequest.newBuilder(URI.create(callback))
+                        .header("Cookie", stateCookie.split(";", 2)[0]).build(), HttpResponse.BodyHandlers.ofString());
                 assertEquals(302, signedIn.statusCode(), signedIn.body());
                 assertEquals("/ui/#/gov-tenants", signedIn.headers().firstValue("Location").orElseThrow());
                 String cookie = signedIn.headers().firstValue("Set-Cookie").orElseThrow();
@@ -130,7 +138,8 @@ class ConsoleOidcHttpTest
                 assertEquals("test-admin", Json.tryParse(current.body()).path("account").asText());
                 assertTrue(Json.tryParse(current.body()).path("platformAdmin").asBoolean());
 
-                var replay = get(http, callback);
+                var replay = http.send(HttpRequest.newBuilder(URI.create(callback))
+                        .header("Cookie", stateCookie.split(";", 2)[0]).build(), HttpResponse.BodyHandlers.ofString());
                 assertEquals(401, replay.statusCode());
                 assertEquals("OIDC_INVALID_STATE", Json.tryParse(replay.body()).path("code").asText());
                 assertTrue(replay.headers().firstValue("Set-Cookie").isEmpty());
